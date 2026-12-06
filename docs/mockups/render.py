@@ -337,7 +337,7 @@ CONFIG_ROWS = [
     (r"profiles.cache\.ci.enabled", "true", "repo"),
     ("scan.follow_symlinks", "false", "default"),
     ("scan.roots", '["/srv", "/mnt/archive"]', "repo"),
-    ("tui.vim_keys", "false", "default"),
+    ("vimBindings", "false", "default"),
 ]
 
 
@@ -507,7 +507,7 @@ def stdout_help():
     s.text(2, 6, "zdirstat [OPTIONS] <COMMAND>")
     s.table(8, [(2, "COMMAND"), (22, "DESCRIPTION")], [
         ("render", "Read the managed index and write to stdout or --output-file PATH"),
-        ("tui", "Browse the live index and edit settings (--fps, --vim-keys)"),
+        ("tui", "Browse the live index and edit settings (--fps, --vim-bindings)"),
         ("config", "Create, edit, list, get, and delete TOML settings"),
         ("daemon", "Run the indexer under the selected service manager"),
         ("server", "Serve the index API and live stream in the foreground"),
