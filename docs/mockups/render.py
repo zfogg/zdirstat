@@ -76,6 +76,7 @@ class Screen:
     def footer(self, keys, status):
         self.rule(24)
         self.text(1, 25, keys, "cyan", True)
+        self.text(97, 25, "? Help", "cyan", True)
         self.text(1, 26, status, "dim")
 
     def prompt(self, row, command):
@@ -103,7 +104,75 @@ def tile(s, x, y, width, height, label, size, color, texture):
         s.text(x + 1, y + height - 1, texture * (width - 2), "ink")
 
 
-def overview():
+def shortcut_help(s, context):
+    s.box(3, 3, 98, 21, "panel")
+    s.draw.rectangle(
+        (PAD + 3 * CELL, PAD + 3 * LINE, PAD + 101 * CELL - 1, PAD + 24 * LINE - 1),
+        outline=s.p["rule"],
+    )
+    s.text(6, 4, "Keyboard shortcuts", "cyan", True)
+    s.text(74, 4, "? / Esc  Close", "dim")
+    s.text(6, 5, f"Current view  {context}", "dim")
+    groups = [
+        (6, 7, "GENERAL", [
+            ("?", "", "Toggle this shortcut help modal"),
+            ("Esc", "", "Close help"),
+            ("1–5", "", "Switch view"),
+            ("/", "", "Search or filter"),
+        ]),
+        (54, 7, "NAVIGATION", [
+            ("Arrows", "h j k l", "Move focus or pan map"),
+            ("Home End", "gg G", "First or last row"),
+            ("PgUp/PgDn", "Ctrl+B/F", "Page up or down"),
+            ("Enter", "", "Open selection"),
+        ]),
+    ]
+    if context.startswith("Map"):
+        groups.extend([
+            (6, 14, "MAP ACTIONS", [
+                ("Enter", "", "Zoom into selection"),
+                ("Backspace", "", "Zoom to parent"),
+                ("F", "", "Flag selected item"),
+                ("I", "", "Export map"),
+            ]),
+            (54, 14, "JUMP TO A VIEW", [
+                ("2", "", "Search indexed paths"),
+                ("3", "", "Review cleanup candidates"),
+                ("4", "", "Inspect volumes"),
+                ("5", "", "Browse configuration"),
+            ]),
+        ])
+    else:
+        groups.extend([
+            (6, 14, "CONFIG ACTIONS", [
+                ("O", "", "Load a TOML file"),
+                ("N", "", "Create setting or file"),
+                ("Del", "", "Remove selected override"),
+                ("Ctrl+S", "", "Review changes"),
+            ]),
+            (54, 14, "LINE EDITING", [
+                ("Enter", "i", "Enter insert mode"),
+                ("Home End", "0 $", "Start or end of line"),
+                ("Ctrl+←/→", "b w", "Move by word"),
+                ("Esc", "", "Return to normal mode"),
+                ("Ctrl+Q ?", "", "Insert a literal ?"),
+            ]),
+        ])
+    for x, y, title, rows in groups:
+        s.text(x, y, title, "cyan", True)
+        if x == 6:
+            offsets = (0, 11, 15)
+        else:
+            offsets = (0, 12, 23)
+        for offset, heading in zip(offsets, ("KEY", "VIM", "ACTION"), strict=True):
+            s.text(x + offset, y + 1, heading, "dim")
+        for index, row in enumerate(rows, start=2):
+            for offset, value in zip(offsets, row, strict=True):
+                s.text(x + offset, y + index, value)
+    s.text(6, 22, "Close to return to the same view, selection and draft.", "dim")
+
+
+def overview(show_help=False):
     s = Screen()
     s.tui("Map", "/srv")
     s.label(1, 4, "ALLOCATED", "120.0 GiB")
@@ -128,7 +197,9 @@ def overview():
     s.text(1, 23, "MTIME  ▓ < 1d   ▒ 1–30d   ░ > 30d   · unknown   |   Color groups sibling paths", "dim")
     s.footer("Enter Zoom   Backspace Parent   Arrows Pan   / Search   F Flag   I Export",
              "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×")
-    s.save("tui-map")
+    if show_help:
+        shortcut_help(s, "Map · /srv")
+    s.save("tui-help-map" if show_help else "tui-map")
 
 
 def search():
@@ -266,26 +337,29 @@ def config_list():
     s.text(1, 7, "/ Filter settings                                  10 of 10 shown   ·   Effective values", "dim")
     s.table(9, CONFIG_COLUMNS, CONFIG_ROWS, 6)
     s.text(1, 22, 'Repository value overrides the inherited value for profiles."build cache".roots.', "dim")
-    s.footer("↑↓ Select   Enter Inspect/Edit   N Create   Del Remove override   S Change target",
+    s.footer("↑↓ / j k Select   Enter Edit   N Create   Del Remove override   O Load file",
              "Saved  ·  4 repository overrides  ·  2 user overrides  ·  1 system override")
     s.save("tui-config-list")
 
 
-def config_edit():
+def config_edit(show_help=False):
     s = Screen()
     s.tui("Config", "Edit setting")
     s.label(1, 5, "WRITE TARGET · REPO", "/srv/projects/zdirstat/.zdirstat.toml")
     s.label(1, 8, "KEY", 'profiles."build cache".roots')
     s.label(1, 11, "CURRENT VALUE", '["/srv/cache/build"]')
     s.text(1, 14, "NEW VALUE · TOML ARRAY", "dim")
+    s.text(62, 14, "INSERT", "cyan", True)
     s.box(1, 15, 73, 1, "select")
     s.text(2, 15, '["/srv/cache/build", "/mnt/archive/build"]_', "cyan", True)
     s.text(1, 17, "Valid TOML  ·  2 paths  ·  Applies to the build cache profile", "lime")
     s.rule(19)
     s.text(1, 20, "Save writes the selected file. Review shows the exact change first.", "dim")
-    s.footer("Ctrl+S Review save   Esc Cancel   Tab Next field",
+    s.footer("←→ Move   Ctrl+←/→ Word   Ctrl+S Review save   Esc Normal mode   Tab Next field",
              "1 unsaved edit  ·  Original value read from repo")
-    s.save("tui-config-edit")
+    if show_help:
+        shortcut_help(s, "Config · editing an unsaved TOML value")
+    s.save("tui-help-config" if show_help else "tui-config-edit")
 
 
 def config_save():
@@ -320,9 +394,26 @@ def config_create():
     s.save("tui-config-create")
 
 
+def config_load():
+    s = Screen(light=True)
+    s.tui("Config", "Load configuration")
+    s.label(1, 5, "CURRENT SOURCE · REPO", "/srv/projects/zdirstat/.zdirstat.toml")
+    s.text(1, 8, "LOAD FROM", "dim", True)
+    s.text(13, 8, "user    system    repo    [path]", "cyan", True)
+    s.box(1, 11, 77, 1, "select")
+    s.text(2, 11, "/mnt/archive/config/zdirstat.toml_", "cyan", True)
+    s.text(1, 14, "File found  ·  Valid TOML  ·  7 local settings", "lime")
+    s.text(1, 17, "Your current draft has 1 unsaved edit.", "yellow", True)
+    s.text(1, 18, "Save or discard that edit before switching to this file.")
+    s.text(1, 21, "[ Review save ]    Discard and load    Cancel", "cyan", True)
+    s.footer("←→ / h l Choose action   Enter Confirm   Esc Back to draft",
+             "Current settings stay in view until the new file loads")
+    s.save("tui-config-load")
+
+
 def stdout_map():
     s = Screen()
-    s.cli("zdirstat cli map /srv", "Disk map  /srv",
+    s.cli("zdirstat render", "Disk map  /srv",
           "120.0 GiB allocated   124.6 GiB apparent   812,440 files   24,092 directories")
     tile(s, 0, 6, 28, 14, "projects", "48.0 GiB", "#63CDC1", "▓")
     tile(s, 28, 6, 24, 10, "docker", "30.0 GiB", "#84B6F0", "▒")
@@ -341,7 +432,7 @@ def stdout_map():
 
 def stdout_ascii():
     s = Screen(light=True)
-    s.prompt(0, "zdirstat cli map /srv --glyphs ascii --color never")
+    s.prompt(0, "zdirstat render --glyphs ascii --color never")
     widths = (27, 23, 16)
 
     def cells(*values, sizes=widths):
@@ -376,14 +467,14 @@ def stdout_ascii():
 
 def stdout_search():
     s = Screen(light=True)
-    s.cli("zdirstat cli search /srv/projects target --min-size 1GiB", "Search  /srv/projects",
+    s.cli("zdirstat render --search target --min-size 1GiB", "Search  /srv/projects",
           "3 matching paths   ·   Sorted by allocated bytes   ·   Revision 18,402")
     s.table(6, [(2, "ALLOCATED"), (17, "APPARENT"), (31, "FILES"), (43, "MODIFIED"), (60, "PATH")], [
         ("18.0 GiB", "18.6 GiB", "131,805", "14 min ago", "/srv/projects/api/target"),
         ("5.2 GiB", "5.5 GiB", "20,973", "2 days ago", "/srv/projects/web/target"),
         ("1.4 GiB", "1.6 GiB", "5,020", "9 days ago", "/srv/projects/bench/target"),
     ])
-    s.prompt(14, "zdirstat cli cleanup list /srv --kind build")
+    s.prompt(14, "zdirstat render --view cleanup --kind build")
     s.text(0, 16, "Cleanup candidates  /srv  ·  build", "cyan", True)
     s.table(18, [(2, "EST. RECLAIM"), (21, "PATH"), (62, "MATCH")], [
         ("18.0 GiB", "/srv/projects/api/target", "Whole Rust build directory"),
@@ -396,15 +487,15 @@ def stdout_search():
 
 def stdout_help():
     s = Screen()
-    s.cli("zdirstat cli --help", "zdirstat cli", "Inspect the disk index, find cleanup candidates, and manage settings.")
+    s.cli("zdirstat --help", "zdirstat", "Inspect the disk index, find cleanup candidates, and manage settings.")
     s.text(0, 5, "Usage", "cyan", True)
-    s.text(2, 6, "zdirstat cli [OPTIONS] <COMMAND>")
+    s.text(2, 6, "zdirstat [OPTIONS] <COMMAND>")
     s.table(8, [(2, "COMMAND"), (22, "DESCRIPTION")], [
-        ("map", "Print a disk map or export an image with --output PATH"),
-        ("search", "Find and locate indexed files and directories"),
-        ("cleanup", "List candidates, review selections, and remove selected items"),
-        ("volumes", "Show storage use and possible compaction candidates"),
+        ("render", "Read the managed index and write to stdout or --output-file PATH"),
+        ("tui", "Browse the live index and edit settings interactively"),
         ("config", "Create, edit, list, get, and delete TOML settings"),
+        ("daemon", "Run the indexer under the selected service manager"),
+        ("server", "Serve the index API and live stream in the foreground"),
     ])
     s.table(17, [(2, "OPTION"), (40, "DESCRIPTION")], [
         ("--config user|system|repo|PATH", "Select a TOML file"),
@@ -412,18 +503,18 @@ def stdout_help():
         ("--color auto|always|never", "Choose when to emit styles"),
         ("-h, --help", "Print help for the selected command"),
     ])
-    s.text(0, 25, "Example  zdirstat cli map /srv --output /tmp/disk-map.png", "dim")
+    s.text(0, 25, "Example  zdirstat render --output-file /tmp/disk-map.txt", "dim")
     s.save("cli-help")
 
 
 def stdout_config_read():
     s = Screen(light=True)
-    s.cli("zdirstat cli config list --config repo", "Effective configuration",
+    s.cli("zdirstat config list --config repo", "Effective configuration",
           "Target repo  /srv/projects/zdirstat/.zdirstat.toml   ·   10 settings")
     for index, (key, value, origin) in enumerate(CONFIG_ROWS):
         s.text(2, 6 + index, f"{key}: {value}", "fg")
         s.text(80, 6 + index, origin, "dim")
-    s.prompt(18, r"zdirstat cli config get 'profiles.cache\.ci.enabled' --config repo")
+    s.prompt(18, r"zdirstat config get 'profiles.cache\.ci.enabled' --config repo")
     s.text(0, 20, r"profiles.cache\.ci.enabled: true", "cyan", True)
     s.text(0, 21, "Origin  repo  /srv/projects/zdirstat/.zdirstat.toml", "dim")
     s.text(0, 24, "Stored TOML key  profiles.\"cache.ci\".enabled", "dim")
@@ -432,25 +523,27 @@ def stdout_config_read():
 
 def stdout_config_write():
     s = Screen()
-    s.cli("zdirstat cli config create --config /tmp/zdirstat.toml", "Configuration created",
+    s.cli("zdirstat config create --config /tmp/zdirstat.toml", "Configuration created",
           "Target path  /tmp/zdirstat.toml")
-    s.prompt(6, "zdirstat cli config create daemon.max_scan_threads --value 2 --config /tmp/zdirstat.toml")
+    s.prompt(6, "zdirstat config create daemon.max_scan_threads --value 2 --config /tmp/zdirstat.toml")
     s.text(0, 7, "Created  daemon.max_scan_threads: 2", "lime")
     s.text(0, 8, "Saved /tmp/zdirstat.toml", "dim")
-    s.prompt(11, "zdirstat cli config edit daemon.max_scan_threads --value 4 --config /tmp/zdirstat.toml")
+    s.prompt(11, "zdirstat config edit daemon.max_scan_threads --value 4 --config /tmp/zdirstat.toml")
     s.text(0, 12, "Changed  daemon.max_scan_threads: 2 → 4", "lime")
     s.text(0, 13, "Saved /tmp/zdirstat.toml", "dim")
-    s.prompt(16, "zdirstat cli config delete daemon.max_scan_threads --config /tmp/zdirstat.toml")
+    s.prompt(16, "zdirstat config delete daemon.max_scan_threads --config /tmp/zdirstat.toml")
     s.text(0, 17, "Deleted  daemon.max_scan_threads", "lime")
     s.text(0, 18, "Effective value: 2 (system)   ·   Saved /tmp/zdirstat.toml", "dim")
-    s.prompt(21, "zdirstat cli config edit daemon.recheck_minutes --value 60 --config system")
+    s.prompt(21, "zdirstat config edit daemon.recheck_minutes --value 60 --config system")
     s.text(0, 22, "error: cannot write /etc/zdirstat/config.toml (permission denied)", "red", True)
     s.text(0, 23, "The system file is unchanged. Use a writable target for a local override.", "dim")
     s.save("cli-config-write")
 
 
 if __name__ == "__main__":
-    for render in (overview, search, cleanup, docker, volumes, review, config_create,
+    for render in (overview, search, cleanup, docker, volumes, review, config_create, config_load,
                    config_list, config_edit, config_save, stdout_map, stdout_ascii, stdout_search,
                    stdout_help, stdout_config_read, stdout_config_write):
         render()
+    overview(show_help=True)
+    config_edit(show_help=True)
