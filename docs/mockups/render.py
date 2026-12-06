@@ -104,7 +104,7 @@ def tile(s, x, y, width, height, label, size, color, texture):
         s.text(x + 1, y + height - 1, texture * (width - 2), "ink")
 
 
-def shortcut_help(s, context):
+def shortcut_help(s, context, vim_keys):
     s.box(3, 3, 98, 21, "panel")
     s.draw.rectangle(
         (PAD + 3 * CELL, PAD + 3 * LINE, PAD + 101 * CELL - 1, PAD + 24 * LINE - 1),
@@ -113,6 +113,7 @@ def shortcut_help(s, context):
     s.text(6, 4, "Keyboard shortcuts", "cyan", True)
     s.text(74, 4, "? / Esc  Close", "dim")
     s.text(6, 5, f"Current view  {context}", "dim")
+    s.text(74, 5, f"Vim keys  {'on' if vim_keys else 'off'}", "dim")
     groups = [
         (6, 7, "GENERAL", [
             ("?", "", "Toggle this shortcut help modal"),
@@ -143,6 +144,17 @@ def shortcut_help(s, context):
             ]),
         ])
     else:
+        line_editing = [
+            ("Home End", "0 $", "Start or end of line"),
+            ("Ctrl+←/→", "b w", "Move by word"),
+            ("Ctrl+Q ?", "", "Insert a literal ?"),
+        ]
+        if vim_keys:
+            line_editing.insert(0, ("Enter", "i", "Enter insert mode"))
+            line_editing.insert(3, ("Esc", "", "Return to normal mode"))
+        else:
+            line_editing.insert(0, ("← / →", "", "Move caret"))
+            line_editing.insert(3, ("Backspace", "", "Delete before caret"))
         groups.extend([
             (6, 14, "CONFIG ACTIONS", [
                 ("O", "", "Load a TOML file"),
@@ -150,24 +162,24 @@ def shortcut_help(s, context):
                 ("Del", "", "Remove selected override"),
                 ("Ctrl+S", "", "Review changes"),
             ]),
-            (54, 14, "LINE EDITING", [
-                ("Enter", "i", "Enter insert mode"),
-                ("Home End", "0 $", "Start or end of line"),
-                ("Ctrl+←/→", "b w", "Move by word"),
-                ("Esc", "", "Return to normal mode"),
-                ("Ctrl+Q ?", "", "Insert a literal ?"),
-            ]),
+            (54, 14, "LINE EDITING", line_editing),
         ])
     for x, y, title, rows in groups:
         s.text(x, y, title, "cyan", True)
-        if x == 6:
+        if not vim_keys:
+            offsets = (0, 11 if x == 6 else 13)
+            headings = ("KEY", "ACTION")
+        elif x == 6:
             offsets = (0, 11, 15)
+            headings = ("KEY", "VIM", "ACTION")
         else:
             offsets = (0, 12, 23)
-        for offset, heading in zip(offsets, ("KEY", "VIM", "ACTION"), strict=True):
+            headings = ("KEY", "VIM", "ACTION")
+        for offset, heading in zip(offsets, headings, strict=True):
             s.text(x + offset, y + 1, heading, "dim")
         for index, row in enumerate(rows, start=2):
-            for offset, value in zip(offsets, row, strict=True):
+            values = row if vim_keys else (row[0], row[2])
+            for offset, value in zip(offsets, values, strict=True):
                 s.text(x + offset, y + index, value)
     s.text(6, 22, "Close to return to the same view, selection and draft.", "dim")
 
@@ -198,7 +210,7 @@ def overview(show_help=False):
     s.footer("Enter Zoom   Backspace Parent   Arrows Pan   / Search   F Flag   I Export",
              "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×")
     if show_help:
-        shortcut_help(s, "Map · /srv")
+        shortcut_help(s, "Map · /srv", vim_keys=False)
     s.save("tui-help-map" if show_help else "tui-map")
 
 
@@ -325,6 +337,7 @@ CONFIG_ROWS = [
     (r"profiles.cache\.ci.enabled", "true", "repo"),
     ("scan.follow_symlinks", "false", "default"),
     ("scan.roots", '["/srv", "/mnt/archive"]', "repo"),
+    ("tui.vim_keys", "false", "default"),
 ]
 
 
@@ -334,10 +347,10 @@ def config_list():
     s.text(1, 4, "TARGET", "dim", True)
     s.text(12, 4, "user     system    [repo]    path…", "cyan", True)
     s.text(12, 5, "/srv/projects/zdirstat/.zdirstat.toml", bold=True)
-    s.text(1, 7, "/ Filter settings                                  10 of 10 shown   ·   Effective values", "dim")
+    s.text(1, 7, "/ Filter settings                                  11 of 11 shown   ·   Effective values", "dim")
     s.table(9, CONFIG_COLUMNS, CONFIG_ROWS, 6)
     s.text(1, 22, 'Repository value overrides the inherited value for profiles."build cache".roots.', "dim")
-    s.footer("↑↓ / j k Select   Enter Edit   N Create   Del Remove override   O Load file",
+    s.footer("↑↓ Select   Enter Edit   N Create   Del Remove override   O Load file",
              "Saved  ·  4 repository overrides  ·  2 user overrides  ·  1 system override")
     s.save("tui-config-list")
 
@@ -349,16 +362,18 @@ def config_edit(show_help=False):
     s.label(1, 8, "KEY", 'profiles."build cache".roots')
     s.label(1, 11, "CURRENT VALUE", '["/srv/cache/build"]')
     s.text(1, 14, "NEW VALUE · TOML ARRAY", "dim")
-    s.text(62, 14, "INSERT", "cyan", True)
+    if show_help:
+        s.text(62, 14, "INSERT", "cyan", True)
     s.box(1, 15, 73, 1, "select")
     s.text(2, 15, '["/srv/cache/build", "/mnt/archive/build"]_', "cyan", True)
     s.text(1, 17, "Valid TOML  ·  2 paths  ·  Applies to the build cache profile", "lime")
     s.rule(19)
     s.text(1, 20, "Save writes the selected file. Review shows the exact change first.", "dim")
-    s.footer("←→ Move   Ctrl+←/→ Word   Ctrl+S Review save   Esc Normal mode   Tab Next field",
+    esc_hint = "Normal mode" if show_help else "Back"
+    s.footer(f"←→ Move   Ctrl+←/→ Word   Ctrl+S Review save   Esc {esc_hint}   Tab Next field",
              "1 unsaved edit  ·  Original value read from repo")
     if show_help:
-        shortcut_help(s, "Config · editing an unsaved TOML value")
+        shortcut_help(s, "Config · editing an unsaved TOML value", vim_keys=True)
     s.save("tui-help-config" if show_help else "tui-config-edit")
 
 
@@ -406,7 +421,7 @@ def config_load():
     s.text(1, 17, "Your current draft has 1 unsaved edit.", "yellow", True)
     s.text(1, 18, "Save or discard that edit before switching to this file.")
     s.text(1, 21, "[ Review save ]    Discard and load    Cancel", "cyan", True)
-    s.footer("←→ / h l Choose action   Enter Confirm   Esc Back to draft",
+    s.footer("←→ Choose action   Enter Confirm   Esc Back to draft",
              "Current settings stay in view until the new file loads")
     s.save("tui-config-load")
 
@@ -492,7 +507,7 @@ def stdout_help():
     s.text(2, 6, "zdirstat [OPTIONS] <COMMAND>")
     s.table(8, [(2, "COMMAND"), (22, "DESCRIPTION")], [
         ("render", "Read the managed index and write to stdout or --output-file PATH"),
-        ("tui", "Browse the live index and edit settings interactively"),
+        ("tui", "Browse the live index and edit settings (--fps, --vim-keys)"),
         ("config", "Create, edit, list, get, and delete TOML settings"),
         ("daemon", "Run the indexer under the selected service manager"),
         ("server", "Serve the index API and live stream in the foreground"),
@@ -510,7 +525,7 @@ def stdout_help():
 def stdout_config_read():
     s = Screen(light=True)
     s.cli("zdirstat config list --config repo", "Effective configuration",
-          "Target repo  /srv/projects/zdirstat/.zdirstat.toml   ·   10 settings")
+          "Target repo  /srv/projects/zdirstat/.zdirstat.toml   ·   11 settings")
     for index, (key, value, origin) in enumerate(CONFIG_ROWS):
         s.text(2, 6 + index, f"{key}: {value}", "fg")
         s.text(80, 6 + index, origin, "dim")
