@@ -314,8 +314,6 @@ def config_create():
     s.box(1, 9, 77, 1, "select")
     s.text(2, 9, "/tmp/zdirstat.toml_", "cyan", True)
     s.text(1, 12, "File does not exist. Create it here to begin saving local overrides.", "fg")
-    s.text(1, 14, "START WITH", "dim", True)
-    s.text(12, 14, "[ Empty overrides ]   Copy effective settings", "cyan", True)
     s.label(1, 17, "RESOLVED TARGET", "/tmp/zdirstat.toml")
     s.footer("Tab Next field   Enter Create file   Esc Cancel",
              "Existing configuration files are preserved")
@@ -344,25 +342,34 @@ def stdout_map():
 def stdout_ascii():
     s = Screen(light=True)
     s.prompt(0, "zdirstat cli map /srv --glyphs ascii --color never")
-    for row, line in enumerate([
+    widths = (27, 23, 16)
+
+    def cells(*values, sizes=widths):
+        return "|" + "|".join(f" {value:<{width - 2}} " for value, width in zip(values, sizes, strict=True)) + "|"
+
+    def border(*sizes):
+        return "+" + "+".join("-" * width for width in sizes) + "+"
+
+    lower = (27, 40)
+    project_fill = "#" * 25
+    lines = [
         "/srv  120.0 GiB allocated   812,440 files   24,092 directories",
         "Index current at revision 18,402",
         "",
-        "+---------------------------+-----------------------+----------------+",
-        "| projects         48.0 GiB | docker       30.0 GiB | media  22.0 GiB |",
-        "| ######################### | ::::::::::::::::::::: | .............. |",
-        "| ######################### | ::::::::::::::::::::: | .............. |",
-        "| ######################### | ::::::::::::::::::::: | .............. |",
-        "| ######################### | ::::::::::::::::::::: | .............. |",
-        "| ######################### +-----------------------+----------------+",
-        "| ######################### | cache                         16.0 GiB |",
-        "| ######################### | ###################################### |",
-        "| ######################### +----------------------------------------+",
-        "| ######################### | tmp                            4.0 GiB |",
-        "+---------------------------+----------------------------------------+",
+        border(*widths),
+        cells("projects         48.0 GiB", "docker       30.0 GiB", "media 22.0 GiB"),
+        *[cells(project_fill, ":" * 21, "." * 14)] * 4,
+        "|" + f" {project_fill} " + border(*widths[1:]),
+        cells(project_fill, "cache                         16.0 GiB", sizes=lower),
+        cells(project_fill, "#" * 38, sizes=lower),
+        "|" + f" {project_fill} " + border(lower[1]),
+        cells(project_fill, "tmp 4.0 GiB  ........................", sizes=lower),
+        border(*lower),
         "",
         "MTIME  # < 1d   : 1-30d   . > 30d   ? unknown",
-    ], 3):
+    ]
+    assert len({len(line) for line in lines[3:14]}) == 1
+    for row, line in enumerate(lines, 3):
         s.text(0, row, line)
     s.save("cli-ascii")
 
