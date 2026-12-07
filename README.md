@@ -12,7 +12,7 @@ Open a directory or volume and get a map of where the bytes are. Bigger rectangl
 
 Search by name or path and narrow the results by size, age, or cleanup category. The text interface and the map should lead to the same items. If you only want the answer in a shell, stdout can show you a ranked list or a terminal-sized map without opening a full-screen view.
 
-The default display is terminal text. UTF-8 gives the map more texture. An ASCII mode keeps it readable in basic terminals, logs, and remote sessions. You can also export a map to an image with `--output PATH`, or draw an image directly in a terminal that supports Kitty's graphics protocol.
+The default display is terminal text. UTF-8 gives the map more texture. An ASCII mode keeps it readable in basic terminals, logs, and remote sessions. Run `zdirstat render` for stdout, use `zdirstat render --output-file PATH` to write text or an image to a file, or select Kitty output to draw an image directly in a compatible terminal.
 
 ## Find something worth cleaning up
 
@@ -31,6 +31,8 @@ Watch a tree change as a build runs or a cleanup frees space. The daemon will co
 ## A terminal interface you can leave open
 
 The map, list, help, and status messages share a visual style. Bright accents mark things like your current selection or a warning. Labels and texture carry meaning when colors are unavailable. The terminal's background picks the light or dark palette when it can be detected, with a dark fallback and an explicit `--colorscheme light|dark` override.
+
+The planned personal TOML path is `~/.config/zdirstat/config.toml` where that layout applies. Manage settings with `zdirstat config` or the TUI's Config view. Set `vimBindings = true` in your TOML or run `zdirstat tui --vim-bindings` to use Vim bindings. Press `?` in the TUI to see the active shortcuts.
 
 The performance target is the experience of using `dust` or `rg`. Measure a cold scan and an indexed reopen separately. Check that live updates still feel responsive when a lot of little files change, and that the service can keep up without monopolizing a small ARM machine. Size accounting should tell you when apparent file size and bytes allocated on disk differ, because that matters when you're trying to free space.
 
