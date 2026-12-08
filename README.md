@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** The Rust workspace and local-scan command boundaries are available. The commands report that scanning and map output are staged until [M1 integration](https://github.com/zfogg/zdirstat/issues/27). The features below describe the intended workflow. See the [development guide](docs/development.md) for checks and fixture handoffs.
+**Project status.** The read-only disk map works with a foreground scan of a local directory. The index, background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 
@@ -12,7 +12,19 @@ Open a directory or volume and get a map of where the bytes are. Bigger rectangl
 
 Search by name or path and narrow the results by size, age, or cleanup category. The text interface and the map should lead to the same items. If you only want the answer in a shell, stdout can show you a ranked list or a terminal-sized map without opening a full-screen view.
 
-The default display is terminal text. UTF-8 gives the map more texture. An ASCII mode keeps it readable in basic terminals, logs, and remote sessions. Run `zdirstat render` for stdout, use `zdirstat render --output-file PATH` to write text or an image to a file, or select Kitty output to draw an image directly in a compatible terminal.
+Build with `cargo build --locked --release` or install from the checkout with `cargo install --locked --path .`. These commands scan the directory directly and need no daemon.
+
+```sh
+zdirstat render --scan .
+zdirstat render --scan . --glyphs ascii --output-file map.txt
+zdirstat render --scan . --colorscheme light --output-file map.png
+zdirstat render --scan . --metric apparent --format png --width 1200 --height 800 --output-file map
+zdirstat tui --scan .
+```
+
+`render` defaults to UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly, and `--output` as an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
+
+Area defaults to allocated bytes, with a labeled switch to apparent bytes if allocation is unavailable across the root. Scan coverage and observation time appear with the map. In the TUI, arrows select, Enter opens, Backspace returns, `+`/`-` zoom, Shift+Arrow pans, and `q` exits. Use `--no-mouse` for a keyboard-only session. [Map controls](docs/map-tui.md)
 
 ## Find something worth cleaning up
 
@@ -24,7 +36,7 @@ Some space problems belong in a different list. A volume or disk image can have 
 
 ## Open it while the disk is busy
 
-The first scan builds the index. After that, a throttled background service keeps it up to date. Opening the TUI or requesting a stdout report should show the existing data quickly and ask the service to catch up on changed paths and areas it hasn't checked recently. You'll be able to see when the data was refreshed and whether a scan is still in progress.
+Once the managed service and index land, opening the TUI or requesting a report without `--scan` will use the committed snapshot and ask the service to catch up. You'll be able to see when the data was refreshed and whether a scan is still in progress.
 
 Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
 

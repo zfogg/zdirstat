@@ -13,7 +13,7 @@ cargo fmt --all -- --check
 make test
 ```
 
-`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the staged local commands. Both require `--scan PATH` and share a snapshot provider. The binary reports an error until [#27](https://github.com/zfogg/zdirstat/issues/27) wires production scanning and output.
+`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the local commands. Both require `--scan PATH` and use the native snapshot provider. Use `cargo test --locked --test cli` to exercise the executable against the shared disposable tree. The [README](../README.md#see-where-your-space-went) has command examples.
 
 ## Test suites
 

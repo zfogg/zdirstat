@@ -16,7 +16,13 @@ required-features = ["benchmarks"]
 [dependencies]
 anstream = "1"
 anstyle = "1"
-clap_builder = { version = "4.6", default-features = false, features = ["color", "std"] }
+clap_builder = { version = "4.6", default-features = false, features = [
+  "color",
+  "error-context",
+  "help",
+  "std",
+  "usage",
+] }
 crossterm = "0.29"
 font8x8 = "0.3.1"
 png = "0.18.1"
@@ -26,6 +32,3 @@ tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
-
-[dev-dependencies]
-clap_builder = { version = "4.6", default-features = false, features = ["help", "usage"] }
