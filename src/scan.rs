@@ -1,6 +1,7 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
 mod native;
+pub(crate) use native::observe as observe_file;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},

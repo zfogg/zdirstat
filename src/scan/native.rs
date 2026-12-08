@@ -4,7 +4,7 @@ use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
 
 use super::Observation;
 
-pub(super) fn observe(path: &Path) -> io::Result<(Observation, Vec<io::Error>)> {
+pub(crate) fn observe(path: &Path) -> io::Result<(Observation, Vec<io::Error>)> {
     let metadata = fs::symlink_metadata(path)?;
     let native = platform::details(path, &metadata)?;
     let metadata = native.metadata.unwrap_or(metadata);
