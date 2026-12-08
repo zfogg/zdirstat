@@ -20,7 +20,11 @@ pub struct DisposableTree {
 
 impl DisposableTree {
     pub fn new() -> io::Result<Self> {
-        let temp = TempDirectory::new()?;
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub fn new_in(base: &Path) -> io::Result<Self> {
+        let temp = TempDirectory::new(base)?;
         let root = temp.0.join("tree");
         let nested = root.join("mixed");
         let adjacent = root.join("adjacent");
@@ -116,9 +120,8 @@ fn sparse_file(path: &Path) -> io::Result<bool> {
 struct TempDirectory(PathBuf);
 
 impl TempDirectory {
-    fn new() -> io::Result<Self> {
+    fn new(base: &Path) -> io::Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
