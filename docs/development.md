@@ -36,9 +36,11 @@ and a 1:2 fallback when the terminal omits usable pixel dimensions.
 
 On the disposable tree, ext4 and NTFS totals matched their respective fixtures with sparse allocation and hard-link
 attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a
-temporary directory. The foreground executable stops on a typed permission denial before publishing data. The native
-provider retains partial results and typed issues for callers such as index refresh. Test privileged eligibility with
-the platform gate and a controlled fixture. The separate [Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
+temporary directory. A controlled ext4 mount opened via a symlink rejected an ordinary process and scanned successfully
+under an already elevated one. Native Windows verification covers the drive-root gate and a resolved directory junction.
+UNC root parsing has unit coverage. The foreground executable stops on a typed permission denial before publishing data.
+The native provider retains partial results and typed issues for callers such as index refresh. The separate
+[Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
 sparse, linked, and denied entries on both filesystems. It retains Dust v1.2.8 as an external comparator and documents
 the overhead and identity differences behind the totals.
 

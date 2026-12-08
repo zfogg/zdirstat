@@ -639,10 +639,40 @@ fn listing_and_search_denials_stop_foreground_outputs() {
 
 #[cfg(windows)]
 #[test]
-fn acl_listing_denial_stops_foreground_outputs() {
+fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
     let temp = tempfile::tempdir().unwrap();
     let blocked = temp.path().join("blocked directory");
     fs::create_dir(&blocked).unwrap();
+    with_deny_acl(&blocked, "RD", || {
+        assert_eq!(
+            fs::read_dir(&blocked).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_foreground_denied(temp.path(), &blocked);
+        assert_foreground_denied(&blocked, &blocked);
+    });
+
+    let no_metadata = temp.path().join("blocked metadata");
+    fs::write(&no_metadata, "payload").unwrap();
+    with_deny_acl(&no_metadata, "RA", || {
+        let result = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(&no_metadata);
+        match result {
+            Ok(_) => eprintln!("the filesystem still granted FILE_READ_ATTRIBUTES"),
+            Err(denied) => {
+                assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_foreground_denied(temp.path(), &no_metadata);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::UnwindSafe) {
     let identity = Command::new("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -655,24 +685,17 @@ fn acl_listing_denial_stops_foreground_outputs() {
         .unwrap();
     let sid = format!("*{sid}");
     let output = Command::new("icacls")
-        .arg(&blocked)
-        .args(["/deny", &format!("{sid}:(RD)")])
+        .arg(path)
+        .args(["/deny", &format!("{sid}:({right})")])
         .output()
         .unwrap();
     if !output.status.success() {
         eprintln!("fixture filesystem could not set a deny ACL: {output:?}");
         return;
     }
-    let result = std::panic::catch_unwind(|| {
-        assert_eq!(
-            fs::read_dir(&blocked).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_foreground_denied(temp.path(), &blocked);
-        assert_foreground_denied(&blocked, &blocked);
-    });
+    let result = std::panic::catch_unwind(check);
     let output = Command::new("icacls")
-        .arg(&blocked)
+        .arg(path)
         .args(["/remove:d", &sid])
         .output()
         .unwrap();
