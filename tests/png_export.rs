@@ -539,7 +539,7 @@ fn rejects_invalid_sizes_and_failed_exports_without_replacing_a_good_file() {
     let missing = temp.path().join("missing").join("result.png");
     for bad in [&occupied, &missing] {
         let error = write_png_file(bad, &snapshot, &layout, options, color).unwrap_err();
-        assert!(error.to_string().contains(&bad.display().to_string()));
+        assert!(error.to_string().contains(&format!("{bad:?}")));
     }
     assert_eq!(fs::read(occupant).unwrap(), b"existing contents");
     assert_eq!(occupied.read_dir().unwrap().count(), 1);

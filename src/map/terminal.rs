@@ -3,7 +3,9 @@ use std::{borrow::Cow, collections::HashMap, ffi::OsStr, fmt::Write};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{AgeBand, CellRect, CellTile, Layout, LayoutRect, TerminalFrame, TileId, Treemap};
+use super::{
+    AgeBand, CellRect, CellTile, Layout, LayoutRect, StyleRole, TerminalFrame, TileId, Treemap,
+};
 use crate::snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot};
 
 /// Physical geometry normalized to a cell width of one.
@@ -410,12 +412,28 @@ impl TerminalText {
         clip: CellRect,
         requested: ByteMetric,
     ) -> String {
+        self.render_styled(snapshot, layout, frame, clip, requested, |_| {
+            anstyle::Style::new()
+        })
+    }
+
+    /// Terminal text with optional ANSI styles from the shared semantic palette.
+    pub fn render_styled(
+        self,
+        snapshot: &Snapshot,
+        layout: &Layout,
+        frame: &TerminalFrame,
+        clip: CellRect,
+        requested: ByteMetric,
+        style: impl Fn(StyleRole) -> anstyle::Style,
+    ) -> String {
         let mut output = String::new();
         let root = snapshot.entry(layout.root);
         if let Some(root) = root {
+            let heading = style(StyleRole::Focus);
             writeln!(
                 output,
-                "{}",
+                "{heading}{}{heading:#}",
                 escape_label(snapshot.display_path(root).as_os_str(), self.glyphs)
             )
             .unwrap();
@@ -480,11 +498,25 @@ impl TerminalText {
                 .unwrap();
             }
         } else {
+            let styles: HashMap<_, _> = layout
+                .tiles
+                .iter()
+                .map(|tile| (tile.id, style(tile.style)))
+                .collect();
             for row in self.paint(snapshot, layout, frame, clip) {
+                let mut active = anstyle::Style::new();
                 for cell in row {
+                    let next = cell
+                        .tile
+                        .and_then(|id| styles.get(&id).copied())
+                        .unwrap_or_default();
+                    if active != next {
+                        write!(output, "{active:#}{next}").unwrap();
+                        active = next;
+                    }
                     output.push_str(&cell.symbol);
                 }
-                output.push('\n');
+                writeln!(output, "{active:#}").unwrap();
             }
         }
         let legend = if snapshot.archive().is_some() && layout.metric == ByteMetric::Apparent {

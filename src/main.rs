@@ -1,189 +1,482 @@
 use std::{
     env,
-    ffi::{OsStr, OsString},
-    io,
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use zdirstat::snapshot::{LocalSnapshotProvider, Snapshot};
+use clap_builder::{
+    Arg, ArgAction, ArgMatches, Command,
+    builder::{PathBufValueParser, PossibleValuesParser},
+    error::ContextValue,
+};
+use zdirstat::{
+    map::{
+        CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame, TerminalMetrics,
+        TerminalText, TerminalViewport, Treemap,
+    },
+    palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
+    png_export::{PngOptions, write_png_file},
+    snapshot::{ByteMetric, Coverage, Snapshot},
+    tui::{self, FrameError, TerminalMapSource},
+};
 
-const HELP: &str = "Usage: zdirstat <COMMAND>
+mod local_input;
 
-Commands:
-  render --scan PATH   Render a local disk map
-  tui --scan PATH      Open a local disk map in the terminal
+fn command() -> Command {
+    let choices = |id, values: [&'static str; 2], default, help| {
+        Arg::new(id)
+            .long(id)
+            .value_parser(PossibleValuesParser::new(values))
+            .default_value(default)
+            .help(help)
+    };
 
-Local scanning and map output are staged for M1 integration.";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Command {
-    Render,
-    Tui,
+    Command::new("zdirstat")
+        .about("Explore disk usage with a read-only local scan.")
+        .args([
+            Arg::new("path")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .help("Directory or archive to open (defaults to the working directory)"),
+            Arg::new("scan")
+                .long("scan")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .conflicts_with("path")
+                .hide(true),
+            Arg::new("tui")
+                .long("tui")
+                .action(ArgAction::SetTrue)
+                .help("Open a keyboard-driven disk map in your terminal"),
+            Arg::new("no-mouse")
+                .long("no-mouse")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .help("Use the interactive map without enabling mouse capture"),
+            Arg::new("output-file")
+                .long("output-file")
+                .visible_alias("output")
+                .value_name("FILE")
+                .value_parser(PathBufValueParser::new())
+                .conflicts_with("tui")
+                .help("Write to a file instead of stdout"),
+            Arg::new("format")
+                .long("format")
+                .value_parser(["text", "png"])
+                .conflicts_with("tui")
+                .help("Output format; must agree with .txt or .png if present"),
+            Arg::new("width")
+                .long("width")
+                .value_name("PX")
+                .value_parser(clap_builder::value_parser!(u32))
+                .conflicts_with("tui")
+                .help("PNG width in pixels [default: 1600]"),
+            Arg::new("height")
+                .long("height")
+                .value_name("PX")
+                .value_parser(clap_builder::value_parser!(u32))
+                .conflicts_with("tui")
+                .help("PNG height in pixels [default: 1000]"),
+            choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
+            choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
+            choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
+            Arg::new("color")
+                .long("color")
+                .value_parser(["auto", "always", "never"])
+                .default_value("auto")
+                .help("Color policy for terminal output and PNG")
+                .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
+        ])
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png")
 }
 
-impl Command {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Render => "render",
-            Self::Tui => "tui",
+// Keep the former explicit scan forms. Without --scan, render and tui can
+// be positional paths like any other name.
+fn normalize_compatibility(args: &mut Vec<OsString>) {
+    let Some(mode) = args.get(1).and_then(|arg| arg.to_str()) else {
+        return;
+    };
+    let tui = mode == "tui";
+    if !tui && mode != "render" {
+        return;
+    }
+    let has_scan = args
+        .iter()
+        .skip(2)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--scan" || arg.as_encoded_bytes().starts_with(b"--scan="));
+    if has_scan {
+        if tui {
+            args[1] = "--tui".into();
+        } else {
+            args.remove(1);
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Invocation {
-    Help(Option<Command>),
-    Scan(Command, PathBuf),
+#[derive(Clone, Copy, Default)]
+struct Appearance {
+    theme: Theme,
+    color: ColorChoice,
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
-    fn is_help(arg: &OsStr) -> bool {
-        arg == "--help" || arg == "-h"
+impl Appearance {
+    fn palette(self, stream: &impl IsTerminal) -> TerminalPalette {
+        TerminalPalette {
+            theme: self.theme,
+            depth: ColorDepth::for_stream(self.color, stream),
+        }
+    }
+}
+
+// Clap can display help or an error before returning matches. Read just the
+// presentation flags first so that those early exits use the requested style.
+fn appearance(args: &[OsString]) -> Appearance {
+    let mut appearance = Appearance::default();
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        if arg == "--" {
+            break;
+        }
+        let (flag, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        if matches!(flag, "--color" | "--colorscheme") {
+            let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
+            match (flag, value) {
+                ("--colorscheme", Some("light")) => appearance.theme = Theme::Light,
+                ("--colorscheme", Some("dark")) => appearance.theme = Theme::Dark,
+                ("--color", Some("auto")) => appearance.color = ColorChoice::Auto,
+                ("--color", Some("always")) => appearance.color = ColorChoice::Always,
+                ("--color", Some("never")) => appearance.color = ColorChoice::Never,
+                _ => {}
+            }
+        }
+    }
+    appearance
+}
+
+enum Output<'a> {
+    Stdout,
+    Text(&'a Path),
+    Png(&'a Path, PngOptions),
+}
+
+impl<'a> Output<'a> {
+    fn resolve(args: &'a ArgMatches, metric: ByteMetric) -> Result<Self, String> {
+        let path = args.get_one::<PathBuf>("output-file").map(PathBuf::as_path);
+        let format = args.get_one::<String>("format").map(String::as_str);
+        let extension = path.and_then(Path::extension);
+        let inferred = extension.and_then(|extension| {
+            if extension.eq_ignore_ascii_case("png") {
+                Some("png")
+            } else if extension.eq_ignore_ascii_case("txt") {
+                Some("text")
+            } else {
+                None
+            }
+        });
+        if let Some(extension) = extension
+            && inferred.is_none()
+        {
+            return Err(format!(
+                "unsupported output extension {extension:?}. Use .txt, .png, or an extensionless path with --format"
+            ));
+        }
+        if let (Some(format), Some(inferred)) = (format, inferred)
+            && format != inferred
+        {
+            return Err(format!(
+                "--format {format} conflicts with the output file extension ({inferred})"
+            ));
+        }
+        let width = args.get_one::<u32>("width").copied();
+        let height = args.get_one::<u32>("height").copied();
+        match (format.or(inferred), path) {
+            (Some("png"), Some(path)) => {
+                let (default_width, default_height) = PngOptions::default().dimensions();
+                let options = PngOptions::new(
+                    width.unwrap_or(default_width),
+                    height.unwrap_or(default_height),
+                )
+                .map_err(|error| error.to_string())?
+                .with_requested_metric(metric);
+                Ok(Self::Png(path, options))
+            }
+            (Some("png"), None) => Err("--format png requires --output-file PATH".into()),
+            _ if width.is_some() || height.is_some() => {
+                Err("--width and --height apply to PNG output".into())
+            }
+            (_, Some(path)) => Ok(Self::Text(path)),
+            (_, None) => Ok(Self::Stdout),
+        }
+    }
+}
+
+fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
+    let root = snapshot.root();
+    if root.coverage != Coverage::Complete {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!(
+                "scan of {:?} has {} coverage",
+                snapshot.display_path(root),
+                root.coverage.as_str()
+            ),
+        );
+    }
+    for issue in snapshot.issues() {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!("{:?}: {}", issue.path, issue.message),
+        );
+    }
+}
+
+fn escape_controls(message: &str) -> String {
+    let mut safe_message = String::with_capacity(message.len());
+    for ch in message.chars() {
+        if ch.is_control() {
+            safe_message.extend(ch.escape_default());
+        } else {
+            safe_message.push(ch);
+        }
+    }
+    safe_message
+}
+
+fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    let safe_message = escape_controls(message);
+    let stderr = io::stderr();
+    let palette = appearance.palette(&stderr);
+    let style = palette.anstyle(role);
+    let _ = writeln!(
+        palette.stream(stderr.lock(), appearance.color),
+        "{style}zdirstat:{style:#} {safe_message}"
+    );
+}
+
+fn render(
+    snapshot: &Snapshot,
+    output: Output<'_>,
+    metric: ByteMetric,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    let root = snapshot.root().id;
+    if let Output::Png(path, options) = output {
+        let layout = Treemap::default().layout(
+            snapshot,
+            LayoutRequest {
+                root,
+                metric,
+                bounds: options.map_bounds(),
+            },
+        )?;
+        write_png_file(path, snapshot, &layout, options, |role| {
+            let style = appearance.theme.png_style(role);
+            if appearance.color == ColorChoice::Never {
+                let gray = |[r, g, b]: [u8; 3]| {
+                    [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
+                        as u8; 3]
+                };
+                PngStyle {
+                    ink: gray(style.ink),
+                    fill: gray(style.fill),
+                }
+            } else {
+                style
+            }
+        })?;
+        return Ok(());
     }
 
-    let Some(command) = args.next() else {
-        return Ok(Invocation::Help(None));
+    let stdout = io::stdout();
+    let (size, pixels) = if matches!(output, Output::Stdout) && stdout.is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
     };
-    let command = match command.to_str() {
-        Some("render") => Command::Render,
-        Some("tui") => Command::Tui,
-        _ if is_help(&command) && args.next().is_none() => return Ok(Invocation::Help(None)),
-        _ => return Err(format!("unknown command {command:?}. See zdirstat --help")),
+    let (width, height) = size;
+    let metrics = TerminalMetrics::from_viewport(width, height, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
     };
-
-    let option = args.next();
-    if option.as_deref().is_some_and(is_help) && args.next().is_none() {
-        return Ok(Invocation::Help(Some(command)));
+    let layout = metrics.treemap().layout(
+        snapshot,
+        LayoutRequest {
+            root,
+            metric,
+            bounds: metrics.bounds(width, height),
+        },
+    )?;
+    let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+    let text = TerminalText { glyphs };
+    if let Output::Text(path) = output {
+        let content = text.render(snapshot, &layout, &frame, clip, metric);
+        write_text_file(path, &content).map_err(|error| format!("write text {path:?}: {error}"))?;
+    } else {
+        let palette = appearance.palette(&stdout);
+        let content = text.render_styled(snapshot, &layout, &frame, clip, metric, |role| {
+            palette.anstyle(role)
+        });
+        let mut stream = palette.stream(stdout.lock(), appearance.color);
+        if let Err(error) = stream
+            .write_all(content.as_bytes())
+            .and_then(|()| stream.flush())
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(format!("write stdout: {error}").into());
+        }
     }
-    if option.as_deref() == Some(OsStr::new("--scan"))
-        && let Some(path) = args.next()
-        && !path.is_empty()
-        && !path.as_encoded_bytes().starts_with(b"-")
-        && args.next().is_none()
+    Ok(())
+}
+
+type Dimensions = (u16, u16);
+
+fn terminal_viewport() -> (Dimensions, Option<Dimensions>) {
+    use crossterm::terminal;
+    if let Ok(window) = terminal::window_size()
+        && window.columns > 0
+        && window.rows > 0
     {
-        return Ok(Invocation::Scan(command, path.into()));
+        return (
+            (window.columns, window.rows),
+            Some((window.width, window.height)),
+        );
     }
-    Err(format!("usage: zdirstat {} --scan PATH", command.name()))
+    (terminal::size().unwrap_or((80, 24)), None)
 }
 
-fn dispatch(
-    command: Command,
-    root: &Path,
-    provider: &impl LocalSnapshotProvider,
-    present: impl FnOnce(Command, &Snapshot) -> Result<(), String>,
-) -> Result<(), String> {
-    let snapshot = provider
-        .open(root)
-        .map_err(|error| format!("{} --scan {root:?}: {error}", command.name()))?;
-    present(command, &snapshot)
-}
-
-struct StagedProvider;
-
-impl LocalSnapshotProvider for StagedProvider {
-    type Error = io::Error;
-
-    fn open(&self, _root: &Path) -> io::Result<Snapshot> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "local scanning is unavailable until M1 integration (#27)",
-        ))
-    }
+fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn main() -> ExitCode {
-    match parse(env::args_os().skip(1)) {
-        Ok(Invocation::Help(None)) => println!("{HELP}"),
-        Ok(Invocation::Help(Some(command))) => {
-            println!("Usage: zdirstat {} --scan PATH", command.name());
-            println!("Local scanning and map output are staged for M1 integration.");
+    let mut args: Vec<_> = env::args_os().collect();
+    normalize_compatibility(&mut args);
+    let appearance = appearance(&args);
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let output_palette = appearance.palette(&stdout);
+    let error_palette = appearance.palette(&stderr);
+    let parsed = command()
+        .styles(output_palette.clap_styles())
+        .try_get_matches_from(&args);
+    let matches = match parsed {
+        Ok(matches) => matches,
+        Err(error) if !error.use_stderr() => {
+            let _ = write!(
+                output_palette.stream(stdout.lock(), appearance.color),
+                "{}",
+                error.render().ansi()
+            );
+            return ExitCode::SUCCESS;
         }
-        Ok(Invocation::Scan(command, path)) => {
-            let result = dispatch(command, &path, &StagedProvider, |command, _snapshot| {
-                Err(format!("{} output is unavailable", command.name()))
-            });
-            if let Err(error) = result {
-                eprintln!("zdirstat: {error}");
-                return ExitCode::FAILURE;
+        Err(_) => {
+            let mut error = command()
+                .styles(error_palette.clap_styles())
+                .try_get_matches_from(&args)
+                .expect_err("same command with different styles must return the same error");
+            // Escape user input before Clap adds styles and diagnostic newlines.
+            let escaped: Vec<_> = error
+                .context()
+                .filter_map(|(kind, value)| match value {
+                    ContextValue::String(value) => {
+                        Some((kind, ContextValue::String(escape_controls(value))))
+                    }
+                    ContextValue::Strings(values) => Some((
+                        kind,
+                        ContextValue::Strings(
+                            values.iter().map(|value| escape_controls(value)).collect(),
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            for (kind, value) in escaped {
+                error.insert(kind, value);
             }
-        }
-        Err(error) => {
-            eprintln!("zdirstat: {error}");
+            let _ = write!(
+                error_palette.stream(stderr.lock(), appearance.color),
+                "{}",
+                error.render().ansi()
+            );
             return ExitCode::from(2);
         }
-    }
-    ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-#[path = "../tests/support/snapshot.rs"]
-mod fixture;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    use zdirstat::snapshot::{Bytes, Coverage};
-
-    struct FixtureProvider<'a> {
-        expected_root: &'a Path,
-        calls: Cell<usize>,
-    }
-
-    impl LocalSnapshotProvider for FixtureProvider<'_> {
-        type Error = std::convert::Infallible;
-
-        fn open(&self, root: &Path) -> Result<Snapshot, Self::Error> {
-            assert_eq!(root.as_os_str(), self.expected_root.as_os_str());
-            self.calls.set(self.calls.get() + 1);
-            Ok(fixture::snapshot(root))
+    };
+    let options = &matches;
+    let root = options
+        .get_one::<PathBuf>("path")
+        .or_else(|| options.get_one::<PathBuf>("scan"))
+        .map_or_else(|| Path::new("."), PathBuf::as_path);
+    let metric = match options.get_one::<String>("metric").map(String::as_str) {
+        Some("apparent") => ByteMetric::Apparent,
+        _ => ByteMetric::Allocated,
+    };
+    let glyphs = match options.get_one::<String>("glyphs").map(String::as_str) {
+        Some("ascii") => Glyphs::Ascii,
+        _ => Glyphs::Utf8,
+    };
+    let output = if !options.get_flag("tui") {
+        match Output::resolve(options, metric) {
+            Ok(output) => Some(output),
+            Err(error) => {
+                diagnostic(
+                    appearance,
+                    StyleRole::Error,
+                    &format!("{error}. See zdirstat --help"),
+                );
+                return ExitCode::from(2);
+            }
         }
-    }
-
-    #[test]
-    fn both_commands_dispatch_through_the_same_local_provider() {
-        let root = Path::new("fixture with spaces");
-        let provider = FixtureProvider {
-            expected_root: root,
-            calls: Cell::new(0),
-        };
-        for expected in [Command::Render, Command::Tui] {
-            let args = [expected.name().into(), "--scan".into(), root.into()];
-            let Invocation::Scan(command, path) = parse(args.into_iter()).unwrap() else {
-                panic!("expected a scan command");
-            };
-            dispatch(command, &path, &provider, |mode, snapshot| {
-                assert_eq!(mode, expected);
-                assert_eq!(snapshot.root().path, root);
-                assert_eq!(snapshot.root().coverage, Coverage::Partial);
-                assert_eq!(snapshot.root().subtree_bytes.allocated, Bytes::Partial(80));
-                assert_eq!(snapshot.times().reference_at, fixture::reference_time());
-                Ok(())
-            })
-            .unwrap();
+    } else {
+        None
+    };
+    let result = local_input::open(root).and_then(|snapshot| {
+        if let Some(archive) = snapshot.archive()
+            && let Some(Output::Text(path) | Output::Png(path, _)) = &output
+            && std::fs::canonicalize(path)
+                .is_ok_and(|destination| destination == archive.container())
+        {
+            return Err(format!("output path {path:?} refers to the input archive").into());
         }
-        assert_eq!(provider.calls.get(), 2);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cli_preserves_non_unicode_paths() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let root = OsString::from_vec(b"fixture-\xff".to_vec());
-        let provider = FixtureProvider {
-            expected_root: Path::new(&root),
-            calls: Cell::new(0),
-        };
-        let args = ["render".into(), "--scan".into(), root.clone()];
-        let Invocation::Scan(command, path) = parse(args.into_iter()).unwrap() else {
-            panic!("expected a scan command");
-        };
-        dispatch(command, &path, &provider, |_, snapshot| {
-            assert_eq!(snapshot.root().path.as_os_str(), root.as_os_str());
-            Ok(())
-        })
-        .unwrap();
+        report_scan(&snapshot, appearance);
+        if let Some(output) = output {
+            render(&snapshot, output, metric, glyphs, appearance)
+        } else {
+            tui::run(
+                &snapshot,
+                tui::Options {
+                    metric,
+                    glyphs,
+                    mouse: !options.get_flag("no-mouse"),
+                    ..tui::Options::default()
+                },
+                TerminalMapSource::new(output_palette),
+            )
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostic(appearance, StyleRole::Error, &error.to_string());
+            ExitCode::FAILURE
+        }
     }
 }

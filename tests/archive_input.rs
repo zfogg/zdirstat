@@ -3,6 +3,7 @@ use std::{
     fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -24,6 +25,9 @@ use zdirstat::{
 };
 
 const MTIME: u64 = 1_742_000_000;
+const ZIP_FIXTURE: &[u8] = include_bytes!("fixtures/archives/nested.zip");
+const TAR_FIXTURE: &[u8] = include_bytes!("fixtures/archives/nested.tar");
+const GZIP_TAR_FIXTURE: &[u8] = include_bytes!("fixtures/archives/nested.tar.gz");
 
 fn zip(rows: &[(&[u8], &[u8], u32)], encrypted: bool) -> Vec<u8> {
     let mut zip = ZipArchiveWriter::new(Vec::new());
@@ -90,18 +94,9 @@ fn entry<'a>(snapshot: &'a Snapshot, name: &str) -> &'a Entry {
 fn reads_zip_tar_and_gzip_tar_without_creating_paths_or_reading_nested_archives() {
     let temp = tempfile::tempdir().unwrap();
     let paths: [(&str, &[u8]); 3] = [
-        (
-            "ZIP from signature",
-            include_bytes!("fixtures/archives/nested.zip"),
-        ),
-        (
-            "uncompressed tar.data",
-            include_bytes!("fixtures/archives/nested.tar"),
-        ),
-        (
-            "backup.tar.gz",
-            include_bytes!("fixtures/archives/nested.tar.gz"),
-        ),
+        ("ZIP from signature", ZIP_FIXTURE),
+        ("uncompressed tar.data", TAR_FIXTURE),
+        ("backup.tar.gz", GZIP_TAR_FIXTURE),
     ];
     for (name, bytes) in &paths {
         let path = input(&temp, name, bytes);
@@ -576,4 +571,82 @@ fn archive_metric_and_fallback_match_across_stdout_tui_and_png() {
         metadata["Container file length"],
         format!("{} B", fs::metadata(path).unwrap().len())
     );
+}
+
+#[test]
+fn positional_cli_reads_supported_archives_and_preserves_inputs_on_export_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = || Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    for (name, contents) in [
+        ("backup.zip", ZIP_FIXTURE),
+        ("backup.tar", TAR_FIXTURE),
+        ("backup.tar.gz", GZIP_TAR_FIXTURE),
+    ] {
+        let path = input(&temp, name, contents);
+        let result = run().arg(&path).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("Apparent: 1030 B"), "{text}");
+        assert!(
+            text.contains("Archive uncompressed bytes (allocated unavailable)"),
+            "{text}"
+        );
+        let output = temp.path().join(format!("{name}.png"));
+        let result = run()
+            .arg(&path)
+            .args(["--width", "480", "--height", "240", "--output-file"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let data = fs::read(output).unwrap();
+        let reader = png::Decoder::new(Cursor::new(data)).read_info().unwrap();
+        let total = reader
+            .info()
+            .utf8_text
+            .iter()
+            .find(|chunk| chunk.keyword == "Total")
+            .unwrap();
+        assert_eq!(
+            total.get_text().unwrap(),
+            "Archive uncompressed bytes (fallback) / 1030 B"
+        );
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+
+    let bad = input(&temp, "broken.zip", b"truncated");
+    let previous = input(&temp, "existing.txt", b"previous export");
+    let result = run()
+        .arg(bad)
+        .arg("--output-file")
+        .arg(&previous)
+        .output()
+        .unwrap();
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("corrupt archive")
+    );
+    assert_eq!(fs::read(previous).unwrap(), b"previous export");
+
+    let alias = input(&temp, "archive.txt", ZIP_FIXTURE);
+    let result = run()
+        .arg(&alias)
+        .arg("--output-file")
+        .arg(&alias)
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("refers to the input archive")
+    );
+    assert_eq!(fs::read(alias).unwrap(), ZIP_FIXTURE);
+    assert!(!temp.path().join("dir").exists());
 }

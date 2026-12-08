@@ -16,7 +16,13 @@ required-features = ["benchmarks"]
 [dependencies]
 anstream = "1"
 anstyle = "1"
-clap_builder = { version = "4.6", default-features = false, features = ["color", "std"] }
+clap_builder = { version = "4.6", default-features = false, features = [
+  "color",
+  "error-context",
+  "help",
+  "std",
+  "usage",
+] }
 crossterm = "0.29"
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
@@ -33,5 +39,9 @@ unicode-width = "0.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[dev-dependencies]
-clap_builder = { version = "4.6", default-features = false, features = ["help", "usage"] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }

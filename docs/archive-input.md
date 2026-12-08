@@ -2,6 +2,12 @@
 
 ZIP, TAR, and gzip TAR can share the same read-only snapshot used for a directory. The archive provider never extracts members. The native file path identifies the container. Member paths are relative to a separate virtual root. Calls to the provider use `archive::open_archive(path)` after resolving the requested regular file. An ordinary file returns `Ok(None)`. A structurally readable archive may carry path-specific issues and partial totals. Corruption, encryption, unsupported wrappers, I/O failures, and exhausted limits return an error before presentation.
 
+```text
+zdirstat backup.zip
+zdirstat --tui backup.tar.gz
+zdirstat backup.tar --output-file archive-map.png
+```
+
 ## Formats and dependencies
 
 | Container | Reader behavior                                                                                                                                                                                                                                                                                                                                                                                           |

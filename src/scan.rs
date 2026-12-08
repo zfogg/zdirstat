@@ -294,6 +294,11 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         results: &mpsc::Receiver<StatResult>,
     ) -> io::Result<(Coverage, bool)> {
         check_directory(&self.nodes[parent].entry)?;
+        // POSIX can list names with read permission alone. Resolve "." using
+        // the effective credentials so an empty directory without search
+        // permission cannot be mistaken for a completely observed one.
+        #[cfg(unix)]
+        fs::metadata(path.join("."))?;
         let mut children = match fs::read_dir(path) {
             Ok(children) => children,
             Err(error) => {
@@ -443,7 +448,13 @@ fn compatible_object(old: Option<ObjectId>, new: Option<ObjectId>) -> bool {
 }
 
 fn check_directory(entry: &Entry) -> io::Result<()> {
-    let (current, _) = native::observe(&entry.path)?;
+    let (current, issues) = native::observe(&entry.path)?;
+    if let Some(denied) = issues
+        .into_iter()
+        .find(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        return Err(denied);
+    }
     let same_directory = match (entry.object, current.object) {
         (Some(before), Some(after)) => before == after,
         (None, None) => {
