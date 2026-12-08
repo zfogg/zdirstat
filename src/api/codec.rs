@@ -133,3 +133,26 @@ pub(crate) mod issue_kind {
         Ok(decode_issue_kind(&String::deserialize(deserializer)?))
     }
 }
+
+pub(crate) mod object_id {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.collect_str(value)
+        } else {
+            // Keep the persistent index's existing bincode layout.
+            serializer.serialize_u128(*value)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        if deserializer.is_human_readable() {
+            String::deserialize(deserializer)?
+                .parse()
+                .map_err(D::Error::custom)
+        } else {
+            u128::deserialize(deserializer)
+        }
+    }
+}

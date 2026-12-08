@@ -69,9 +69,9 @@ strings literally when sending a root back to the service. Clients that decode t
 `PathBuf` must use a compatible path encoding. The Rust client declares its encoding in
 `x-zdirstat-path-format` and receives `incompatible_paths` when the service uses the other
 encoding. Generic clients can omit that header and interpret either tagged encoding. Timestamps
-are decimal strings of signed nanoseconds since Unix epoch. IDs, revisions, inode identities
-and byte counts are JSON integers. Consumers need integer precision through the domain type's
-width, including up to 128 bits for the file-object identity.
+are decimal strings of signed nanoseconds since Unix epoch. The file component of a native
+object ID is a decimal string of up to 128 bits. Entry IDs, revisions, volume IDs and byte
+counts are unsigned 64-bit JSON integers.
 
 | Method and path          | Request and committed response                                                                                                                                                                                                                                                                   |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

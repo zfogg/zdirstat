@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** The read-only disk map works with a foreground scan of a local directory. The index, background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
+**Project status.** The read-only disk map works with a direct scan or a committed snapshot from the foreground server. The managed background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 
@@ -50,7 +50,9 @@ for whole names or paths, or `--view list` for a filtered report. Add `--tui` to
 hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
 database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
 
-Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
+Start `zdirstat server --root ~/src` in one terminal. Open a committed map with `zdirstat --indexed ~/src` or `zdirstat --indexed --tui ~/src`. Both ask the server to catch up. The first open waits for the initial scan. [Server setup, endpoint configuration, and API](docs/api.md)
+
+The API streams committed batches over WebSocket and supports replay after reconnect. The managed service will watch for disk changes and the TUI will apply those updates while you navigate. Database writes and WebSocket delivery each have a ceiling of 60 batches per second.
 
 ## A terminal interface you can leave open
 

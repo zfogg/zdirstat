@@ -84,6 +84,12 @@ impl Api {
     /// Advance the delivery gate from the IndexWriter publication callback.
     /// The durable journal holds the payload. Repeating an accepted prefix is safe.
     pub fn publish(&self, commits: &[Commit]) -> Result<(), PublishError> {
+        if commits
+            .windows(2)
+            .any(|pair| pair[0].revision >= pair[1].revision)
+        {
+            return Err(PublishError);
+        }
         let mut result = Ok(());
         self.inner.published.send_if_modified(|current| {
             let mut next = *current;

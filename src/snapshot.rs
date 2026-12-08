@@ -21,6 +21,7 @@ pub struct EntryId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ObjectId {
     pub volume: u64,
+    #[serde(with = "crate::api::codec::object_id")]
     pub file: u128,
 }
 
