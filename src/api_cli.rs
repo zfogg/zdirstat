@@ -279,8 +279,14 @@ pub(super) fn open(
         .map_err(|error| connect_error(&client, error))?;
     if let Some(snapshot) = cached.snapshot {
         let snapshot = snapshot.into_snapshot()?;
-        let catch_up = CatchUp::start(client, root)?;
-        return Ok((snapshot, Some(catch_up)));
+        let catch_up = match CatchUp::start(client, root) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("zdirstat cannot start indexed catch-up: {error}");
+                None
+            }
+        };
+        return Ok((snapshot, catch_up));
     }
 
     let snapshot = runtime.block_on(async {
@@ -295,6 +301,13 @@ pub(super) fn open(
                 ));
             }
             RefreshReply::Fresh => {
+                let current = client
+                    .snapshot(&root)
+                    .await
+                    .map_err(|error| connect_error(&client, error))?;
+                if let Some(snapshot) = current.snapshot {
+                    return snapshot.into_snapshot().map_err(|error| error.to_string());
+                }
                 return Err(format!(
                     "API reported a fresh root without a committed snapshot for {root:?}"
                 ));
