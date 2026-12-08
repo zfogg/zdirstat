@@ -82,6 +82,8 @@ tracked in [#18](https://github.com/zfogg/zdirstat/issues/18).
 
 The Make runners use nightly libtest for `--shuffle`, request pretty output, and set the worker count to the larger of 4 and one fewer than the available logical CPUs. Override it with `TEST_THREADS=N`. CI also shuffles the default suite. Regular `cargo test` and CI skip both opt-in suites. [Rust test options](https://doc.rust-lang.org/rustc/tests/index.html)
 
+The [M1 performance baseline](m1-performance.md) has workloads for the production scanner, first map and interactive terminal transport.
+
 ## Compiler cache
 
 Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) uses it as the rustc wrapper and disables incremental compilation so debug library builds are cacheable. Cargo uses the existing sccache configuration and cache. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
