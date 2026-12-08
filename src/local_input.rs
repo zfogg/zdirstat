@@ -5,6 +5,7 @@ use std::{
 };
 
 use zdirstat::{
+    archive::{ArchiveError, open_archive},
     scan::{NativeSnapshotProvider, ScanEvent},
     snapshot::{EntryKind, ScanIssue, Snapshot},
     tui::FrameError,
@@ -18,7 +19,11 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_with_archive(requested, |_| Ok(None))
+    open_with_archive(requested, |path| match open_archive(path) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(ArchiveError::Io(error)) => Err(path_error("open", path, error)),
+        Err(error) => Err(format!("open {path:?}: {error}").into()),
+    })
 }
 
 /// #40 supplies the regular-file provider. It receives the resolved native

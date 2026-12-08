@@ -18,7 +18,9 @@ use crate::{
     map::{
         AgeEvidence, CellRect, StyleRole, TerminalFrame, Tile, TileDetails, TileId, escape_label,
     },
-    snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot},
+    snapshot::{
+        ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot,
+    },
     tui::{MapState, VisibleTiles},
 };
 
@@ -219,7 +221,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.update_details();
         let (path, info) = self.details();
         let root = self.snapshot.root();
-        let root_path = self.label(root.path.as_os_str());
+        let root_path = self.label(self.snapshot.display_path(root).as_os_str());
         if area.height == 1 {
             let (root_area, active_area) = if area.width >= 12 && root_path != path {
                 let half = area.width / 2;
@@ -241,25 +243,36 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.draw_breadcrumbs(buf, row(area, 2), colors, &mut painted);
         }
         if area.height >= 5 {
+            let is_archive = self.snapshot.archive().is_some();
+            let initial_metric = if is_archive {
+                ByteMetric::Apparent
+            } else {
+                self.options.metric
+            };
             let metric = self
                 .cached
                 .as_ref()
                 .filter(|(request, _, _)| request.root == self.state.root())
-                .map_or(self.options.metric, |(_, frame, _)| frame.layout.metric);
+                .map_or(initial_metric, |(_, frame, _)| frame.layout.metric);
             let fallback = metric != self.options.metric;
             let current = self.snapshot.entry(self.state.root()).unwrap();
             let coverage = current.coverage.as_str();
             let times = self.snapshot.times();
             let reference = times.format_reference_utc();
             let switched = if fallback { " (fallback)" } else { "" };
-            let wide = format!(
-                "Dir {coverage} | {}{switched} | Age reference {reference}",
+            let metric_label = if is_archive {
+                ARCHIVE_METRIC_LABEL
+            } else {
                 metric_name(metric)
-            );
+            };
+            let wide =
+                format!("Dir {coverage} | {metric_label}{switched} | Age reference {reference}");
             let status = if wide.len() <= usize::from(area.width) {
                 wide
             } else {
                 let caption = match (metric, fallback) {
+                    (_, true) if is_archive => "Archive uncompressed (fallback)",
+                    (_, false) if is_archive => "Archive uncompressed",
                     (ByteMetric::Allocated, _) => "Alloc",
                     (ByteMetric::Apparent, false) => "App",
                     (ByteMetric::Apparent, true) => "App (fallback)",
@@ -499,7 +512,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn entry_name(&self, entry: &Entry) -> String {
-        self.label(entry.path.file_name().unwrap_or(entry.path.as_os_str()))
+        let path = self.snapshot.display_path(entry);
+        self.label(path.file_name().unwrap_or(path.as_os_str()))
     }
 
     fn listed_entry(&self) -> Option<EntryId> {
@@ -542,7 +556,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             && let Some(group) = evidence
             && let Some(parent) = self.snapshot.entry(id.parent)
         {
-            let path = format!("{} / Other items", self.label(parent.path.as_os_str()));
+            let path = format!(
+                "{} / Other items",
+                self.label(self.snapshot.display_path(parent).as_os_str())
+            );
             let mut info = vec![
                 format!(
                     "Apparent {} | Allocated {}",
@@ -587,6 +604,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 bytes(entry.observed_bytes.allocated)
             ));
         }
+        if let Some(archive) = self.snapshot.archive() {
+            if entry.id == self.snapshot.root().id {
+                info.push(format!(
+                    "Container file length {} B",
+                    archive.container_bytes()
+                ));
+            } else if let Some(length) = archive.compressed_bytes(entry.id) {
+                info.push(format!("Packed ZIP length {length} B"));
+            }
+        }
         if let Some(details) = evidence {
             append_age(&mut info, details.age, entry.kind == EntryKind::Directory);
         }
@@ -599,7 +626,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         {
             info.push("Selection outside visible map".into());
         }
-        (self.label(entry.path.as_os_str()), info)
+        (
+            self.label(self.snapshot.display_path(entry).as_os_str()),
+            info,
+        )
     }
 }
 

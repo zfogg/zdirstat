@@ -9,6 +9,8 @@ use std::{
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(crate) const ARCHIVE_METRIC_LABEL: &str = "Archive uncompressed bytes";
+
 /// Identifies a path entry. A producer should retain IDs for unchanged paths across revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntryId(pub u64);
@@ -170,10 +172,35 @@ pub struct Snapshot {
     times: SnapshotTimes,
     attribution: ByteAttribution,
     issues: Vec<ScanIssue>,
+    archive: Option<ArchiveInfo>,
+}
+
+/// The native file that contains an otherwise archive-local tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveInfo {
+    pub(crate) container: PathBuf,
+    pub(crate) container_bytes: u64,
+    pub(crate) compressed_bytes: BTreeMap<EntryId, u64>,
+}
+
+impl ArchiveInfo {
+    pub fn container(&self) -> &Path {
+        &self.container
+    }
+
+    /// Logical length of the container file.
+    pub fn container_bytes(&self) -> u64 {
+        self.container_bytes
+    }
+
+    /// ZIP member's recorded packed length. No per-member measure exists for gzip TAR.
+    pub fn compressed_bytes(&self, id: EntryId) -> Option<u64> {
+        self.compressed_bytes.get(&id).copied()
+    }
 }
 
 impl Snapshot {
-    /// Freeze a tree whose paths use one native spelling rooted at the requested path.
+    /// Freeze a tree whose entry paths are all in the same namespace.
     /// Totals, timestamps and coverage are supplied by the producer.
     pub fn new(
         root: EntryId,
@@ -222,7 +249,28 @@ impl Snapshot {
             times,
             attribution,
             issues,
+            archive: None,
         })
+    }
+
+    pub(crate) fn with_archive(mut self, archive: ArchiveInfo) -> Self {
+        self.archive = Some(archive);
+        self
+    }
+
+    /// Archive entries have relative virtual paths. The container has its own native path.
+    pub fn archive(&self) -> Option<&ArchiveInfo> {
+        self.archive.as_ref()
+    }
+
+    /// Use the native container path when presenting the archive root.
+    pub fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a Path {
+        if entry.id == self.root
+            && let Some(archive) = &self.archive
+        {
+            return archive.container();
+        }
+        &entry.path
     }
 
     pub fn root(&self) -> &Entry {

@@ -10,7 +10,7 @@ use std::{fmt, io, path::Path};
 
 use crate::{
     map::{AgeBand, Layout, LayoutRect, StyleRole, TileId},
-    snapshot::{ByteMetric, Bytes, Snapshot},
+    snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot},
 };
 
 use self::{
@@ -163,8 +163,10 @@ pub fn encode_png(
     let muted = color(StyleRole::Muted).ink;
     let rule = color(StyleRole::Rule).ink;
     let panel = color(StyleRole::Panel);
-    let root_path = PathLabel::new(root.path.as_os_str());
+    let root_path = PathLabel::new(snapshot.display_path(root).as_os_str());
+    let archive = snapshot.archive();
     let metric = match layout.metric {
+        ByteMetric::Apparent if archive.is_some() => ARCHIVE_METRIC_LABEL,
         ByteMetric::Apparent => "Apparent bytes",
         ByteMetric::Allocated => "Allocated bytes",
     };
@@ -182,7 +184,19 @@ pub fn encode_png(
 
     canvas.path_text(margin, 11 * scale, 2 * scale, map.width(), text, &root_path);
     canvas.text(margin, 33 * scale, scale, map.width(), text, &total);
-    canvas.text(margin, 46 * scale, scale, map.width(), muted, &coverage);
+    let coverage_line = if let Some(archive) = archive {
+        format!("{coverage} | Container {} B", archive.container_bytes())
+    } else {
+        coverage.clone()
+    };
+    canvas.text(
+        margin,
+        46 * scale,
+        scale,
+        map.width(),
+        muted,
+        &coverage_line,
+    );
     canvas.text(
         margin,
         58 * scale,
@@ -236,7 +250,8 @@ pub fn encode_png(
                 let entry = snapshot.entry(id).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "PNG tile entry is missing")
                 })?;
-                let name = PathLabel::new(entry.path.file_name().unwrap_or(entry.path.as_os_str()));
+                let path = snapshot.display_path(entry);
+                let name = PathLabel::new(path.file_name().unwrap_or(path.as_os_str()));
                 canvas.path_text(label.left, label.top, scale, label.width(), ink, &name)
             }
             TileId::Group(_) => {
@@ -311,6 +326,14 @@ pub fn encode_png(
 
     let mut encoder = png::Encoder::new(writer, options.width, options.height);
     encoder.set_color(png::ColorType::Rgb);
+    if let Some(archive) = archive {
+        encoder
+            .add_itxt_chunk(
+                "Container file length".into(),
+                format!("{} B", archive.container_bytes()),
+            )
+            .map_err(png_error)?;
+    }
     for (key, value) in [
         ("Root", root_path.into_escaped()),
         ("Total", total),

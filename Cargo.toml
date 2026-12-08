@@ -24,10 +24,13 @@ clap_builder = { version = "4.6", default-features = false, features = [
   "usage",
 ] }
 crossterm = "0.29"
+flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
 png = "0.18.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 ratatui-core = "0.1"
+rawzip = "0.5.3"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
