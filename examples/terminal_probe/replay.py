@@ -103,9 +103,12 @@ def main():
             print(line.decode("utf-8").strip())
     else:
         # Bench diagnostics are ordinary text after the alternate screen closes.
-        for line in re.findall(
-            rb"(?:os=|revisions=|(?:draw|input)_us |bytes ).*?\r?\n", output
-        ):
+        report = re.findall(
+            rb"(?:os=|revisions=|(?:draw|input)_us n=|bytes n=).*?\r?\n", output
+        )
+        if len(report) != 5:
+            raise RuntimeError("missing benchmark diagnostics")
+        for line in report:
             print(line.decode("utf-8").strip())
 
 
