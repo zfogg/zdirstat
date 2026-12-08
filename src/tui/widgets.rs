@@ -9,7 +9,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 
@@ -20,15 +20,15 @@ use crate::{
     tui::{MapState, VisibleTiles},
 };
 
-pub(super) const HELP: &[&str] = &[
-    "Arrows  Select visible tile",
-    "+ / -  Zoom around selection",
-    "Shift+Arrows  Pan",
-    "Enter  Open directory or group",
-    "Backspace  Parent / close list",
-    "Tab  List entries    D  Details",
-    "Mouse  Click, wheel zoom, drag",
-    "? / Esc  Close help    Q  Quit",
+const HELP: &[&[(&str, &str)]] = &[
+    &[("Arrows", "Select visible tile")],
+    &[("+ / -", "Zoom around selection")],
+    &[("Shift+Arrows", "Pan")],
+    &[("Enter", "Open directory or group")],
+    &[("Backspace", "Parent / close list")],
+    &[("Tab", "List entries"), ("D", "Details")],
+    &[("Mouse", "Click, wheel zoom, drag")],
+    &[("? / Esc", "Close help"), ("Q", "Quit")],
 ];
 
 pub struct MapApp<'a, R> {
@@ -263,10 +263,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if let Some(overlay) = &self.overlay {
             painted.ancestors.clear();
             match overlay {
-                Overlay::Help => Paragraph::new(HELP.join("\n"))
-                    .style(colors.panel)
-                    .wrap(Wrap { trim: false })
-                    .render(regions.body, buf),
+                Overlay::Help => self.shortcut_help(colors.panel).render(regions.body, buf),
                 Overlay::Details { scroll } => {
                     Paragraph::new(format!("{path}\n{}", info.join("\n")))
                         .style(colors.panel)
@@ -422,6 +419,39 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         } else {
             self.renderer.style(role).unwrap_or(fallback)
         }
+    }
+
+    fn shortcut_help(&self, panel: Style) -> Paragraph<'static> {
+        let accent = match self.options.theme {
+            Theme::Dark => Color::Rgb(89, 242, 223),
+            Theme::Light => Color::Rgb(0, 105, 93),
+            Theme::Monochrome => Color::Reset,
+        };
+        let accent = self.style(StyleRole::Focus, Style::new().fg(accent)).fg;
+        let key_style = Style {
+            fg: accent,
+            ..Style::new().add_modifier(Modifier::BOLD)
+        };
+        let lines: Vec<_> = HELP
+            .iter()
+            .map(|row| {
+                let mut spans = Vec::new();
+                for &(keys, description) in *row {
+                    if !spans.is_empty() {
+                        spans.push(Span::raw("    "));
+                    }
+                    spans.extend([
+                        Span::styled(keys, key_style),
+                        Span::raw("  "),
+                        Span::raw(description),
+                    ]);
+                }
+                Line::from(spans)
+            })
+            .collect();
+        Paragraph::new(lines)
+            .style(panel)
+            .wrap(Wrap { trim: false })
     }
 
     fn label(&self, name: &OsStr) -> String {

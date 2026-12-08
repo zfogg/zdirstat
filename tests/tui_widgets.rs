@@ -8,7 +8,13 @@ use std::{borrow::Cow, path::Path};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier},
+};
 use zdirstat::{
     map::{AgeBand, CellRect, CellTile, TerminalFrame, TileId},
     snapshot::{ByteSizes, Bytes, Counts, Coverage, Snapshot},
@@ -186,6 +192,41 @@ fn glyph_and_theme_choices_preserve_geometry_and_monochrome_focus() {
                 assert!(line(buf, 0).contains("\\u{e9}"));
             }
         }
+    }
+}
+
+#[test]
+fn shortcut_help_highlights_keys_in_each_theme() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    for theme in [Theme::Dark, Theme::Light, Theme::Monochrome] {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app: App<'_> = MapApp::new(
+            &seed,
+            Options {
+                theme,
+                ..Options::default()
+            },
+            fixture,
+        );
+        app.event(key(KeyCode::Char('?')), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        let row = line(buf, 9);
+        assert!(row.starts_with("Tab  List entries    D  Details"));
+        let second_key = row.find("D  Details").unwrap() as u16;
+        let accent = match theme {
+            Theme::Dark => Color::Rgb(89, 242, 223),
+            Theme::Light => Color::Rgb(0, 105, 93),
+            Theme::Monochrome => Color::Reset,
+        };
+        for column in [0, second_key] {
+            assert_eq!(buf[(column, 9)].fg, accent);
+            assert!(buf[(column, 9)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(column, 9)].bg, buf[(5, 9)].bg);
+        }
+        assert!(!buf[(5, 9)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 9)].fg == accent, theme == Theme::Monochrome);
     }
 }
 
