@@ -13,7 +13,65 @@ cargo fmt --all -- --check
 make test
 ```
 
-`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the staged local commands. Both require `--scan PATH` and share a snapshot provider. The binary reports an error until [#27](https://github.com/zfogg/zdirstat/issues/27) wires production scanning and output.
+`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- --help` for the local command. `zdirstat [PATH]` and `zdirstat --tui [PATH]` share the native resolver and default to the working directory. Use `cargo test --locked --test cli` to exercise the executable against the shared disposable tree. The [README](../README.md#see-where-your-space-went) has command examples.
+
+## Read-only map acceptance
+
+`tests/cli.rs` runs the executable on #19's disposable tree. The tests compare root, metric, bytes, coverage, age
+legend, and UTC observation bounds across stdout, text files, and decoded PNG. Each process scans independently,
+so its snapshot time falls within that invocation. `tests/adapter_acceptance.rs` fixes the clock to compare individual
+age bands, weights, and coverage across adapters, including Ratatui's buffer. It also checks grouping, resize, and
+selection against the painted cells.
+
+The real-tree keyboard run exercised Windows ConPTY on NTFS and Ubuntu WSL2's local POSIX PTY on ext4. At 120 × 40,
+the details matched the apparent-byte stdout total and displayed root coverage and the current scan's UTC age reference.
+Tab and Enter opened the adjacent directory, an arrow selected a file, zoom redrew the map, and Backspace returned to the
+parent. Resizing to 40 × 12 retained the root and navigation. Q restored the original terminal screen. The local
+tmux 3.2a smoke run also opened the map, showed keyboard help, and exited. ConPTY checks input and rendering through
+the Windows console API. Font rendering in the Windows Terminal application and the wider terminal matrix are tracked
+in the [terminal probe](https://github.com/zfogg/zdirstat/pull/36). That probe verified restoration, resize, keyboard-only
+navigation, and paste through macOS and Pi 5 SSH, including Pi 5 inside tmux. It found that Crossterm can deliver OSC
+reply bytes as keyboard events. The production map uses a single input reader, explicit themes, no background query,
+and a 1:2 fallback when the terminal omits usable pixel dimensions.
+
+On the disposable tree, ext4 and NTFS totals matched their respective fixtures with sparse allocation and hard-link
+attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a
+temporary directory. A controlled ext4 mount opened via a symlink rejected an ordinary process and scanned successfully
+under an already elevated one. Native Windows verification covers the drive-root gate and a resolved directory junction.
+UNC root parsing has unit coverage. The Windows validation host had a standard token, no NTFS directory mount, and no
+accessible UNC share. `mountvol` showed only the C: drive mounted, and the local administrative share could not be opened.
+Native verification therefore exercised effective-token handling on the drive root and a directory junction, without a
+live mounted-directory or UNC root. The foreground executable stops on a typed permission denial before publishing data.
+The deterministic scanner test asserts that a typed metadata denial stops scanning and retains the reported path.
+The native provider retains partial results and typed issues for callers such as index refresh. The separate
+[Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
+sparse, linked, and denied entries on both filesystems. It retains Dust v1.2.8 as an external comparator and documents
+the overhead and identity differences behind the totals.
+
+### First cold-scan and first-map baseline
+
+The [#18 harness](https://github.com/zfogg/zdirstat/pull/37) measured release builds on Ubuntu WSL2 (Linux
+6.18.58.1) on a Ryzen 7 5800X workstation with an NVMe SSD. The disposable tree contains seven regular-file paths,
+two descendant directories, a hard-linked object and an 8 MiB sparse file. The controlled tree matches the Dust
+comparison with 64 groups, 128 descendant directories, and 16,384 separate 8 KiB files. It totals 134,217,728 B
+under both byte metrics.
+
+The 384 MiB ext4 loop image used 1 KiB blocks. Each timed invocation followed a full unmount and remount of that
+image to discard its filesystem metadata cache. Host and backing-device cache state was uncontrolled. The test used
+a 120 × 40 local PTY with zero reported pixels, so the map used the 1:2 fallback. Values are medians of three samples.
+
+| Workload         | Provider scan | Scan to first encoded frame | Executable launch to first map marker |
+| ---------------- | ------------: | --------------------------: | ------------------------------------: |
+| Disposable tree  |       2.00 ms |                     3.41 ms |                               6.82 ms |
+| 16,384-file tree |     363.74 ms |                   412.40 ms |                             367.88 ms |
+
+Provider scan ends when the immutable snapshot is ready. First encoded frame includes scan, app setup, layout, paint,
+and the Crossterm writer, using the harness's fixed-size counted writer. The separate executable PTY sample includes
+process startup and stops at the first read containing the map footer. The historical sample ran
+`zdirstat tui --scan PATH --no-mouse` at `cffef9e` with the #18 harness at `b60a7a1`. For a new run use
+`zdirstat --tui PATH --no-mouse`. The runs use separate remounts and have
+run-to-run variance. Neither captures terminal-emulator paint time. Additional hardware and live-update work is
+tracked in [#18](https://github.com/zfogg/zdirstat/issues/18).
 
 ## Test suites
 

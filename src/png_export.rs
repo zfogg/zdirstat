@@ -353,10 +353,7 @@ pub fn write_png_file(
         Ok(())
     })();
     result.map_err(|error: io::Error| {
-        io::Error::new(
-            error.kind(),
-            format!("write PNG {}: {error}", path.display()),
-        )
+        io::Error::new(error.kind(), format!("write PNG {path:?}: {error}"))
     })
 }
 
