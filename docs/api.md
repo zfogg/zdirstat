@@ -97,7 +97,9 @@ Load a snapshot and retain its global watermark. Subscribe with `after` equal to
 applying it successfully. A commit for other roots still advances the global watermark.
 After receiving and validating a complete commit frame, send `{"ack":N}` with its revision.
 This is a cumulative receipt acknowledgment. Resume from the last **applied** revision.
-The Rust `Subscription` acknowledges receipt automatically.
+For example, if a client acknowledges revision 5 and has applied through revision 4,
+reconnecting with `after=4` delivers revision 5 again. The Rust `Subscription` acknowledges
+receipt automatically.
 Each commit contains changed roots, entry post-images and removals, a reference time, and
 changed scan reports. The whole-root report replaces earlier whole-root and subtree reports.
 Discard branch reports whose entry is removed, moved, or replaced. Overlay the surviving
@@ -113,7 +115,8 @@ snapshot in those cases. Also resnapshot if the client observes a nonconsecutive
 
 The SQLite journal carries replay without an in-memory payload queue per client. A stream pauses
 delivery at eight unacknowledged revisions or once unacknowledged frame bytes reach 512 KiB.
-A single oversized-but-deliverable frame can exceed the latter threshold. The service closes a
+The frame crossing that threshold can take the total above it, up to the per-frame limit.
+The service closes a
 connection after ten seconds without acknowledging its oldest outstanding frame, or after a
 socket write blocks for two seconds. Streams use a ping/pong heartbeat and have bounded
 connection admission. The index writer's publish callback advances a monotonic gate only for

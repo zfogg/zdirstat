@@ -180,12 +180,12 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let root = dir.join("tree with spaces");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("initial.txt"), b"123456789").unwrap();
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let native_name = {
         use std::os::unix::ffi::OsStringExt;
         std::ffi::OsString::from_vec(b"native-\xFF".to_vec())
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let native_name = std::ffi::OsString::from("native-λ");
     fs::write(root.join(&native_name), b"!").unwrap();
     let state = dir.join("database");
@@ -235,7 +235,11 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
         .args(["--indexed", "--api-config"])
         .arg(&config)
         .args(["--metric", "apparent", "--color", "never"])
-        .arg(&root)
+        .arg(
+            Path::new("tree with spaces")
+                .join("..")
+                .join("tree with spaces"),
+        )
         .output()
         .unwrap();
     assert!(
@@ -253,8 +257,10 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
             .any(|entry| entry.path.file_name() == Some(native_name.as_os_str()))
     );
 
-    // The TUI reaches its terminal gate through the same indexed path even
+    // Add a path while no stream is subscribed. The TUI reaches its terminal gate
+    // through the same indexed path and delivers its catch-up request even
     // when invoked without an interactive console.
+    fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
     let tui = binary(dir)
         .args(["--indexed", "--tui", "--endpoint", &endpoint])
         .arg(&root)
@@ -271,10 +277,11 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     tokio::time::timeout(WAIT, async {
         loop {
             let status = client.status().await.unwrap();
-            if status
-                .progress
-                .iter()
-                .any(|item| item.phase == zdirstat::api::RefreshPhase::Complete)
+            if status.watermark >= Revision(2)
+                && status
+                    .progress
+                    .iter()
+                    .any(|item| item.phase == zdirstat::api::RefreshPhase::Complete)
             {
                 break;
             }
@@ -284,6 +291,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     .await
     .unwrap();
     let latest = client.snapshot(&root).await.unwrap();
+    assert_eq!(latest.watermark, Revision(2));
 
     drop(server);
     let unavailable = binary(dir)
@@ -299,6 +307,12 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut late = client.subscribe(Revision(0)).await.unwrap();
     assert_eq!(next_commit(&mut late).await.revision, Revision(1));
+    let caught_up = next_commit(&mut late).await;
+    assert_eq!(caught_up.revision, Revision(2));
+    assert!(caught_up.roots[0].entries.iter().any(|delta| {
+        matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
+            if entry.entry.path.ends_with("added-with-no-subscriber"))
+    }));
     let reopened = client.snapshot(&root).await.unwrap();
     assert_eq!(reopened, latest);
 }
@@ -372,6 +386,22 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
         .await
         .unwrap();
     assert_eq!(filtered.entries, last_page.entries);
+    let lookup = |query| QueryRequest {
+        root: root.clone(),
+        watermark: Some(Revision(1)),
+        query,
+    };
+    let by_path = client
+        .query(&lookup(Query::ByPath { path: file.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(by_path.entries, last_page.entries);
+    let id = by_path.entries[0].entry.id;
+    let by_id = client.query(&lookup(Query::Entry { id })).await.unwrap();
+    assert_eq!(by_id.entries, by_path.entries);
+    let ancestors = client.query(&lookup(Query::Ancestry { id })).await.unwrap();
+    assert_eq!(ancestors.entries[0].entry.id, id);
+    assert_eq!(ancestors.entries[1].entry.path, root);
 
     let writer = rusqlite::Connection::open(&db).unwrap();
     writer
@@ -538,7 +568,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let certfile = dir.join("cert.pem");
     fs::write(&certfile, cert.pem()).unwrap();
     let key = dir.join("key.pem");
-    let password = "throwaway-test-credential";
+    let password = "--throwaway-test-credential";
     let encoded = signing_key.serialize_der();
     let encrypted = PrivateKeyInfoRef::from_der(&encoded)
         .unwrap()
@@ -600,6 +630,12 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
         untrusted.subscribe(Revision(0)).await,
         Err(Error::Transport(_))
     ));
+    let mut inline = binary(dir);
+    tls(&mut inline, "inline-password");
+    let (_inline, inline_endpoint) =
+        Server::start(inline.args(["--port", "0", "--tls-key-password", password]));
+    let inline = Client::new(&inline_endpoint, Some(&token), Some(&certfile)).unwrap();
+    assert_eq!(inline.status().await.unwrap().watermark, Revision(0));
 
     let root = root.as_path();
     let separated_secret = "wrong password WITH spaces";
@@ -703,6 +739,11 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
         ],
         vec!["--tls-cert", "missing.pem"],
         vec!["--tls-key-password=sensitive-value", "--does-not-exist"],
+        vec![
+            "--tls-key-password",
+            "--sensitive-value",
+            "--does-not-exist",
+        ],
     ] {
         let failed = binary(dir).arg("server").args(command).output().unwrap();
         assert!(!failed.status.success());
@@ -783,8 +824,11 @@ mod extensive {
         .expect("acknowledgment deadline closed the stalled connection");
         assert_eq!(deliveries, (2..=9).map(Revision).collect::<Vec<_>>());
 
-        let mut resumed = client.subscribe(Revision(1)).await.unwrap();
-        for revision in 2..=13 {
+        // The healthy peer acknowledged receipt through the window but the
+        // consumer persisted through revision 3. Acknowledgments never trim replay.
+        drop(healthy);
+        let mut resumed = client.subscribe(Revision(3)).await.unwrap();
+        for revision in 4..=13 {
             assert_eq!(next_commit(&mut resumed).await.revision, Revision(revision));
         }
         server.abort();
