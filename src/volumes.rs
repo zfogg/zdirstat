@@ -17,6 +17,8 @@ mod formats;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", windows))]
+mod mount_usage;
 #[cfg(any(test, target_os = "macos", windows))]
 mod provider;
 #[cfg(all(

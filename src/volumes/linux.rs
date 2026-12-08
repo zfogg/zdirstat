@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, fs, io, os::unix::ffi::OsStrExt, path::Path};
 
-use super::{Activity, ImageTarget, MountedVolume, Report, existing_file, unix};
+use super::{Activity, ImageTarget, MountedVolume, Report, existing_file, mount_usage, unix};
 
 struct Mount<'data> {
     device: &'data str,
@@ -20,6 +20,7 @@ pub(super) fn discover(report: &mut Report) -> Vec<ImageTarget> {
         }
     };
     let mut targets = loop_devices(Path::new("/sys/class/block"), &mut report.issues);
+    let mut mounts = Vec::new();
     for line in mount_info
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -63,18 +64,29 @@ pub(super) fn discover(report: &mut Report) -> Vec<ImageTarget> {
         {
             target.mounts.push(path.clone());
         }
-        let (space, issue) = match unix::space(&path) {
-            Ok(space) => (Some(space), None),
-            Err(error) => (None, Some(error.to_string())),
-        };
-        report.mounts.push(MountedVolume {
-            mount: path,
-            source: decode(mount.source),
-            filesystem: Some(mount.filesystem.into()),
-            space,
-            issue,
-        });
+        // Prefer block devices and common local virtual filesystems. The same deadline
+        // still applies to every query, including FUSE and unfamiliar network providers.
+        let lower_priority = mount.device.starts_with("0:")
+            && !matches!(mount.filesystem, "overlay" | "tmpfs" | "ramfs");
+        mounts.push((
+            lower_priority,
+            MountedVolume {
+                mount: path,
+                source: decode(mount.source),
+                filesystem: Some(mount.filesystem.into()),
+                space: None,
+                issue: None,
+            },
+        ));
     }
+    mounts.sort_by_key(|(lower_priority, _)| *lower_priority);
+    report
+        .mounts
+        .extend(mounts.into_iter().map(|(_, mount)| mount));
+    mount_usage::fill_usage(&mut report.mounts, mount_usage::BUDGET, |path| {
+        (unix::space(path), None)
+    });
+
     let mut targets: Vec<_> = targets.into_iter().map(|(_, target)| target).collect();
     if let Some(home) = std::env::var_os("HOME") {
         let directory = std::path::PathBuf::from(home).join(".docker/desktop/vms/0/data");
