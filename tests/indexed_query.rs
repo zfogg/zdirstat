@@ -673,3 +673,182 @@ fn searches_independent_volume_identities() {
         .collect();
     assert_eq!(volumes.len(), 2);
 }
+
+#[test]
+fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
+    use std::{
+        sync::{Arc, Mutex},
+        thread,
+    };
+    use zdirstat::api::{Api, ListenerConfig, Refresh, RefreshReply};
+
+    struct Configured {
+        roots: Vec<PathBuf>,
+        requests: Mutex<Vec<PathBuf>>,
+    }
+    impl Refresh for Configured {
+        fn roots(&self) -> Vec<PathBuf> {
+            self.roots.clone()
+        }
+        fn request(&self, root: &Path) -> RefreshReply {
+            assert!(self.roots.iter().any(|configured| configured == root));
+            self.requests.lock().unwrap().push(root.to_path_buf());
+            if root == self.roots[0] {
+                RefreshReply::Fresh
+            } else {
+                RefreshReply::Queued
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let index = Index::open(&fixture.db).unwrap();
+    let first_scan = fixture.first.with_file_name("first-scan");
+    fs::create_dir(&first_scan).unwrap();
+    let configured = Arc::new(Configured {
+        roots: vec![fixture.first.clone(), first_scan.clone()],
+        requests: Mutex::default(),
+    });
+    let api = Api::new(index.clone(), configured.clone()).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let server = ListenerConfig {
+                    port: 0,
+                    ..ListenerConfig::default()
+                }
+                .bind(api)
+                .await
+                .unwrap();
+                let address = server
+                    .addresses()
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .unwrap();
+                send.send(format!("http://{address}")).unwrap();
+                server
+                    .serve(async {
+                        let _ = shutdown.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+    });
+    let endpoint = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+        cmd.current_dir(&fixture.first)
+            .args(["--endpoint", &endpoint]);
+        for var in ["ZDIRSTAT_API_TOKEN_FILE", "ZDIRSTAT_API_CA_FILE"] {
+            cmd.env_remove(var);
+        }
+        cmd
+    };
+    let report = [
+        "--view",
+        "search",
+        "--query",
+        ".log",
+        "--filter",
+        "type=file",
+        "--filter",
+        "sort=path",
+        "--limit",
+        "1",
+        "--results",
+        "json",
+    ];
+    let remote = json(command().args(report).arg(&fixture.first).output().unwrap());
+    let local = json(
+        fixture
+            .cli()
+            .args(report)
+            .arg(&fixture.first)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(local, remote);
+    assert_eq!(
+        *configured.requests.lock().unwrap(),
+        [fixture.first.clone()]
+    );
+
+    let cursor = remote["next"].as_str().unwrap();
+    let next = command()
+        .args(report)
+        .args(["--cursor", cursor])
+        .arg(&fixture.first)
+        .output()
+        .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert_eq!(
+        *configured.requests.lock().unwrap(),
+        [fixture.first.clone()]
+    );
+
+    let pending = command().args(report).arg(&first_scan).output().unwrap();
+    assert!(!pending.status.success());
+    assert!(pending.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("first committed scan is pending"));
+    assert_eq!(
+        *configured.requests.lock().unwrap(),
+        [fixture.first.clone(), first_scan.clone()]
+    );
+    let combined = json(command().args(report).output().unwrap());
+    assert_eq!(combined["revision"], remote["revision"]);
+    assert_eq!(combined["hits"].as_array().unwrap().len(), 1);
+
+    fs::write(first_scan.join("fresh.log"), b"later").unwrap();
+    index
+        .commit(&[index
+            .scan(&first_scan, |_| ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    let reopened = json(command().args(report).arg(&first_scan).output().unwrap());
+    assert!(
+        reopened["hits"][0]["path"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("fresh.log")
+    );
+
+    let read = fixture.read();
+    let path = fixture.first.join("logs/other.log");
+    let update = Update::changes(
+        fixture.first.clone(),
+        read.root_revision(&fixture.first).unwrap(),
+        vec![Change::MarkStale {
+            path,
+            at: SystemTime::now() + Duration::from_secs(2),
+        }],
+    );
+    index.commit(&[update]).unwrap();
+    let changed = command()
+        .args(report)
+        .args(["--cursor", cursor])
+        .arg(&fixture.first)
+        .output()
+        .unwrap();
+    assert!(!changed.status.success());
+    assert!(changed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("revision changed"));
+
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    let offline = command().args(report).output().unwrap();
+    assert!(!offline.status.success());
+    let message = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        message.contains(&endpoint) && message.contains("Start zdirstat server"),
+        "{message}"
+    );
+}

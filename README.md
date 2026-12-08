@@ -45,7 +45,10 @@ Docker images, containers, and volumes should have enough context to tell whethe
 
 ## Open it while the disk is busy
 
-Once the managed service and index land, selecting an indexed source will open its committed snapshot and ask the service to catch up. The local path command will continue to scan on demand.
+Run `zdirstat --view search --query TEXT` to search a committed index, `--view locate`
+for whole names or paths, or `--view list` for a filtered report. Add `--tui` to open a
+hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
+database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
 
 Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
 

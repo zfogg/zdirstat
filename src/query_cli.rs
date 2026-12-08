@@ -112,13 +112,20 @@ pub fn run(
         filters: Filters::parse(&filter_text)?,
     };
     let limit = args.get_one::<u32>("limit").copied().unwrap_or(50);
-    let database = args
-        .get_one::<PathBuf>("index-file")
-        .cloned()
-        .ok_or("indexed views require --index-file DB")?;
-    let backend = Box::new(query::Local(database));
-    if args.get_flag("tui") {
-        let vim = config_cli::startup(args)?
+    let interactive = args.get_flag("tui");
+    let database = args.get_one::<PathBuf>("index-file");
+    let config = (interactive || database.is_none())
+        .then(|| config_cli::startup(args))
+        .transpose()?;
+    let backend: Box<dyn Backend> = if let Some(database) = database {
+        Box::new(query::Local(database.clone()))
+    } else {
+        let config = config.as_ref().expect("managed configuration");
+        Box::new(query::Managed::new(crate::api_cli::client(config, args)?)?)
+    };
+    if interactive {
+        let vim = config
+            .expect("interactive configuration")
             .open(config_cli::scope(args))?
             .vim_bindings()?;
         return tui::run_search(

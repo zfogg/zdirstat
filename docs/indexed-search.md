@@ -13,7 +13,9 @@ zdirstat --tui --view search /home/me/src
 zdirstat --view list --index-file ./index.sqlite --filter category=cache --filter hidden=true
 ```
 
-Indexed views use the configured API endpoint. The `--index-file` option reads an existing
+Indexed views use the configured API endpoint and ask the server to catch up after reading
+the first committed page. A configured scope with no committed scan returns a first-scan
+status. Retry after the scan commits. The `--index-file` option reads an existing
 local SQLite index with its WAL, opens no writer, and works with the daemon stopped. Use the
 native indexed spelling for scopes. Relative scopes resolve against the process working
 directory. Querying a snapshot works even when its original directory no longer exists.

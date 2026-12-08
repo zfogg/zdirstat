@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,11 +28,12 @@ use tokio::{
 
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SnapshotData,
-    SnapshotResponse, Status, StreamEvent, codec::path::FORMAT, listener::Token,
+    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
+    SnapshotData, SnapshotResponse, Status, StreamEvent, codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
+    query as report,
     utils::batcher::MIN_BATCH_INTERVAL,
 };
 
@@ -51,6 +55,8 @@ struct Shared {
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    #[cfg(test)]
+    search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +75,8 @@ impl Api {
                 shutdown: watch::channel(false).0,
                 streams: Arc::new(Semaphore::new(32)),
                 readers: Arc::new(Semaphore::new(16)),
+                #[cfg(test)]
+                search_probe: std::sync::Mutex::default(),
             }),
         })
     }
@@ -112,6 +120,10 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route(
+                "/v1/search",
+                post(search).layer(DefaultBodyLimit::max(384 * 1024)),
+            )
             .route("/v1/refresh", post(refresh))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
@@ -150,6 +162,10 @@ enum Failure {
     RefreshScope,
     #[error("index watermark changed; restart the query")]
     Changed,
+    #[error("{0}")]
+    SearchInput(&'static str),
+    #[error("the first committed scan is pending; retry after the root is indexed")]
+    FirstScan,
     #[error("index read failed")]
     Internal,
 }
@@ -171,6 +187,8 @@ impl IntoResponse for Failure {
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
+            Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
+            Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "index_read_failed"),
         };
         (
@@ -367,6 +385,76 @@ async fn query(
     Ok(Json(result))
 }
 
+struct CancelSearch(Arc<AtomicBool>);
+
+impl Drop for CancelSearch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn search(
+    State(api): State<Api>,
+    request: Result<Json<SearchRequest>, JsonRejection>,
+) -> Result<Json<report::Page>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let mut roots = api.inner.refresh.roots();
+    if let Some(scope) = &request.query.scope {
+        roots = roots
+            .into_iter()
+            .filter(|root| scope.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .into_iter()
+            .collect();
+    }
+    let configured = roots.clone();
+    let catch_up = request.catch_up && request.cursor.is_none();
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    #[cfg(test)]
+    let probe = api.inner.search_probe.lock().unwrap().take();
+    let (page, first_scan) = api
+        .read(move |read| {
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.hold_until_cancelled(&stop);
+            }
+            let page = report::page(
+                &read,
+                &request.query,
+                request.limit,
+                request.cursor.as_deref(),
+                &|| stop.load(Ordering::Relaxed),
+            );
+            let first_scan = !configured.is_empty()
+                && configured.iter().try_fold(true, |pending, root| {
+                    read.root_revision(root)
+                        .map(|revision| pending && revision == Revision(0))
+                })?;
+            Ok((page, first_scan))
+        })
+        .await?;
+    if catch_up && matches!(page, Ok(_) | Err(report::Error::Unindexed(_))) {
+        for root in roots {
+            request_refresh(&api, root);
+        }
+    }
+    if first_scan && matches!(&page, Ok(page) if page.revision == Revision(0)) {
+        return Err(Failure::FirstScan);
+    }
+    match page {
+        Ok(page) => Ok(Json(page)),
+        Err(report::Error::Changed { .. } | report::Error::Restart) => Err(Failure::Changed),
+        Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
+        Err(report::Error::Unindexed(_)) if first_scan => Err(Failure::FirstScan),
+        Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
+        Err(error) => {
+            eprintln!("zdirstat API search: {error:?}");
+            Err(Failure::Internal)
+        }
+    }
+}
+
 async fn refresh(
     State(api): State<Api>,
     request: Result<Json<RootRequest>, JsonRejection>,
@@ -375,6 +463,16 @@ async fn refresh(
     if !api.inner.refresh.roots().contains(&root) {
         return Err(Failure::RefreshScope);
     }
+    let reply = request_refresh(&api, root);
+    let code = match reply {
+        RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
+        RefreshReply::Fresh => StatusCode::OK,
+        RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
+    };
+    Ok((code, Json(reply)))
+}
+
+fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
     let prior = api.inner.progress.borrow().get(&root).cloned();
     let reply = api.inner.refresh.request(&root);
     if reply == RefreshReply::Queued {
@@ -399,12 +497,7 @@ async fn refresh(
             unchanged
         });
     }
-    let code = match reply {
-        RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
-        RefreshReply::Fresh => StatusCode::OK,
-        RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
-    };
-    Ok((code, Json(reply)))
+    reply
 }
 
 #[derive(Deserialize)]
@@ -529,5 +622,107 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                 Some(Ok(_)) => return send(&mut socket, Message::Close(None)).await,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, thread};
+    use tokio::sync::{Notify, oneshot};
+
+    pub(super) struct SearchProbe {
+        started: Arc<Notify>,
+        result: oneshot::Sender<bool>,
+    }
+
+    impl SearchProbe {
+        pub(super) fn hold_until_cancelled(self, stop: &AtomicBool) {
+            self.started.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = self.result.send(stop.load(Ordering::Relaxed));
+        }
+    }
+
+    struct NoRoots;
+    impl Refresh for NoRoots {
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            unreachable!("no configured roots")
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_ranked_request_releases_the_only_reader() {
+        use crate::{
+            api::{Client, ListenerConfig},
+            snapshot::ByteMetric,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let _held = api.inner.readers.acquire_many(15).await.unwrap();
+        let started = Arc::new(Notify::new());
+        let (result, cancelled) = oneshot::channel();
+        *api.inner.search_probe.lock().unwrap() = Some(SearchProbe {
+            started: started.clone(),
+            result,
+        });
+        let listener = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let addr = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+        let req = SearchRequest {
+            query: report::Query {
+                view: report::View::List,
+                text: "".into(),
+                scope: None,
+                metric: ByteMetric::Allocated,
+                filters: report::Filters::default(),
+            },
+            limit: 1,
+            cursor: None,
+            catch_up: false,
+        };
+        let pending = tokio::spawn({
+            let client = client.clone();
+            let req = req.clone();
+            async move { client.search(&req).await }
+        });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(api.inner.readers.available_permits(), 0);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let quick = timeout(Duration::from_secs(3), client.search(&req))
+            .await
+            .expect("first query kept the only reader")
+            .unwrap();
+        assert!(quick.hits.is_empty());
+        assert!(
+            cancelled.await.unwrap(),
+            "slow scan reached its uncancelled deadline"
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 }

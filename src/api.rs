@@ -190,6 +190,18 @@ pub struct QueryResult {
     pub next: Option<EntryId>,
 }
 
+/// A ranked query evaluated against one committed database read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub query: crate::query::Query,
+    pub limit: u32,
+    pub cursor: Option<String>,
+    /// Queue catch-up for configured roots after reading the committed page.
+    #[serde(default)]
+    pub catch_up: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {

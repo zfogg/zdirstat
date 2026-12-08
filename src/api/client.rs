@@ -164,6 +164,13 @@ impl Client {
             .await
     }
 
+    pub async fn search(
+        &self,
+        request: &super::SearchRequest,
+    ) -> Result<crate::query::Page, Error> {
+        self.post("/v1/search", request, false).await
+    }
+
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
         timeout(CONNECT_TIMEOUT, async {

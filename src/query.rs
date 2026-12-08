@@ -15,9 +15,11 @@ use crate::{
 };
 
 mod display;
+mod managed;
 mod matcher;
 mod options;
 pub use display::{bytes, time};
+pub use managed::Managed;
 pub use options::{Filters, absolute_scope};
 
 pub type SourceError = Box<dyn std::error::Error + Send + Sync>;
@@ -35,6 +37,8 @@ pub enum Error {
         expected: Revision,
         actual: Revision,
     },
+    #[error("index revision changed; restart at the first page")]
+    Restart,
     #[error("no committed index root matches {0:?}")]
     Unindexed(PathBuf),
     #[error("the indexed path is no longer available")]
@@ -276,14 +280,16 @@ impl Source for index::Read {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum View {
     Search,
     Locate,
     List,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Field {
     #[default]
     Either,
@@ -291,7 +297,8 @@ pub enum Field {
     Path,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Case {
     #[default]
     Platform,
@@ -299,7 +306,8 @@ pub enum Case {
     Insensitive,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sort {
     #[default]
     Match,
@@ -309,16 +317,20 @@ pub enum Sort {
     Oldest,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Query {
     pub view: View,
+    #[serde(with = "crate::api::codec::query_text")]
     pub text: OsString,
+    #[serde(default, with = "crate::api::codec::optional_path")]
     pub scope: Option<PathBuf>,
     pub metric: ByteMetric,
     pub filters: Filters,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Match {
     ExactName,
     ExactPath,
@@ -343,8 +355,9 @@ impl Match {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hit {
+    #[serde(with = "crate::api::codec::path")]
     pub root: PathBuf,
     pub indexed: IndexedEntry,
     pub matched: Match,
@@ -385,9 +398,10 @@ impl Hit {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Page {
     pub revision: Revision,
+    #[serde(with = "crate::api::codec::time")]
     pub reference_at: SystemTime,
     pub hits: Vec<Hit>,
     pub next: Option<String>,
@@ -462,6 +476,16 @@ pub fn page(
         return Err(Error::Invalid("page size must be 1 through 1000"));
     }
     cancelled(cancel)?;
+    if query.scope.as_ref().is_some_and(|scope| {
+        !scope.is_absolute()
+            || scope
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    }) {
+        return Err(Error::Invalid(
+            "indexed scope must be absolute and contain no parent components",
+        ));
+    }
     query.filters.validate()?;
     let revision = source.revision();
     let digest = fingerprint(query);

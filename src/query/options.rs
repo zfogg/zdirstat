@@ -3,7 +3,8 @@ use std::{path::Path, time::Duration};
 use super::{Case, Error, Field, Hit, Sort, age, measured};
 use crate::snapshot::{ByteMetric, EntryKind};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Filters {
     pub field: Field,
     pub case: Case,

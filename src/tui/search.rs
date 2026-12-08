@@ -297,7 +297,7 @@ impl Search {
             }
             Reply::Page(Err(error)) | Reply::Jump(Err(error)) => error,
         };
-        let hint = if matches!(error, query::Error::Changed { .. }) {
+        let hint = if matches!(error, query::Error::Changed { .. } | query::Error::Restart) {
             " (/ then Enter to refresh)"
         } else {
             ""

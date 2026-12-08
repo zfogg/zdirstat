@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap_builder::{
-    Arg, ArgAction, ArgMatches, Command,
+    Arg, ArgAction, ArgGroup, ArgMatches, Command,
     builder::{PathBufValueParser, PossibleValuesParser},
     error::ContextValue,
 };
@@ -115,6 +115,7 @@ fn command() -> Command {
         ])
         .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
+        .group(ArgGroup::new("indexed-selection").args(["indexed", "view"]).multiple(true))
         .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
