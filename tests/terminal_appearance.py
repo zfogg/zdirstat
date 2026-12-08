@@ -163,9 +163,7 @@ def interactive(exe, root, env):
 
     with Terminal([exe, "--tui", root], env) as term:
         term.until(QUERY)
-        term.write(b"q")
-        time.sleep(0.025)
-        term.write(WHITE)
+        term.write(b"q" + WHITE)
         output = term.finish()
         assert b"rgb:" not in output and LIGHT not in output
 
