@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod docker;
 pub mod map;
 pub mod palette;
 pub mod png_export;

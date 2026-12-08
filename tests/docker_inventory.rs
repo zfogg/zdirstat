@@ -1,0 +1,248 @@
+use std::process::{Command, Output};
+
+use zdirstat::docker::{
+    DockerActivity, DockerCli, DockerDisposition, DockerErrorKind, DockerInventory, DockerKind,
+    DockerObject, DockerReclaim, DockerRevalidation,
+};
+
+#[test]
+fn missing_cli_is_distinct_from_an_engine_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = DockerCli::new(temp.path().join("missing-docker"));
+    let error = cli.inventory(None).unwrap_err();
+    assert_eq!(error.kind, DockerErrorKind::CliMissing);
+}
+
+mod extensive {
+    use super::*;
+
+    struct Fixture {
+        context: String,
+        containers: Vec<String>,
+        tags: Vec<String>,
+        volumes: Vec<String>,
+    }
+
+    impl Fixture {
+        fn command(&self, args: &[&str]) -> Output {
+            Command::new("docker")
+                .args(["--context", &self.context])
+                .args(args)
+                .output()
+                .expect("start Docker CLI")
+        }
+
+        fn docker(&self, args: &[&str]) -> String {
+            let output = self.command(args);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for name in &self.containers {
+                let _ = self.command(&["container", "rm", "--force", "--", name]);
+            }
+            for tag in &self.tags {
+                let _ = self.command(&["image", "rm", "--no-prune", "--", tag]);
+            }
+            for name in &self.volumes {
+                let _ = self.command(&["volume", "rm", "--", name]);
+            }
+        }
+    }
+
+    fn row<'a>(inventory: &'a DockerInventory, kind: DockerKind, id: &str) -> &'a DockerObject {
+        inventory
+            .objects
+            .iter()
+            .find(|row| row.object_ref.kind() == kind && row.object_ref.id() == id)
+            .unwrap_or_else(|| panic!("missing {kind:?} {id}"))
+    }
+
+    #[test]
+    #[ignore = "extensive"]
+    fn disposable_docker_inventory_and_revalidation() {
+        let Ok(context) = std::env::var("ZDIRSTAT_TEST_DOCKER_CONTEXT") else {
+            eprintln!("set ZDIRSTAT_TEST_DOCKER_CONTEXT to run the disposable Docker test");
+            return;
+        };
+        let base = std::env::var("ZDIRSTAT_TEST_DOCKER_IMAGE")
+            .unwrap_or_else(|_| "busybox:1.37".to_owned());
+        let temp = tempfile::Builder::new()
+            .prefix("zdirstat-docker-")
+            .tempdir()
+            .unwrap();
+        let name = temp
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        let active = format!("{name}-active");
+        let stopped = format!("{name}-stopped");
+        let used_tag = format!("{name}:used");
+        let unused_tag = format!("{name}:unused");
+        let held_volume = format!("{name}-held");
+        let unused_volume = format!("{name}-unused");
+        let fixture = Fixture {
+            context,
+            containers: vec![active.clone(), stopped.clone()],
+            tags: vec![used_tag.clone(), unused_tag.clone()],
+            volumes: vec![held_volume.clone(), unused_volume.clone()],
+        };
+        let mount = format!("type=volume,source={held_volume},target=/zdirstat-fixture");
+        // A tmpfs at /data also prevents redis:alpine from creating an anonymous
+        // volume when it is used as the locally available shell image.
+        fixture.docker(&["volume", "create", &held_volume]);
+        fixture.docker(&["volume", "create", &unused_volume]);
+        let active_id = fixture.docker(&[
+            "run",
+            "--pull=never",
+            "--detach",
+            "--name",
+            &active,
+            "--network=none",
+            "--tmpfs",
+            "/data",
+            "--mount",
+            &mount,
+            "--entrypoint",
+            "/bin/sh",
+            &base,
+            "-c",
+            "exec sleep 600",
+        ]);
+        fixture.docker(&[
+            "exec",
+            &active,
+            "/bin/sh",
+            "-c",
+            "printf fixture >/tmp/zdirstat; printf data >/zdirstat-fixture/held",
+        ]);
+        fixture.docker(&[
+            "commit",
+            "--change",
+            "LABEL zdirstat.test.role=used",
+            &active,
+            &used_tag,
+        ]);
+        fixture.docker(&[
+            "commit",
+            "--change",
+            "LABEL zdirstat.test.role=unused",
+            &active,
+            &unused_tag,
+        ]);
+        let used = fixture.docker(&["image", "inspect", "--format", "{{.Id}}", &used_tag]);
+        let unused = fixture.docker(&["image", "inspect", "--format", "{{.Id}}", &unused_tag]);
+        let stopped_id = fixture.docker(&[
+            "create",
+            "--pull=never",
+            "--name",
+            &stopped,
+            "--network=none",
+            "--tmpfs",
+            "/data",
+            "--mount",
+            &mount,
+            "--entrypoint",
+            "/bin/sh",
+            &used_tag,
+            "-c",
+            "exit 0",
+        ]);
+        fixture.docker(&["start", "--attach", &stopped]);
+
+        let cli = DockerCli::default();
+        let inventory = cli.inventory(Some(&fixture.context)).unwrap();
+        assert_eq!(inventory.context.name(), fixture.context);
+        assert_eq!(inventory.disk_usage_error, None);
+        assert_eq!(
+            row(&inventory, DockerKind::Container, &active_id).activity,
+            Some(DockerActivity::Active)
+        );
+        assert_eq!(
+            row(&inventory, DockerKind::Container, &stopped_id).disposition,
+            DockerDisposition::StoppedContainer
+        );
+        let writable: u64 = fixture
+            .docker(&[
+                "container",
+                "inspect",
+                "--size",
+                "--format",
+                "{{.SizeRw}}",
+                &stopped_id,
+            ])
+            .parse()
+            .unwrap();
+        assert_eq!(
+            row(&inventory, DockerKind::Container, &stopped_id).reclaim,
+            DockerReclaim::Estimated(writable)
+        );
+        let held = row(&inventory, DockerKind::Volume, &held_volume);
+        assert_eq!(held.disposition, DockerDisposition::InUse);
+        assert!(held.size.is_some_and(|size| size >= 4), "{held:?}");
+        assert_eq!(held.containers.len(), 2);
+        assert!(
+            held.containers
+                .iter()
+                .any(|reference| reference.activity == DockerActivity::Stopped)
+        );
+        assert!(
+            held.containers
+                .iter()
+                .any(|reference| reference.activity == DockerActivity::Active)
+        );
+        let used_image = row(&inventory, DockerKind::Image, &used);
+        assert_eq!(used_image.disposition, DockerDisposition::InUse);
+        assert!(
+            used_image
+                .containers
+                .iter()
+                .any(|reference| reference.id == stopped_id)
+        );
+
+        let unused_image = row(&inventory, DockerKind::Image, &unused);
+        assert_eq!(unused_image.disposition, DockerDisposition::UnusedImage);
+        if let Some(shared) = unused_image.shared_image_bytes {
+            assert!(shared > 0, "{unused_image:?}");
+            assert_eq!(
+                unused_image.reclaim,
+                DockerReclaim::Estimated(unused_image.size.unwrap() - shared)
+            );
+        } else {
+            assert_eq!(unused_image.reclaim, DockerReclaim::Unknown);
+            eprintln!("Engine does not report shared-image bytes for this storage backend");
+        }
+
+        let unused_volume_ref = &row(&inventory, DockerKind::Volume, &unused_volume).object_ref;
+        assert!(matches!(
+            cli.revalidate(unused_volume_ref).unwrap(),
+            DockerRevalidation::Eligible(_)
+        ));
+        fixture.docker(&["volume", "rm", &unused_volume]);
+        assert!(matches!(
+            cli.revalidate(unused_volume_ref).unwrap(),
+            DockerRevalidation::Gone
+        ));
+
+        let stopped_ref = &row(&inventory, DockerKind::Container, &stopped_id).object_ref;
+        fixture.docker(&["container", "rm", &stopped_id]);
+        assert!(matches!(
+            cli.revalidate(stopped_ref).unwrap(),
+            DockerRevalidation::Gone
+        ));
+        assert!(matches!(
+            cli.revalidate(&used_image.object_ref).unwrap(),
+            DockerRevalidation::Eligible(_)
+        ));
+    }
+}
