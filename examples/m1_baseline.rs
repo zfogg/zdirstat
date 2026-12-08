@@ -25,6 +25,9 @@ use zdirstat::{
 #[path = "../tests/support/disposable_tree.rs"]
 mod disposable_tree;
 #[allow(dead_code)]
+#[path = "../tests/support/scenarios.rs"]
+mod scenarios;
+#[allow(dead_code)]
 #[path = "../tests/support/snapshot.rs"]
 mod snapshot;
 
@@ -81,7 +84,7 @@ fn main() -> Result<(), tui::FrameError> {
             tui::run(&snapshot, Options::default(), renderer())?;
         }
         [mode] if mode == "fixture-interactive" => {
-            let snapshot = snapshot::snapshot(Path::new("fixture"));
+            let snapshot = mixed_fixture();
             tui::run(&snapshot, Options::default(), renderer())?;
         }
         _ => {
@@ -150,6 +153,13 @@ fn renderer() -> TerminalMapSource {
     })
 }
 
+fn mixed_fixture() -> Snapshot {
+    scenarios::mixed_snapshot(
+        Path::new("mixed-fixture"),
+        scenarios::MixedRevision::Initial,
+    )
+}
+
 struct CountBytes<'a>(&'a Cell<usize>);
 
 impl Write for CountBytes<'_> {
@@ -185,7 +195,7 @@ fn report_draw(phase: &str, area: Rect, duration: Duration, bytes: usize) {
 }
 
 fn fixture_draw(area: Rect, iterations: u16) -> Result<(), tui::FrameError> {
-    let snapshot = snapshot::snapshot(Path::new("fixture"));
+    let snapshot = mixed_fixture();
     let mut app = MapApp::new(&snapshot, Options::default(), renderer());
     let bytes = Cell::new(0);
     let mut terminal = counted_terminal(area, &bytes)?;

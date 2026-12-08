@@ -4,6 +4,7 @@
 import argparse
 import errno
 import fcntl
+import math
 import os
 import pty
 import re
@@ -37,15 +38,35 @@ def measure_marker(fd, marker, started, timeout):
     deadline = started + timeout
     seen = b""
     size = 0
-    while chunk := read_terminal(fd, deadline):
-        arrived = time.monotonic()
-        size += len(chunk)
-        seen += chunk
-        if marker in CSI.sub(b"", seen):
-            return round((arrived - started) * 1_000_000), size
-        # Retain a tail for markers and control sequences split across reads.
-        seen = seen[-65536:]
+    marker = marker.replace(b" ", b"")
+    try:
+        while chunk := read_terminal(fd, deadline):
+            arrived = time.monotonic()
+            size += len(chunk)
+            seen += chunk
+            # Muxes may express horizontal whitespace as cursor movement.
+            if marker in CSI.sub(b"", seen).replace(b" ", b""):
+                return round((arrived - started) * 1_000_000), size
+            # Retain a tail for markers and control sequences split across reads.
+            seen = seen[-65536:]
+    except TimeoutError as error:
+        raise TimeoutError(
+            f"timed out waiting for {marker!r} after reading {size} bytes"
+        ) from error
     raise RuntimeError(f"terminal exited before marker {marker!r}")
+
+
+def wait_for_exit(pid, deadline):
+    while True:
+        finished, status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            return status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                "terminal command did not exit after closing its terminal"
+            )
+        time.sleep(min(0.01, remaining))
 
 
 def measure(args):
@@ -69,8 +90,9 @@ def measure(args):
         # The first marker may arrive before the frame's final writes. Let the
         # initial draw finish so the input sample starts from an idle screen.
         time.sleep(0.1)
+        drain_deadline = time.monotonic() + args.timeout
         while select.select([fd], [], [], 0)[0]:
-            if not read_terminal(fd, time.monotonic() + args.timeout):
+            if not read_terminal(fd, drain_deadline):
                 raise RuntimeError("terminal exited before input")
         input_started = time.monotonic()
         os.write(fd, b"?")
@@ -81,16 +103,22 @@ def measure(args):
         deadline = time.monotonic() + args.timeout
         while read_terminal(fd, deadline):
             pass
-        _, status = os.waitpid(pid, 0)
-        if os.waitstatus_to_exitcode(status) != 0:
-            raise RuntimeError(f"terminal command exited with wait status {status}")
+        status = wait_for_exit(pid, deadline)
+        code = os.waitstatus_to_exitcode(status)
+        if code != 0:
+            raise RuntimeError(f"terminal command exited with code {code}")
     finally:
         os.close(fd)
         if status is None:
             try:
-                os.kill(pid, signal.SIGKILL)
+                # pty.fork gave this child its own terminal session and process group.
+                os.killpg(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                # A very short deadline can expire before the child creates its group.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             os.waitpid(pid, 0)
 
     return first, first_bytes, help_time, help_bytes
@@ -111,10 +139,13 @@ def main():
         args.command = args.command[1:]
     if not args.command:
         parser.error("pass an interactive command after --")
+    if not args.first_marker.strip() or not args.help_marker.strip():
+        parser.error("screen markers must contain visible text")
     if not (
         0 < args.columns <= 65535
         and 0 < args.rows <= 65535
         and args.samples > 0
+        and math.isfinite(args.timeout)
         and args.timeout > 0
     ):
         parser.error(
