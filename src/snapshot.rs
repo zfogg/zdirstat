@@ -1,0 +1,232 @@
+//! Read-only observations shared by local scan producers and consumers.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// Identifies a path entry. A producer should retain IDs for unchanged paths across revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryId(pub u64);
+
+/// Native filesystem identity, scoped to a volume. Hard-linked paths can share this ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectId {
+    pub volume: u64,
+    pub file: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteMetric {
+    Apparent,
+    Allocated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteAttribution {
+    /// Attribute an object's bytes to each observed path.
+    PerPath,
+    /// Attribute a shared object's bytes once within the snapshot.
+    OncePerObject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bytes {
+    Known(u64),
+    /// The sum of available contributions to an incomplete total.
+    Partial(u64),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSizes {
+    pub apparent: Bytes,
+    pub allocated: Bytes,
+}
+
+impl ByteSizes {
+    pub fn get(self, metric: ByteMetric) -> Bytes {
+        match metric {
+            ByteMetric::Apparent => self.apparent,
+            ByteMetric::Allocated => self.allocated,
+        }
+    }
+}
+
+/// Observed descendant path counts, excluding the entry itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub files: u64,
+    pub directories: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Complete,
+    Partial,
+    Unobserved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotTimes {
+    pub started_at: SystemTime,
+    pub finished_at: SystemTime,
+    /// Fixed reference for age calculations across all consumers.
+    pub reference_at: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: EntryId,
+    pub parent: Option<EntryId>,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub object: Option<ObjectId>,
+    /// Direct filesystem sizes before hard-link attribution.
+    pub observed_bytes: ByteSizes,
+    /// The entry and its observed descendants under the snapshot's attribution policy.
+    /// For a leaf this is the amount attributed to the path.
+    pub subtree_bytes: ByteSizes,
+    pub descendants: Counts,
+    pub observed_at: Option<SystemTime>,
+    pub modified_at: Option<SystemTime>,
+    pub created_at: Option<SystemTime>,
+    pub coverage: Coverage,
+    /// Retained from an earlier observation after a failed or skipped refresh.
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanIssue {
+    /// Can refer to a path that could not be added to the snapshot.
+    pub path: PathBuf,
+    pub kind: std::io::ErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidSnapshot {
+    MissingRoot(EntryId),
+    DuplicateId(EntryId),
+    DuplicatePath(PathBuf),
+    InvalidParent(EntryId),
+}
+
+impl fmt::Display for InvalidSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingRoot(id) => write!(formatter, "missing snapshot root {id:?}"),
+            Self::DuplicateId(id) => write!(formatter, "duplicate snapshot entry {id:?}"),
+            Self::DuplicatePath(path) => write!(formatter, "duplicate snapshot path {path:?}"),
+            Self::InvalidParent(id) => {
+                write!(formatter, "invalid parent for snapshot entry {id:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidSnapshot {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    root: EntryId,
+    entries: BTreeMap<EntryId, Entry>,
+    times: SnapshotTimes,
+    attribution: ByteAttribution,
+    issues: Vec<ScanIssue>,
+}
+
+impl Snapshot {
+    /// Freeze a tree whose paths use one native spelling rooted at the requested path.
+    /// Totals, timestamps and coverage are supplied by the producer.
+    pub fn new(
+        root: EntryId,
+        entries: impl IntoIterator<Item = Entry>,
+        times: SnapshotTimes,
+        attribution: ByteAttribution,
+        issues: Vec<ScanIssue>,
+    ) -> Result<Self, InvalidSnapshot> {
+        let mut by_id = BTreeMap::new();
+        for entry in entries {
+            let id = entry.id;
+            if by_id.insert(id, entry).is_some() {
+                return Err(InvalidSnapshot::DuplicateId(id));
+            }
+        }
+
+        if !by_id.contains_key(&root) {
+            return Err(InvalidSnapshot::MissingRoot(root));
+        }
+
+        let mut paths = HashSet::with_capacity(by_id.len());
+        for entry in by_id.values() {
+            if !paths.insert(entry.path.as_path()) {
+                return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
+            }
+
+            let valid_parent = if entry.id == root {
+                entry.parent.is_none()
+            } else {
+                entry
+                    .parent
+                    .and_then(|id| by_id.get(&id))
+                    .is_some_and(|parent| {
+                        parent.kind == EntryKind::Directory
+                            && entry.path.parent() == Some(parent.path.as_path())
+                    })
+            };
+            if !valid_parent {
+                return Err(InvalidSnapshot::InvalidParent(entry.id));
+            }
+        }
+
+        Ok(Self {
+            root,
+            entries: by_id,
+            times,
+            attribution,
+            issues,
+        })
+    }
+
+    pub fn root(&self) -> &Entry {
+        &self.entries[&self.root]
+    }
+
+    pub fn entry(&self, id: EntryId) -> Option<&Entry> {
+        self.entries.get(&id)
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    pub fn times(&self) -> SnapshotTimes {
+        self.times
+    }
+
+    pub fn attribution(&self) -> ByteAttribution {
+        self.attribution
+    }
+
+    pub fn issues(&self) -> &[ScanIssue] {
+        &self.issues
+    }
+}
+
+/// Shared boundary for commands that open a local snapshot.
+pub trait LocalSnapshotProvider {
+    type Error: std::error::Error;
+
+    fn open(&self, root: &Path) -> Result<Snapshot, Self::Error>;
+}

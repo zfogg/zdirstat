@@ -1,0 +1,27 @@
+name: Rust checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: rustup component add --toolchain stable rustfmt clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: RUSTC_WRAPPER= cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: RUSTC_WRAPPER= cargo +stable test --locked --workspace
