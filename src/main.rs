@@ -12,14 +12,15 @@ use clap_builder::{
     error::ContextValue,
 };
 use zdirstat::{
+    appearance::Appearance,
     map::{
         CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame, TerminalMetrics,
         TerminalText, TerminalViewport, Treemap,
     },
-    palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
+    palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
-    tui::{self, FrameError, TerminalMapSource},
+    tui::{self, FrameError},
 };
 
 mod local_input;
@@ -81,7 +82,10 @@ fn command() -> Command {
                 .help("PNG height in pixels [default: 1000]"),
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
-            choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
+            Arg::new("colorscheme")
+                .long("colorscheme")
+                .value_parser(PossibleValuesParser::new(["dark", "light"]))
+                .help("Override automatic map colors (dark fallback)"),
             Arg::new("color")
                 .long("color")
                 .value_parser(["auto", "always", "never"])
@@ -116,21 +120,6 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Appearance {
-    theme: Theme,
-    color: ColorChoice,
-}
-
-impl Appearance {
-    fn palette(self, stream: &impl IsTerminal) -> TerminalPalette {
-        TerminalPalette {
-            theme: self.theme,
-            depth: ColorDepth::for_stream(self.color, stream),
-        }
-    }
-}
-
 // Clap can display help or an error before returning matches. Read just the
 // presentation flags first so that those early exits use the requested style.
 fn appearance(args: &[OsString]) -> Appearance {
@@ -147,8 +136,8 @@ fn appearance(args: &[OsString]) -> Appearance {
         if matches!(flag, "--color" | "--colorscheme") {
             let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
             match (flag, value) {
-                ("--colorscheme", Some("light")) => appearance.theme = Theme::Light,
-                ("--colorscheme", Some("dark")) => appearance.theme = Theme::Dark,
+                ("--colorscheme", Some("light")) => appearance.theme = Some(Theme::Light),
+                ("--colorscheme", Some("dark")) => appearance.theme = Some(Theme::Dark),
                 ("--color", Some("auto")) => appearance.color = ColorChoice::Auto,
                 ("--color", Some("always")) => appearance.color = ColorChoice::Always,
                 ("--color", Some("never")) => appearance.color = ColorChoice::Never,
@@ -279,7 +268,7 @@ fn render(
             },
         )?;
         write_png_file(path, snapshot, &layout, options, |role| {
-            let style = appearance.theme.png_style(role);
+            let style = appearance.theme.unwrap_or_default().png_style(role);
             if appearance.color == ColorChoice::Never {
                 let gray = |[r, g, b]: [u8; 3]| {
                     [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
@@ -449,11 +438,19 @@ fn main() -> ExitCode {
         None
     };
     let result = local_input::open(root).and_then(|snapshot| {
+        let appearance = if matches!(output, Some(Output::Stdout)) {
+            Appearance {
+                theme: Some(appearance.resolve_cli()),
+                ..appearance
+            }
+        } else {
+            appearance
+        };
         report_scan(&snapshot, appearance);
         if let Some(output) = output {
             render(&snapshot, output, metric, glyphs, appearance)
         } else {
-            tui::run(
+            tui::run_map(
                 &snapshot,
                 tui::Options {
                     metric,
@@ -461,7 +458,7 @@ fn main() -> ExitCode {
                     mouse: !options.get_flag("no-mouse"),
                     ..tui::Options::default()
                 },
-                TerminalMapSource::new(output_palette),
+                appearance,
             )
         }
     });
