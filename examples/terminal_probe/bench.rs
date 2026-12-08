@@ -6,7 +6,7 @@ use std::{
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -95,6 +95,7 @@ pub fn run(
 }
 
 fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameError> {
+    wait_for_start()?;
     let count = Cell::new(0);
     let mut terminal = Terminal::new(CrosstermBackend::new(ByteCounter {
         stdout: io::stdout(),
@@ -128,9 +129,6 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
     let mut dirty = true;
     let mut idle_draws = 0;
     let mut first = None;
-    let mut output = io::stdout();
-    output.write_all(b"bench ready\r\n")?;
-    output.flush()?;
     let start = Instant::now();
     let mut next_draw = start;
     while start.elapsed() < ACTIVE + IDLE {
@@ -239,6 +237,31 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
         ));
     }
     Ok(report)
+}
+
+fn wait_for_start() -> io::Result<()> {
+    let mut output = io::stdout();
+    output.write_all(b"bench ready: press Enter, then alternate + and -\r\n")?;
+    output.flush()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while event::poll(deadline.saturating_duration_since(Instant::now()))? {
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == KeyCode::Enter {
+                return Ok(());
+            }
+            if matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                return Err(io::Error::other("benchmark interrupted"));
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(io::Error::other("benchmark start timed out"))
 }
 
 #[cfg(test)]
