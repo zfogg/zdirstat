@@ -420,3 +420,29 @@ fn no_op_transaction_drains_without_a_publication() {
     assert_eq!((result.commit, result.publish), (Some(Ok(())), None));
     assert!(pipeline.is_finished());
 }
+
+#[test]
+fn commit_can_report_a_stale_input_and_publish_the_valid_neighbor() {
+    let mut pipeline = pipeline(2, 2);
+    let start = Instant::now();
+    pipeline.try_push(10, start).unwrap();
+    pipeline.try_push(11, start).unwrap();
+    let mut rejected = Vec::new();
+    let ready = pipeline.drive(
+        || start + MIN_BATCH_INTERVAL,
+        |items| {
+            assert_eq!(items, &[10, 11]);
+            let (stale, valid): (Vec<_>, Vec<_>) =
+                items.iter().copied().partition(|item| *item == 10);
+            rejected.extend(stale);
+            Ok::<_, ()>(Some(valid))
+        },
+        |records| {
+            assert_eq!(records, &[vec![11]]);
+            Ok::<_, ()>(())
+        },
+    );
+    assert_eq!((ready.commit, ready.publish), (Some(Ok(())), Some(Ok(()))));
+    assert_eq!(rejected, vec![10]);
+    assert_eq!(pipeline.next_deadline(), None);
+}

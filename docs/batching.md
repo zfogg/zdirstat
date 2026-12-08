@@ -14,7 +14,10 @@ capacities. A single owner admits observations with
 - `commit: FnOnce(&[Input]) -> Result<Option<Committed>, WriteError>` applies
   the ordered slice atomically. Return the revision and its changes only
   after the transaction commits. `Ok(None)` means there is no revision to
-  publish.
+  publish. An error aborts the entire transaction and retains the slice for
+  retry. For a permanently invalid observation, isolate and reject that input
+  inside the transaction so valid neighbors can still commit in order. Surface
+  per-input rejections to the caller after the surrounding transaction succeeds.
 - `publish: FnOnce(&[Committed]) -> Result<(), PublishError>` accepts the
   ordered slice into the live stream's bounded delivery or replay mechanism.
   Subscriber fan-out, acknowledgments, and disconnect/replay are transport
