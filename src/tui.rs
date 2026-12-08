@@ -1,16 +1,16 @@
 //! Read-only snapshot navigation and terminal presentation.
 
-mod input;
+pub mod input;
+mod map_input;
 mod renderer;
 mod state;
 mod terminal;
 mod volumes;
 mod widgets;
 
-pub use input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::run;
+pub use terminal::{run, run_with_vim};
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
 
@@ -24,6 +24,14 @@ use crate::{
 };
 
 pub use crate::map::Glyphs;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Wait,
+    Redraw,
+    Quit,
+    Config,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Theme {

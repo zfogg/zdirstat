@@ -24,8 +24,20 @@ pub fn run(
     options: Options,
     renderer: impl FrameSource,
 ) -> Result<(), FrameError> {
+    run_with_vim(snapshot, options, renderer, false)
+}
+
+/// Open an interactive terminal with the effective Vim preference.
+pub fn run_with_vim(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    vim: bool,
+) -> Result<(), FrameError> {
     with_terminal("the disk map", options.mouse, |terminal| {
-        event_loop(terminal, MapApp::new(snapshot, options, renderer))
+        let mut app = MapApp::new(snapshot, options, renderer);
+        app.set_vim(vim);
+        event_loop(terminal, app)
     })
 }
 
@@ -77,7 +89,7 @@ fn event_loop(
             aspect = cell_aspect(width, height);
         }
         match app.event(event, area, aspect)? {
-            Outcome::Wait => {}
+            Outcome::Wait | Outcome::Config => {}
             Outcome::Redraw => dirty = true,
             Outcome::Quit => return Ok(()),
         }

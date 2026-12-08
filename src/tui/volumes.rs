@@ -1,4 +1,4 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event};
 use ratatui::{Frame, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -9,64 +9,36 @@ use crate::{
     volumes::Report,
 };
 
-use super::{FrameError, terminal::with_terminal};
+use super::{
+    Direction, FrameError, Outcome,
+    input::{Action, Context, Input, ShortcutHelp},
+    terminal::with_terminal,
+};
 
 pub fn run_volumes(
     report: &Report,
     glyphs: Glyphs,
     palette: TerminalPalette,
+    vim: bool,
 ) -> Result<(), FrameError> {
     with_terminal("the volume inspector", false, |terminal| {
-        let mut view = View::new(report.lines(glyphs));
+        let mut view = View::new(report.lines(glyphs), vim);
         loop {
             terminal.draw(|frame| view.draw(frame, palette))?;
             loop {
-                match event::read()? {
-                    Event::Resize(..) => break,
-                    Event::Key(key) => match action(key) {
-                        Some(Action::Close) => return Ok(()),
-                        Some(action) => {
-                            view.apply(action);
-                            break;
-                        }
-                        None => {}
-                    },
-                    _ => {}
+                match view.event(&event::read()?) {
+                    Outcome::Quit => return Ok(()),
+                    Outcome::Redraw => break,
+                    Outcome::Wait | Outcome::Config => {}
                 }
             }
         }
     })
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    First,
-    Last,
-    Close,
-}
-
-// Keep key translation here so the shared actions from #26 can drive the same view.
-fn action(key: KeyEvent) -> Option<Action> {
-    if key.kind == KeyEventKind::Release || key.modifiers != KeyModifiers::NONE {
-        return None;
-    }
-    Some(match key.code {
-        KeyCode::Up => Action::Up,
-        KeyCode::Down => Action::Down,
-        KeyCode::PageUp => Action::PageUp,
-        KeyCode::PageDown => Action::PageDown,
-        KeyCode::Home => Action::First,
-        KeyCode::End => Action::Last,
-        KeyCode::Esc | KeyCode::Char('q') => Action::Close,
-        _ => return None,
-    })
-}
-
 struct View {
+    input: Input,
+    help: ShortcutHelp,
     lines: Vec<String>,
     wrapped: Vec<String>,
     offset: usize,
@@ -75,8 +47,10 @@ struct View {
 }
 
 impl View {
-    fn new(lines: Vec<String>) -> Self {
+    fn new(lines: Vec<String>, vim: bool) -> Self {
         Self {
+            input: Input::new(vim),
+            help: ShortcutHelp::default(),
             lines,
             wrapped: Vec::new(),
             offset: 0,
@@ -85,17 +59,41 @@ impl View {
         }
     }
 
-    fn apply(&mut self, action: Action) {
+    fn event(&mut self, event: &Event) -> Outcome {
+        if let Some(outcome) = self.help.event(&mut self.input, event, Context::Volumes) {
+            return outcome;
+        }
+        match event {
+            Event::Key(key) => self
+                .input
+                .resolve(*key, Context::Volumes)
+                .map_or(Outcome::Wait, |action| self.apply(action)),
+            Event::Resize(..) => Outcome::Redraw,
+            Event::FocusLost | Event::Paste(_) => {
+                self.input.clear();
+                Outcome::Wait
+            }
+            _ => Outcome::Wait,
+        }
+    }
+
+    fn apply(&mut self, action: Action) -> Outcome {
         let end = self.wrapped.len().saturating_sub(self.height);
-        self.offset = match action {
-            Action::Up => self.offset.saturating_sub(1),
-            Action::Down => self.offset.saturating_add(1).min(end),
+        let next = match action {
+            Action::Move(Direction::Up) => self.offset.saturating_sub(1),
+            Action::Move(Direction::Down) => self.offset.saturating_add(1).min(end),
             Action::PageUp => self.offset.saturating_sub(self.height),
             Action::PageDown => self.offset.saturating_add(self.height).min(end),
             Action::First => 0,
             Action::Last => end,
-            Action::Close => self.offset,
+            Action::Quit | Action::Escape => return Outcome::Quit,
+            _ => return Outcome::Wait,
         };
+        if next == self.offset {
+            return Outcome::Wait;
+        }
+        self.offset = next;
+        Outcome::Redraw
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>, palette: TerminalPalette) {
@@ -140,11 +138,24 @@ impl View {
             );
         }
         if footer != 0 {
-            let hint = if area.width >= 47 {
-                "Q Exit | Up/Down Scroll | PgUp/PgDn Page"
-            } else {
-                "Q Exit | Arrows"
-            };
+            let key = |action| self.input.key_label(Context::Volumes, action);
+            let toggle = key(Action::ToggleHelp);
+            let exit = key(Action::Escape);
+            let up = Action::Move(Direction::Up);
+            let down = Action::Move(Direction::Down);
+            let mut hint = format!("{toggle} Help");
+            let exit_hint = format!(" | {exit} Exit");
+            if hint.len() + exit_hint.len() <= usize::from(area.width) {
+                hint.push_str(&exit_hint);
+            }
+            let navigation = format!(" | {}/{} Scroll", key(up), key(down));
+            if hint.len() + navigation.len() <= usize::from(area.width) {
+                hint.push_str(&navigation);
+            }
+            let paging = format!(" | {}/{} Page", key(Action::PageUp), key(Action::PageDown));
+            if hint.len() + paging.len() <= usize::from(area.width) {
+                hint.push_str(&paging);
+            }
             frame.render_widget(
                 Paragraph::new(hint).style(palette.ratatui(StyleRole::Focus)),
                 ratatui::layout::Rect {
@@ -154,6 +165,14 @@ impl View {
                 },
             );
         }
+        self.help.set_key_style(palette.ratatui(StyleRole::Focus));
+        self.help.draw(
+            area,
+            frame.buffer_mut(),
+            palette.ratatui(StyleRole::Panel),
+            &self.input,
+            Context::Volumes,
+        );
     }
 }
 
@@ -183,16 +202,63 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::palette::{ColorDepth, Theme};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn volume_help_and_navigation_share_the_effective_vim_bindings() {
+        for vim in [false, true] {
+            let mut view = View::new((0..60).map(|n| format!("Volume {n}")).collect(), vim);
+            let palette = TerminalPalette {
+                theme: Theme::Dark,
+                depth: ColorDepth::Monochrome,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
+            terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+
+            for code in [KeyCode::Down, KeyCode::Char('j')] {
+                view.event(&key(code));
+            }
+            assert_eq!(view.offset, if vim { 2 } else { 1 });
+            let offset = view.offset;
+            assert_eq!(view.event(&key(KeyCode::Char('?'))), Outcome::Redraw);
+            terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = (0..22)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(screen.contains("Keyboard shortcuts"));
+            assert_eq!(screen.contains("Vim"), vim);
+            for code in [KeyCode::End, KeyCode::Char('G'), KeyCode::Char('q')] {
+                assert_ne!(view.event(&key(code)), Outcome::Quit);
+                assert_eq!(view.offset, offset);
+            }
+            assert_eq!(view.event(&key(KeyCode::Esc)), Outcome::Redraw);
+            assert_eq!(view.offset, offset);
+            assert_eq!(view.event(&key(KeyCode::Esc)), Outcome::Quit);
+        }
+    }
 
     #[test]
     fn scrolls_and_rewraps_with_a_visible_exit_hint() {
-        let mut view = View::new(vec![
-            "Mounted filesystems".into(),
-            "Backing images".into(),
-            "Image logical capacity: 128 B".into(),
-            "Host allocated: 64 B".into(),
-        ]);
+        let mut view = View::new(
+            vec![
+                "Mounted filesystems".into(),
+                "Backing images".into(),
+                "Image logical capacity: 128 B".into(),
+                "Host allocated: 64 B".into(),
+            ],
+            false,
+        );
         let palette = TerminalPalette {
             theme: Theme::Dark,
             depth: ColorDepth::Monochrome,
@@ -201,9 +267,9 @@ mod tests {
         terminal.draw(|frame| view.draw(frame, palette)).unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), "V");
-        assert_eq!(buffer[(0, 4)].symbol(), "Q");
+        assert_eq!(buffer[(0, 4)].symbol(), "?");
 
-        view.apply(action(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)).unwrap());
+        view.event(&key(KeyCode::End));
         terminal.draw(|frame| view.draw(frame, palette)).unwrap();
         assert_eq!(view.offset, 1);
         assert_eq!(terminal.backend().buffer()[(0, 3)].symbol(), "H");
@@ -212,13 +278,11 @@ mod tests {
         narrow.draw(|frame| view.draw(frame, palette)).unwrap();
         view.apply(Action::Last);
         narrow.draw(|frame| view.draw(frame, palette)).unwrap();
-        assert_eq!(narrow.backend().buffer()[(0, 2)].symbol(), "Q");
+        assert_eq!(narrow.backend().buffer()[(0, 2)].symbol(), "?");
         assert!(view.wrapped.iter().all(|line| line.width() <= 12));
-        assert!(matches!(
-            action(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(Action::Close)
-        ));
-        assert!(action(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)).is_none());
+        assert_eq!(view.event(&key(KeyCode::Esc)), Outcome::Quit);
+        let modified = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(view.event(&modified), Outcome::Wait);
         assert_eq!(wrap("文e\u{301}", 1), vec!["?", "e\u{301}"]);
     }
 }

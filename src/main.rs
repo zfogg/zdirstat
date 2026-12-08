@@ -68,6 +68,16 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires("tui")
                 .help("Use the interactive map without enabling mouse capture"),
+            Arg::new("vim-bindings")
+                .long("vim-bindings")
+                .alias("vim-keys")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .value_parser(clap_builder::value_parser!(bool))
+                .value_name("true|false")
+                .requires("tui")
+                .help("Enable Vim shortcuts in interactive views"),
             Arg::new("output-file")
                 .long("output-file")
                 .visible_alias("output")
@@ -446,6 +456,10 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    let vim = options
+        .get_one::<bool>("vim-bindings")
+        .copied()
+        .unwrap_or(false);
     if options.get_flag("volumes") {
         let paths: Vec<_> = options
             .get_many::<PathBuf>("disk-image")
@@ -455,7 +469,7 @@ fn main() -> ExitCode {
             .collect();
         let report = volumes::inspect(&paths);
         let result = if options.get_flag("tui") {
-            tui::run_volumes(&report, glyphs, output_palette)
+            tui::run_volumes(&report, glyphs, output_palette, vim)
         } else {
             let mut stdout = stdout.lock();
             report
@@ -493,7 +507,7 @@ fn main() -> ExitCode {
         if let Some(output) = output {
             render(&snapshot, output, metric, glyphs, appearance)
         } else {
-            tui::run(
+            tui::run_with_vim(
                 &snapshot,
                 tui::Options {
                     metric,
@@ -502,6 +516,7 @@ fn main() -> ExitCode {
                     ..tui::Options::default()
                 },
                 TerminalMapSource::new(output_palette),
+                vim,
             )
         }
     });
