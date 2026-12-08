@@ -55,6 +55,12 @@ The [nested seed](../tests/support/snapshot.rs) has eight entries, a charged har
 
 The accounting experiment [#2](https://github.com/zfogg/zdirstat/issues/2) and terminal probe [#22](https://github.com/zfogg/zdirstat/issues/22) can proceed independently. The full command and settings rollout is tracked in [#1](https://github.com/zfogg/zdirstat/issues/1).
 
+## Palette adapters
+
+- Terminal text uses `TerminalPalette::anstyle` and wraps each output destination with `TerminalPalette::stream`. Help and parser errors use `clap_styles` with the policy for their own stream. Resolve it with `ColorDepth::for_stream` for stdout or stderr, and use `Monochrome` for plain text files. In automatic mode a pipe, a dumb terminal or a nonempty `NO_COLOR` disables color. An explicit always mode overrides automatic suppression. Always mode uses basic ANSI on redirects.
+- The TUI uses `TerminalPalette::ratatui`. The adapter depends on `ratatui-core` 0.1, the style and buffer types shared with Ratatui 0.30. PNG can use `Theme::rgb` for individual semantic colors and `Theme::png_style` for paired tile ink and fill.
+- Use the explicit theme override or `Theme::default()` for dark. Choose glyphs separately. Sibling fills repeat across five slots based on the stable group entry ID. Keep outlines, labels, age marks and status indicators in the renderer so the map still reads in monochrome. Use `Rule` for decorative separators and `Text` for an outline that must remain visible.
+
 ## Treemap geometry and terminal handoff
 
 - Both adapters call `MapLayout::layout` on `Treemap` with a snapshot, a root ID, a byte metric and physical bounds. Use `Treemap::default()` with the pixel canvas for PNG. For terminals use `TerminalMetrics::from_viewport` with the whole terminal's cell and trusted pixel dimensions and then pass the map area's dimensions to `bounds` and the resulting physical rectangle to `metrics.treemap().layout`. When the pixel report is unavailable or unusable, a cell is twice as tall as it is wide.
