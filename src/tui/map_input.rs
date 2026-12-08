@@ -115,6 +115,13 @@ impl<R: FrameSource> MapApp<'_, R> {
                 return Ok(Outcome::Config);
             }
             Action::Details => self.inspect(),
+            Action::ToggleAge => {
+                use crate::map::AgeSource;
+                self.options.age_source = match self.options.age_source {
+                    AgeSource::Modification => AgeSource::Birth,
+                    AgeSource::Birth => AgeSource::Modification,
+                };
+            }
             Action::ToggleEntries => {
                 if self.list.is_some() {
                     self.close_list()

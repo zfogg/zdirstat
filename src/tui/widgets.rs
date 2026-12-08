@@ -19,7 +19,8 @@ use super::{
 };
 use crate::{
     map::{
-        AgeEvidence, CellRect, StyleRole, TerminalFrame, Tile, TileDetails, TileId, escape_label,
+        AgeEvidence, AgeSource, CellRect, ModificationBytes, StyleRole, TerminalFrame, Tile,
+        TileDetails, TileId, effective_metric, escape_label,
     },
     snapshot::{
         ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot,
@@ -48,6 +49,9 @@ struct DetailCache<'a> {
     id: TileId,
     members: Vec<EntryId>,
     details: TileDetails<'a>,
+    source: AgeSource,
+    metric: ByteMetric,
+    modification: Option<ModificationBytes>,
 }
 
 #[derive(Default)]
@@ -168,6 +172,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let request = FrameRequest {
             root: self.state.root(),
             metric: self.options.metric,
+            age_source: self.options.age_source,
             pane: cell_rect(pane),
             cell_aspect: aspect,
             viewport: self.state.viewport(),
@@ -240,16 +245,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height >= 5 {
             let is_archive = self.snapshot.archive().is_some();
-            let initial_metric = if is_archive {
-                ByteMetric::Apparent
-            } else {
-                self.options.metric
-            };
-            let metric = self
-                .cached
-                .as_ref()
-                .filter(|(request, _, _)| request.root == self.state.root())
-                .map_or(initial_metric, |(_, frame, _)| frame.layout.metric);
+            let metric = self.area_metric();
             let fallback = metric != self.options.metric;
             let current = self.snapshot.entry(self.state.root()).unwrap();
             let coverage = current.coverage.as_str();
@@ -273,7 +269,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     (ByteMetric::Apparent, false) => "App",
                     (ByteMetric::Apparent, true) => "App (fallback)",
                 };
-                let summary = format!("Dir {coverage} | {caption}");
+                let summary = format!(
+                    "Dir {coverage} | {caption} | {}",
+                    self.options.age_source.short_label()
+                );
                 let with_reference = format!("{summary} | Ref {reference}");
                 if with_reference.len() <= usize::from(area.width) {
                     with_reference
@@ -487,15 +486,22 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if context == Context::Entries {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
         }
+        let age = format!("{} Age", key(Action::ToggleAge));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
         if width < 36 {
             let toggle = key(Action::ToggleHelp);
-            return format!("{toggle} | {zoom} | {pan}");
+            return format!("{toggle} | {age} | {zoom}");
         }
         if width < 76 {
-            return format!("{zoom} | {pan} Pan | {help}");
+            let navigation = format!("{zoom} | {pan} Pan | {help}");
+            let with_age = format!("{age} | {navigation}");
+            return if with_age.len() <= usize::from(width) {
+                with_age
+            } else {
+                navigation
+            };
         }
         let aliases: String = [
             Direction::Left,
@@ -512,7 +518,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             format!("Arrows/{aliases}")
         };
         let mut caption = format!(
-            "{zoom} | {pan} Pan | {help} | {select} Select | {} Open",
+            "{age} | {zoom} | {pan} Pan | {help} | {select} Select | {} Open",
             key(Action::Activate)
         );
         let parent = format!(" | {} Up", key(Action::Parent));
@@ -522,7 +528,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let config = key(Action::Config);
         if !config.is_empty() {
             caption = format!(
-                "{help} | {config} Config | {zoom} | {pan} Pan | {select} Select | {} Open",
+                "{help} | {age} | {config} Config | {zoom} | {pan} Pan | {select} Select | {} Open",
                 key(Action::Activate)
             );
         }
@@ -544,6 +550,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .and_then(|list| list.entries.get(list.focus).copied())
     }
 
+    fn area_metric(&self) -> ByteMetric {
+        self.cached
+            .as_ref()
+            .filter(|(request, _, _)| request.root == self.state.root())
+            .map_or_else(
+                || {
+                    effective_metric(
+                        self.snapshot.entry(self.state.root()).unwrap(),
+                        self.options.metric,
+                    )
+                },
+                |(_, frame, _)| frame.layout.metric,
+            )
+    }
+
     fn update_details(&mut self) {
         let id = self
             .listed_entry()
@@ -552,20 +573,28 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .unwrap_or(TileId::Entry(self.state.root()));
         let group = self.groups.get(&id);
         let members = group.map_or(&[][..], |tile| tile.members.as_slice());
-        if self
-            .detail_cache
-            .as_ref()
-            .is_some_and(|cache| cache.id == id && cache.members == members)
-        {
+        let source = self.options.age_source;
+        let metric = self.area_metric();
+        if self.detail_cache.as_ref().is_some_and(|cache| {
+            cache.id == id
+                && cache.members == members
+                && cache.source == source
+                && cache.metric == metric
+        }) {
             return;
         }
         let details = match id {
-            TileId::Entry(id) => TileDetails::for_entry(self.snapshot, id),
-            TileId::Group(_) => group.and_then(|tile| tile.details(self.snapshot)),
+            TileId::Entry(id) => TileDetails::for_entry_with_age(self.snapshot, id, source),
+            TileId::Group(_) => group.and_then(|tile| tile.details_with_age(self.snapshot, source)),
         };
         self.detail_cache = details.map(|details| DetailCache {
             id,
             members: members.to_vec(),
+            source,
+            metric,
+            modification: details.entry.and_then(|entry| {
+                ModificationBytes::for_directory(self.snapshot, entry.id, metric)
+            }),
             details,
         });
     }
@@ -595,7 +624,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     group.counts.directories,
                 ),
             ];
-            append_age(&mut info, group.age, true);
+            append_age(&mut info, group.age, self.options.age_source, true);
             return (path, info);
         }
         let entry = match selection {
@@ -615,10 +644,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 entry.descendants.directories,
                 entry.coverage.as_str()
             ),
-            format!("Modified {}", time(entry.modified_at)),
-            format!("Observed {}", time(entry.observed_at)),
-            format!("Created {}", time(entry.created_at)),
         ];
+        if let Some(breakdown) = self
+            .detail_cache
+            .as_ref()
+            .and_then(|cache| cache.modification)
+        {
+            append_modification_bytes(&mut info, breakdown, self.snapshot.archive().is_some());
+        }
+        if let Some(details) = evidence {
+            append_age(
+                &mut info,
+                details.age,
+                self.options.age_source,
+                entry.kind == EntryKind::Directory,
+            );
+        }
+        let birth_label = if entry.kind == EntryKind::Directory {
+            "Directory birth time"
+        } else {
+            "Birth time"
+        };
+        info.extend([
+            format!("Modified {}", time(entry.modified_at)),
+            format!("{birth_label} {}", time(entry.created_at)),
+            format!("Observed {}", time(entry.observed_at)),
+        ]);
         if entry.observed_bytes != entry.subtree_bytes {
             info.push(format!(
                 "Direct app {} | alloc {}",
@@ -635,9 +686,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             } else if let Some(length) = archive.compressed_bytes(entry.id) {
                 info.push(format!("Packed ZIP length {length} B"));
             }
-        }
-        if let Some(details) = evidence {
-            append_age(&mut info, details.age, entry.kind == EntryKind::Directory);
         }
         if selection.is_some()
             && listed.is_none()
@@ -804,18 +852,26 @@ fn draw_list(
     }
 }
 
-fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, aggregate: bool) {
+fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, source: AgeSource, aggregate: bool) {
     if aggregate {
+        info.push(source.subtree_label().into());
         info.push(format!(
-            "Newest file mtime {} ({})",
-            time(evidence.age.modified_at),
+            "{} ({})",
+            time(evidence.age.timestamp),
             evidence.age.coverage.as_str()
         ));
     }
+    let label = match source {
+        AgeSource::Modification => "mtime",
+        AgeSource::Birth => "birth time",
+    };
     let reasons = [
-        (evidence.missing_timestamp, "missing mtime"),
-        (evidence.future_timestamp, "mtime after age reference"),
-        (evidence.incomplete_scan, "incomplete scan"),
+        (evidence.missing_timestamp, format!("missing {label}")),
+        (
+            evidence.future_timestamp,
+            format!("{label} after age reference"),
+        ),
+        (evidence.incomplete_scan, "incomplete scan".into()),
     ];
     let reasons = reasons
         .into_iter()
@@ -823,6 +879,44 @@ fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, aggregate: bool) {
         .collect::<Vec<_>>();
     if !reasons.is_empty() {
         info.push(format!("Age evidence: {}", reasons.join(", ")));
+    }
+}
+
+fn append_modification_bytes(info: &mut Vec<String>, breakdown: ModificationBytes, archive: bool) {
+    let metric = if archive && breakdown.metric == ByteMetric::Apparent {
+        "uncompressed"
+    } else {
+        match breakdown.metric {
+            ByteMetric::Apparent => "apparent",
+            ByteMetric::Allocated => "allocated",
+        }
+    };
+    info.push(format!("Mtime by bytes ({metric})"));
+    if breakdown.total != Bytes::Unknown {
+        info.extend([
+            format!("<24h {} B", breakdown.recent),
+            format!("24h-30d {} B", breakdown.middle),
+            format!(">30d {} B", breakdown.old),
+            format!("Unknown mtime {} B", breakdown.unknown_mtime),
+            format!("Overhead / non-file {} B", breakdown.other),
+        ]);
+        if breakdown.unattributed > 0 {
+            info.push(format!("Unattributed {} B", breakdown.unattributed));
+        }
+    }
+    info.push(format!(
+        "Total {} ({})",
+        match breakdown.total {
+            Bytes::Known(value) | Bytes::Partial(value) => format!("{value} B"),
+            Bytes::Unknown => "unavailable".into(),
+        },
+        breakdown.coverage.as_str()
+    ));
+    if breakdown.files_with_incomplete_sizes > 0 {
+        info.push(format!(
+            "Files with incomplete sizes {}",
+            breakdown.files_with_incomplete_sizes,
+        ));
     }
 }
 
@@ -849,9 +943,18 @@ fn time(value: Option<SystemTime>) -> String {
 }
 
 fn epoch_seconds(value: SystemTime) -> String {
-    match value.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs().to_string(),
-        Err(error) => format!("-{}", error.duration().as_secs()),
+    let (sign, duration) = match value.duration_since(UNIX_EPOCH) {
+        Ok(duration) => ("", duration),
+        Err(error) => ("-", error.duration()),
+    };
+    if duration.subsec_nanos() == 0 {
+        format!("{sign}{}", duration.as_secs())
+    } else {
+        format!(
+            "{sign}{}.{:09}",
+            duration.as_secs(),
+            duration.subsec_nanos()
+        )
     }
 }
 

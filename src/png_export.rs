@@ -9,7 +9,7 @@ mod raster;
 use std::{fmt, io, path::Path};
 
 use crate::{
-    map::{AgeBand, Layout, LayoutRect, StyleRole, TileId},
+    map::{AgeBand, AgeSource, Layout, LayoutRect, StyleRole, TileId},
     snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot},
 };
 
@@ -291,7 +291,13 @@ pub fn encode_png(
     }
 
     let footer = map.bottom + 12 * scale;
-    canvas.text(margin, footer, scale, map.width(), text, "Modification age");
+    let source = layout.age_source.subtree_label();
+    let age_coverage = layout.root_age_coverage();
+    let age_caption = age_coverage.map_or_else(
+        || source.to_owned(),
+        |coverage| format!("{source} ({})", coverage.as_str()),
+    );
+    canvas.text(margin, footer, scale, map.width(), text, &age_caption);
     let column = map.width() / 2;
     for (index, (band, label)) in AGE_KEY.into_iter().enumerate() {
         let left = margin + (index as u32 % 2) * column;
@@ -334,6 +340,11 @@ pub fn encode_png(
             )
             .map_err(png_error)?;
     }
+    if let Some(coverage) = age_coverage {
+        encoder
+            .add_itxt_chunk("Age evidence coverage".into(), coverage.as_str().into())
+            .map_err(png_error)?;
+    }
     for (key, value) in [
         ("Root", root_path.into_escaped()),
         ("Total", total),
@@ -341,7 +352,14 @@ pub fn encode_png(
         ("Snapshot time", snapshot_time),
         ("Summary", summary),
         (
-            "Modification age",
+            "Directory age source",
+            layout.age_source.subtree_label().into(),
+        ),
+        (
+            match layout.age_source {
+                AgeSource::Modification => "Modification age",
+                AgeSource::Birth => "Creation age",
+            },
             AGE_KEY.map(|(_, label)| label).join(", "),
         ),
     ] {

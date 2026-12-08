@@ -688,6 +688,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
                 FrameRequest {
                     root: snapshot.root().id,
                     metric: ByteMetric::Allocated,
+                    age_source: Default::default(),
                     pane,
                     cell_aspect: 2.0,
                     viewport: app.state().viewport(),
@@ -841,7 +842,8 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
             .join("\n")
     };
     let directory = screen(&terminal);
-    assert!(directory.contains("Newest file mtime 1800000000 UTC epoch s (partial)"));
+    assert!(directory.contains("Newest indexed file modification"));
+    assert!(directory.contains("1800000000 UTC epoch s (partial)"));
     assert!(directory.contains("Age evidence: mtime after age reference, incomplete scan"));
     for code in [KeyCode::Backspace, KeyCode::End, KeyCode::Enter] {
         production.event(key(code), area, 2.0).unwrap();
@@ -873,7 +875,8 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     sample.event(key(KeyCode::Char('d')), area, 2.0).unwrap();
     draw(&mut sample, &mut terminal);
     let group = screen(&terminal);
-    assert!(group.contains("Newest file mtime unavailable (unobserved)"));
+    assert!(group.contains("Newest indexed file modification"));
+    assert!(group.contains("unavailable (unobserved)"));
     assert!(
         group.contains("Age evidence: missing mtime, mtime after age reference, incomplete scan")
     );

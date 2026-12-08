@@ -94,6 +94,7 @@ fn help_lists_positional_commands_and_flags() {
         "zdirstat .",
         "zdirstat --tui ~/src",
         "--output-file",
+        "--age",
         "--no-mouse",
         "--vim-bindings[=<true|false>]",
     ] {
@@ -326,6 +327,113 @@ fn shared_native_tree_renders_through_stdout_text_and_decoded_png() {
 }
 
 #[test]
+fn birth_age_renders_through_stdout_plain_text_and_png() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let file = directory.path().join("old.dat");
+    fs::write(&file, [1; 4096]).unwrap();
+    let old = SystemTime::now() - std::time::Duration::from_secs(45 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let expected_birth = if fs::metadata(&file).unwrap().created().is_ok() {
+        '#'
+    } else {
+        '?'
+    };
+    let output = |source| {
+        let output = render(directory.path())
+            .args([
+                "--age", source, "--glyphs", "ascii", "--metric", "apparent", "--color", "never",
+            ])
+            .output()
+            .unwrap();
+        assert_success(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let modification = output("mtime");
+    let birth = output("birth");
+    for text in [&modification, &birth] {
+        assert_plain(text, true);
+        assert!(text.contains("Apparent: 4096 B"));
+    }
+    assert!(modification.contains("Newest indexed file modification"));
+    assert!(birth.contains("Earliest known descendant creation"));
+    assert!(birth.contains("Birth: # <1d"));
+    let interior = |text: &str, symbol: char| {
+        text.lines()
+            .any(|line| line.starts_with('|') && line.contains(&symbol.to_string().repeat(5)))
+    };
+    assert!(interior(&modification, '.'));
+    assert!(interior(&birth, expected_birth));
+    assert!(!interior(&birth, '.'));
+
+    let text_path = destination.path().join("birth.txt");
+    assert_success(
+        &render(directory.path())
+            .args([
+                "--age=birth",
+                "--glyphs=ascii",
+                "--metric=apparent",
+                "--color=always",
+                "--output-file",
+            ])
+            .arg(&text_path)
+            .output()
+            .unwrap(),
+    );
+    let text = fs::read_to_string(text_path).unwrap();
+    assert_plain(&text, true);
+    assert!(text.contains("Birth:"));
+    assert!(interior(&text, expected_birth));
+
+    let image = |source, legend| {
+        let path = destination.path().join(format!("{source}.png"));
+        assert_success(
+            &render(directory.path())
+                .args([
+                    "--age",
+                    source,
+                    "--metric=apparent",
+                    "--color=never",
+                    "--width=640",
+                    "--height=360",
+                    "--output-file",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap(),
+        );
+        let mut reader = png::Decoder::new(BufReader::new(fs::File::open(path).unwrap()))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        let field = |key| {
+            reader
+                .info()
+                .utf8_text
+                .iter()
+                .find(|entry| entry.keyword == key)
+                .unwrap()
+                .get_text()
+                .unwrap()
+        };
+        assert_eq!(field(legend), "Under 24h, 24h to 30d, Over 30d, Unknown");
+        assert_eq!(field("Total"), "Apparent bytes / 4096 B");
+        pixels
+    };
+    let mtime_pixels = image("mtime", "Modification age");
+    let birth_pixels = image("birth", "Creation age");
+    let rows = |first: usize, last: usize| (first * 640 * 3)..(last * 640 * 3);
+    assert_eq!(&mtime_pixels[rows(85, 250)], &birth_pixels[rows(85, 250)]);
+    assert_ne!(&mtime_pixels[rows(268, 275)], &birth_pixels[rows(268, 275)]);
+}
+
+#[test]
 fn forced_basic_ansi_and_empty_summary_are_available() {
     let fixture = DisposableTree::new().unwrap();
     let output = render(&fixture.root())
@@ -355,6 +463,7 @@ fn rejects_bad_requests_before_exporting() {
 
     for (args, error) in [
         (&["--metric", "compressed"][..], "compressed"),
+        (&["--age", "ctime"], "ctime"),
         (&["--format", "jpeg"], "jpeg"),
         (&["--format", "png"], "requires --output-file"),
         (
