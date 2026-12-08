@@ -12,17 +12,19 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub(crate) const ARCHIVE_METRIC_LABEL: &str = "Archive uncompressed bytes";
 
 /// Identifies a path entry. A producer should retain IDs for unchanged paths across revisions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct EntryId(pub u64);
 
 /// Native filesystem identity, scoped to a volume. Hard-linked paths can share this ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ObjectId {
     pub volume: u64,
     pub file: u128,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EntryKind {
     File,
     Directory,
@@ -44,7 +46,7 @@ pub enum ByteAttribution {
     OncePerObject,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Bytes {
     Known(u64),
     /// The sum of available contributions to an incomplete total.
@@ -52,7 +54,7 @@ pub enum Bytes {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ByteSizes {
     pub apparent: Bytes,
     pub allocated: Bytes,
@@ -68,13 +70,13 @@ impl ByteSizes {
 }
 
 /// Observed descendant path counts, excluding the entry itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub files: u64,
     pub directories: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Coverage {
     Complete,
     Partial,

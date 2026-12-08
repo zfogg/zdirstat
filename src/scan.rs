@@ -12,6 +12,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::accounting::{incomplete, sum};
 use crate::snapshot::{
     ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
     LocalSnapshotProvider, ObjectId, ScanIssue, Snapshot, SnapshotTimes,
@@ -25,7 +26,7 @@ const ZERO: ByteSizes = ByteSizes {
 };
 
 /// A direct observation before snapshot-wide hard-link attribution.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub path: PathBuf,
     pub kind: EntryKind,
@@ -558,30 +559,6 @@ fn account(nodes: &mut [Node]) {
         if entry.coverage != Coverage::Complete && parent.coverage == Coverage::Complete {
             parent.coverage = Coverage::Partial;
         }
-    }
-}
-
-fn incomplete(bytes: ByteSizes) -> ByteSizes {
-    let partial = |value| match value {
-        Bytes::Known(bytes) => Bytes::Partial(bytes),
-        _ => value,
-    };
-    ByteSizes {
-        apparent: partial(bytes.apparent),
-        allocated: partial(bytes.allocated),
-    }
-}
-
-fn sum(left: Bytes, right: Bytes) -> Bytes {
-    match (left, right) {
-        (Bytes::Known(a), Bytes::Known(b)) => a
-            .checked_add(b)
-            .map_or(Bytes::Partial(u64::MAX), Bytes::Known),
-        (Bytes::Unknown, Bytes::Unknown) => Bytes::Unknown,
-        (Bytes::Unknown, Bytes::Known(bytes) | Bytes::Partial(bytes))
-        | (Bytes::Known(bytes) | Bytes::Partial(bytes), Bytes::Unknown) => Bytes::Partial(bytes),
-        (Bytes::Partial(a), Bytes::Partial(b) | Bytes::Known(b))
-        | (Bytes::Known(a), Bytes::Partial(b)) => Bytes::Partial(a.saturating_add(b)),
     }
 }
 

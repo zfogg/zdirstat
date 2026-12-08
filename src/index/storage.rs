@@ -1,0 +1,646 @@
+use super::*;
+use crate::snapshot::{ByteAttribution, ByteSizes, Counts, EntryKind, ObjectId, SnapshotTimes};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, UNIX_EPOCH};
+
+const APPLICATION_ID: i64 = 0x5a44_5354;
+const SCHEMA: &str = "
+CREATE TABLE state (revision INTEGER NOT NULL);
+INSERT INTO state VALUES (0);
+CREATE TABLE roots (path BLOB PRIMARY KEY, revision INTEGER NOT NULL, scan BLOB, reference BLOB);
+CREATE TABLE entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root BLOB NOT NULL REFERENCES roots(path),
+    path BLOB NOT NULL,
+    parent INTEGER REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED,
+    object BLOB,
+    data BLOB NOT NULL,
+    UNIQUE (root, path)
+);
+CREATE INDEX children ON entries(root, parent, id);
+CREATE INDEX entries_by_root ON entries(root, id);
+CREATE INDEX objects ON entries(root, object) WHERE object IS NOT NULL;
+CREATE TABLE clocks (root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, PRIMARY KEY(root, path));
+CREATE TABLE commits (revision INTEGER PRIMARY KEY, data BLOB NOT NULL);
+PRAGMA user_version = 1;
+";
+
+pub(super) fn open(path: &Path) -> Result<Index, Error> {
+    let database = std::path::absolute(path)?;
+    let mut connection = connect(&database, true, true)?;
+    schema_version(&connection)?;
+    let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::Invalid("index requires SQLite WAL support"));
+    }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    match schema_version(&tx)? {
+        0 => {
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        1 => {}
+        _ => return Err(Error::Invalid("unsupported index schema version")),
+    }
+    tx.commit()?;
+    Ok(Index { database })
+}
+
+fn schema_version(connection: &Connection) -> Result<i64, Error> {
+    // Read both metadata values in one SQLite statement, including during concurrent open.
+    let (application, version, empty): (i64, i64, bool) = connection.query_row(
+        "SELECT application_id, user_version, NOT EXISTS(SELECT 1 FROM sqlite_schema)
+         FROM pragma_application_id(), pragma_user_version()",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if application == APPLICATION_ID || (application == 0 && version == 0 && empty) {
+        return Ok(version);
+    }
+    Err(Error::Invalid("file is not a zdirstat index"))
+}
+
+pub(super) fn connect(path: &Path, write: bool, create: bool) -> Result<Connection, Error> {
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let flags = if create {
+        flags | OpenFlags::SQLITE_OPEN_CREATE
+    } else {
+        flags
+    };
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    if write {
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    }
+    Ok(connection)
+}
+
+pub(super) fn watermark(connection: &Connection) -> Result<Revision, Error> {
+    Ok(Revision(
+        connection.query_row("SELECT revision FROM state", [], |row| row.get::<_, i64>(0))? as u64,
+    ))
+}
+
+pub(super) fn read(path: &Path) -> Result<Read, Error> {
+    let connection = connect(path, false, false)?;
+    connection.execute_batch("BEGIN")?;
+    let watermark = watermark(&connection)?;
+    Ok(Read {
+        connection,
+        watermark,
+    })
+}
+
+pub(super) fn normalized(path: &Path) -> Result<PathBuf, Error> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(Error::Invalid(
+            "index paths must be absolute and contain no parent components",
+        ));
+    }
+    Ok(path.components().collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(super) struct NativePath(pub Vec<u8>);
+
+impl NativePath {
+    pub fn new(path: &Path) -> Self {
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(windows)]
+        let bytes = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        Self(bytes)
+    }
+
+    pub fn decode(&self) -> Result<PathBuf, Error> {
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(&self.0).to_os_string()
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            let (pairs, remainder) = self.0.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(Error::Invalid("invalid native path encoding"));
+            }
+            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+            std::ffi::OsString::from_wide(&units)
+        };
+        Ok(name.into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct Stamp(i128);
+
+impl From<SystemTime> for Stamp {
+    fn from(time: SystemTime) -> Self {
+        Self(match time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        })
+    }
+}
+
+impl Stamp {
+    fn decode(self) -> Result<SystemTime, Error> {
+        let magnitude = self.0.unsigned_abs();
+        let seconds = u64::try_from(magnitude / 1_000_000_000)
+            .map_err(|_| Error::Invalid("invalid index timestamp"))?;
+        let duration = Duration::new(seconds, (magnitude % 1_000_000_000) as u32);
+        if self.0 < 0 {
+            UNIX_EPOCH.checked_sub(duration)
+        } else {
+            UNIX_EPOCH.checked_add(duration)
+        }
+        .ok_or(Error::Invalid("invalid index timestamp"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Metadata {
+    pub kind: EntryKind,
+    pub object: Option<ObjectId>,
+    pub links: Option<u64>,
+    pub bytes: ByteSizes,
+    pub observed: Option<Stamp>,
+    pub object_observed: Option<Stamp>,
+    pub modified: Option<Stamp>,
+    pub created: Option<Stamp>,
+    pub direct: Coverage,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Rollup {
+    pub coverage: Coverage,
+    pub contribution: Option<ByteSizes>,
+    pub counts: Counts,
+    pub newest: Option<Stamp>,
+    pub earliest: Option<Stamp>,
+}
+
+impl Default for Rollup {
+    fn default() -> Self {
+        Self {
+            coverage: Coverage::Unobserved,
+            contribution: None,
+            counts: Counts::default(),
+            newest: None,
+            earliest: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Data {
+    pub metadata: Metadata,
+    pub rollup: Rollup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub id: EntryId,
+    pub path: NativePath,
+    pub parent: Option<EntryId>,
+    pub data: Data,
+}
+
+impl Record {
+    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<RawRecord> {
+        Ok((
+            EntryId(row.get::<_, i64>(0)? as u64),
+            NativePath(row.get(1)?),
+            row.get::<_, Option<i64>>(2)?.map(|id| EntryId(id as u64)),
+            row.get(3)?,
+        ))
+    }
+
+    pub fn indexed(self) -> Result<IndexedEntry, Error> {
+        use crate::snapshot::Bytes;
+        let Data { metadata, rollup } = self.data;
+        let uncovered = if rollup.coverage == Coverage::Complete {
+            Bytes::Known(0)
+        } else {
+            Bytes::Unknown
+        };
+        let decode = |value: Option<Stamp>| value.map(Stamp::decode).transpose();
+        Ok(IndexedEntry {
+            entry: Entry {
+                id: self.id,
+                parent: self.parent,
+                path: self.path.decode()?,
+                kind: metadata.kind,
+                object: metadata.object,
+                observed_bytes: metadata.bytes,
+                subtree_bytes: rollup.contribution.unwrap_or(ByteSizes {
+                    apparent: uncovered,
+                    allocated: uncovered,
+                }),
+                descendants: rollup.counts,
+                observed_at: decode(metadata.observed)?,
+                modified_at: decode(metadata.modified)?,
+                created_at: decode(metadata.created)?,
+                coverage: rollup.coverage,
+                stale: metadata.stale,
+            },
+            links: metadata.links,
+            direct_coverage: metadata.direct,
+            newest_file_mtime: decode(rollup.newest)?,
+            earliest_file_birth: decode(rollup.earliest)?,
+        })
+    }
+}
+
+type RawRecord = (EntryId, NativePath, Option<EntryId>, Vec<u8>);
+
+fn record((id, path, parent, bytes): RawRecord) -> Result<Record, Error> {
+    Ok(Record {
+        id,
+        path,
+        parent,
+        data: bincode::deserialize(&bytes)?,
+    })
+}
+
+pub(super) fn one(
+    connection: &Connection,
+    query: &str,
+    values: impl rusqlite::Params,
+) -> Result<Option<Record>, Error> {
+    connection
+        .prepare_cached(query)?
+        .query_row(values, Record::from_row)
+        .optional()?
+        .map(record)
+        .transpose()
+}
+
+pub(super) fn many(
+    connection: &Connection,
+    query: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<Record>, Error> {
+    let mut statement = connection.prepare_cached(query)?;
+    statement
+        .query_map(values, Record::from_row)?
+        .map(|row| record(row?))
+        .collect()
+}
+
+pub(super) fn by_path(
+    connection: &Connection,
+    root: &NativePath,
+    path: &NativePath,
+) -> Result<Option<Record>, Error> {
+    one(
+        connection,
+        "SELECT id,path,parent,data FROM entries WHERE root=? AND path=?",
+        params![root.0, path.0],
+    )
+}
+
+pub(super) fn by_id(
+    connection: &Connection,
+    root: &NativePath,
+    id: EntryId,
+) -> Result<Option<Record>, Error> {
+    one(
+        connection,
+        "SELECT id,path,parent,data FROM entries WHERE root=? AND id=?",
+        params![root.0, id.0 as i64],
+    )
+}
+
+pub(super) fn children(
+    connection: &Connection,
+    root: &NativePath,
+    id: EntryId,
+) -> Result<Vec<Record>, Error> {
+    many(
+        connection,
+        "SELECT id,path,parent,data FROM entries WHERE root=? AND parent=? ORDER BY id",
+        params![root.0, id.0 as i64],
+    )
+}
+
+pub(super) fn aliases(
+    connection: &Connection,
+    root: &NativePath,
+    object: ObjectId,
+) -> Result<Vec<Record>, Error> {
+    many(
+        connection,
+        "SELECT id,path,parent,data FROM entries WHERE root=? AND object=?",
+        params![root.0, bincode::serialize(&object)?],
+    )
+}
+
+pub(super) fn subtree(
+    connection: &Connection,
+    root: &NativePath,
+    id: EntryId,
+) -> Result<Vec<Record>, Error> {
+    many(
+        connection,
+        "WITH RECURSIVE tree(id) AS (
+        SELECT id FROM entries WHERE root=?1 AND id=?2
+        UNION ALL SELECT e.id FROM entries e JOIN tree t ON e.parent=t.id WHERE e.root=?1
+    ) SELECT e.id,e.path,e.parent,e.data FROM tree JOIN entries e USING(id) ORDER BY e.id",
+        params![root.0, id.0 as i64],
+    )
+}
+
+pub(super) fn root_revision(connection: &Connection, root: &NativePath) -> Result<Revision, Error> {
+    Ok(Revision(
+        connection
+            .query_row(
+                "SELECT revision FROM roots WHERE path=?",
+                [&root.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Scan {
+    times: [Stamp; 3],
+    issues: Vec<(NativePath, String, String)>,
+}
+
+macro_rules! issue_kinds {
+    ($name:expr; $($variant:ident),* $(,)?) => {
+        match $name {
+            $(stringify!($variant) => io::ErrorKind::$variant,)*
+            _ => io::ErrorKind::Other,
+        }
+    };
+}
+
+impl Scan {
+    pub fn reference(&self) -> Stamp {
+        self.times[2]
+    }
+
+    pub fn new(times: SnapshotTimes, issues: &[ScanIssue]) -> Self {
+        Self {
+            times: [
+                times.started_at.into(),
+                times.finished_at.into(),
+                times.reference_at.into(),
+            ],
+            issues: issues
+                .iter()
+                .map(|issue| {
+                    (
+                        NativePath::new(&issue.path),
+                        format!("{:?}", issue.kind),
+                        issue.message.clone(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn decode(self) -> Result<CompletedScan, Error> {
+        let [started_at, finished_at, reference_at] = self.times;
+        Ok(CompletedScan {
+            times: SnapshotTimes { started_at: started_at.decode()?, finished_at: finished_at.decode()?, reference_at: reference_at.decode()? },
+            issues: self.issues.into_iter().map(|(path, kind, message)| {
+                let kind = issue_kinds!(kind.as_str();
+                    NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable,
+                    NetworkUnreachable, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable,
+                    NetworkDown, BrokenPipe, AlreadyExists, WouldBlock, NotADirectory, IsADirectory,
+                    DirectoryNotEmpty, ReadOnlyFilesystem, StaleNetworkFileHandle, InvalidInput,
+                    InvalidData, TimedOut, WriteZero, StorageFull, NotSeekable, QuotaExceeded,
+                    FileTooLarge, ResourceBusy, ExecutableFileBusy, Deadlock, CrossesDevices,
+                    TooManyLinks, InvalidFilename, ArgumentListTooLong, Interrupted, Unsupported,
+                    UnexpectedEof, OutOfMemory,
+                );
+                Ok(ScanIssue { path: path.decode()?, kind, message })
+            }).collect::<Result<_, Error>>()?,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct JournalRoot {
+    pub root: NativePath,
+    pub upsert: Vec<Record>,
+    pub removed: Vec<EntryId>,
+    pub reference: Stamp,
+    pub scan: Option<Scan>,
+}
+
+pub(super) fn commit_record(
+    revision: Revision,
+    journal: Vec<JournalRoot>,
+) -> Result<Commit, Error> {
+    let roots = journal
+        .into_iter()
+        .map(|root| {
+            let mut entries: Vec<_> = root.removed.into_iter().map(EntryDelta::Remove).collect();
+            for entry in root.upsert {
+                entries.push(EntryDelta::Upsert(Box::new(entry.indexed()?)));
+            }
+            Ok(RootDelta {
+                root: root.root.decode()?,
+                entries,
+                reference_at: root.reference.decode()?,
+                completed_scan: root.scan.map(Scan::decode).transpose()?,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(Commit { revision, roots })
+}
+
+impl Read {
+    pub fn roots(&self) -> Result<Vec<PathBuf>, Error> {
+        let mut query = self
+            .connection
+            .prepare("SELECT path FROM roots ORDER BY path")?;
+        query
+            .query_map([], |row| row.get(0))?
+            .map(|row| NativePath(row?).decode())
+            .collect()
+    }
+
+    pub fn root_revision(&self, root: &Path) -> Result<Revision, Error> {
+        root_revision(&self.connection, &NativePath::new(&normalized(root)?))
+    }
+
+    pub fn by_path(&self, root: &Path, path: &Path) -> Result<Option<IndexedEntry>, Error> {
+        by_path(
+            &self.connection,
+            &NativePath::new(&normalized(root)?),
+            &NativePath::new(&normalized(path)?),
+        )?
+        .map(Record::indexed)
+        .transpose()
+    }
+
+    pub fn entry(&self, root: &Path, id: EntryId) -> Result<Option<IndexedEntry>, Error> {
+        by_id(&self.connection, &NativePath::new(&normalized(root)?), id)?
+            .map(Record::indexed)
+            .transpose()
+    }
+
+    pub fn children(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
+        children(&self.connection, &NativePath::new(&normalized(root)?), id)?
+            .into_iter()
+            .map(Record::indexed)
+            .collect()
+    }
+
+    /// Includes the requested node and returns it and its descendants in entry-ID order.
+    pub fn subtree(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
+        subtree(&self.connection, &NativePath::new(&normalized(root)?), id)?
+            .into_iter()
+            .map(Record::indexed)
+            .collect()
+    }
+
+    /// Read a stable page of one root in ascending entry-ID order. Pass the last
+    /// returned ID as the next cursor and keep the same Read for every page.
+    pub fn entries_after(
+        &self,
+        root: &Path,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> Result<Vec<IndexedEntry>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let cursor = after.map_or(0, |id| i64::try_from(id.0).unwrap_or(i64::MAX));
+        many(
+            &self.connection,
+            "SELECT id,path,parent,data FROM entries WHERE root=? AND id>? ORDER BY id LIMIT ?",
+            params![root.0, cursor, limit],
+        )?
+        .into_iter()
+        .map(Record::indexed)
+        .collect()
+    }
+
+    /// The requested entry followed by its parents, nearest first.
+    pub fn ancestry(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let mut next = Some(id);
+        let mut result = Vec::new();
+        while let Some(id) = next {
+            let Some(entry) = by_id(&self.connection, &root, id)? else {
+                break;
+            };
+            next = entry.parent;
+            result.push(entry.indexed()?);
+        }
+        Ok(result)
+    }
+
+    pub fn completed_scan(&self, root: &Path) -> Result<Option<CompletedScan>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let row: Option<Option<Vec<u8>>> = self
+            .connection
+            .query_row("SELECT scan FROM roots WHERE path=?", [&root.0], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        row.flatten()
+            .map(|bytes| bincode::deserialize::<Scan>(&bytes)?.decode())
+            .transpose()
+    }
+
+    pub fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let Some(entry) = by_path(&self.connection, &root, &root)? else {
+            return Ok(None);
+        };
+        let scan = self.completed_scan(&root.decode()?)?;
+        let reference: Vec<u8> = self.connection.query_row(
+            "SELECT reference FROM roots WHERE path=?",
+            [&root.0],
+            |row| row.get(0),
+        )?;
+        let reference_at = bincode::deserialize::<Stamp>(&reference)?.decode()?;
+        let (times, issues) = scan.map_or_else(
+            || {
+                (
+                    SnapshotTimes {
+                        started_at: reference_at,
+                        finished_at: reference_at,
+                        reference_at,
+                    },
+                    Vec::new(),
+                )
+            },
+            |scan| {
+                (
+                    SnapshotTimes {
+                        reference_at,
+                        ..scan.times
+                    },
+                    scan.issues,
+                )
+            },
+        );
+        let entries = many(
+            &self.connection,
+            "SELECT id,path,parent,data FROM entries WHERE root=? ORDER BY id",
+            [&root.0],
+        )?
+        .into_iter()
+        .map(|record| Ok(record.indexed()?.entry))
+        .collect::<Result<Vec<_>, Error>>()?;
+        Snapshot::new(
+            entry.id,
+            entries,
+            times,
+            ByteAttribution::OncePerObject,
+            issues,
+        )
+        .map(Some)
+        .map_err(Error::Snapshot)
+    }
+
+    /// Ordered global commits after a consumer watermark, bounded by this read's watermark.
+    pub fn commits_after(&self, after: Revision, limit: u32) -> Result<Vec<Commit>, Error> {
+        if after > self.watermark {
+            return Err(Error::Invalid("consumer watermark is ahead of the index"));
+        }
+        let mut query = self.connection.prepare(
+            "SELECT revision,data FROM commits WHERE revision>? ORDER BY revision LIMIT ?",
+        )?;
+        query
+            .query_map(params![after.0 as i64, limit], |row| {
+                Ok((
+                    Revision(row.get::<_, i64>(0)? as u64),
+                    row.get::<_, Vec<u8>>(1)?,
+                ))
+            })?
+            .map(|row| {
+                let (revision, bytes) = row?;
+                commit_record(revision, bincode::deserialize(&bytes)?)
+            })
+            .collect()
+    }
+}

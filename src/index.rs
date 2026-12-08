@@ -1,0 +1,348 @@
+//! Persistent root-scoped index. See docs/index.md for writer and reader contracts.
+
+mod storage;
+mod writer;
+
+use std::{
+    fmt, io,
+    num::NonZeroUsize,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    time::{Instant, SystemTime},
+};
+
+use crate::{
+    scan::{NativeSnapshotProvider, Observation, ScanEvent},
+    snapshot::{Coverage, Entry, EntryId, ScanIssue, Snapshot},
+    utils::batcher::{CommitPipeline, DriveResult, PushError},
+};
+
+/// Global committed watermark. Zero represents the empty index.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct Revision(pub u64);
+
+#[derive(Debug)]
+pub enum Error {
+    Database(rusqlite::Error),
+    Encoding(bincode::Error),
+    Scan(io::Error),
+    Snapshot(crate::snapshot::InvalidSnapshot),
+    Invalid(&'static str),
+    Conflict {
+        expected: Revision,
+        actual: Revision,
+    },
+    Stale(PathBuf),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "index database: {error}"),
+            Self::Encoding(error) => write!(f, "index encoding: {error}"),
+            Self::Scan(error) => write!(f, "index scan: {error}"),
+            Self::Snapshot(error) => write!(f, "index snapshot: {error}"),
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Conflict { expected, actual } => {
+                write!(
+                    f,
+                    "index revision conflict (expected {}, found {})",
+                    expected.0, actual.0
+                )
+            }
+            Self::Stale(path) => write!(f, "stale observation of {path:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Encoding(error) => Some(error),
+            Self::Scan(error) => Some(error),
+            Self::Snapshot(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<bincode::Error> for Error {
+    fn from(error: bincode::Error) -> Self {
+        Self::Encoding(error)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Scan(error)
+    }
+}
+
+impl Error {
+    fn is_rejected_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Conflict { .. } | Self::Stale(_) | Self::Invalid(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEntry {
+    pub entry: Entry,
+    /// Native link count when observed, including links outside this root.
+    pub links: Option<u64>,
+    /// Coverage of this entry's own observation or directory enumeration.
+    pub direct_coverage: Coverage,
+    pub newest_file_mtime: Option<SystemTime>,
+    pub earliest_file_birth: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Put {
+        observation: Observation,
+        coverage: Coverage,
+    },
+    Remove {
+        path: PathBuf,
+        at: SystemTime,
+    },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        at: SystemTime,
+    },
+    MarkStale {
+        path: PathBuf,
+        at: SystemTime,
+    },
+}
+
+/// An ordered update authored against a specific root revision.
+#[derive(Debug)]
+pub struct Update {
+    root: PathBuf,
+    expected: Revision,
+    changes: writer::Changes,
+}
+
+impl Update {
+    pub fn changes(root: PathBuf, expected: Revision, changes: Vec<Change>) -> Self {
+        Self {
+            root,
+            expected,
+            changes: writer::Changes::Incremental(changes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryDelta {
+    Upsert(Box<IndexedEntry>),
+    Remove(EntryId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDelta {
+    pub root: PathBuf,
+    pub entries: Vec<EntryDelta>,
+    pub reference_at: SystemTime,
+    pub completed_scan: Option<CompletedScan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedScan {
+    pub times: crate::snapshot::SnapshotTimes,
+    pub issues: Vec<ScanIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub revision: Revision,
+    pub roots: Vec<RootDelta>,
+}
+
+#[derive(Debug)]
+pub struct RejectedUpdate {
+    pub ticket: u64,
+    pub root: PathBuf,
+    pub error: Error,
+}
+
+/// A caller-assigned ticket identifies the producer's request in a rejection.
+#[derive(Debug)]
+pub struct Submission {
+    pub ticket: u64,
+    pub update: Update,
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct WriterResult<PublishError> {
+    pub stages: DriveResult<Error, PublishError>,
+    /// Returned once, after the transaction containing the accepted inputs succeeds.
+    pub rejected: Vec<RejectedUpdate>,
+}
+
+/// The service's single-owner writer and publication scheduler.
+pub struct IndexWriter {
+    index: Index,
+    pipeline: CommitPipeline<Submission, Commit>,
+}
+
+impl IndexWriter {
+    pub fn new(
+        index: Index,
+        input_capacity: NonZeroUsize,
+        publication_capacity: NonZeroUsize,
+    ) -> Self {
+        Self {
+            index,
+            pipeline: CommitPipeline::new(input_capacity, publication_capacity),
+        }
+    }
+
+    pub fn try_push(
+        &mut self,
+        submission: Submission,
+        now: Instant,
+    ) -> Result<(), PushError<Submission>> {
+        self.pipeline.try_push(submission, now)
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pipeline.next_deadline()
+    }
+
+    pub fn close(&mut self) {
+        self.pipeline.close();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.pipeline.is_finished()
+    }
+
+    /// Drive once from the service's monotonic clock. The publication sink must
+    /// tolerate an identical retry after it reports a failure.
+    pub fn drive<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+    ) -> WriterResult<PublishError> {
+        let mut rejected = Vec::new();
+        let stages = self.pipeline.drive(
+            clock,
+            |submissions| {
+                let updates = submissions.iter().map(|item| (item.ticket, &item.update));
+                let (commit, failures) = writer::commit(&self.index.database, updates, true)?;
+                rejected = failures;
+                Ok(commit)
+            },
+            publish,
+        );
+        WriterResult { stages, rejected }
+    }
+}
+
+/// A file-backed index handle. Open independent readers while a scan or commit is active.
+#[derive(Debug, Clone)]
+pub struct Index {
+    database: PathBuf,
+}
+
+impl Index {
+    pub fn open(database: impl AsRef<Path>) -> Result<Self, Error> {
+        storage::open(database.as_ref())
+    }
+
+    pub fn read(&self) -> Result<Read, Error> {
+        storage::read(&self.database)
+    }
+
+    /// Prepare a refresh against a consistent prior snapshot. Events are progress/error
+    /// notifications only. Cancellation returns Interrupted and produces no update.
+    pub fn scan(
+        &self,
+        root: &Path,
+        mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        let root = storage::normalized(root)?;
+        let read = self.read()?;
+        let expected = read.root_revision(&root)?;
+        let previous = read.snapshot(&root)?;
+        drop(read);
+        let mut direct = std::collections::HashMap::new();
+        let mut links = std::collections::HashMap::new();
+        let mut cancelled = false;
+        let next = NativeSnapshotProvider.scan(&root, previous.as_ref(), |event| {
+            match &event {
+                ScanEvent::Observed(observation) => {
+                    links.insert(observation.path.clone(), observation.links);
+                }
+                ScanEvent::DirectoryFinished { path, coverage } => {
+                    direct.insert(path.to_path_buf(), *coverage);
+                }
+                _ => {}
+            }
+            let result = progress(event);
+            cancelled |= result.is_break();
+            result
+        })?;
+        if cancelled {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into(),
+            );
+        }
+        Ok(Update {
+            root,
+            expected,
+            changes: writer::Changes::Refresh(Box::new(writer::Refresh {
+                snapshot: next,
+                direct,
+                links,
+            })),
+        })
+    }
+
+    /// Apply one ordered transaction. Returns None for a no-op and never returns a
+    /// watermark for a failed or rolled-back transaction.
+    pub fn commit(&self, updates: &[Update]) -> Result<Option<Commit>, Error> {
+        writer::commit(
+            &self.database,
+            updates.iter().map(|update| (0, update)),
+            false,
+        )
+        .map(|(commit, _)| commit)
+    }
+}
+
+/// A pinned database read transaction and its global watermark.
+pub struct Read {
+    connection: rusqlite::Connection,
+    watermark: Revision,
+}
+
+impl Read {
+    pub fn watermark(&self) -> Revision {
+        self.watermark
+    }
+}
