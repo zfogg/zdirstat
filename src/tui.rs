@@ -1,12 +1,13 @@
 //! Read-only snapshot navigation and terminal presentation.
 
-mod input;
+pub mod input;
+mod map_input;
 mod renderer;
 mod state;
 mod terminal;
 mod widgets;
 
-pub use input::Outcome;
+pub use map_input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::run;

@@ -47,7 +47,7 @@ pub struct MapApp<'a, R> {
     pub(super) painted: Painted,
     pub(super) list: Option<EntryList>,
     pub(super) overlay: Option<Overlay>,
-    pub(super) drag: Option<super::input::Drag>,
+    pub(super) drag: Option<super::map_input::Drag>,
 }
 
 struct DetailCache<'a> {
