@@ -5,6 +5,7 @@ mod bench;
 #[path = "../../tests/support/disposable_tree.rs"]
 mod disposable_tree;
 mod events;
+mod model;
 #[path = "../../tests/support/scenarios.rs"]
 mod scenarios;
 #[path = "../../tests/support/snapshot.rs"]
@@ -48,11 +49,12 @@ fn main() -> Result<(), FrameError> {
             scenarios::MixedRevision::Initial,
         )
     };
-    let source = TerminalMapSource::new(TerminalPalette { theme, depth });
+    let palette = TerminalPalette { theme, depth };
+    let source = TerminalMapSource::new(palette);
     match mode.as_str() {
         "map" => tui::run(&snapshot, options, source),
         "fault" => tui::run(&snapshot, options, FaultAfterInitialFrame(source, false)),
-        "bench" => bench::run(&snapshot, options, source),
+        "bench" => bench::run(&snapshot, options, palette),
         _ => Err(io::Error::other("expected map, fault, bench, input or osc").into()),
     }
 }

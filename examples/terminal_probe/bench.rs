@@ -6,51 +6,25 @@ use std::{
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, style::Style};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use zdirstat::{
     map::TerminalMetrics,
+    palette::TerminalPalette,
     snapshot::Snapshot,
     tui::{FrameError, MapApp, Options, Outcome, TerminalMapSource},
 };
 
-use super::events::RawMode;
+use super::{events::RawMode, model::RevisionModel};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const REVISION_INTERVAL: Duration = Duration::from_millis(2);
 const REVISIONS: u32 = 240;
 const ACTIVE: Duration = Duration::from_millis(850);
 const IDLE: Duration = Duration::from_millis(200);
-
-#[derive(Default)]
-struct Revisions {
-    applied: Vec<u32>,
-    presented: u32,
-}
-
-impl Revisions {
-    fn apply(&mut self, revision: u32) -> io::Result<()> {
-        if revision != self.latest() + 1 {
-            return Err(io::Error::other("out-of-order revision"));
-        }
-        self.applied.push(revision);
-        Ok(())
-    }
-
-    fn latest(&self) -> u32 {
-        self.applied.last().copied().unwrap_or_default()
-    }
-
-    fn present(&mut self) -> u32 {
-        let current = self.latest();
-        let coalesced = current - self.presented;
-        self.presented = current;
-        coalesced
-    }
-}
 
 struct ByteCounter<'a> {
     stdout: io::Stdout,
@@ -72,7 +46,7 @@ impl Write for ByteCounter<'_> {
 pub fn run(
     snapshot: &Snapshot,
     options: Options,
-    source: TerminalMapSource,
+    palette: TerminalPalette,
 ) -> Result<(), FrameError> {
     let mut stdout = io::stdout();
     if !io::stdin().is_terminal() || !stdout.is_terminal() {
@@ -81,7 +55,7 @@ pub fn run(
     let raw = RawMode::enter()?;
     let result = (|| {
         execute!(stdout, EnterAlternateScreen)?;
-        measure(MapApp::new(snapshot, options, source))
+        measure(snapshot, options, palette)
     })();
     let screen = execute!(stdout, LeaveAlternateScreen, Show);
     let mode = raw.restore();
@@ -94,7 +68,12 @@ pub fn run(
     Ok(())
 }
 
-fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameError> {
+fn measure(
+    fixture: &Snapshot,
+    options: Options,
+    palette: TerminalPalette,
+) -> Result<Vec<String>, FrameError> {
+    let mut revisions = RevisionModel::new(fixture)?;
     wait_for_start()?;
     let count = Cell::new(0);
     let mut terminal = Terminal::new(CrosstermBackend::new(ByteCounter {
@@ -118,7 +97,10 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
         area.width,
         area.height,
     )];
-    let mut revisions = Revisions::default();
+    let mut current_snapshot = revisions.snapshot()?;
+    let mut app = MapApp::new(&current_snapshot, options, TerminalMapSource::new(palette));
+    let mut presented = 0;
+    let mut zoom_steps = 0;
     let mut largest_batch = 0;
     let mut revision_draws = 0;
     let mut input_during_burst = 0;
@@ -140,17 +122,25 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
             dirty = true;
         }
         if dirty && now >= next_draw {
+            let batch = revisions.latest() - presented;
+            if batch > 0 {
+                drop(app);
+                current_snapshot = revisions.snapshot()?;
+                app = MapApp::new(&current_snapshot, options, TerminalMapSource::new(palette));
+                // This workload only zooms around the center of the fixture's root.
+                for _ in 0..zoom_steps {
+                    app.event(
+                        Event::Key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)),
+                        area,
+                        aspect,
+                    )?;
+                }
+            }
             let before = count.get();
-            terminal.try_draw(|frame| -> io::Result<()> {
-                app.draw(frame, aspect).map_err(io::Error::other)?;
-                let mark = format!("rev {}", revisions.latest());
-                let row = frame.area().bottom().saturating_sub(1);
-                frame
-                    .buffer_mut()
-                    .set_string(0, row, mark, Style::default());
-                Ok(())
-            })?;
+            let frame =
+                terminal.try_draw(|frame| app.draw(frame, aspect).map_err(io::Error::other))?;
             let done = Instant::now();
+            revisions.verify_visible_totals(frame.buffer)?;
             let written = count.get() - before;
             if first.is_none() {
                 first = Some((done - now, written));
@@ -159,7 +149,7 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
                 bytes.push(written as u128);
             }
             latencies.extend(inputs.drain(..).map(|input| (done - input).as_micros()));
-            let batch = revisions.present();
+            presented = revisions.latest();
             largest_batch = largest_batch.max(batch);
             revision_draws += usize::from(batch > 0);
             idle_draws += usize::from(now >= start + ACTIVE);
@@ -184,24 +174,38 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
                 }
                 continue;
             }
-            if received < start + ACTIVE {
-                let scale = app.state().viewport().scale();
-                match app.event(event, area, aspect)? {
-                    Outcome::Redraw => {
-                        if app.state().viewport().scale() != scale {
-                            input_during_burst += usize::from(revisions.latest() < REVISIONS);
-                            inputs.push(received);
-                        }
-                        dirty = true;
+            if received < start + ACTIVE
+                && let Event::Key(key) = event
+            {
+                let zoom_in = match key.code {
+                    KeyCode::Char('+' | '=') => true,
+                    KeyCode::Char('-') => false,
+                    KeyCode::Char('q') => {
+                        return Err(io::Error::other("benchmark interrupted").into());
                     }
-                    Outcome::Wait => {}
-                    Outcome::Quit => return Err(io::Error::other("benchmark interrupted").into()),
+                    KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Err(io::Error::other("benchmark interrupted").into());
+                    }
+                    _ => continue,
+                };
+                let scale = app.state().viewport().scale();
+                if app.event(Event::Key(key), area, aspect)? == Outcome::Redraw
+                    && app.state().viewport().scale() != scale
+                {
+                    zoom_steps = if zoom_in {
+                        zoom_steps + 1
+                    } else {
+                        zoom_steps - 1
+                    };
+                    input_during_burst += usize::from(revisions.latest() < REVISIONS);
+                    inputs.push(received);
+                    dirty = true;
                 }
             }
         }
     }
-    if revisions.applied.iter().copied().ne(1..=REVISIONS)
-        || revisions.presented != REVISIONS
+    if revisions.latest() != REVISIONS
+        || presented != REVISIONS
         || largest_batch <= 1
         || idle_draws != 0
     {
@@ -262,23 +266,4 @@ fn wait_for_start() -> io::Result<()> {
         }
     }
     Err(io::Error::other("benchmark start timed out"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Revisions;
-
-    #[test]
-    fn revisions_reject_gaps_and_duplicates_and_present_in_batches() {
-        let mut model = Revisions::default();
-        assert!(model.apply(2).is_err());
-        model.apply(1).unwrap();
-        assert!(model.apply(1).is_err());
-        model.apply(2).unwrap();
-        assert_eq!(model.present(), 2);
-        assert_eq!(model.present(), 0);
-        model.apply(3).unwrap();
-        assert_eq!(model.present(), 1);
-        assert_eq!(model.applied, [1, 2, 3]);
-    }
 }

@@ -19,7 +19,8 @@ def read_ready(master, marker, output, deadline):
 
 
 def read_available(master, output, deadline):
-    if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
         raise TimeoutError("probe did not finish")
     try:
         chunk = os.read(master, 65536)
@@ -31,14 +32,39 @@ def read_available(master, output, deadline):
     return bool(chunk)
 
 
-def replay(mode, columns, rows, command):
+def wait_until(pid, deadline):
+    while True:
+        finished, status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            return status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("probe child did not exit")
+        time.sleep(min(0.02, remaining))
+
+
+def stop_child(pid):
+    for sig, grace in [(signal.SIGTERM, 0.25), (signal.SIGKILL, 1.0)]:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            wait_until(pid, time.monotonic() + grace)
+            return
+        except TimeoutError:
+            continue
+    raise TimeoutError("probe child could not be reaped after SIGKILL")
+
+
+def replay(mode, columns, rows, command, *, timeout=15):
     pid, master = pty.fork()
     if pid == 0:
         termios.tcsetwinsize(0, (rows, columns))
         os.environ["TERM"] = "xterm-256color"
         os.execvp(command[0], command)
     output = bytearray()
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + timeout
     try:
         if mode == "osc":
             read_ready(master, b"input ready", output, deadline)
@@ -64,10 +90,12 @@ def replay(mode, columns, rows, command):
             os.write(master, data)
         while read_available(master, output, deadline):
             pass
-        _, status = os.waitpid(pid, 0)
-    except BaseException:
-        os.kill(pid, signal.SIGTERM)
-        os.waitpid(pid, 0)
+        status = wait_until(pid, deadline)
+    except BaseException as error:
+        try:
+            stop_child(pid)
+        except (OSError, TimeoutError) as cleanup_error:
+            error.add_note(str(cleanup_error))
         raise
     finally:
         os.close(master)
