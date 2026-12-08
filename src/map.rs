@@ -1,0 +1,136 @@
+//! Output-independent layout and the final cells shared by terminal drawing and picking.
+
+use std::time::SystemTime;
+
+use crate::snapshot::{ByteMetric, Bytes, Coverage, EntryId, Snapshot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupId {
+    pub parent: EntryId,
+    /// First member in the layout's stable sibling ordering.
+    pub anchor: EntryId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileId {
+    Entry(EntryId),
+    Group(GroupId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgeBand {
+    Recent,
+    Middle,
+    Old,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileAge {
+    pub band: AgeBand,
+    /// File mtime or the newest known eligible descendant file mtime.
+    pub modified_at: Option<SystemTime>,
+    pub coverage: Coverage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleRole {
+    Canvas,
+    Panel,
+    Text,
+    Muted,
+    Rule,
+    Focus,
+    Success,
+    Warning,
+    Error,
+    Selection,
+    SiblingGroup(EntryId),
+}
+
+/// Finite, ordered edges in physical layout units, measured from the top left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    pub id: TileId,
+    pub weight: Bytes,
+    pub age: TileAge,
+    pub style: StyleRole,
+    pub rect: LayoutRect,
+    /// Children represented by a group, in stable sibling order. Empty for entry tiles.
+    pub members: Vec<EntryId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub root: EntryId,
+    pub metric: ByteMetric,
+    pub bounds: LayoutRect,
+    /// Paint order, with any nested foreground tile after its containing tile.
+    pub tiles: Vec<Tile>,
+}
+
+/// The terminal adapter supplies aspect-corrected physical bounds. The PNG adapter
+/// supplies physical bounds based on its pixel canvas. Each adapter snaps its own edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRequest {
+    pub root: EntryId,
+    pub metric: ByteMetric,
+    pub bounds: LayoutRect,
+}
+
+pub trait MapLayout {
+    type Error: std::error::Error;
+
+    fn layout(&self, snapshot: &Snapshot, request: LayoutRequest) -> Result<Layout, Self::Error>;
+}
+
+/// Final clipped cell edges, with the right and bottom edges excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellRect {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellTile {
+    pub id: TileId,
+    pub rect: CellRect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFrame {
+    tiles: Vec<CellTile>,
+}
+
+impl TerminalFrame {
+    pub fn new(tiles_in_paint_order: Vec<CellTile>) -> Self {
+        Self {
+            tiles: tiles_in_paint_order,
+        }
+    }
+
+    pub fn tiles(&self) -> &[CellTile] {
+        &self.tiles
+    }
+
+    pub fn hit_test(&self, column: u16, row: u16) -> Option<TileId> {
+        self.tiles
+            .iter()
+            .rev()
+            .find(|tile| {
+                let rect = tile.rect;
+                (rect.left..rect.right).contains(&column) && (rect.top..rect.bottom).contains(&row)
+            })
+            .map(|tile| tile.id)
+    }
+}

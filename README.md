@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** This repository is at the design and issue stage. The features below describe the intended workflow. Follow implementation in the [issue tracker](https://github.com/zfogg/zdirstat/issues).
+**Project status.** The Rust workspace and local-scan command boundaries are available. The commands report that scanning and map output are staged until [M1 integration](https://github.com/zfogg/zdirstat/issues/27). The features below describe the intended workflow. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 

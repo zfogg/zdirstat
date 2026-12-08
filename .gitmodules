@@ -1,0 +1,3 @@
+[submodule "deps/dprint-pre-commit"]
+  path = deps/dprint-pre-commit
+  url = https://github.com/zfogg/pre-commit.git
