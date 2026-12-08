@@ -315,22 +315,64 @@ fn non_utf8_names_and_symlink_paths_remain_distinct() {
     let tree = Tree::new();
     let raw = OsStr::from_bytes(b"odd-\xff");
     let replacement = "odd-\u{fffd}";
-    fs::write(tree.0.join(raw), b"a").unwrap();
+    let raw_name_supported = match fs::write(tree.0.join(raw), b"a") {
+        Ok(()) => true,
+        // Darwin filesystems can reject byte sequences that aren't valid UTF-8.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(92) => {
+            eprintln!("filesystem rejected a non-UTF-8 filename: {error}");
+            false
+        }
+        Err(error) => panic!("could not create the non-UTF-8 test entry: {error}"),
+    };
     fs::write(tree.0.join(replacement), b"b").unwrap();
     symlink(&tree.0, tree.0.join("cycle")).unwrap();
     symlink("missing", tree.0.join("broken")).unwrap();
     let snapshot = tree.scan();
-    assert_ne!(at(&snapshot, raw).id, at(&snapshot, replacement).id);
+    if raw_name_supported {
+        assert_ne!(at(&snapshot, raw).id, at(&snapshot, replacement).id);
+    }
     assert_eq!(at(&snapshot, "cycle").kind, EntryKind::Symlink);
     assert_eq!(at(&snapshot, "broken").kind, EntryKind::Symlink);
-    assert_eq!(snapshot.entries().len(), 5);
-    assert_eq!(snapshot.root().descendants.files, 2);
-    assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Known(2));
+    assert_eq!(
+        snapshot.entries().len(),
+        4 + usize::from(raw_name_supported)
+    );
+    let files = 1 + u64::from(raw_name_supported);
+    assert_eq!(snapshot.root().descendants.files, files);
+    assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Known(files));
     let link_root = tree.0.join("cycle").join("");
     assert_eq!(
         NativeSnapshotProvider.open(&link_root).unwrap().root().kind,
         EntryKind::Symlink
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_symlinks_do_not_read_their_targets() {
+    use std::os::windows::fs::symlink_file;
+
+    let tree = Tree::new();
+    fs::write(tree.0.join("target"), b"content").unwrap();
+    let link = tree.0.join("link");
+    match symlink_file("target", &link) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314) =>
+        {
+            eprintln!("symlink creation unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("could not create a file symlink: {error}"),
+    }
+    symlink_file("missing", tree.0.join("broken")).unwrap();
+    let snapshot = tree.scan();
+    assert_eq!(at(&snapshot, "link").kind, EntryKind::Symlink);
+    assert_eq!(at(&snapshot, "broken").kind, EntryKind::Symlink);
+    assert_eq!(snapshot.root().descendants.files, 1);
+    assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Known(7));
 }
 
 #[cfg(windows)]
@@ -389,6 +431,7 @@ fn sparse_allocation_is_measured_independently_of_apparent_size() {
         }
     }
     let length = 8 * 1024 * 1024;
+    file.set_len(length).unwrap();
     file.seek(SeekFrom::Start(length - 1)).unwrap();
     file.write_all(b"x").unwrap();
     file.sync_all().unwrap();
