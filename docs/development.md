@@ -71,6 +71,21 @@ The accounting experiment [#2](https://github.com/zfogg/zdirstat/issues/2) and t
 - `TerminalText::paint` exposes cell symbols and tile IDs for the TUI and palette adapters. Its continuation cells carry empty symbols for wide graphemes. `TerminalText::render` includes root coverage and the snapshot age reference in UTC, using `Coverage::as_str` and `SnapshotTimes::format_reference_utc`. PNG metadata can use the same helpers to compare the identical reference time and coverage. A sub-4×2 viewport, a zero-sized viewport, or a map without drawable weights produces a focused root summary with descendant counts and a reason.
 - UTF-8 assumes narrow ambiguous characters. The Windows console screen-buffer probe measured `▀▄▌▐` at one column each, the baseline ramp and box drawing at one column each, and a decomposed accent at two columns despite a one-column grapheme width. The half blocks can depict a half-cell edge, but two age textures sharing a cell would still compete for that cell's single pick ID and label. Keep the conservative full-cell palette so monochrome painting and picking share the same boundaries. ASCII escapes native non-ASCII bytes and code points when the terminal or font disagrees with the UTF-8 width model.
 
+## PNG export
+
+Use `PngOptions::default()` for a 1600 × 1000 image or `PngOptions::new(width, height)` for an override. The minimum is 480 × 240 so the header and age key have space. Each side can be up to 8192 pixels, with a total budget of 16,777,216 pixels. Pass `options.map_bounds()` to `LayoutRequest` so the layout runs in the plot's physical pixel space. Use `with_requested_metric` to show an allocated-to-apparent fallback. Pass `|role| theme.png_style(role)` to `write_png_file` to use the shared palette. Output format selection and CLI dimensions are tracked in [#27](https://github.com/zfogg/zdirstat/issues/27).
+
+The fixed 8 × 8 bitmap font uses integer scaling. Unsupported code points, including wide characters and combining marks outside the font, use readable Unicode escapes. Labels clip only between whole graphemes or native escape units. The PNG `Root` text field preserves valid Unicode, escapes literal backslashes and controls, and records invalid Unix bytes as `\xNN` or unpaired Windows UTF-16 units as `\u{hhhh}`. PNG text fields also carry the metric and exact byte total, coverage, reference time, and legend.
+
+The [dark](mockups/treemap-dark.png) and [light](mockups/treemap-light.png) references use the same fixed snapshot as the map contract tests. To refresh them after a deliberate rendering change, set `UPDATE_PNG_REFERENCES=1` and run `cargo test --locked --test png_export`. Review both images and rerun the test with the variable unset to compare decoded pixels and metadata with the checked-in references.
+
+The `production_adapters_agree_on_the_seed_snapshot` test in `cargo test --locked --test png_export` compares decoded PNG with production ASCII and UTF-8 output. The [mixed-fixture cross-output test](../tests/support/png_cross_output.rs) uses the same adapters with the fixture from #19. In a checkout that includes that fixture, add this test entry point as `tests/png_cross_output.rs` and run `cargo test --locked --test png_cross_output`.
+
+```rust
+#[path = "support/png_cross_output.rs"]
+mod png_cross_output;
+```
+
 ## Native scanner handoff
 
 `scan::NativeSnapshotProvider` implements `snapshot::LocalSnapshotProvider` for [#27](https://github.com/zfogg/zdirstat/issues/27). Its `scan` method also takes an optional previous snapshot and an event callback. The callback receives provisional observations, path-specific issues, and directory enumeration completion. Observation order reflects worker completion. A single `read_dir` iterator feeds batches of up to 32 paths to at most eight metadata workers. The scanner uses the traversal building block from [the Dust findings in #2](https://github.com/zfogg/zdirstat/issues/2) with its own native metadata adapter and no Cargo dependencies. Dust v1.2.8 at `09f8f43d21d5706baa62375c966fbe33c29a38f1` is the comparison reference. Fixture parity and equivalent cold-traversal benchmarks are pending in #2.
