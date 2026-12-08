@@ -1,10 +1,18 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Modifier};
-use zdirstat::tui::{self, FrameError, FrameRequest, MapApp, MapFrame, Options};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+};
+use zdirstat::tui::{
+    FrameError, FrameRequest, FrameSource, MapApp, MapFrame, Options, TerminalMapSource,
+};
 
 use super::*;
 
@@ -12,59 +20,35 @@ use super::*;
 struct Painted {
     request: FrameRequest,
     cells: TerminalFrame,
-    rows: Vec<Vec<TerminalCell>>,
+    symbols: Vec<Vec<Cow<'static, str>>>,
 }
 
-fn renderer(
+struct RecordingSource {
+    source: TerminalMapSource,
     painted: Rc<RefCell<Option<Painted>>>,
-) -> impl FnMut(&Snapshot, FrameRequest) -> Result<MapFrame, FrameError> {
-    move |snapshot, request| {
-        let metrics = TerminalMetrics::default();
-        let text = TerminalText {
-            glyphs: match request.glyphs {
-                tui::Glyphs::Ascii => Glyphs::Ascii,
-                tui::Glyphs::Utf8 => Glyphs::Utf8,
-            },
-        };
-        let layout = metrics.treemap().layout(
-            snapshot,
-            LayoutRequest {
-                root: request.root,
-                metric: request.metric,
-                bounds: request.layout_bounds(),
-            },
-        )?;
-        let (origin_column, origin_row) = request.origin_in_cells();
-        let cells = TerminalFrame::quantize(
-            &layout,
-            metrics,
-            TerminalViewport {
-                clip: request.pane,
-                origin_column,
-                origin_row,
-            },
-        );
-        let rows = checked_paint(text, snapshot, &layout, &cells, request.pane);
-        let symbols = rows
-            .iter()
-            .map(|row| row.iter().map(|cell| cell.symbol.clone()).collect())
-            .collect();
-        let age_legend = text.legend(request.metric, layout.metric);
-        painted.replace(Some(Painted {
+}
+
+impl FrameSource for RecordingSource {
+    fn frame(
+        &mut self,
+        snapshot: &Snapshot,
+        request: FrameRequest,
+    ) -> Result<MapFrame, FrameError> {
+        let frame = self.source.frame(snapshot, request)?;
+        self.painted.replace(Some(Painted {
             request,
-            cells: cells.clone(),
-            rows,
+            cells: frame.cells.clone(),
+            symbols: frame.symbols.clone(),
         }));
-        Ok(MapFrame {
-            layout,
-            cells,
-            symbols,
-            age_legend,
-        })
+        Ok(frame)
+    }
+
+    fn style(&self, role: StyleRole) -> Option<Style> {
+        self.source.style(role)
     }
 }
 
-fn screen(app: &mut MapApp<'_, impl tui::FrameSource>, (width, height): (u16, u16)) -> Buffer {
+fn screen(app: &mut MapApp<'_, impl FrameSource>, (width, height): (u16, u16)) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| app.draw(frame, 2.0).unwrap())
@@ -89,12 +73,20 @@ fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
     })
 }
 
-fn painted_point(painted: &Painted, matches: impl Fn(TileId) -> bool) -> ((u16, u16), TileId) {
+fn painted_point(
+    painted: &Painted,
+    buffer: &Buffer,
+    matches: impl Fn(TileId) -> bool,
+) -> ((u16, u16), TileId) {
     let pane = painted.request.pane;
-    for (y, row) in (pane.top..pane.bottom).zip(&painted.rows) {
-        for (x, cell) in (pane.left..pane.right).zip(row) {
-            if let Some(tile) = cell.tile.filter(|id| matches(*id)) {
-                assert_eq!(painted.cells.hit_test(x, y), Some(tile));
+    assert_eq!(painted.symbols.len(), usize::from(pane.height()));
+    for (y, row) in (pane.top..pane.bottom).zip(&painted.symbols) {
+        assert_eq!(row.len(), usize::from(pane.width()));
+        for (x, symbol) in (pane.left..pane.right).zip(row) {
+            if let Some(tile) = painted.cells.hit_test(x, y).filter(|id| matches(*id))
+                && !symbol.is_empty()
+            {
+                assert_eq!(buffer[(x, y)].symbol(), symbol, "paint/pick at ({x}, {y})");
                 return ((x, y), tile);
             }
         }
@@ -109,21 +101,20 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
     let mut app = MapApp::new(
         &seed,
         Options {
-            theme: tui::Theme::Monochrome,
             mouse: true,
             ..Options::default()
         },
-        renderer(painted.clone()),
+        RecordingSource {
+            source: TerminalMapSource::new(TerminalPalette {
+                theme: Theme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+            painted: painted.clone(),
+        },
     );
     let wide = screen(&mut app, WIDE);
     let target = painted.borrow().clone().unwrap();
-    let ((x, y), group) = painted_point(&target, |id| matches!(id, TileId::Group(_)));
-    assert_eq!(
-        wide[(x, y)].symbol(),
-        target.rows[usize::from(y - target.request.pane.top)]
-            [usize::from(x - target.request.pane.left)]
-        .symbol
-    );
+    let ((x, y), group) = painted_point(&target, &wide, |id| matches!(id, TileId::Group(_)));
     let button = MouseButton::Left;
     for event in [
         mouse(MouseEventKind::Down(button), (x, y)),
@@ -190,7 +181,7 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
 
     let standard = screen(&mut app, STANDARD);
     let repainted = painted.borrow().clone().unwrap();
-    let (point, hit) = painted_point(&repainted, |id| Some(id) != selection);
+    let (point, hit) = painted_point(&repainted, &standard, |id| Some(id) != selection);
     for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
         app.event(mouse(kind, point), standard.area, 2.0).unwrap();
     }
@@ -214,7 +205,6 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
 #[test]
 fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
     let seed = mixed(MixedRevision::Initial);
-    let painted = Rc::new(RefCell::new(None));
     let mut app = MapApp::new(
         &seed,
         Options {
@@ -222,14 +212,16 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
             mouse: true,
             ..Options::default()
         },
-        renderer(painted),
+        TerminalMapSource::new(TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        }),
     );
     let wide = screen(&mut app, WIDE);
     let status = row(&wide, 3);
-    assert!(
-        status.contains("Allocated bytes")
-            && status.contains("partial")
-            && status.contains("1800000000")
+    assert_eq!(
+        status.trim_end(),
+        "Dir partial | Allocated bytes | Age reference 2027-01-15T08:00:00Z"
     );
     app.event(key(KeyCode::Tab, KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();

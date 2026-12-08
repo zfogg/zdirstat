@@ -26,7 +26,7 @@ Update the fixture input and its named expectations together for intentional cha
 
 ## Production adapter assertions
 
-The [adapter tests](../tests/adapters/acceptance.rs) call the production library modules using the same mixed fixture for terminal text, palette, PNG and TUI. The `adjacent` directory supplies two middle-age sibling groups with independently visible borders. Use the crowded fixture for geometry and group-navigation stress. The test-only TUI bridge forwards `FrameRequest` to the production treemap, paint and pick functions and drives `MapApp` with Ratatui's `TestBackend`.
+The [adapter tests](../tests/adapters/acceptance.rs) call the production library modules using the same mixed fixture for terminal text, palette, PNG and TUI. The `adjacent` directory supplies two middle-age sibling groups with independently visible borders. Use the crowded fixture for geometry and group-navigation stress. The TUI tests drive `MapApp` with Ratatui's `TestBackend` and record the symbols and hit targets returned by the production `TerminalMapSource` for comparison with the framebuffer and mouse selection.
 
 | Assertions                                                                                                                      | Required adapter PRs                                                                                                                                                                            |
 | ------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
