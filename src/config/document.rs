@@ -211,6 +211,11 @@ impl Draft {
         !self.changes.is_empty()
     }
 
+    pub fn discard(&mut self) {
+        self.document = self.file().document.clone();
+        self.changes.clear();
+    }
+
     pub fn get(&self, key: &KeyPath) -> Result<Option<Entry>, Error> {
         let key = key.clone().canonical();
         let (saved, effective) = self.resolved()?;

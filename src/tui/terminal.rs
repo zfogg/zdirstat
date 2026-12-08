@@ -13,8 +13,12 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 
-use super::{FrameError, FrameSource, MapApp, Options, Outcome};
-use crate::snapshot::Snapshot;
+use super::{FrameError, FrameSource, MapApp, Options, Outcome, config::ConfigView};
+use crate::{
+    config::{Config, Scope},
+    palette::TerminalPalette,
+    snapshot::Snapshot,
+};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -34,6 +38,35 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
+    run_app(snapshot, options, renderer, vim, None)
+}
+
+/// Open the local map and enable the Config route with the launch settings.
+pub fn run_configured(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    run_app(
+        snapshot,
+        options,
+        renderer,
+        vim,
+        Some((config, scope, palette)),
+    )
+}
+
+fn run_app(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    vim: bool,
+    configuration: Option<(Config, Scope, TerminalPalette)>,
+) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("the disk map requires an interactive terminal").into());
     }
@@ -42,7 +75,8 @@ pub fn run_with_vim(
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = MapApp::new(snapshot, options, renderer);
     app.set_vim(vim);
-    let result = event_loop(&mut terminal, app);
+    app.set_config_available(configuration.is_some());
+    let result = event_loop(&mut terminal, app, configuration, vim);
     let restored = session.restore();
     result.and(restored.map_err(Into::into))
 }
@@ -50,12 +84,16 @@ pub fn run_with_vim(
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut app: MapApp<'_, impl FrameSource>,
+    configuration: Option<(Config, Scope, TerminalPalette)>,
+    vim: bool,
 ) -> Result<(), FrameError> {
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
     let mut next_draw = Instant::now();
+    let mut config_view = None::<ConfigView>;
+    let mut config_open = false;
     loop {
         let now = Instant::now();
         if dirty && now >= next_draw {
@@ -65,7 +103,12 @@ fn event_loop(
                     area = current;
                     aspect = cell_aspect(area.width, area.height);
                 }
-                app.draw(frame, aspect).map_err(io::Error::other)
+                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                    view.draw(frame);
+                    Ok(())
+                } else {
+                    app.draw(frame, aspect).map_err(io::Error::other)
+                }
             })?;
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
@@ -78,8 +121,31 @@ fn event_loop(
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
         }
+        if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+            match view.event(event) {
+                Outcome::Quit => {
+                    config_open = false;
+                    app.reset_input();
+                    dirty = true;
+                }
+                Outcome::Redraw => dirty = true,
+                _ => {}
+            }
+            app.set_vim(view.vim());
+            continue;
+        }
         match app.event(event, area, aspect)? {
-            Outcome::Wait | Outcome::Config => {}
+            Outcome::Wait => {}
+            Outcome::Config => {
+                if let Some((settings, scope, palette)) = &configuration {
+                    config_view.get_or_insert_with(|| {
+                        ConfigView::new(settings.clone(), scope.clone(), vim, *palette)
+                    });
+                    config_open = true;
+                    app.reset_input();
+                    dirty = true;
+                }
+            }
             Outcome::Redraw => dirty = true,
             Outcome::Quit => return Ok(()),
         }

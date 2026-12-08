@@ -1,6 +1,6 @@
 use std::{fmt, str::FromStr};
 
-use toml_edit::{Key, Value};
+use toml_edit::Value;
 
 use super::Error;
 
@@ -114,10 +114,16 @@ impl fmt::Display for KeyPath {
             if !segment.is_empty() && segment.bytes().all(|c| bare(c) || c == b'.') {
                 f.write_str(&segment.replace('.', "\\."))?;
             } else {
-                // Key's encoder chooses a valid single-line TOML key. canonical
-                // output uses double quotes, so single-quoted reprs are avoided.
-                let key = Key::new(segment);
-                write!(f, "{key}")?;
+                f.write_str("\"")?;
+                for character in segment.chars() {
+                    match character {
+                        '"' => f.write_str("\\\"")?,
+                        '\\' => f.write_str("\\\\")?,
+                        c if c.is_control() => write!(f, "\\u{:04X}", u32::from(c))?,
+                        c => write!(f, "{c}")?,
+                    }
+                }
+                f.write_str("\"")?;
             }
         }
         Ok(())

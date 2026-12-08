@@ -9,7 +9,7 @@ use clap_builder::{
     builder::{OsStringValueParser, PossibleValuesParser},
 };
 use serde_json::{Value as Json, json};
-use zdirstat::config::{Change, Config, Draft, Entry, Error, Located, Scope};
+use zdirstat::config::{Change, Config, Draft, Entry, Error, Located, Review, Scope};
 
 pub fn selector(global: bool) -> Arg {
     Arg::new("config")
@@ -121,7 +121,7 @@ pub fn scope(matches: &ArgMatches) -> Scope {
         .map_or(Scope::User, |value| Scope::parse(value))
 }
 
-pub fn startup(matches: &ArgMatches) -> Result<Config, Box<dyn std::error::Error>> {
+pub fn startup(matches: &ArgMatches) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
     Ok(Config::startup(
         std::env::current_dir()?,
         matches.get_one::<bool>("vim-bindings").copied(),
@@ -132,7 +132,7 @@ pub fn startup(matches: &ArgMatches) -> Result<Config, Box<dyn std::error::Error
 pub fn run(
     matches: &ArgMatches,
     output: &mut impl Write,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (action, args) = matches.subcommand().expect("validated config subcommand");
     let mut draft = startup(args)?.open(scope(args))?;
     let dry_run = args.get_flag("dry-run");
@@ -141,7 +141,8 @@ pub fn run(
             .get_one::<String>("config-format")
             .is_some_and(|fmt| fmt == "json");
     let key = args
-        .get_one::<String>("key")
+        .try_get_one::<String>("key")
+        .unwrap_or(None)
         .map(|key| key.parse())
         .transpose()?;
     if matches!(action, "list" | "get") {
@@ -155,7 +156,6 @@ pub fn run(
         };
         return report(output, &draft, &entries, None, dry_run, json);
     }
-    let is_file = key.is_none();
     let change = match (action, key) {
         ("create", None) => Change::CreateFile,
         ("create" | "edit", Some(key)) => {
@@ -183,8 +183,7 @@ pub fn run(
         _ => unreachable!("validated config command"),
     };
     draft.stage(change)?;
-    let change = &draft.changes()[0];
-    let action = change.change.action();
+    let change = draft.changes()[0].clone();
     let entries = if let Some(key) = change.change.key() {
         // Include the key even when the operation removes its last known value.
         vec![draft.get(key)?.unwrap_or_else(|| Entry {
@@ -214,7 +213,7 @@ pub fn run(
         output,
         &draft,
         &entries,
-        Some((action, &target, is_file)),
+        Some((&change, &target)),
         dry_run,
         json,
     )
@@ -236,10 +235,10 @@ fn report(
     output: &mut impl Write,
     draft: &Draft,
     entries: &[Entry],
-    operation: Option<(&str, &std::path::Path, bool)>,
+    operation: Option<(&Review, &std::path::Path)>,
     dry_run: bool,
     machine: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if machine {
         let results = entries
             .iter()
@@ -254,7 +253,7 @@ fn report(
                 })
             })
             .collect::<Vec<_>>();
-        let target = operation.map_or_else(|| draft.destination(), |(_, target, _)| target);
+        let target = operation.map_or_else(|| draft.destination(), |(_, target)| target);
         serde_json::to_writer(
             &mut *output,
             &json!({
@@ -262,7 +261,9 @@ fn report(
                 "selected": draft.path().to_string_lossy(),
                 "scope": draft.scope().name(),
                 "exists": draft.exists(),
-                "action": operation.map(|(action, _, _)| action),
+                "action": operation.map(|(review, _)| review.change.action()),
+                "before": operation.map(|(review, _)| json_value(&review.before)),
+                "after": operation.map(|(review, _)| json_value(&review.after)),
                 "dryRun": dry_run,
                 "settings": results,
             }),
@@ -270,7 +271,7 @@ fn report(
         writeln!(output)?;
         return Ok(());
     }
-    let target = operation.map_or_else(|| draft.destination(), |(_, target, _)| target);
+    let target = operation.map_or_else(|| draft.destination(), |(_, target)| target);
     let selected = safe(&draft.path().display().to_string());
     let resolved = safe(&target.display().to_string());
     if selected == resolved {
@@ -284,10 +285,22 @@ fn report(
             resolved
         )?;
     }
-    if let Some((action, _, file)) = operation {
-        let target_kind = if file { "" } else { " setting" };
-        let status = if dry_run { "Preview" } else { "Saved" };
-        writeln!(output, "{status} · {action}{target_kind}")?;
+    if let Some((review, _)) = operation {
+        let status = if dry_run { "Preview" } else { "Applied" };
+        writeln!(output, "{status} · {}", review.change.action())?;
+        if let Some(key) = review.change.key() {
+            let show = |value: &Option<Located>| {
+                value
+                    .as_ref()
+                    .map_or_else(|| "<unset>".into(), |value| safe(&value.toml()))
+            };
+            writeln!(
+                output,
+                "  {key} local: {} -> {}",
+                show(&review.before),
+                show(&review.after)
+            )?;
+        }
     } else if !draft.exists() {
         writeln!(output, "Selected file is missing")?;
     }

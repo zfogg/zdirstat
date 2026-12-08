@@ -10,6 +10,10 @@ use toml_edit::DocumentMut;
 
 use super::Error;
 
+#[cfg(windows)]
+#[path = "file_windows.rs"]
+mod windows;
+
 #[derive(Clone, Debug)]
 pub(super) struct ConfigFile {
     /// The path selected by the user, with its parent resolved.
@@ -74,6 +78,8 @@ impl ConfigFile {
                 ));
             }
             temp.as_file().set_permissions(permissions)?;
+            #[cfg(windows)]
+            windows::copy_access(&self.destination, temp.path())?;
         }
         temp.write_all(content.as_bytes())?;
         temp.as_file().sync_all()?;
