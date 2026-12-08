@@ -25,6 +25,7 @@ use zdirstat::{
 
 mod config_cli;
 mod local_input;
+mod query_cli;
 
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
@@ -39,6 +40,7 @@ fn command() -> Command {
         .about("Explore disk usage with a read-only local scan.")
         .subcommand(config_cli::command())
         .subcommand_precedence_over_arg(true)
+        .args(query_cli::args())
         .args([
             Arg::new("path")
                 .value_name("PATH")
@@ -457,6 +459,12 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    if options.contains_id("view") {
+        return finish(
+            query_cli::run(options, metric, glyphs, output_palette),
+            appearance,
+        );
+    }
     if options.get_flag("volumes") {
         let paths: Vec<_> = options
             .get_many::<PathBuf>("disk-image")

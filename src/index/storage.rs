@@ -163,6 +163,9 @@ pub(super) fn watermark(connection: &Connection) -> Result<Revision, Error> {
 pub(super) fn read(path: &Path) -> Result<Read, Error> {
     let connection = connect(path, false, false)?;
     connection.execute_batch("BEGIN")?;
+    if !matches!(schema_version(&connection)?, 1 | VERSION) {
+        return Err(Error::Invalid("unsupported index schema version"));
+    }
     let watermark = watermark(&connection)?;
     Ok(Read {
         connection,
@@ -355,6 +358,15 @@ fn record((id, path, parent, bytes): RawRecord) -> Result<Record, Error> {
         parent,
         data: bincode::deserialize(&bytes)?,
     })
+}
+
+fn descendants_range(scope: &Path) -> (Vec<u8>, Vec<u8>) {
+    // Appending a component asks Path to handle volume roots and separators.
+    let mut start = NativePath::new(&scope.join("x")).0;
+    start.truncate(start.len() - if cfg!(windows) { 2 } else { 1 });
+    let mut end = start.clone();
+    *end.last_mut().expect("absolute descendant prefix") += 1;
+    (start, end)
 }
 
 pub(super) fn one(
@@ -713,6 +725,54 @@ impl Read {
         .collect()
     }
 
+    /// Visit entries in the native database path order, starting at an inclusive
+    /// path key. A scope limits the indexed range to the exact path and its
+    /// descendants. Returns false if that scope has no committed entry.
+    pub(crate) fn visit_query_entries<E: From<Error>>(
+        &self,
+        root: &Path,
+        scope: Option<&Path>,
+        start: Option<&[u8]>,
+        visit: &mut dyn FnMut(IndexedEntry) -> Result<ControlFlow<()>, E>,
+    ) -> Result<bool, E> {
+        let root = NativePath::new(&normalized(root)?);
+        let start = start.unwrap_or_default();
+        let mut end = None;
+        let mut lower = start;
+        let bounds;
+        if let Some(scope) = scope {
+            let scope = normalized(scope)?;
+            let key = NativePath::new(&scope);
+            let Some(exact) = by_path(&self.connection, &root, &key)? else {
+                return Ok(false);
+            };
+            if key.0.as_slice() >= start && visit(exact.indexed()?)?.is_break() {
+                return Ok(true);
+            }
+            bounds = descendants_range(&scope);
+            lower = start.max(&bounds.0);
+            end = Some(bounds.1.as_slice());
+        }
+        let sql = if end.is_some() {
+            "SELECT id,path,parent,data FROM entries WHERE root=? AND path>=? AND path<? ORDER BY path"
+        } else {
+            "SELECT id,path,parent,data FROM entries WHERE root=? AND path>=? ORDER BY path"
+        };
+        let mut statement = self.connection.prepare_cached(sql).map_err(Error::from)?;
+        let mut rows = match end {
+            Some(end) => statement.query(params![root.0, lower, end]),
+            None => statement.query(params![root.0, lower]),
+        }
+        .map_err(Error::from)?;
+        while let Some(row) = rows.next().map_err(Error::from)? {
+            let indexed = record(Record::from_row(row).map_err(Error::from)?)?.indexed()?;
+            if visit(indexed)?.is_break() {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     /// Page regular files by their classified suffix, without the leading dot.
     /// Pass None for the No extension group. Continue with the last entry ID on
     /// the same pinned read to keep pagination consistent.
@@ -789,6 +849,20 @@ impl Read {
             .decode()
         })
         .transpose()
+    }
+
+    pub fn reference_at(&self, root: &Path) -> Result<Option<SystemTime>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let row: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT reference FROM roots WHERE path=?",
+                [&root.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(|bytes| bincode::deserialize::<Stamp>(&bytes)?.decode())
+            .transpose()
     }
 
     pub fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {

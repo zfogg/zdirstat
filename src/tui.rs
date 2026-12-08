@@ -4,12 +4,14 @@ mod config;
 pub mod input;
 mod map_input;
 mod renderer;
+mod search;
 mod state;
 mod terminal;
 mod volumes;
 mod widgets;
 
 pub use renderer::TerminalMapSource;
+pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::{run, run_configured, run_with_vim};
 pub use volumes::run_volumes;

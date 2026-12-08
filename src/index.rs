@@ -3,6 +3,10 @@
 mod storage;
 mod writer;
 
+pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {
+    storage::NativePath::new(path).0
+}
+
 use std::{
     fmt, io,
     num::NonZeroUsize,
@@ -280,6 +284,11 @@ pub struct Index {
 impl Index {
     pub fn open(database: impl AsRef<Path>) -> Result<Self, Error> {
         storage::open(database.as_ref())
+    }
+
+    /// Open a committed reader without creating, migrating or writing the index.
+    pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
+        storage::read(database.as_ref())
     }
 
     pub fn read(&self) -> Result<Read, Error> {

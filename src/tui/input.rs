@@ -158,6 +158,9 @@ const ACTIVATE: Binding = binding!(Activate, "Open / select", "Enter" => [key(En
 const FOCUS_NEXT: Binding = binding!(FocusNext, "Next field", "Tab" => [key(Tab)]);
 const FOCUS_PREVIOUS: Binding =
     binding!(FocusPrevious, "Previous field", "Shift+Tab" => [shift(BackTab)]);
+const SEARCH_JUMP: Binding =
+    binding!(Activate, "Open selected path in map", "Enter" => [key(Enter)]);
+const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [key(Char('/'))]);
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -260,7 +263,24 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
         ],
-        Search | Cleanup | Context::Config | ConfigReview | FilePicker => &[
+        Search => &[
+            (Group::Global, QUIT),
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (
+                Group::Navigation,
+                &[
+                    FOCUS_NEXT,
+                    FOCUS_PREVIOUS,
+                    FIRST,
+                    LAST,
+                    PAGE_UP,
+                    PAGE_DOWN,
+                    SEARCH_JUMP,
+                    SEARCH_EDIT,
+                ],
+            ),
+        ],
+        Cleanup | Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),

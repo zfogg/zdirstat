@@ -6,6 +6,7 @@ pub mod index;
 pub mod map;
 pub mod palette;
 pub mod png_export;
+pub mod query;
 pub mod scan;
 pub mod snapshot;
 pub mod tui;

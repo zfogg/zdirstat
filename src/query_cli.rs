@@ -1,0 +1,299 @@
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use clap_builder::{
+    Arg, ArgAction, ArgMatches,
+    builder::{OsStringValueParser, PathBufValueParser},
+};
+use serde_json::{Value, json};
+use zdirstat::{
+    index::Index,
+    map::{Glyphs, escape_label},
+    palette::TerminalPalette,
+    query::{self, Filters, Hit, Page, Query, Source, View},
+    snapshot::{ByteMetric, EntryKind},
+    tui::{self, FrameError, Options},
+};
+
+use crate::config_cli;
+
+pub fn args() -> [Arg; 7] {
+    [
+        Arg::new("view")
+            .long("view")
+            .value_parser(["search", "locate", "list"])
+            .conflicts_with_all([
+                "volumes",
+                "scan",
+                "output-file",
+                "format",
+                "width",
+                "height",
+            ])
+            .help("Query an explicitly selected indexed view"),
+        Arg::new("index-file")
+            .long("index-file")
+            .value_name("DB")
+            .value_parser(PathBufValueParser::new())
+            .requires("view")
+            .help("Read an existing local index database"),
+        Arg::new("query")
+            .long("query")
+            .value_name("TEXT")
+            .value_parser(OsStringValueParser::new())
+            .requires("view")
+            .allow_hyphen_values(true)
+            .help("Search text, exact locate text or a glob"),
+        Arg::new("filter")
+            .long("filter")
+            .value_name("KEY=VALUE")
+            .action(ArgAction::Append)
+            .requires("view")
+            .help("Filter/sort the index (repeatable, e.g. type=file, sort=size)"),
+        Arg::new("limit")
+            .long("limit")
+            .value_name("N")
+            .requires("view")
+            .value_parser(
+                clap_builder::value_parser!(u32).range(1..=i64::from(query::MAX_PAGE_SIZE)),
+            )
+            .help("Number of rows per result page [default: 50]"),
+        Arg::new("cursor")
+            .long("cursor")
+            .value_name("CURSOR")
+            .requires("view")
+            .conflicts_with("tui")
+            .help("Continue a page of the same query at the same committed revision"),
+        Arg::new("results")
+            .long("results")
+            .value_parser(["table", "json", "paths0"])
+            .requires("view")
+            .conflicts_with("tui")
+            .help("Result format [default: table]"),
+    ]
+}
+
+pub fn run(
+    args: &ArgMatches,
+    metric: ByteMetric,
+    glyphs: Glyphs,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    let view = match args.get_one::<String>("view").map(String::as_str) {
+        Some("search") => View::Search,
+        Some("locate") => View::Locate,
+        _ => View::List,
+    };
+    let filter_text = args
+        .get_many::<String>("filter")
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = Query {
+        view,
+        text: args
+            .get_one::<OsString>("query")
+            .cloned()
+            .unwrap_or_default(),
+        scope: args
+            .get_one::<PathBuf>("path")
+            .map(|path| query::absolute_scope(path))
+            .transpose()?,
+        metric,
+        filters: Filters::parse(&filter_text)?,
+    };
+    let limit = args.get_one::<u32>("limit").copied().unwrap_or(50);
+    let database = args
+        .get_one::<PathBuf>("index-file")
+        .cloned()
+        .ok_or("indexed views require --index-file DB")?;
+    let connect = move || -> Result<Box<dyn Source>, query::Error> {
+        let read = Index::read_existing(&database).map_err(|error| {
+            query::Error::Source(format!("cannot read index {database:?}: {error}").into())
+        })?;
+        Ok(Box::new(read))
+    };
+    if args.get_flag("tui") {
+        let vim = config_cli::startup(args)?
+            .open(config_cli::scope(args))?
+            .vim_bindings()?;
+        return tui::run_search(
+            connect,
+            query,
+            filter_text,
+            limit,
+            Options {
+                metric,
+                glyphs,
+                mouse: !args.get_flag("no-mouse"),
+                ..Options::default()
+            },
+            palette,
+            vim,
+        );
+    }
+
+    let read = connect()?;
+    let page = query::page(
+        read.as_ref(),
+        &query,
+        limit,
+        args.get_one::<String>("cursor").map(String::as_str),
+        &|| false,
+    )?;
+    let mut out = io::stdout().lock();
+    let result = match args.get_one::<String>("results").map(String::as_str) {
+        Some("json") => write_json(&mut out, &page),
+        Some("paths0") => write_paths(&mut out, &page),
+        _ => write_table(&mut out, &page, glyphs),
+    }
+    .and_then(|()| out.flush().map_err(Into::into));
+    if result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+    }) {
+        return Ok(());
+    }
+    result?;
+    if args
+        .get_one::<String>("results")
+        .is_none_or(|mode| mode != "json")
+        && let Some(cursor) = &page.next
+    {
+        writeln!(io::stderr().lock(), "Next page: --cursor {cursor}")?;
+    }
+    Ok(())
+}
+
+fn write_table(out: &mut impl Write, page: &Page, glyphs: Glyphs) -> Result<(), FrameError> {
+    writeln!(
+        out,
+        "Revision {} | Age reference {}",
+        page.revision.0,
+        query::time(Some(page.reference_at))
+    )?;
+    if page.hits.is_empty() {
+        writeln!(out, "No matching indexed paths")?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{:>12} {:>12}  TYPE       PATH",
+        "ALLOCATED B", "APPARENT B"
+    )?;
+    for hit in &page.hits {
+        let entry = &hit.indexed.entry;
+        let sizes = hit.sizes();
+        writeln!(
+            out,
+            "{:>12} {:>12}  {:<9}  {}",
+            query::bytes(sizes.allocated),
+            query::bytes(sizes.apparent),
+            hit.kind(),
+            escape_label(entry.path.as_os_str(), glyphs)
+        )?;
+        let counts = if entry.kind == EntryKind::Directory {
+            format!(
+                " | {} files, {} directories",
+                entry.descendants.files, entry.descendants.directories
+            )
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "  {} | {} | modified {}{counts} | root {}",
+            hit.reason(glyphs),
+            hit.freshness(),
+            query::time(hit.modified()),
+            escape_label(hit.root.as_os_str(), glyphs)
+        )?;
+    }
+    Ok(())
+}
+
+fn write_json(out: &mut impl Write, page: &Page) -> Result<(), FrameError> {
+    let hits: Vec<Value> = page.hits.iter().map(hit_json).collect();
+    serde_json::to_writer(
+        &mut *out,
+        &json!({
+            "revision": page.revision.0,
+            "reference_at": query::time(Some(page.reference_at)),
+            "hits": hits,
+            "next": page.next,
+        }),
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn hit_json(hit: &Hit) -> Value {
+    let entry = &hit.indexed.entry;
+    json!({
+        "root": native_path(&hit.root),
+        "path": native_path(&entry.path),
+        "id": entry.id.0,
+        "type": hit.kind(),
+        "bytes": hit.sizes(),
+        "descendants": (entry.kind == EntryKind::Directory).then_some(entry.descendants),
+        "reason": hit.matched.label(),
+        "candidate_reason": hit.candidate_reason,
+        "observed_at": entry.observed_at.map(|value| query::time(Some(value))),
+        "modified_at": hit.modified().map(|value| query::time(Some(value))),
+        "stale": entry.stale,
+        "coverage": entry.coverage.as_str(),
+    })
+}
+
+fn native_path(path: &Path) -> Value {
+    if let Some(path) = path.to_str() {
+        return json!({ "text": path });
+    }
+    #[cfg(unix)]
+    let (encoding, hex) = (
+        "unix-bytes",
+        hex::encode(path.as_os_str().as_encoded_bytes()),
+    );
+    #[cfg(windows)]
+    let (encoding, hex) = {
+        use std::os::windows::ffi::OsStrExt;
+        let bytes: Vec<_> = path
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        ("utf-16le", hex::encode(bytes))
+    };
+    json!({ "encoding": encoding, "hex": hex })
+}
+
+fn write_paths(out: &mut impl Write, page: &Page) -> Result<(), FrameError> {
+    let paths =
+        page.hits
+            .iter()
+            .map(|hit| {
+                let path = &hit.indexed.entry.path;
+                #[cfg(unix)]
+                let bytes = path.as_os_str().as_encoded_bytes();
+                #[cfg(windows)]
+        let bytes = path.to_str()
+            .ok_or("paths0 requires Unicode Windows paths; use --results json for native paths")?
+            .as_bytes();
+                if bytes.contains(&0) {
+                    return Err("indexed path contains a NUL");
+                }
+                Ok(bytes)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    for path in paths {
+        out.write_all(path)?;
+        out.write_all(b"\0")?;
+    }
+    Ok(())
+}

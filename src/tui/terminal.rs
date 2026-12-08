@@ -162,7 +162,7 @@ fn event_loop(
     }
 }
 
-fn cell_aspect(columns: u16, rows: u16) -> f64 {
+pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
     terminal::window_size()
         .ok()
         .filter(|size| {
