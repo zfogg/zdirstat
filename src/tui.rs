@@ -1,30 +1,27 @@
 //! Read-only snapshot navigation and terminal presentation.
 
 mod input;
+mod renderer;
 mod state;
 mod terminal;
 mod widgets;
 
 pub use input::Outcome;
+pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::run;
 pub use widgets::MapApp;
 
-use std::{borrow::Cow, ffi::OsStr};
+use std::borrow::Cow;
 
 use ratatui::style::Style;
 
 use crate::{
-    map::{CellRect, Layout, LayoutRect, StyleRole, TerminalFrame},
+    map::{CellRect, Layout, LayoutRect, StyleRole, TerminalFrame, TerminalMetrics},
     snapshot::{ByteMetric, EntryId, Snapshot},
 };
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Glyphs {
-    Ascii,
-    #[default]
-    Utf8,
-}
+pub use crate::map::Glyphs;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -38,6 +35,7 @@ pub enum Theme {
 pub struct Options {
     pub metric: ByteMetric,
     pub glyphs: Glyphs,
+    /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
     pub mouse: bool,
 }
@@ -46,7 +44,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             metric: ByteMetric::Allocated,
-            glyphs: Glyphs::default(),
+            glyphs: Glyphs::Utf8,
             theme: Theme::default(),
             mouse: true,
         }
@@ -67,13 +65,11 @@ pub struct FrameRequest {
 
 impl FrameRequest {
     pub fn layout_bounds(self) -> LayoutRect {
-        let (width, height) = self.zoomed_size();
-        LayoutRect {
-            left: 0.0,
-            top: 0.0,
-            right: width,
-            bottom: height * self.cell_aspect,
-        }
+        let mut bounds = self.metrics().bounds(self.pane.width(), self.pane.height());
+        let scale = self.viewport.scale();
+        bounds.right *= scale;
+        bounds.bottom *= scale;
+        bounds
     }
 
     /// Absolute terminal position of the unclipped layout's top-left edge.
@@ -92,6 +88,10 @@ impl FrameRequest {
             f64::from(self.pane.right.saturating_sub(self.pane.left)) * scale,
             f64::from(self.pane.bottom.saturating_sub(self.pane.top)) * scale,
         )
+    }
+
+    fn metrics(self) -> TerminalMetrics {
+        TerminalMetrics::from_cell_aspect(self.cell_aspect)
     }
 }
 
@@ -115,10 +115,6 @@ pub trait FrameSource {
     -> Result<MapFrame, FrameError>;
 
     fn style(&self, _role: StyleRole) -> Option<Style> {
-        None
-    }
-
-    fn escape_label(&self, _name: &OsStr, _glyphs: Glyphs) -> Option<String> {
         None
     }
 }

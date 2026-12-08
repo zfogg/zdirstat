@@ -19,7 +19,7 @@ Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current 
 
 ## Development fixture
 
-The fixture runs the Ratatui 0.30.2 and Crossterm 0.29.0 session over the shared test snapshot. Run it inside an interactive terminal.
+The fixture runs the Ratatui 0.30.2 and Crossterm 0.29.0 session over the shared test snapshot with the production treemap adapter. Run it inside an interactive terminal.
 
 ```sh
 cargo test --locked --test tui_widgets -- --ignored --exact interactive_fixture --nocapture
@@ -29,12 +29,9 @@ Set `ZDIRSTAT_FIXTURE_NO_MOUSE=1` for the keyboard-only path or `ZDIRSTAT_FIXTUR
 
 ## Renderer and command handoff
 
-`tui::run` accepts a snapshot, options, and a `FrameSource`. The fixture source implements the interface with the shared seed and sample geometry. Production uses the shared treemap and terminal painter. [Layout and terminal text #13](https://github.com/zfogg/zdirstat/issues/13)
+`tui::run` accepts a snapshot, options, and a `FrameSource`. Use `TerminalMapSource::new(palette)` with the resolved `TerminalPalette` for production. The source builds the treemap at the requested zoom and cell aspect, quantizes once, and passes that frame to `TerminalText::paint`. The widget uses the same clipped rectangles for style, directional focus, and picking. Other fixture tests use sample geometry to isolate input and viewport behavior. [Layout and terminal text #13](https://github.com/zfogg/zdirstat/issues/13) [Palette #15](https://github.com/zfogg/zdirstat/issues/15)
 
-1. Request the selected directory and metric with the physical `FrameRequest::layout_bounds()`. Use the same cell aspect in the treemap footprint and terminal quantizer.
-2. Use `FrameRequest::origin_in_cells()` and the absolute pane rectangle for `TerminalViewport`. Quantize once with `TerminalFrame::quantize`. Pan changes only the clipping origin, so the physical layout remains cacheable across pans.
-3. Pass that frame to `TerminalText::paint`. Put its map-local symbols and age legend into `MapFrame` alongside the exact quantized frame and its source layout. The widget uses those rectangles for style, directional focus, and picking. Empty symbols mark wide-grapheme continuation cells.
-4. Implement `FrameSource::escape_label` with the shared native filename escape function. Implement `FrameSource::style` with `TerminalPalette::ratatui`. [Palette #15](https://github.com/zfogg/zdirstat/issues/15)
+The map header and details use the snapshot's UTC age reference. Details also show the scan finish time under its own label.
 
 The integration lane wires this source and the scanner into `zdirstat tui --scan PATH`, reports invalid roots, combines dependency declarations and refreshes the lockfile, and runs acceptance on a real tree. [Integration #27](https://github.com/zfogg/zdirstat/issues/27)
 

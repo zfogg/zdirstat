@@ -19,6 +19,15 @@ impl Default for TerminalMetrics {
 }
 
 impl TerminalMetrics {
+    /// Use a normalized cell-height-to-width ratio supplied by a terminal host.
+    pub fn from_cell_aspect(ratio: f64) -> Self {
+        if (0.25..=4.0).contains(&ratio) {
+            Self { cell_height: ratio }
+        } else {
+            Self::default()
+        }
+    }
+
     /// Omit pixel dimensions when the terminal adapter cannot trust the report.
     pub fn from_viewport(columns: u16, rows: u16, pixels: Option<(u16, u16)>) -> Self {
         if let Some((width, height)) = pixels
@@ -29,10 +38,7 @@ impl TerminalMetrics {
         {
             let cell_width = f64::from(width) / f64::from(columns);
             let cell_height = f64::from(height) / f64::from(rows);
-            let ratio = cell_height / cell_width;
-            if (0.25..=4.0).contains(&ratio) {
-                return Self { cell_height: ratio };
-            }
+            return Self::from_cell_aspect(cell_height / cell_width);
         }
         Self::default()
     }
@@ -279,10 +285,15 @@ impl TerminalText {
         } else {
             ""
         };
+        let age_legend = self.age_legend();
+        format!("Area: {area} bytes{fallback}\n{age_legend}")
+    }
+
+    pub fn age_legend(self) -> String {
         let key = AGE_LABELS
             .map(|(band, label)| format!("{} {label}", self.glyphs.age(band)))
             .join("  ");
-        format!("Area: {area} bytes{fallback}\nMtime: {key}")
+        format!("Mtime: {key}")
     }
 
     /// Paint the same clipped rectangles used for picking. Rows and columns

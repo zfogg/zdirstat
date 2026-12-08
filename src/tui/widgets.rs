@@ -13,9 +13,11 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use super::{FrameError, FrameRequest, FrameSource, Glyphs, MapFrame, Options, Theme};
+use super::{FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme};
 use crate::{
-    map::{CellRect, StyleRole, TerminalFrame, Tile, TileId},
+    map::{
+        AgeEvidence, CellRect, StyleRole, TerminalFrame, Tile, TileDetails, TileId, escape_label,
+    },
     snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot},
     tui::{MapState, VisibleTiles},
 };
@@ -39,10 +41,17 @@ pub struct MapApp<'a, R> {
     children: HashMap<EntryId, Vec<EntryId>>,
     cached: Option<(FrameRequest, MapFrame, VisibleTiles)>,
     groups: HashMap<TileId, Tile>,
+    detail_cache: Option<DetailCache<'a>>,
     pub(super) painted: Painted,
     pub(super) list: Option<EntryList>,
     pub(super) overlay: Option<Overlay>,
     pub(super) drag: Option<super::input::Drag>,
+}
+
+struct DetailCache<'a> {
+    id: TileId,
+    members: Vec<EntryId>,
+    details: TileDetails<'a>,
 }
 
 #[derive(Default)]
@@ -93,6 +102,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             children,
             cached: None,
             groups: HashMap::new(),
+            detail_cache: None,
             painted: Painted::default(),
             list: None,
             overlay: None,
@@ -206,6 +216,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if self.list.is_none() && self.overlay.is_none() {
             self.map(area, cell_aspect)?;
         }
+        self.update_details();
         let (path, info) = self.details();
         let root = self.snapshot.root();
         let root_path = self.label(root.path.as_os_str());
@@ -237,23 +248,29 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .map_or(self.options.metric, |(_, frame, _)| frame.layout.metric);
             let fallback = metric != self.options.metric;
             let current = self.snapshot.entry(self.state.root()).unwrap();
-            let coverage = coverage(current.coverage);
-            let status = if area.width < 60 {
+            let coverage = current.coverage.as_str();
+            let times = self.snapshot.times();
+            let reference = times.format_reference_utc();
+            let switched = if fallback { " (fallback)" } else { "" };
+            let wide = format!(
+                "Dir {coverage} | {}{switched} | Age reference {reference}",
+                metric_name(metric)
+            );
+            let status = if wide.len() <= usize::from(area.width) {
+                wide
+            } else {
                 let caption = match (metric, fallback) {
                     (ByteMetric::Allocated, _) => "Alloc",
                     (ByteMetric::Apparent, false) => "App",
                     (ByteMetric::Apparent, true) => "App (fallback)",
                 };
-                let scan_time = epoch_seconds(self.snapshot.times().finished_at);
-                format!("Dir {coverage} | {caption} | Scan {scan_time}")
-            } else {
-                let switched = if fallback { " (fallback)" } else { "" };
-                format!(
-                    "Dir {coverage} | {}{switched} | Scan {} | {} scan issue(s)",
-                    metric_name(metric),
-                    time(Some(self.snapshot.times().finished_at)),
-                    self.snapshot.issues().len()
-                )
+                let summary = format!("Dir {coverage} | {caption}");
+                let with_reference = format!("{summary} | Ref {reference}");
+                if with_reference.len() <= usize::from(area.width) {
+                    with_reference
+                } else {
+                    summary
+                }
             };
             text(buf, row(area, 3), status, colors.base);
         }
@@ -279,11 +296,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
                         details.push(path);
                     }
-                    details.push(format!("Directory coverage {}", coverage(current.coverage)));
-                    details.push(format!(
-                        "Snapshot {}",
-                        time(Some(self.snapshot.times().finished_at))
-                    ));
+                    details.push(format!("Directory coverage {}", current.coverage.as_str()));
+                    let times = self.snapshot.times();
+                    details.push(format!("Age reference {}", times.format_reference_utc()));
+                    details.push(format!("Scan finished {}", time(Some(times.finished_at))));
                     details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
                     Paragraph::new(details.join("\n"))
                         .style(colors.panel)
@@ -434,10 +450,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn style(&self, role: StyleRole, fallback: Style) -> Style {
+        let style = self.renderer.style(role).unwrap_or(fallback);
         if self.options.theme == Theme::Monochrome {
-            fallback
+            Style {
+                underline_color: Some(Color::Reset),
+                ..style.fg(Color::Reset).bg(Color::Reset)
+            }
         } else {
-            self.renderer.style(role).unwrap_or(fallback)
+            style
         }
     }
 
@@ -475,66 +495,68 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn label(&self, name: &OsStr) -> String {
-        let glyphs = self.options.glyphs;
-        self.renderer
-            .escape_label(name, glyphs)
-            .unwrap_or_else(|| safe(name, glyphs))
+        escape_label(name, self.options.glyphs)
     }
 
     fn entry_name(&self, entry: &Entry) -> String {
         self.label(entry.path.file_name().unwrap_or(entry.path.as_os_str()))
     }
 
-    fn details(&self) -> (String, Vec<String>) {
-        let listed = self
-            .list
+    fn listed_entry(&self) -> Option<EntryId> {
+        self.list
             .as_ref()
-            .and_then(|list| list.entries.get(list.focus).copied());
+            .and_then(|list| list.entries.get(list.focus).copied())
+    }
+
+    fn update_details(&mut self) {
+        let id = self
+            .listed_entry()
+            .map(TileId::Entry)
+            .or(self.state.selection())
+            .unwrap_or(TileId::Entry(self.state.root()));
+        let group = self.groups.get(&id);
+        let members = group.map_or(&[][..], |tile| tile.members.as_slice());
+        if self
+            .detail_cache
+            .as_ref()
+            .is_some_and(|cache| cache.id == id && cache.members == members)
+        {
+            return;
+        }
+        let details = match id {
+            TileId::Entry(id) => TileDetails::for_entry(self.snapshot, id),
+            TileId::Group(_) => group.and_then(|tile| tile.details(self.snapshot)),
+        };
+        self.detail_cache = details.map(|details| DetailCache {
+            id,
+            members: members.to_vec(),
+            details,
+        });
+    }
+
+    fn details(&self) -> (String, Vec<String>) {
+        let listed = self.listed_entry();
         let selection = listed.map(TileId::Entry).or(self.state.selection());
-        if let Some(tile_id @ TileId::Group(id)) = selection
-            && let Some(group) = self.groups.get(&tile_id)
+        let evidence = self.detail_cache.as_ref().map(|cache| &cache.details);
+        if let Some(TileId::Group(id)) = selection
+            && let Some(group) = evidence
             && let Some(parent) = self.snapshot.entry(id.parent)
         {
-            let members = group
-                .members
-                .iter()
-                .filter_map(|id| self.snapshot.entry(*id))
-                .collect::<Vec<_>>();
             let path = format!("{} / Other items", self.label(parent.path.as_os_str()));
-            let files = members
-                .iter()
-                .map(|entry| {
-                    entry
-                        .descendants
-                        .files
-                        .saturating_add(u64::from(entry.kind == EntryKind::File))
-                })
-                .fold(0_u64, u64::saturating_add);
-            let directories = members
-                .iter()
-                .map(|entry| {
-                    entry
-                        .descendants
-                        .directories
-                        .saturating_add(u64::from(entry.kind == EntryKind::Directory))
-                })
-                .fold(0_u64, u64::saturating_add);
-            let info = vec![
+            let mut info = vec![
                 format!(
                     "Apparent {} | Allocated {}",
-                    bytes(sum_bytes(&members, ByteMetric::Apparent)),
-                    bytes(sum_bytes(&members, ByteMetric::Allocated))
+                    bytes(group.attributed.apparent),
+                    bytes(group.attributed.allocated),
                 ),
                 format!(
-                    "{} members | {files} files | {directories} dirs",
-                    members.len()
-                ),
-                format!(
-                    "Newest file mtime {} ({})",
-                    time(group.age.modified_at),
-                    coverage(group.age.coverage)
+                    "{} members | {} files | {} dirs",
+                    group.children.len(),
+                    group.counts.files,
+                    group.counts.directories,
                 ),
             ];
+            append_age(&mut info, group.age, true);
             return (path, info);
         }
         let entry = match selection {
@@ -552,7 +574,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 "{} files | {} dirs | {}",
                 entry.descendants.files,
                 entry.descendants.directories,
-                coverage(entry.coverage)
+                entry.coverage.as_str()
             ),
             format!("Modified {}", time(entry.modified_at)),
             format!("Observed {}", time(entry.observed_at)),
@@ -565,20 +587,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 bytes(entry.observed_bytes.allocated)
             ));
         }
-        if entry.kind == EntryKind::Directory
-            && let Some(tile) = self.cached.as_ref().and_then(|(_, frame, _)| {
-                frame
-                    .layout
-                    .tiles
-                    .iter()
-                    .find(|tile| tile.id == TileId::Entry(entry.id))
-            })
-        {
-            info.push(format!(
-                "Newest file mtime {} ({})",
-                time(tile.age.modified_at),
-                coverage(tile.age.coverage)
-            ));
+        if let Some(details) = evidence {
+            append_age(&mut info, details.age, entry.kind == EntryKind::Directory);
         }
         if selection.is_some()
             && listed.is_none()
@@ -742,51 +752,26 @@ fn draw_list(
     }
 }
 
-fn sum_bytes(entries: &[&Entry], metric: ByteMetric) -> Bytes {
-    let mut sum = 0_u64;
-    let mut known = false;
-    let mut partial = false;
-    for entry in entries {
-        match entry.subtree_bytes.get(metric) {
-            Bytes::Known(n) => {
-                known = true;
-                sum = sum.saturating_add(n);
-            }
-            Bytes::Partial(n) => {
-                known = true;
-                partial = true;
-                sum = sum.saturating_add(n);
-            }
-            Bytes::Unknown => partial = true,
-        }
+fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, aggregate: bool) {
+    if aggregate {
+        info.push(format!(
+            "Newest file mtime {} ({})",
+            time(evidence.age.modified_at),
+            evidence.age.coverage.as_str()
+        ));
     }
-    match (known, partial) {
-        (false, _) => Bytes::Unknown,
-        (true, true) => Bytes::Partial(sum),
-        (true, false) => Bytes::Known(sum),
+    let reasons = [
+        (evidence.missing_timestamp, "missing mtime"),
+        (evidence.future_timestamp, "mtime after age reference"),
+        (evidence.incomplete_scan, "incomplete scan"),
+    ];
+    let reasons = reasons
+        .into_iter()
+        .filter_map(|(present, caption)| present.then_some(caption))
+        .collect::<Vec<_>>();
+    if !reasons.is_empty() {
+        info.push(format!("Age evidence: {}", reasons.join(", ")));
     }
-}
-
-fn safe(input: &OsStr, glyphs: Glyphs) -> String {
-    use std::fmt::Write;
-    let mut output = String::new();
-    for chunk in input.as_encoded_bytes().utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            if ch == '\\'
-                || ch.is_control()
-                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                || (glyphs == Glyphs::Ascii && !ch.is_ascii())
-            {
-                output.extend(ch.escape_default());
-            } else {
-                output.push(ch);
-            }
-        }
-        for byte in chunk.invalid() {
-            write!(output, "\\x{byte:02x}").unwrap();
-        }
-    }
-    output
 }
 
 fn bytes(bytes: Bytes) -> String {
@@ -801,14 +786,6 @@ fn metric_name(metric: ByteMetric) -> &'static str {
     match metric {
         ByteMetric::Apparent => "Apparent bytes",
         ByteMetric::Allocated => "Allocated bytes",
-    }
-}
-
-fn coverage(coverage: Coverage) -> &'static str {
-    match coverage {
-        Coverage::Complete => "complete",
-        Coverage::Partial => "partial",
-        Coverage::Unobserved => "unobserved",
     }
 }
 
