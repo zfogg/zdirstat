@@ -4,6 +4,14 @@ use std::time::SystemTime;
 
 use crate::snapshot::{ByteMetric, Bytes, Coverage, EntryId, Snapshot};
 
+mod terminal;
+mod treemap;
+
+pub use terminal::{
+    Glyphs, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
+};
+pub use treemap::{AgeEvidence, LayoutError, TileDetails, Treemap};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId {
     pub parent: EntryId,
