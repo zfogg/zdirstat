@@ -44,6 +44,7 @@ pub enum ScanEvent<'a> {
     Observed(&'a Observation),
     Issue(&'a ScanIssue),
     /// Completion of this directory's own enumeration. Descendants can still be pending.
+    /// Unobserved coverage invalidates any provisional children emitted for this directory.
     DirectoryFinished {
         path: &'a Path,
         coverage: Coverage,
@@ -62,8 +63,9 @@ impl LocalSnapshotProvider for NativeSnapshotProvider {
 }
 
 impl NativeSnapshotProvider {
-    /// Stream observations and freeze the result. Breaking from the callback cancels
-    /// further traversal and returns a partial snapshot if the root is available.
+    /// Stream provisional observations and freeze the result. Breaking from the callback
+    /// stops all further callbacks. An interrupted traversal records an Interrupted issue
+    /// in the returned snapshot if the root is available.
     /// Pass a prior snapshot of the same root to preserve IDs and recover stale entries.
     pub fn scan(
         &self,
@@ -89,7 +91,7 @@ impl NativeSnapshotProvider {
                 }
                 Err(error) => {
                     scan.issue(&root, &error);
-                    if previous.is_none() {
+                    if previous.is_none() && !scan.cancelled {
                         return Err(error);
                     }
                 }
@@ -148,7 +150,9 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
     }
 
     fn emit(&mut self, event: ScanEvent<'_>) {
-        self.cancelled |= (self.on_event)(event).is_break();
+        if !self.cancelled {
+            self.cancelled = (self.on_event)(event).is_break();
+        }
     }
 
     fn issue(&mut self, path: &Path, error: &io::Error) {
@@ -256,15 +260,21 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
                     break;
                 };
                 let path = self.nodes[index].entry.path.clone();
-                let mut coverage = Coverage::Unobserved;
-                let mut retain_missing = true;
-                match open_directory(&self.nodes[index].entry) {
-                    Ok(read_dir) => {
-                        (coverage, retain_missing) =
-                            self.read_directory(index, &path, read_dir, &send_paths, &read_results);
-                    }
-                    Err(error) => self.issue(&path, &error),
-                }
+                let first_child = self.nodes.len();
+                let queued = self.directories.len();
+                let (coverage, retain_missing) =
+                    match self.read_directory(index, &path, &send_paths, &read_results) {
+                        Ok(status) => status,
+                        Err(error) => {
+                            // Previously published children were provisional. Keep the last
+                            // snapshot's subtree for the original directory object instead.
+                            self.nodes.truncate(first_child);
+                            self.directories.truncate(queued);
+                            self.nodes[index].entry.stale = true;
+                            self.issue(&path, &error);
+                            (Coverage::Unobserved, true)
+                        }
+                    };
                 let node = &mut self.nodes[index];
                 node.retain_missing = retain_missing;
                 node.entry.coverage = coverage;
@@ -280,20 +290,28 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         &mut self,
         parent: usize,
         path: &Path,
-        mut children: fs::ReadDir,
         send_paths: &mpsc::Sender<PathBuf>,
         results: &mpsc::Receiver<StatResult>,
-    ) -> (Coverage, bool) {
+    ) -> io::Result<(Coverage, bool)> {
+        check_directory(&self.nodes[parent].entry)?;
+        let mut children = match fs::read_dir(path) {
+            Ok(children) => children,
+            Err(error) => {
+                check_directory(&self.nodes[parent].entry)?;
+                self.issue(path, &error);
+                return Ok((Coverage::Unobserved, true));
+            }
+        };
+        let mut paths = Vec::with_capacity(BATCH_SIZE);
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
         let mut coverage = Coverage::Complete;
         let mut retain_missing = false;
         let mut reached_end = false;
         while !reached_end && !self.cancelled {
-            let mut pending = 0;
             for _ in 0..BATCH_SIZE {
                 match children.next() {
                     Some(Ok(child)) => {
-                        send_paths.send(path.join(child.file_name())).unwrap();
-                        pending += 1;
+                        paths.push(path.join(child.file_name()));
                     }
                     Some(Err(error)) => {
                         coverage = Coverage::Partial;
@@ -309,19 +327,33 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
                     }
                 }
             }
-            for _ in 0..pending {
-                if self.cancelled {
-                    return (Coverage::Partial, true);
+            // read_dir owns its enumeration handle, but workers resolve each child
+            // by path. Validate the directory before scheduling and after collecting
+            // the whole batch, before any result can reach a callback or the snapshot.
+            check_directory(&self.nodes[parent].entry)?;
+            if !self.cancelled && !paths.is_empty() {
+                let pending = paths.len();
+                for path in paths.drain(..) {
+                    send_paths.send(path).unwrap();
                 }
-                if !self.record_child(parent, results.recv().unwrap()) {
+                batch.extend((0..pending).map(|_| results.recv().unwrap()));
+                check_directory(&self.nodes[parent].entry)?;
+            }
+            for result in batch.drain(..) {
+                if self.cancelled {
+                    break;
+                }
+                if !self.record_child(parent, result) {
                     coverage = Coverage::Partial;
                 }
             }
         }
-        if reached_end {
-            (coverage, retain_missing)
+        // A callback can change the directory after the final batch was validated.
+        check_directory(&self.nodes[parent].entry)?;
+        if self.cancelled {
+            Ok((Coverage::Partial, true))
         } else {
-            (Coverage::Partial, true)
+            Ok((coverage, retain_missing))
         }
     }
 
@@ -410,19 +442,19 @@ fn compatible_object(old: Option<ObjectId>, new: Option<ObjectId>) -> bool {
     old.zip(new).is_none_or(|(old, new)| old == new)
 }
 
-fn open_directory(entry: &Entry) -> io::Result<fs::ReadDir> {
-    let check = || {
-        let (current, _) = native::observe(&entry.path)?;
-        if current.kind != EntryKind::Directory || !compatible_object(entry.object, current.object)
-        {
-            return Err(io::Error::other("directory changed before enumeration"));
+fn check_directory(entry: &Entry) -> io::Result<()> {
+    let (current, _) = native::observe(&entry.path)?;
+    let same_directory = match (entry.object, current.object) {
+        (Some(before), Some(after)) => before == after,
+        (None, None) => {
+            entry.created_at == current.created_at && entry.modified_at == current.modified_at
         }
-        Ok(())
+        _ => false,
     };
-    check()?;
-    let directory = fs::read_dir(&entry.path)?;
-    check()?;
-    Ok(directory)
+    if current.kind != EntryKind::Directory || !same_directory {
+        return Err(io::Error::other("directory changed during scan"));
+    }
+    Ok(())
 }
 
 fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()> {
@@ -432,18 +464,24 @@ fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()>
         .map(|entry| (entry.path.as_path(), entry.id))
         .collect();
     let mut next_id = previous_ids.values().map(|id| id.0).max().unwrap_or(0);
-    for index in 0..nodes.len() {
-        let parent = nodes[index].parent.map(|parent| nodes[parent].entry.id);
-        let entry = &mut nodes[index].entry;
-        entry.parent = parent;
-        entry.id = if let Some(&id) = previous_ids.get(entry.path.as_path()) {
-            id
+    let mut new_entries = Vec::new();
+    for (index, node) in nodes.iter_mut().enumerate() {
+        if let Some(&id) = previous_ids.get(node.entry.path.as_path()) {
+            node.entry.id = id;
         } else {
-            next_id = next_id
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("entry ID exhausted"))?;
-            EntryId(next_id)
-        };
+            new_entries.push(index);
+        }
+    }
+    // Assign IDs by native path without reordering the parent-first traversal nodes.
+    new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
+    for index in new_entries {
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("entry ID exhausted"))?;
+        nodes[index].entry.id = EntryId(next_id);
+    }
+    for index in 0..nodes.len() {
+        nodes[index].entry.parent = nodes[index].parent.map(|parent| nodes[parent].entry.id);
     }
     Ok(())
 }
@@ -539,6 +577,162 @@ fn sum(left: Bytes, right: Bytes) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observation(path: PathBuf, kind: EntryKind, object: Option<ObjectId>) -> Observation {
+        Observation {
+            path,
+            object,
+            kind,
+            links: None,
+            bytes: ZERO,
+            observed_at: SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn entry_ids_follow_native_paths_independent_of_worker_order() {
+        let make_snapshot = |siblings: &[&str], previous: Option<&Snapshot>| {
+            let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+            let mut scan = Scan::new(&mut on_event);
+            let root = PathBuf::from("test-root");
+            scan.add(
+                None,
+                observation(root.clone(), EntryKind::Directory, None),
+                vec![],
+            );
+            for name in siblings {
+                let parent = scan.nodes.len();
+                let path = root.join(name);
+                scan.add(
+                    Some(0),
+                    observation(path.clone(), EntryKind::Directory, None),
+                    vec![],
+                );
+                scan.add(
+                    Some(parent),
+                    observation(path.join("file"), EntryKind::File, None),
+                    vec![],
+                );
+            }
+            for node in &mut scan.nodes {
+                node.entry.coverage = Coverage::Complete;
+                node.retain_missing = false;
+            }
+            scan.finish(previous, SystemTime::now()).unwrap()
+        };
+        let forward = make_snapshot(&["a", "z"], None);
+        let backward = make_snapshot(&["z", "a"], None);
+        for entry in forward.entries() {
+            let reordered = backward.entry(entry.id).unwrap();
+            assert_eq!(reordered.path, entry.path);
+            assert_eq!(reordered.parent, entry.parent);
+        }
+        assert_eq!(
+            backward.root().descendants,
+            Counts {
+                files: 2,
+                directories: 2
+            }
+        );
+        let refreshed = make_snapshot(&["z", "0", "a"], Some(&backward));
+        for entry in backward.entries() {
+            assert_eq!(refreshed.entry(entry.id).unwrap().path, entry.path);
+        }
+        let max_previous = backward.entries().map(|entry| entry.id).max().unwrap();
+        let new_dir = refreshed
+            .entries()
+            .find(|entry| entry.path.ends_with("0"))
+            .unwrap();
+        assert!(new_dir.id > max_previous);
+        assert_eq!(new_dir.parent, Some(refreshed.root().id));
+        assert_eq!(new_dir.descendants.files, 1);
+    }
+
+    #[test]
+    fn volume_boundaries_and_ancestor_cycles_are_reported_without_descending() {
+        let root = PathBuf::from("test-root");
+        let object = ObjectId { volume: 1, file: 2 };
+        let foreign = ObjectId { volume: 3, file: 4 };
+        let mut completed = Vec::new();
+        let mut on_event = |event: ScanEvent<'_>| {
+            if let ScanEvent::DirectoryFinished { path, coverage } = event {
+                completed.push((path.to_owned(), coverage));
+            }
+            ControlFlow::Continue(())
+        };
+        let mut scan = Scan::new(&mut on_event);
+        scan.add(
+            None,
+            observation(root.clone(), EntryKind::Directory, Some(object)),
+            vec![],
+        );
+        let mount = root.join("other-volume");
+        let cycle = root.join("cycle");
+        scan.add(
+            Some(0),
+            observation(mount.clone(), EntryKind::Directory, Some(foreign)),
+            vec![],
+        );
+        scan.add(
+            Some(0),
+            observation(cycle.clone(), EntryKind::Directory, Some(object)),
+            vec![],
+        );
+        assert_eq!(scan.directories, [0]);
+        scan.nodes[0].entry.coverage = Coverage::Complete;
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        assert_eq!(
+            completed,
+            [
+                (mount.clone(), Coverage::Unobserved),
+                (cycle.clone(), Coverage::Unobserved)
+            ]
+        );
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(snapshot.root().descendants.directories, 2);
+        assert_eq!(snapshot.root().subtree_bytes.allocated, Bytes::Unknown);
+        assert_eq!(snapshot.issues()[0].path, mount);
+        assert!(
+            snapshot.issues()[0]
+                .message
+                .contains("different filesystem")
+        );
+        assert_eq!(snapshot.issues()[1].path, cycle);
+        assert!(snapshot.issues()[1].message.contains("ancestor"));
+    }
+
+    #[test]
+    fn unavailable_native_fields_do_not_turn_into_known_zero_or_fresh_times() {
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        scan.add(
+            None,
+            Observation {
+                path: PathBuf::from("unavailable-metadata"),
+                kind: EntryKind::File,
+                object: None,
+                links: None,
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(7),
+                    allocated: Bytes::Unknown,
+                },
+                observed_at: SystemTime::now(),
+                modified_at: None,
+                created_at: None,
+            },
+            vec![],
+        );
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        let entry = snapshot.root();
+        assert_eq!(entry.coverage, Coverage::Complete);
+        assert_eq!(entry.subtree_bytes.apparent, Bytes::Partial(7));
+        assert_eq!(entry.subtree_bytes.allocated, Bytes::Unknown);
+        assert!(entry.modified_at.is_none());
+        assert!(entry.created_at.is_none());
+        assert!(entry.observed_at.is_some());
+    }
 
     #[test]
     fn a_file_vanishing_between_listing_and_metadata_emits_its_native_path() {

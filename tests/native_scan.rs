@@ -60,6 +60,13 @@ fn empty_root_and_invalid_root_have_distinct_results() {
         .open(&tree.0.join("absent"))
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let interrupted = NativeSnapshotProvider
+        .scan(&tree.0, None, |event| {
+            assert!(matches!(event, ScanEvent::Started(_)));
+            ControlFlow::Break(())
+        })
+        .unwrap_err();
+    assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
 }
 
 #[test]
@@ -133,6 +140,11 @@ fn reports_native_metadata_and_counts_each_path_but_charges_hard_links_once() {
     assert_eq!(original_entry.observed_bytes, alias_entry.observed_bytes);
     assert!(original_entry.observed_at.unwrap() >= snapshot.times().started_at);
     assert!(original_entry.observed_at.unwrap() <= snapshot.times().finished_at);
+    assert_ne!(original_entry.observed_at, original_entry.modified_at);
+    if let Some(birth) = original_entry.created_at {
+        assert_ne!(birth, old_time);
+    }
+    assert_eq!(snapshot.times().reference_at, snapshot.times().finished_at);
     #[cfg(unix)]
     assert!(
         original_entry.object.is_some(),
@@ -167,6 +179,22 @@ fn reports_native_metadata_and_counts_each_path_but_charges_hard_links_once() {
             .iter()
             .any(|(path, links)| path == &alias && *links == Some(2))
     );
+    let changed_time = old_time + Duration::from_secs(4);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(changed_time)
+        .unwrap();
+    let refreshed = NativeSnapshotProvider
+        .scan(&tree.0, Some(&snapshot), |_| ControlFlow::Continue(()))
+        .unwrap();
+    let updated = at(&refreshed, "docs/shared.dat");
+    assert_eq!(updated.modified_at, Some(changed_time));
+    assert_eq!(updated.created_at, original_entry.created_at);
+    assert_eq!(updated.id, original_entry.id);
+    assert_eq!(updated.object, original_entry.object);
+    assert!(updated.observed_at.unwrap() >= refreshed.times().started_at);
 }
 
 #[cfg(windows)]
@@ -209,14 +237,20 @@ fn cancelled_refresh_preserves_unvisited_entries_and_their_ids() {
     fs::create_dir(tree.0.join("dir")).unwrap();
     fs::write(tree.0.join("dir/payload"), b"keep").unwrap();
     let previous = tree.scan();
+    let mut callbacks = 0;
     let partial = NativeSnapshotProvider
-        .scan(&tree.0, Some(&previous), |event| match event {
-            ScanEvent::Observed(entry) if entry.kind == EntryKind::Directory => {
-                ControlFlow::Break(())
+        .scan(&tree.0, Some(&previous), |event| {
+            callbacks += 1;
+            match event {
+                ScanEvent::Started(_) => ControlFlow::Continue(()),
+                ScanEvent::Observed(entry) if entry.kind == EntryKind::Directory => {
+                    ControlFlow::Break(())
+                }
+                event => panic!("callback after cancellation: {event:?}"),
             }
-            _ => ControlFlow::Continue(()),
         })
         .unwrap();
+    assert_eq!(callbacks, 2);
     let original = at(&previous, "dir/payload");
     let retained = at(&partial, "dir/payload");
     assert!(retained.stale);
@@ -232,6 +266,121 @@ fn cancelled_refresh_preserves_unvisited_entries_and_their_ids() {
     assert!(!at(&refreshed, "dir/payload").stale);
     assert_eq!(at(&refreshed, "dir/payload").id, original.id);
     assert_eq!(refreshed.root().coverage, Coverage::Complete);
+}
+
+#[test]
+fn cancelling_at_the_last_observation_does_not_complete_the_directory() {
+    let tree = Tree::new();
+    fs::write(tree.0.join("only-child"), b"last").unwrap();
+    let mut broke = false;
+    let partial = NativeSnapshotProvider
+        .scan(&tree.0, None, |event| {
+            assert!(!broke, "callback after cancellation: {event:?}");
+            if matches!(event, ScanEvent::Observed(entry) if entry.kind == EntryKind::File) {
+                broke = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert!(broke);
+    assert_eq!(partial.root().coverage, Coverage::Partial);
+    assert_eq!(partial.root().subtree_bytes.apparent, Bytes::Partial(4));
+    assert_eq!(partial.issues()[0].kind, io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn replacing_an_open_directory_discards_provisional_children_and_keeps_prior_rows_stale() {
+    let tree = Tree::new();
+    let root = tree.0.join("root");
+    let active = root.join("active");
+    let replacement = tree.0.join("replacement");
+    let retired = tree.0.join("retired");
+    fs::create_dir_all(&active).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    for number in 0..80 {
+        fs::write(active.join(format!("file-{number}")), b"old").unwrap();
+        fs::write(replacement.join(format!("file-{number}")), b"new object").unwrap();
+    }
+    fs::write(active.join("old-only"), b"old").unwrap();
+    fs::write(replacement.join("new-only"), b"new object").unwrap();
+    let previous = NativeSnapshotProvider.open(&root).unwrap();
+    let original_directory = at(&previous, "active");
+    let mut swapped = false;
+    let mut completion = None;
+    let partial = NativeSnapshotProvider
+        .scan(&root, Some(&previous), |event| {
+            match event {
+                ScanEvent::Observed(entry) if entry.path.parent() == Some(active.as_path()) => {
+                    assert_eq!(entry.bytes.apparent, Bytes::Known(3));
+                    if !swapped {
+                        fs::rename(&active, &retired).unwrap();
+                        fs::rename(&replacement, &active).unwrap();
+                        swapped = true;
+                    }
+                }
+                ScanEvent::DirectoryFinished { path, coverage } if path == active => {
+                    completion = Some(coverage);
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(swapped);
+    assert_eq!(completion, Some(Coverage::Unobserved));
+    assert_eq!(partial.root().coverage, Coverage::Partial);
+    assert_eq!(
+        partial.root().subtree_bytes.apparent,
+        Bytes::Partial(81 * 3)
+    );
+    assert!(
+        partial
+            .issues()
+            .iter()
+            .any(|issue| { issue.path == active && issue.message.contains("directory changed") })
+    );
+    for prior in previous
+        .entries()
+        .filter(|entry| entry.path.starts_with(&active))
+    {
+        let retained = partial.entry(prior.id).unwrap();
+        assert!(retained.stale);
+        assert_eq!(retained.object, prior.object);
+        if prior.id == original_directory.id {
+            assert!(retained.observed_at.unwrap() >= partial.times().started_at);
+        } else {
+            assert_eq!(retained.observed_at, prior.observed_at);
+        }
+    }
+
+    let refreshed = NativeSnapshotProvider
+        .scan(&root, Some(&partial), |_| ControlFlow::Continue(()))
+        .unwrap();
+    let refreshed_directory = at(&refreshed, "active");
+    assert_eq!(refreshed_directory.id, original_directory.id);
+    if original_directory.object.is_some() {
+        assert!(refreshed_directory.object.is_some());
+        assert_ne!(refreshed_directory.object, original_directory.object);
+    }
+    let original_file = at(&previous, "active/file-0");
+    let refreshed_file = at(&refreshed, "active/file-0");
+    assert_eq!(refreshed_file.id, original_file.id);
+    if original_file.object.is_some() {
+        assert!(refreshed_file.object.is_some());
+        assert_ne!(refreshed_file.object, original_file.object);
+    }
+    assert_eq!(refreshed.root().coverage, Coverage::Complete);
+    assert_eq!(
+        refreshed.root().subtree_bytes.apparent,
+        Bytes::Known(81 * 10)
+    );
+    assert!(
+        !refreshed
+            .entries()
+            .any(|entry| entry.stale || entry.path.ends_with("old-only"))
+    );
 }
 
 #[test]
@@ -302,6 +451,20 @@ fn unreadable_directory_keeps_last_known_entries_and_downgrades_coverage() {
             issue.path == blocked && issue.kind == io::ErrorKind::PermissionDenied
         })
     );
+    fs::write(blocked.join("last"), b"updated").unwrap();
+    fs::write(blocked.join("new"), b"another").unwrap();
+    let recovered = NativeSnapshotProvider
+        .scan(&tree.0, Some(&partial), |_| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(recovered.root().coverage, Coverage::Complete);
+    assert_eq!(recovered.root().subtree_bytes.apparent, Bytes::Known(14));
+    assert!(recovered.issues().is_empty());
+    let refreshed = at(&recovered, "blocked/last");
+    assert_eq!(refreshed.id, at(&previous, "blocked/last").id);
+    assert_eq!(refreshed.observed_bytes.apparent, Bytes::Known(7));
+    assert!(refreshed.observed_at.unwrap() >= recovered.times().started_at);
+    assert!(!refreshed.stale);
+    assert!(!at(&recovered, "blocked/new").stale);
 }
 
 #[cfg(unix)]
@@ -371,6 +534,10 @@ fn windows_file_symlinks_do_not_read_their_targets() {
     let snapshot = tree.scan();
     assert_eq!(at(&snapshot, "link").kind, EntryKind::Symlink);
     assert_eq!(at(&snapshot, "broken").kind, EntryKind::Symlink);
+    assert_eq!(
+        at(&snapshot, "link").observed_bytes.allocated,
+        Bytes::Unknown
+    );
     assert_eq!(snapshot.root().descendants.files, 1);
     assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Known(7));
 }
