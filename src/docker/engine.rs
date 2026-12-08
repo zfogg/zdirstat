@@ -441,15 +441,19 @@ mod tests {
         let (stop, stopped) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            writeln!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            receive_request(&mut socket, "/version");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
             let _ = stopped.recv_timeout(Duration::from_secs(3));
         });
-        let error = engine
-            .get("default", "read fixture", "/version")
-            .unwrap_err();
-        assert_eq!(error.kind, DockerErrorKind::TimedOut);
+        let result = engine.get("default", "read fixture", "/version");
         stop.send(()).unwrap();
         server.join().unwrap();
+        assert_eq!(result.unwrap_err().kind, DockerErrorKind::TimedOut);
     }
 
     #[test]
