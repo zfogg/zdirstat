@@ -24,13 +24,23 @@ pub fn run(
     options: Options,
     renderer: impl FrameSource,
 ) -> Result<(), FrameError> {
+    with_terminal("the disk map", options.mouse, |terminal| {
+        event_loop(terminal, MapApp::new(snapshot, options, renderer))
+    })
+}
+
+pub(super) fn with_terminal(
+    view: &str,
+    mouse: bool,
+    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("the disk map requires an interactive terminal").into());
+        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
     }
     let mut session = Session::default();
-    session.enter(options.mouse)?;
+    session.enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = event_loop(&mut terminal, MapApp::new(snapshot, options, renderer));
+    let result = run(&mut terminal);
     let restored = session.restore();
     result.and(restored.map_err(Into::into))
 }

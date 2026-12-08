@@ -20,6 +20,7 @@ use zdirstat::{
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     tui::{self, FrameError, TerminalMapSource},
+    volumes,
 };
 
 mod local_input;
@@ -49,7 +50,19 @@ fn command() -> Command {
             Arg::new("tui")
                 .long("tui")
                 .action(ArgAction::SetTrue)
-                .help("Open a keyboard-driven disk map in your terminal"),
+                .help("Open an interactive view in your terminal"),
+            Arg::new("volumes")
+                .long("volumes")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["path", "scan", "output-file", "format", "width", "height", "metric"])
+                .help("Inspect mounted filesystems and disk images"),
+            Arg::new("disk-image")
+                .long("disk-image")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires("volumes")
+                .help("Inspect an additional local backing image (repeatable)"),
             Arg::new("no-mouse")
                 .long("no-mouse")
                 .action(ArgAction::SetTrue)
@@ -89,7 +102,7 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png")
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --volumes [--tui] [--disk-image PATH]")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -433,6 +446,26 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    if options.get_flag("volumes") {
+        let paths: Vec<_> = options
+            .get_many::<PathBuf>("disk-image")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let report = volumes::inspect(&paths);
+        let result = if options.get_flag("tui") {
+            tui::run_volumes(&report, glyphs, output_palette)
+        } else {
+            let mut stdout = stdout.lock();
+            report
+                .lines(glyphs)
+                .into_iter()
+                .try_for_each(|line| writeln!(stdout, "{line}"))
+                .map_err(Into::into)
+        };
+        return finish(result, appearance);
+    }
     let output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
@@ -472,6 +505,10 @@ fn main() -> ExitCode {
             )
         }
     });
+    finish(result, appearance)
+}
+
+fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

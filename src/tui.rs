@@ -4,12 +4,14 @@ mod input;
 mod renderer;
 mod state;
 mod terminal;
+mod volumes;
 mod widgets;
 
 pub use input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::run;
+pub use volumes::run_volumes;
 pub use widgets::MapApp;
 
 use std::borrow::Cow;
