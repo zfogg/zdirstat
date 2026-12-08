@@ -67,16 +67,26 @@ fn run_app(
     vim: bool,
     configuration: Option<(Config, Scope, TerminalPalette)>,
 ) -> Result<(), FrameError> {
+    with_terminal("the disk map", options.mouse, |terminal| {
+        let mut app = MapApp::new(snapshot, options, renderer);
+        app.set_vim(vim);
+        app.set_config_available(configuration.is_some());
+        event_loop(terminal, app, configuration, vim)
+    })
+}
+
+pub(super) fn with_terminal(
+    view: &str,
+    mouse: bool,
+    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("the disk map requires an interactive terminal").into());
+        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
     }
     let mut session = Session::default();
-    session.enter(options.mouse)?;
+    session.enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut app = MapApp::new(snapshot, options, renderer);
-    app.set_vim(vim);
-    app.set_config_available(configuration.is_some());
-    let result = event_loop(&mut terminal, app, configuration, vim);
+    let result = run(&mut terminal);
     let restored = session.restore();
     result.and(restored.map_err(Into::into))
 }
