@@ -255,7 +255,7 @@ impl Client {
                     .await
                     .map_err(protocol)?;
             let result = async {
-                let response = sender.send_request(request).await.map_err(protocol)?;
+                let response = sender.send_request(request).await.map_err(http_error)?;
                 let status = response.status();
                 let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
                     .collect()
@@ -268,7 +268,7 @@ impl Client {
             tokio::select! {
                 response = &mut result => response,
                 done = &mut connection => {
-                    done.map_err(protocol)?;
+                    done.map_err(http_error)?;
                     result.await
                 }
             }
@@ -317,6 +317,14 @@ fn protocol(error: impl std::fmt::Display) -> Error {
     Error::Protocol(error.to_string())
 }
 
+fn http_error(error: hyper::Error) -> Error {
+    if error.is_closed() || error.is_canceled() || error.is_incomplete_message() {
+        Error::Disconnected
+    } else {
+        protocol(error)
+    }
+}
+
 fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
     use tokio_tungstenite::tungstenite::Error as WsError;
     match error {
@@ -329,7 +337,12 @@ fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
                 .unwrap_or("WebSocket upgrade failed")
                 .into(),
         },
-        WsError::ConnectionClosed | WsError::AlreadyClosed | WsError::Io(_) => Error::Disconnected,
+        WsError::ConnectionClosed
+        | WsError::AlreadyClosed
+        | WsError::Io(_)
+        | WsError::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        ) => Error::Disconnected,
         other => protocol(other),
     }
 }

@@ -513,33 +513,44 @@ fn main() -> ExitCode {
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
-        local_input::open(root)
+        local_input::open(root).map(|snapshot| (snapshot, None))
     };
-    let result = snapshot.and_then(|snapshot| {
-        if let Some(archive) = snapshot.archive()
-            && let Some(Output::Text(path) | Output::Png(path, _)) = &output
-            && std::fs::canonicalize(path)
-                .is_ok_and(|destination| destination == archive.container())
-        {
-            return Err(format!("output path {path:?} refers to the input archive").into());
-        }
-        report_scan(&snapshot, appearance);
-        if let Some(output) = output {
-            render(&snapshot, output, metric, glyphs, appearance)
+    let result = snapshot.and_then(|(snapshot, catch_up)| {
+        let rendered = || -> Result<(), FrameError> {
+            if let Some(archive) = snapshot.archive()
+                && let Some(Output::Text(path) | Output::Png(path, _)) = &output
+                && std::fs::canonicalize(path)
+                    .is_ok_and(|destination| destination == archive.container())
+            {
+                return Err(format!("output path {path:?} refers to the input archive").into());
+            }
+            report_scan(&snapshot, appearance);
+            if let Some(output) = output {
+                render(&snapshot, output, metric, glyphs, appearance)
+            } else {
+                tui::run_configured(
+                    &snapshot,
+                    tui::Options {
+                        metric,
+                        glyphs,
+                        mouse: !options.get_flag("no-mouse"),
+                        ..tui::Options::default()
+                    },
+                    TerminalMapSource::new(output_palette),
+                    config.map_or_else(|| config_cli::startup(options), Ok)?,
+                    config_cli::scope(options),
+                    output_palette,
+                )
+            }
+        };
+        let result = rendered();
+        if let Some(catch_up) = catch_up {
+            // Publish cached stdout before waiting for the background admission.
+            let flushed = stdout.lock().flush();
+            catch_up.finish();
+            result.and(flushed.map_err(Into::into))
         } else {
-            tui::run_configured(
-                &snapshot,
-                tui::Options {
-                    metric,
-                    glyphs,
-                    mouse: !options.get_flag("no-mouse"),
-                    ..tui::Options::default()
-                },
-                TerminalMapSource::new(output_palette),
-                config.map_or_else(|| config_cli::startup(options), Ok)?,
-                config_cli::scope(options),
-                output_palette,
-            )
+            result
         }
     });
     finish(result, appearance)

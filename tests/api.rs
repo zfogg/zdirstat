@@ -1,0 +1,672 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, SystemTime},
+};
+
+use pkcs8::{EncodePrivateKey, LineEnding, PrivateKeyInfoRef, der::Decode};
+use zdirstat::{
+    api::{
+        Api, Client, Error, Gap, ListenerConfig, PageFilter, Query, QueryRequest, Refresh,
+        RefreshReply, SnapshotData, SnapshotResponse, StreamEvent, Subscription,
+    },
+    index::{Change, Commit, Index, Revision, Update},
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn binary(cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    command
+        .current_dir(cwd)
+        .env("XDG_CONFIG_HOME", cwd.join("xdg"))
+        .env_remove("ZDIRSTAT_ENDPOINT")
+        .env_remove("ZDIRSTAT_API_TOKEN_FILE")
+        .env_remove("ZDIRSTAT_API_CA_FILE");
+    command
+}
+
+struct Server(Child);
+
+impl Server {
+    fn start(command: &mut Command) -> (Self, String) {
+        let mut server = Self(command.stdout(Stdio::piped()).spawn().unwrap());
+        let output = server.0.stdout.take().unwrap();
+        let (send, roots) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Some(endpoint) = line.strip_prefix("zdirstat API listening at ")
+                    && send.send(endpoint.to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let endpoint = roots.recv_timeout(WAIT).expect("API startup endpoint");
+        (server, endpoint)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn next_commit(stream: &mut Subscription) -> Commit {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv().await.unwrap() {
+                return commit;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
+    use axum::{Json, Router, routing::post};
+    use tokio::sync::{Notify, oneshot};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cached"), b"1234567").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    // The binary can only get the seven cached bytes over the API.
+    fs::remove_file(root.join("cached")).unwrap();
+    let response = SnapshotResponse {
+        watermark: Revision(1),
+        snapshot: Some(SnapshotData {
+            root: snapshot.root().id,
+            entries: snapshot.entries().cloned().collect(),
+            times: snapshot.times(),
+            issues: vec![],
+            completed_scan: None,
+            subtree_scans: vec![],
+        }),
+    };
+    let release = Arc::new(Notify::new());
+    let refresh_arrived = Arc::new(Notify::new());
+    let routes = Router::new()
+        .route("/v1/snapshot", post(move || async move { Json(response) }))
+        .route(
+            "/v1/refresh",
+            post({
+                let release = release.clone();
+                let refresh_arrived = refresh_arrived.clone();
+                move || async move {
+                    refresh_arrived.notify_one();
+                    release.notified().await;
+                    Json(RefreshReply::Queued)
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let mut child = Server(
+        binary(temp.path())
+            .args(["--indexed", "--endpoint", &endpoint, "--metric", "apparent"])
+            .arg(root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pipe = child.0.stdout.take().unwrap();
+    let (visible, stdout) = oneshot::channel();
+    thread::spawn(move || {
+        let mut visible = Some(visible);
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if line.contains("Apparent: 7 B")
+                && let Some(visible) = visible.take()
+            {
+                let _ = visible.send(());
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        refresh_arrived.notified().await;
+        stdout.await.expect("cached stdout");
+    })
+    .await
+    .expect("map visible while refresh is in flight");
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "stdout exited before refresh admission"
+    );
+    release.notify_one();
+    let status = tokio::task::spawn_blocking(move || child.0.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(status.success());
+    server.abort();
+}
+
+#[tokio::test]
+async fn foreground_binary_and_indexed_clients_share_committed_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let root = dir.join("tree with spaces");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("initial.txt"), b"123456789").unwrap();
+    #[cfg(unix)]
+    let native_name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"native-\xFF".to_vec())
+    };
+    #[cfg(windows)]
+    let native_name = std::ffi::OsString::from("native-λ");
+    fs::write(root.join(&native_name), b"!").unwrap();
+    let state = dir.join("database");
+    let start = |command: &mut Command| {
+        command
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(&state)
+            .arg("--root")
+            .arg(&root);
+    };
+    let mut command = binary(dir);
+    start(&mut command);
+    let (server, endpoint) = Server::start(&mut command);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let initial = client.status().await.unwrap();
+    assert_eq!(initial.pid, server.0.id());
+    assert_eq!(initial.watermark, Revision(0));
+    assert_eq!(initial.roots[0].root, root);
+    assert_eq!(initial.roots[0].reference_at, None);
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
+    assert!(matches!(
+        client.refresh(dir).await,
+        Err(Error::Response { status: 403, .. })
+    ));
+    let port = url::Url::parse(&endpoint).unwrap().port().unwrap();
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        let ipv6 = Client::new(&format!("http://[::1]:{port}"), None, None).unwrap();
+        assert_eq!(ipv6.status().await.unwrap().pid, initial.pid);
+    }
+
+    let config = dir.join("selected.toml");
+    fs::write(&config, format!("[api]\nendpoint = {endpoint:?}\n")).unwrap();
+    let map = binary(dir)
+        .args(["--indexed", "--api-config"])
+        .arg(&config)
+        .args(["--metric", "apparent", "--color", "never"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        map.status.success(),
+        "{}",
+        String::from_utf8_lossy(&map.stderr)
+    );
+    assert!(String::from_utf8_lossy(&map.stdout).contains("Apparent: 10 B"));
+    let old = client.snapshot(&root).await.unwrap();
+    assert_eq!(old.watermark, Revision(1));
+    let snapshot = old.snapshot.unwrap().into_snapshot().unwrap();
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path.file_name() == Some(native_name.as_os_str()))
+    );
+
+    // The TUI reaches its terminal gate through the same indexed path even
+    // when invoked without an interactive console.
+    let tui = binary(dir)
+        .args(["--indexed", "--tui", "--endpoint", &endpoint])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&tui.stderr).contains("interactive terminal"));
+
+    let mut contender = binary(dir);
+    start(&mut contender);
+    let contention = contender.output().unwrap();
+    assert!(!contention.status.success());
+    assert!(String::from_utf8_lossy(&contention.stderr).contains("another zdirstat writer"));
+
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let status = client.status().await.unwrap();
+            if status
+                .progress
+                .iter()
+                .any(|item| item.phase == zdirstat::api::RefreshPhase::Complete)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let latest = client.snapshot(&root).await.unwrap();
+
+    drop(server);
+    let unavailable = binary(dir)
+        .args(["--indexed", "--endpoint", &endpoint])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("Start zdirstat server"));
+    let mut restart = binary(dir);
+    start(&mut restart);
+    let (_server, endpoint) = Server::start(&mut restart);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut late = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(next_commit(&mut late).await.revision, Revision(1));
+    let reopened = client.snapshot(&root).await.unwrap();
+    assert_eq!(reopened, latest);
+}
+
+struct FakeRefresh(PathBuf);
+
+impl Refresh for FakeRefresh {
+    fn roots(&self) -> Vec<PathBuf> {
+        vec![self.0.clone()]
+    }
+
+    fn request(&self, _: &Path) -> RefreshReply {
+        RefreshReply::Fresh
+    }
+}
+
+#[tokio::test]
+async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("initial.TXT");
+    fs::write(&file, b"original").unwrap();
+    let db = temp.path().join("index.sqlite3");
+    let index = Index::open(&db).unwrap();
+    let initial = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[initial]).unwrap().unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(next_commit(&mut stream).await.revision, Revision(1));
+    let page = |after, watermark, filter| QueryRequest {
+        root: root.clone(),
+        watermark,
+        query: Query::Page {
+            after,
+            limit: 1,
+            filter,
+        },
+    };
+    let first_page = client
+        .query(&page(None, None, PageFilter::All))
+        .await
+        .unwrap();
+    assert_eq!(first_page.entries.len(), 1);
+    let last_page = client
+        .query(&page(first_page.next, Some(Revision(1)), PageFilter::All))
+        .await
+        .unwrap();
+    assert_eq!(last_page.entries[0].entry.path, file);
+    assert_eq!(last_page.next, None);
+    let filtered = client
+        .query(&page(
+            None,
+            None,
+            PageFilter::Extension {
+                suffix: "txt".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(filtered.entries, last_page.entries);
+
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM entries;")
+        .unwrap();
+    // Reads use their committed WAL view even while uncommitted changes exist.
+    let cached = tokio::time::timeout(WAIT, client.snapshot(&root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.watermark, Revision(1));
+    assert_eq!(cached.snapshot.unwrap().entries.len(), 2);
+    writer.execute_batch("ROLLBACK; CREATE TRIGGER refuse_commit BEFORE INSERT ON commits BEGIN SELECT RAISE(ABORT, 'test rollback'); END;").unwrap();
+    let remove = Update::changes(
+        root.clone(),
+        Revision(1),
+        vec![Change::Remove {
+            path: file,
+            at: SystemTime::now(),
+        }],
+    );
+    assert!(index.commit(std::slice::from_ref(&remove)).is_err());
+    assert_eq!(client.status().await.unwrap().watermark, Revision(1));
+    assert_eq!(
+        client
+            .query(&page(
+                None,
+                None,
+                PageFilter::Extension {
+                    suffix: "txt".into()
+                }
+            ))
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    writer.execute_batch("DROP TRIGGER refuse_commit").unwrap();
+
+    let committed = index.commit(&[remove]).unwrap().unwrap();
+    assert_eq!(committed.revision, Revision(2));
+    let error = client
+        .query(&page(first_page.next, Some(Revision(1)), PageFilter::All))
+        .await
+        .unwrap_err();
+    assert!(error.watermark_changed());
+    assert_eq!(
+        client
+            .snapshot(&root)
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    // SQLite has committed; subscribers wait for the writer's publication stage.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), next_commit(&mut stream))
+            .await
+            .is_err()
+    );
+    api.publish(std::slice::from_ref(&committed)).unwrap();
+    api.publish(std::slice::from_ref(&committed)).unwrap();
+    assert_eq!(next_commit(&mut stream).await, committed);
+    drop(stream);
+
+    let mut reconnect = client.subscribe(Revision(1)).await.unwrap();
+    assert_eq!(next_commit(&mut reconnect).await.revision, Revision(2));
+    let mut ahead = client.subscribe(Revision(99)).await.unwrap();
+    assert_eq!(
+        ahead.recv().await.unwrap(),
+        StreamEvent::Resnapshot {
+            watermark: Revision(2),
+            reason: Gap::Ahead
+        }
+    );
+
+    writer
+        .execute("DELETE FROM commits WHERE revision = 1", [])
+        .unwrap();
+    let mut missing = client.subscribe(Revision(0)).await.unwrap();
+    loop {
+        if let StreamEvent::Resnapshot { watermark, reason } = missing.recv().await.unwrap() {
+            assert_eq!((watermark, reason), (Revision(2), Gap::Missing));
+            break;
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn bounded_websocket_admission_releases_idle_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let index = Index::open(root.join("index.sqlite3")).unwrap();
+    let api = Api::new(index, Arc::new(FakeRefresh(root))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut idle_subscribers = Vec::new();
+    for _ in 0..32 {
+        idle_subscribers.push(client.subscribe(Revision(0)).await.unwrap());
+    }
+    assert!(matches!(
+        client.subscribe(Revision(0)).await,
+        Err(Error::Response { status: 503, .. })
+    ));
+    assert_eq!(client.status().await.unwrap().watermark, Revision(0));
+    idle_subscribers.clear();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match client.subscribe(Revision(0)).await {
+                Ok(mut stream) => {
+                    assert_eq!(
+                        stream.recv().await.unwrap(),
+                        StreamEvent::Ready {
+                            watermark: Revision(0)
+                        }
+                    );
+                    break;
+                }
+                Err(Error::Response { status: 503, .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let root = dir.join("source");
+    fs::create_dir(&root).unwrap();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let certfile = dir.join("cert.pem");
+    fs::write(&certfile, cert.pem()).unwrap();
+    let key = dir.join("key.pem");
+    let password = "throwaway-test-credential";
+    let encoded = signing_key.serialize_der();
+    let encrypted = PrivateKeyInfoRef::from_der(&encoded)
+        .unwrap()
+        .to_pkcs8_encrypted_pem(password, LineEnding::LF)
+        .unwrap();
+    fs::write(&key, encrypted.as_bytes()).unwrap();
+    let token = dir.join("token");
+    fs::write(&token, "test-bearer-from-file\r\n").unwrap();
+    let password_file = dir.join("password");
+    fs::write(&password_file, format!("{password}\n")).unwrap();
+
+    let tls = |command: &mut Command, state: &str| {
+        command
+            .arg("server")
+            .arg("--data-dir")
+            .arg(dir.join(state))
+            .arg("--root")
+            .arg(&root)
+            .arg("--tls-cert")
+            .arg(&certfile)
+            .arg("--tls-key")
+            .arg(&key)
+            .arg("--token-file")
+            .arg(&token);
+    };
+    let mut command = binary(dir);
+    tls(&mut command, "live");
+    let (_live, endpoint) = Server::start(
+        command
+            .args(["--port", "0", "--tls-key-password-file"])
+            .arg(&password_file),
+    );
+    let address = url::Url::parse(&endpoint).unwrap();
+    assert_eq!(address.scheme(), "https");
+    let client = Client::new(&endpoint, Some(&token), Some(&certfile)).unwrap();
+    assert_eq!(client.status().await.unwrap().watermark, Revision(0));
+    let mut wss = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(
+        wss.recv().await.unwrap(),
+        StreamEvent::Ready {
+            watermark: Revision(0)
+        }
+    );
+    let root = fs::canonicalize(root.clone()).unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    assert_eq!(next_commit(&mut wss).await.revision, Revision(1));
+    let unauthenticated = Client::new(&endpoint, None, Some(&certfile)).unwrap();
+    assert!(matches!(
+        unauthenticated.status().await,
+        Err(Error::Response { status: 401, .. })
+    ));
+    assert!(matches!(
+        unauthenticated.subscribe(Revision(0)).await,
+        Err(Error::Response { status: 401, .. })
+    ));
+    let untrusted = Client::new(&endpoint, Some(&token), None).unwrap();
+    assert!(matches!(untrusted.status().await, Err(Error::Transport(_))));
+    assert!(matches!(
+        untrusted.subscribe(Revision(0)).await,
+        Err(Error::Transport(_))
+    ));
+
+    let root = root.as_path();
+    let separated_secret = "wrong password WITH spaces";
+    let mut wrong = binary(dir);
+    tls(&mut wrong, "wrong-password");
+    let failed = wrong
+        .args([
+            "--port",
+            &address.port().unwrap().to_string(),
+            "--tls-key-password",
+            separated_secret,
+        ])
+        .output()
+        .unwrap();
+    let failure = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(
+        failure.contains("cannot unlock encrypted PKCS#8 TLS key"),
+        "{failure}"
+    );
+    assert!(!failure.contains(separated_secret));
+    assert!(failed.stdout.is_empty());
+
+    let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let other_cert = dir.join("other.pem");
+    fs::write(&other_cert, other.cert.pem()).unwrap();
+    let failed = binary(dir)
+        .args([
+            "server",
+            "--port",
+            &address.port().unwrap().to_string(),
+            "--data-dir",
+        ])
+        .arg(dir.join("wrong-pair"))
+        .arg("--root")
+        .arg(root)
+        .arg("--tls-cert")
+        .arg(other_cert)
+        .arg("--tls-key")
+        .arg(&key)
+        .arg(format!("--tls-key-password={password}"))
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let failure = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        failure.contains("invalid TLS certificate and key pair"),
+        "{failure}"
+    );
+    assert!(!failure.contains(password));
+}
+
+#[test]
+fn explicit_bind_failures_and_argument_errors_are_actionable() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let failed = binary(dir)
+        .args([
+            "server",
+            "--address",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--data-dir",
+        ])
+        .arg(dir.join("occupied"))
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        error.contains(&format!("cannot bind zdirstat API at 127.0.0.1:{port}")),
+        "{error}"
+    );
+
+    if let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+        let port = occupied.local_addr().unwrap().port().to_string();
+        let failed = binary(dir)
+            .args(["server", "--address6", "::1", "--port", &port, "--data-dir"])
+            .arg(dir.join("occupied6"))
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            error.contains(&format!("cannot bind zdirstat API at [::1]:{port}")),
+            "{error}"
+        );
+    }
+
+    for command in [
+        vec![
+            "--address",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--data-dir",
+            "unencrypted",
+        ],
+        vec!["--tls-cert", "missing.pem"],
+        vec!["--tls-key-password=sensitive-value", "--does-not-exist"],
+    ] {
+        let failed = binary(dir).arg("server").args(command).output().unwrap();
+        assert!(!failed.status.success());
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("sensitive-value"));
+        assert!(failed.stdout.is_empty());
+    }
+}
