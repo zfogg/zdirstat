@@ -95,10 +95,44 @@ fn help_lists_positional_commands_and_flags() {
         "zdirstat --tui ~/src",
         "--output-file",
         "--no-mouse",
+        "--vim-bindings[=<true|false>]",
     ] {
         assert!(help.contains(expected), "{help}");
     }
     assert!(!help.contains("--scan"), "{help}");
+}
+
+#[test]
+fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("tree")).unwrap();
+    for flag in [
+        "--vim-bindings",
+        "--vim-bindings=true",
+        "--vim-bindings=false",
+        "--vim-keys",
+        "--vim-keys=false",
+    ] {
+        let result = zdirstat()
+            .current_dir(temp.path())
+            .args(["--tui", flag, "tree"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{flag}: {error}");
+        assert!(error.contains("interactive terminal"), "{flag}: {error}");
+    }
+    for args in [
+        vec!["--vim-bindings"],
+        vec!["--tui", "--vim-bindings=maybe"],
+    ] {
+        let result = zdirstat()
+            .current_dir(temp.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Read-only disk map
 
-Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **D** opens scrollable details and **Tab** lists entries, including paths with no measurable area.
+Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **Tab** lists entries, including paths with no measurable area.
 
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
@@ -10,8 +10,12 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Return to an ancestor     | **Backspace**                                       | Click a breadcrumb ancestor             |
-| Show shortcuts            | **?**                                               |                                         |
-| Quit                      | **Q**, **Esc**, or **Ctrl+C**                       |                                         |
+| Toggle shortcuts          | **?**                                               |                                         |
+| Quit                      | **q**, **Esc**, or **Ctrl+C**                       |                                         |
+
+Use **?** or **Esc** to close shortcut help and return to the same pane. Use arrows and Page Up/Page Down to scroll the shortcuts. The modal captures keyboard and mouse input while open.
+
+Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
 An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
 
