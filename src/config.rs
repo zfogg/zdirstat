@@ -186,18 +186,33 @@ impl Config {
 
     fn layers(&self, selected: Option<&Scope>) -> Result<Vec<(Scope, ConfigFile)>, Error> {
         let mut scopes = vec![Scope::System];
-        if self.user.is_some() || selected == Some(&Scope::User) {
+        let selecting_user_path = if let Some(scope @ Scope::File(_)) = selected {
+            let explicit = self.path(scope)?;
+            [self.user.as_ref(), self.legacy_user.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|candidate| {
+                    explicit == *candidate
+                        || dunce::canonicalize(candidate)
+                            .ok()
+                            .is_some_and(|candidate| {
+                                dunce::canonicalize(&explicit)
+                                    .is_ok_and(|explicit| explicit == candidate)
+                            })
+                })
+        } else {
+            false
+        };
+        if !selecting_user_path && (self.user.is_some() || selected == Some(&Scope::User)) {
             scopes.push(Scope::User);
         }
-        if self.trusted_repo || selected == Some(&Scope::Repo) {
-            if selected == Some(&Scope::Repo) || self.repository()?.is_some() {
-                scopes.push(Scope::Repo);
-            }
+        if selected == Some(&Scope::Repo) || (self.trusted_repo && self.repository()?.is_some()) {
+            scopes.push(Scope::Repo);
         }
         if let Some(scope @ Scope::File(_)) = selected {
             scopes.push(scope.clone());
         }
-        let layers = scopes
+        scopes
             .into_iter()
             .map(|scope| {
                 let path = self.path(&scope)?;
@@ -206,8 +221,7 @@ impl Config {
                     .map_err(|error| Error::at("validate config", &file.destination, error))?;
                 Ok((scope, file))
             })
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(layers)
+            .collect()
     }
 
     fn path(&self, scope: &Scope) -> Result<PathBuf, Error> {
@@ -251,8 +265,11 @@ impl Config {
         if let Some(legacy) = &self.legacy_user
             && file_exists(legacy)?
         {
+            if !file_exists(path)? {
+                return Ok(legacy.clone());
+            }
             return Err(Error::message(format!(
-                "Legacy config exists at {}. Check {} for conflicting settings before migrating; use --config PATH to work on an individual file",
+                "Both legacy config {} and canonical config {} exist. Check for conflicts before migrating; use --config PATH to work on one file at a time",
                 legacy.display(),
                 path.display(),
             )));

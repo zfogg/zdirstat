@@ -45,6 +45,7 @@ unicode-width = "0.2"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5.0"
 windows-sys = { version = "0.61", features = [
   "Win32_Security",
   "Win32_Security_Authorization",

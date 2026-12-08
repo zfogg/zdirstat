@@ -9,9 +9,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, LocalFree},
     Security::{
-        ACL,
+        ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+        DACL_SECURITY_INFORMATION, GetAclInformation, GetSecurityDescriptorControl,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     },
@@ -56,14 +56,28 @@ impl Access {
         Ok(control & SE_DACL_PROTECTED as u16 != 0)
     }
 
-    fn bytes(&self) -> Option<&[u8]> {
-        // SAFETY: a non-null ACL points into the descriptor allocated by
-        // GetSecurityInfo, and the ACL's length is supplied by Windows.
-        unsafe {
-            self.dacl
-                .as_ref()
-                .map(|acl| slice::from_raw_parts(self.dacl.cast(), usize::from(acl.AclSize)))
+    fn bytes(&self) -> io::Result<Option<&[u8]>> {
+        if self.dacl.is_null() {
+            return Ok(None);
         }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: the descriptor contains the non-null ACL. GetAclInformation
+        // writes the initialized byte count, excluding extra allocation space.
+        let result = unsafe {
+            GetAclInformation(
+                self.dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the reported bytes are in use in the ACL we own.
+        Ok(Some(unsafe {
+            slice::from_raw_parts(self.dacl.cast(), info.AclBytesInUse as usize)
+        }))
     }
 }
 
@@ -101,7 +115,7 @@ pub(super) fn copy_access(source: &Path, replacement: &Path) -> io::Result<()> {
     };
     check(result)?;
     let actual = Access::read(&replacement)?;
-    if actual.protected()? != protected || actual.bytes() != expected.bytes() {
+    if actual.protected()? != protected || actual.bytes()? != expected.bytes()? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "could not preserve the destination access control list",

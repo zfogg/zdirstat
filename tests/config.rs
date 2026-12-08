@@ -1,5 +1,8 @@
 #[path = "config/cli.rs"]
 mod cli;
+#[cfg(windows)]
+#[path = "config/windows_acl.rs"]
+mod windows_acl;
 
 use std::{fs, path::Path};
 
@@ -194,7 +197,7 @@ fn create_edit_list_get_delete_in_each_scope_preserve_the_document() {
                 .kind(),
             ValueKind::OffsetDateTime
         );
-        assert_eq!(draft.get(&key(r#"cache."ci""#)).unwrap().is_some(), false);
+        assert!(draft.get(&key(r#"cache."ci""#)).unwrap().is_none());
         assert_eq!(
             draft
                 .get(&key(r#""cache.ci".enabled"#))
@@ -244,7 +247,9 @@ fn precedence_structural_shadowing_and_inherited_values() {
         draft.get(&vim).unwrap().unwrap().effective.unwrap().origin,
         Origin::File(Scope::File(_), _)
     ));
-    assert_eq!(draft.get(&key("alpha.x")).unwrap().is_none(), true);
+    let masked = draft.get(&key("alpha.x")).unwrap().unwrap();
+    assert!(masked.effective.is_none());
+    assert_eq!(masked.shadowed.unwrap().value.as_integer(), Some(3));
     assert!(
         draft
             .list()

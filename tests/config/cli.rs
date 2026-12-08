@@ -140,7 +140,15 @@ fn binary_crud_and_json_on_pipes() {
             output.contains(r"cache\.ci.time: 1979-05-27T07:32:00Z"),
             "{output}"
         );
-        assert!(output.contains(file.to_string_lossy().as_ref()), "{output}");
+        assert!(
+            output.contains(
+                dunce::canonicalize(&file)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{output}"
+        );
         successful(cli.run(&["config", "delete", r"cache\.ci.time", "--config", scope]));
         failed(
             cli.run(&["config", "get", r"cache\.ci.time", "--config", scope]),

@@ -117,6 +117,7 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
                     ("Selected file", &entry.local),
                     ("Merged TOML", &entry.saved),
                     ("Default", &entry.default),
+                    ("Shadowed TOML", &entry.shadowed),
                 ] {
                     lines.push(Line::styled(label, style(Muted)));
                     lines.push(Line::from(value.as_ref().map_or_else(
@@ -167,11 +168,13 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
                     style(Muted),
                 )
             } else {
-                match form.change() {
-                    Ok(_) => Line::styled(
-                        "Valid key and TOML syntax. Enter stages the change.",
-                        style(Success),
-                    ),
+                match form.change().and_then(|change| {
+                    let mut preview = view.draft.clone().expect("form opens with a draft");
+                    preview.stage(change)
+                }) {
+                    Ok(()) => {
+                        Line::styled("Valid change. Enter adds it to the draft.", style(Success))
+                    }
                     Err(error) => Line::styled(safe(&error.to_string()), style(Warning)),
                 }
             };
@@ -273,9 +276,20 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
     }
     let context = view.context();
     let hint = |action| view.input.key_label(context, action);
+    let vim_up = view
+        .input
+        .vim_label(context, Action::Move(crate::tui::Direction::Up));
+    let vim_down = view
+        .input
+        .vim_label(context, Action::Move(crate::tui::Direction::Down));
+    let movement = if !vim_up.is_empty() {
+        format!("{vim_up}/{vim_down} ")
+    } else {
+        String::new()
+    };
     let keys = match &view.screen {
         Screen::Browse if full => format!(
-            "{} Inspect  {} Filter  {} Create  {} Edit  {} Delete  {} File  {} Review",
+            "{movement}{} Inspect  {} Filter  {} Create  {} Edit  {} Delete  {} File  {} Review",
             hint(Action::Activate),
             hint(Action::Filter),
             hint(Action::Create),

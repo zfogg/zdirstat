@@ -192,6 +192,7 @@ pub fn run(
             saved: None,
             effective: None,
             default: None,
+            shadowed: None,
         })]
     } else if matches!(change.change, Change::DeleteFile) {
         draft.list()?
@@ -200,13 +201,11 @@ pub fn run(
     };
     let target = draft.destination().to_path_buf();
     if !dry_run {
-        if !json {
-            writeln!(
-                io::stderr().lock(),
-                "Writing target {}",
-                safe(&target.display().to_string())
-            )?;
-        }
+        writeln!(
+            io::stderr().lock(),
+            "Config target {}",
+            safe(&target.display().to_string())
+        )?;
         draft.save()?;
     }
     report(
@@ -250,6 +249,7 @@ fn report(
                     "saved": json_value(&entry.saved),
                     "local": json_value(&entry.local),
                     "default": json_value(&entry.default),
+                    "shadowed": json_value(&entry.shadowed),
                 })
             })
             .collect::<Vec<_>>();
@@ -314,6 +314,14 @@ fn report(
                 safe(&value.origin.to_string())
             )?,
             None => writeln!(output, "{}: <unset>", entry.key)?,
+        }
+        if let Some(value) = &entry.shadowed {
+            writeln!(
+                output,
+                "  Shadowed TOML: {}  [{}]",
+                safe(&value.toml()),
+                safe(&value.origin.to_string())
+            )?;
         }
         if let Some(saved) = &entry.saved
             && entry

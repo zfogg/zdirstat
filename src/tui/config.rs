@@ -109,25 +109,22 @@ impl ConfigView {
                 let Some(action) = self.input.resolve(key, context) else {
                     return Outcome::Wait;
                 };
+                #[cfg(windows)]
+                if action == Action::PasteClipboard {
+                    match clipboard_win::get_clipboard_string() {
+                        Ok(text) => return self.paste(&text),
+                        Err(error) => self.problem(format!(
+                            "Could not paste Windows clipboard text ({error:?})"
+                        )),
+                    }
+                    return Outcome::Redraw;
+                }
                 let screen = std::mem::take(&mut self.screen);
                 let (next, outcome) = self.act(screen, action);
                 self.screen = next;
                 outcome
             }
-            Event::Paste(text) => {
-                let literal = matches!(&self.screen, Screen::Form(form) if form.value_focus);
-                let Some(editor) = self.editor_mut() else {
-                    return Outcome::Wait;
-                };
-                if literal {
-                    editor.paste_literal(&text);
-                } else {
-                    editor.paste(&text);
-                }
-                self.input.clear();
-                self.notice = None;
-                Outcome::Redraw
-            }
+            Event::Paste(text) => self.paste(&text),
             Event::Resize(..) => Outcome::Redraw,
             Event::FocusLost => {
                 self.input.clear();
@@ -135,6 +132,24 @@ impl ConfigView {
             }
             _ => Outcome::Wait,
         }
+    }
+
+    fn paste(&mut self, text: &str) -> Outcome {
+        let literal = matches!(&self.screen, Screen::Form(form) if form.value_focus);
+        let Some(editor) = self.editor_mut() else {
+            return Outcome::Wait;
+        };
+        if literal {
+            editor.paste_literal(text);
+        } else {
+            editor.paste(text);
+        }
+        if matches!(self.screen, Screen::Filter(_)) {
+            self.focus = 0;
+        }
+        self.input.clear();
+        self.notice = None;
+        Outcome::Redraw
     }
 
     fn act(&mut self, screen: Screen, action: Action) -> (Screen, Outcome) {
@@ -156,7 +171,10 @@ impl ConfigView {
                     self.focus = 0;
                     Screen::Browse
                 }
-                action if editor.apply(action) => Screen::Filter(editor),
+                action if editor.apply(action) => {
+                    self.focus = 0;
+                    Screen::Filter(editor)
+                }
                 Action::Escape => Screen::Browse,
                 _ => Screen::Filter(editor),
             },
@@ -169,10 +187,16 @@ impl ConfigView {
                         next_scope: Some(draft.scope().clone()),
                         ..Default::default()
                     }),
-                    1 => {
-                        self.load(*draft);
-                        Screen::Browse
-                    }
+                    1 => match self.config.open(draft.scope().clone()) {
+                        Ok(fresh) => {
+                            self.load(fresh);
+                            Screen::Browse
+                        }
+                        Err(error) => {
+                            self.problem(error);
+                            Screen::Switch { draft, choice }
+                        }
+                    },
                     _ => Screen::Browse,
                 },
                 _ => {
@@ -232,11 +256,7 @@ impl ConfigView {
             };
             (entry.key.to_string(), local.toml())
         } else {
-            let key = self
-                .selected()
-                .filter(|entry| !file_allowed && entry.local.is_none())
-                .map_or_else(String::new, |entry| entry.key.to_string());
-            (key, String::new())
+            (String::new(), String::new())
         };
         self.input.clear();
         self.notice = None;
@@ -485,7 +505,8 @@ impl ConfigView {
                 path: Some(path), ..
             }) => Context::Editor(path.mode()),
             Screen::Picker(_) | Screen::Switch { .. } | Screen::Inspect(_) => Context::FilePicker,
-            Screen::Browse | Screen::Review(_) => Context::Config,
+            Screen::Browse => Context::Config,
+            Screen::Review(_) => Context::ConfigReview,
         }
     }
 
@@ -503,7 +524,11 @@ impl ConfigView {
     }
 
     fn filtered(&self) -> impl Iterator<Item = &Entry> {
-        let filter = self.filter.to_lowercase();
+        let filter = match &self.screen {
+            Screen::Filter(editor) => editor.text(),
+            _ => &self.filter,
+        }
+        .to_lowercase();
         self.entries.iter().filter(move |entry| {
             filter.is_empty()
                 || entry.key.to_string().to_lowercase().contains(&filter)

@@ -107,6 +107,7 @@ pub struct Entry {
     pub saved: Option<Located>,
     pub effective: Option<Located>,
     pub default: Option<Located>,
+    pub shadowed: Option<Located>,
 }
 
 #[derive(Clone, Debug)]
@@ -217,24 +218,24 @@ impl Draft {
     }
 
     pub fn get(&self, key: &KeyPath) -> Result<Option<Entry>, Error> {
-        let key = key.clone().canonical();
-        let (saved, effective) = self.resolved()?;
-        let entry = self.entry(key, &saved, &effective);
+        let entry = self.entry(key.clone().canonical(), &self.resolved()?);
         Ok(
-            (entry.local.is_some() || entry.effective.is_some() || entry.default.is_some())
+            (entry.local.is_some() || entry.effective.is_some() || entry.shadowed.is_some())
                 .then_some(entry),
         )
     }
 
     pub fn list(&self) -> Result<Vec<Entry>, Error> {
-        let (saved, effective) = self.resolved()?;
-        let mut keys = effective.keys().cloned().collect::<BTreeSet<_>>();
-        visit(self.document.as_table(), &mut Vec::new(), &mut |key, _| {
-            keys.insert(key);
-        });
+        let resolved = self.resolved()?;
+        let keys = resolved
+            .effective
+            .keys()
+            .chain(resolved.stored.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
         Ok(keys
             .into_iter()
-            .map(|key| self.entry(key, &saved, &effective))
+            .map(|key| self.entry(key, &resolved))
             .collect())
     }
 
@@ -247,6 +248,15 @@ impl Draft {
     pub fn retarget(&self, scope: Scope) -> Result<Self, Error> {
         let mut draft = self.config.open(scope)?;
         for row in &self.changes {
+            if draft.exists() && matches!(row.change, Change::CreateFile) {
+                if self.changes.len() == 1 {
+                    return Err(Error::message(format!(
+                        "Config already exists at {}",
+                        draft.path().display()
+                    )));
+                }
+                continue;
+            }
             draft.apply(row.change.clone(), true)?;
         }
         Ok(draft)
@@ -363,8 +373,9 @@ impl Draft {
         Ok(())
     }
 
-    fn resolved(&self) -> Result<(Settings, Settings), Error> {
+    fn resolved(&self) -> Result<Resolved, Error> {
         let mut saved = Settings::new();
+        let mut stored = Settings::new();
         for (index, (scope, file)) in self.layers.iter().enumerate() {
             let selected = self.file();
             let delete = self.deletes_file();
@@ -381,7 +392,9 @@ impl Draft {
             };
             let origin = Origin::File(scope.clone(), file.destination.clone());
             visit(doc.as_table(), &mut Vec::new(), &mut |key, item| {
-                merge(&mut saved, key, located(item, origin.clone()));
+                let value = located(item, origin.clone());
+                stored.insert(key.clone(), value.clone());
+                merge(&mut saved, key, value);
             });
         }
         let key = KeyPath::vim();
@@ -398,24 +411,34 @@ impl Draft {
                 },
             );
         }
-        Ok((saved, effective))
+        Ok(Resolved {
+            saved,
+            effective,
+            stored,
+        })
     }
 
-    fn entry(&self, key: KeyPath, saved: &Settings, effective: &Settings) -> Entry {
+    fn entry(&self, key: KeyPath, resolved: &Resolved) -> Entry {
         let local = lookup(&self.document, &key).map(|item| {
             located(
                 item,
                 Origin::File(self.scope().clone(), self.destination().into()),
             )
         });
+        let effective = setting_at(&resolved.effective, &key);
+        let shadowed = effective
+            .is_none()
+            .then(|| resolved.stored.get(&key).cloned())
+            .flatten();
         Entry {
             default: (key == KeyPath::vim()).then_some(Located {
                 value: Value::from(false),
                 origin: Origin::Default,
             }),
-            saved: setting_at(saved, &key),
-            effective: setting_at(effective, &key),
+            saved: setting_at(&resolved.saved, &key),
+            effective,
             local,
+            shadowed,
             key,
         }
     }
@@ -423,19 +446,31 @@ impl Draft {
 
 type Settings = BTreeMap<KeyPath, Located>;
 
+struct Resolved {
+    saved: Settings,
+    effective: Settings,
+    stored: Settings,
+}
+
 fn merge(dest: &mut Settings, key: KeyPath, incoming: Located) {
     let is_empty_table = incoming
         .value
         .as_inline_table()
         .is_some_and(InlineTable::is_empty);
-    if is_empty_table
-        && dest
-            .keys()
-            .any(|other| other != &key && other.0.starts_with(&key.0))
-    {
+    let subtree = dest
+        .range(key.clone()..)
+        .take_while(|(other, _)| other.0.starts_with(&key.0))
+        .map(|(other, _)| other.clone())
+        .collect::<Vec<_>>();
+    if is_empty_table && subtree.iter().any(|other| other != &key) {
         return;
     }
-    dest.retain(|other, _| !other.0.starts_with(&key.0) && !key.0.starts_with(&other.0));
+    for child in subtree {
+        dest.remove(&child);
+    }
+    for depth in 1..key.0.len() {
+        dest.remove(&KeyPath(key.0[..depth].to_vec()));
+    }
     dest.insert(key, incoming);
 }
 
