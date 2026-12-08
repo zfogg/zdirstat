@@ -9,6 +9,7 @@ use std::{
 use clap_builder::{
     Arg, ArgAction, ArgMatches, Command,
     builder::{PathBufValueParser, PossibleValuesParser},
+    error::ContextValue,
 };
 use zdirstat::{
     map::{
@@ -236,7 +237,7 @@ fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
     }
 }
 
-fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+fn escape_controls(message: &str) -> String {
     let mut safe_message = String::with_capacity(message.len());
     for ch in message.chars() {
         if ch.is_control() {
@@ -245,6 +246,11 @@ fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
             safe_message.push(ch);
         }
     }
+    safe_message
+}
+
+fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    let safe_message = escape_controls(message);
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
     let style = palette.anstyle(role);
@@ -384,10 +390,29 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(_) => {
-            let error = command()
+            let mut error = command()
                 .styles(error_palette.clap_styles())
                 .try_get_matches_from(&args)
                 .expect_err("same command with different styles must return the same error");
+            // Escape user input before Clap adds styles and diagnostic newlines.
+            let escaped: Vec<_> = error
+                .context()
+                .filter_map(|(kind, value)| match value {
+                    ContextValue::String(value) => {
+                        Some((kind, ContextValue::String(escape_controls(value))))
+                    }
+                    ContextValue::Strings(values) => Some((
+                        kind,
+                        ContextValue::Strings(
+                            values.iter().map(|value| escape_controls(value)).collect(),
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            for (kind, value) in escaped {
+                error.insert(kind, value);
+            }
             let _ = write!(
                 error_palette.stream(stderr.lock(), appearance.color),
                 "{}",

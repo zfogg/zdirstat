@@ -273,6 +273,15 @@ fn rejects_bad_requests_before_exporting() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported output extension"));
     assert!(!root.path().join("contradiction.jpg").exists());
+
+    let output = render(root.path())
+        .args(["--metric", "hostile\n\x1b[31m"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = std::str::from_utf8(&output.stderr).unwrap();
+    assert_plain(error, true);
+    assert!(error.contains(r"hostile\n\u{1b}[31m"), "{error}");
 }
 
 #[test]
