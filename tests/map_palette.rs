@@ -3,9 +3,10 @@ mod map;
 #[path = "support/snapshot.rs"]
 mod snapshot;
 
-use std::{collections::HashSet, ffi::OsStr, io::Write, path::Path};
+use std::{collections::HashSet, env, ffi::OsStr, io, io::Write, path::Path, process};
 
 use anstyle::{AnsiColor, Color as Ansi, RgbColor};
+use clap_builder::{Arg, Command};
 use ratatui_core::{
     buffer::Buffer,
     layout::Rect,
@@ -78,14 +79,24 @@ fn adapters_preserve_readable_label_pairs_at_each_color_depth() {
             let palette = TerminalPalette { theme, depth };
             let mut sibling_fills = HashSet::new();
             for role in roles.clone() {
-                let ansi = palette.anstyle(role);
                 let style = palette.ratatui(role);
-                let ink = actual_rgb(ansi.get_fg_color().unwrap());
-                let fill = actual_rgb(ansi.get_bg_color().unwrap());
+                let ink = ratatui_ansi(style.fg.unwrap());
+                let fill = ratatui_ansi(style.bg.unwrap());
+                let label = format!("{role:?}");
+                let ansi = palette.anstyle(role);
+                let streamed = stream_text(
+                    palette,
+                    ColorChoice::Auto,
+                    &format!("{ansi}{label}{ansi:#}"),
+                );
+                let expected_colors = format!("{}{}", sgr_color(ink, false), sgr_color(fill, true));
+                assert!(
+                    streamed.ends_with(&format!("{expected_colors}{label}\x1b[0m")),
+                    "{theme:?} {depth:?} {role:?}: {streamed:?}"
+                );
+                let (ink, fill) = (actual_rgb(ink), actual_rgb(fill));
                 let ratio = contrast(ink, fill);
                 assert!(ratio >= 4.5, "{theme:?} {depth:?} {role:?} {ratio:.2}:1");
-                assert_eq!(ratatui_rgb(style.fg.unwrap()), ink);
-                assert_eq!(ratatui_rgb(style.bg.unwrap()), fill);
                 if depth == TrueColor {
                     let png = theme.png_style(role);
                     assert_eq!((png.ink, png.fill), (ink, fill));
@@ -118,13 +129,13 @@ fn fixture_cells_preserve_labels_and_non_color_states_at_both_widths() {
                 let buffer = fixture_cells(palette, width);
                 assert_eq!(symbols(&buffer), symbols(&plain));
                 let selected = &buffer[(1, 1)];
-                assert_eq!(selected.symbol(), ">");
+                assert_eq!(row_text(&buffer, 1, 1, 8), ">old.dat");
                 assert!(
                     selected
                         .modifier
                         .contains(Modifier::UNDERLINED | Modifier::BOLD)
                 );
-                assert_eq!(buffer[(0, 13)].symbol(), "!");
+                assert_eq!(row_text(&buffer, 0, 13, 18), "! partial snapshot");
                 assert_eq!(buffer[(0, 0)].symbol(), "|");
                 assert_eq!(buffer[(1, 2)].symbol(), ".");
                 assert_eq!(buffer[(1, 12)].symbol(), "#");
@@ -155,23 +166,129 @@ fn redirected_and_disabled_text_emit_no_ansi_and_keep_content() {
         theme,
         depth: TrueColor,
     };
-    let style = colored.anstyle(Warning);
-    let line = format!("{style}! partial snapshot{style:#}\n");
-    let forced = ColorChoice::AlwaysAnsi;
-    let mut ansi = colored.stream(Vec::new(), forced);
-    ansi.write_all(line.as_bytes()).unwrap();
-    assert_eq!(ansi.into_inner(), line.as_bytes());
-    assert!(line.contains("\x1b[38;2;"));
-    assert_eq!(colored.clap_styles().get_error(), &colored.anstyle(Error));
-    for choice in [ColorChoice::Auto, ColorChoice::Never] {
+    let focus = colored.anstyle(Focus);
+    let warning = colored.anstyle(Warning);
+    let line = format!("{focus}>old.dat{focus:#}\n{warning}! partial snapshot{warning:#}\n");
+    for (choice, tty, no_color) in [
+        (ColorChoice::Auto, false, None),
+        (ColorChoice::Never, true, None),
+        (ColorChoice::Auto, true, Some(OsStr::new("1"))),
+    ] {
         let plain = TerminalPalette {
             theme,
-            depth: ColorDepth::resolve(choice, false, None, None, None),
+            depth: ColorDepth::resolve(
+                choice,
+                tty,
+                Some(OsStr::new("xterm-256color")),
+                Some(OsStr::new("truecolor")),
+                no_color,
+            ),
         };
-        let mut stream = plain.stream(Vec::new(), choice);
-        stream.write_all(line.as_bytes()).unwrap();
-        assert_eq!(stream.into_inner(), b"! partial snapshot\n");
-        assert_eq!(plain.clap_styles().get_header(), &anstyle::Style::new());
+        assert_eq!(
+            stream_text(plain, choice, &line),
+            ">old.dat\n! partial snapshot\n"
+        );
+    }
+}
+
+#[test]
+fn automatic_policy_strips_output_on_a_real_stdout_pipe() {
+    const PROBE: &str = "ZDIRSTAT_PALETTE_TEST_STDOUT_PIPE";
+    if env::var_os(PROBE).is_some() {
+        let choice = ColorChoice::Auto;
+        let stdout = io::stdout();
+        let depth = ColorDepth::for_stream(choice, &stdout);
+        assert_eq!(depth, Monochrome);
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth,
+        };
+        let mut stream = palette.stream(stdout, choice);
+        writeln!(stream, "\x1b[1;33m! partial snapshot (stdout pipe)\x1b[0m").unwrap();
+        return;
+    }
+
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "automatic_policy_strips_output_on_a_real_stdout_pipe",
+            "--nocapture",
+        ])
+        .env(PROBE, "1")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("! partial snapshot (stdout pipe)"));
+    assert!(!stdout.contains('\x1b'));
+}
+
+#[test]
+fn clap_renders_styled_and_plain_help_through_the_palette() {
+    let plain = TerminalPalette {
+        theme: Theme::Dark,
+        depth: Monochrome,
+    };
+    let expected = help(plain);
+    assert!(expected.contains("Usage: render"));
+    assert!(expected.contains("--scan <PATH>"));
+    assert!(expected.contains("Directory to scan"));
+    assert!(!expected.contains('\x1b'));
+
+    for theme in [Theme::Dark, Theme::Light] {
+        for depth in [TrueColor, Ansi256, Ansi16] {
+            let palette = TerminalPalette { theme, depth };
+            let output = stream_text(palette, ColorChoice::Auto, &help(palette));
+            for (role, label) in [(Focus, "Usage:"), (Text, "--scan"), (Muted, "<PATH>")] {
+                let style = palette.ratatui(role);
+                let ink = sgr_color(ratatui_ansi(style.fg.unwrap()), false);
+                let fill = sgr_color(ratatui_ansi(style.bg.unwrap()), true);
+                assert!(
+                    output.contains(&format!("{ink}{fill}{label}")),
+                    "{theme:?} {depth:?} {role:?}: {output:?}"
+                );
+            }
+            assert_eq!(stream_text(plain, ColorChoice::Never, &output), expected);
+        }
+    }
+}
+
+fn help(palette: TerminalPalette) -> String {
+    Command::new("render")
+        .about("Render a local disk map")
+        .arg(
+            Arg::new("scan")
+                .long("scan")
+                .value_name("PATH")
+                .help("Directory to scan"),
+        )
+        .styles(palette.clap_styles())
+        .render_help()
+        .ansi()
+        .to_string()
+}
+
+fn stream_text(palette: TerminalPalette, choice: ColorChoice, text: &str) -> String {
+    let mut stream = palette.stream(Vec::new(), choice);
+    stream.write_all(text.as_bytes()).unwrap();
+    String::from_utf8(stream.into_inner()).unwrap()
+}
+
+// Build the expected SGR bytes from Ratatui's colors using the terminal protocol.
+fn sgr_color(color: Ansi, background: bool) -> String {
+    let offset = if background { 10 } else { 0 };
+    let channel = 38 + offset;
+    match color {
+        Ansi::Rgb(RgbColor(r, g, b)) => format!("\x1b[{channel};2;{r};{g};{b}m"),
+        Ansi::Ansi256(index) => format!("\x1b[{channel};5;{}m", index.0),
+        Ansi::Ansi(color) => {
+            let index = color as u8;
+            let base = if index < 8 { 30 } else { 90 };
+            format!("\x1b[{}m", base + index % 8 + offset)
+        }
     }
 }
 
@@ -235,6 +352,12 @@ fn symbols(buffer: &Buffer) -> Vec<&str> {
     buffer.content().iter().map(|cell| cell.symbol()).collect()
 }
 
+fn row_text(buffer: &Buffer, start: u16, row: u16, len: u16) -> String {
+    (start..start + len)
+        .map(|column| buffer[(column, row)].symbol())
+        .collect()
+}
+
 fn contrast(ink: [u8; 3], fill: [u8; 3]) -> f64 {
     let luminance = |rgb: [u8; 3]| {
         let [r, g, b] = rgb.map(|channel| {
@@ -286,10 +409,10 @@ fn actual_rgb(color: Ansi) -> [u8; 3] {
     }
 }
 
-fn ratatui_rgb(color: Color) -> [u8; 3] {
+fn ratatui_ansi(color: Color) -> Ansi {
     let ansi16 = match color {
-        Color::Rgb(r, g, b) => return [r, g, b],
-        Color::Indexed(index) => return actual_rgb(anstyle::Ansi256Color(index).into()),
+        Color::Rgb(r, g, b) => return RgbColor(r, g, b).into(),
+        Color::Indexed(index) => return anstyle::Ansi256Color(index).into(),
         Color::Black => AnsiColor::Black,
         Color::Red => AnsiColor::Red,
         Color::Green => AnsiColor::Green,
@@ -308,5 +431,5 @@ fn ratatui_rgb(color: Color) -> [u8; 3] {
         Color::White => AnsiColor::BrightWhite,
         Color::Reset => panic!("a colored label must resolve to a concrete ink and fill"),
     };
-    actual_rgb(ansi16.into())
+    ansi16.into()
 }
