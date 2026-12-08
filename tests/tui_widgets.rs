@@ -1,0 +1,804 @@
+#[path = "support/map.rs"]
+mod map;
+#[path = "support/snapshot.rs"]
+mod snapshot;
+
+use std::{borrow::Cow, path::Path, time::Duration};
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier},
+};
+use zdirstat::{
+    map::{AgeBand, CellRect, CellTile, TerminalFrame, TileId},
+    palette::{ColorDepth, TerminalPalette, Theme as PaletteTheme},
+    snapshot::{ByteMetric, ByteSizes, Bytes, Counts, Coverage, Snapshot, SnapshotTimes},
+    tui::{
+        FrameError, FrameRequest, FrameSource, Glyphs, MapApp, MapFrame, Options, Outcome,
+        TerminalMapSource, Theme, run,
+    },
+};
+
+fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> {
+    let mut layout = map::layout();
+    layout.root = request.root;
+    layout.metric = request.metric;
+    if request.root == snapshot::DOCS {
+        layout
+            .tiles
+            .retain(|tile| matches!(tile.id, TileId::Entry(snapshot::OLD | snapshot::RECENT)));
+        layout.bounds.right = 48.0;
+    }
+    if request.viewport.scale() >= 2.0
+        && let Some(group) = layout
+            .tiles
+            .iter_mut()
+            .find(|tile| tile.id == map::SMALL_ITEMS)
+    {
+        // A zoom-dependent layout from the fixture double exposes the member.
+        group.id = TileId::Entry(snapshot::TINY);
+        group.members.clear();
+    }
+    let pane = request.pane;
+    let columns = pane.right - pane.left;
+    let rows = pane.bottom - pane.top;
+    let scale = request.viewport.scale();
+    let (left, top) = request.viewport.origin();
+    let x = |edge: f64| {
+        (f64::from(pane.left) + (edge / layout.bounds.right - left) * scale * f64::from(columns))
+            .round()
+            .clamp(f64::from(pane.left), f64::from(pane.right)) as u16
+    };
+    let y = |edge: f64| {
+        (f64::from(pane.top) + (edge / layout.bounds.bottom - top) * scale * f64::from(rows))
+            .round()
+            .clamp(f64::from(pane.top), f64::from(pane.bottom)) as u16
+    };
+    let mut cells = Vec::new();
+    let mut symbols = vec![vec![Cow::Borrowed(" "); usize::from(columns)]; usize::from(rows)];
+    for tile in &layout.tiles {
+        let rect = CellRect {
+            left: x(tile.rect.left),
+            right: x(tile.rect.right),
+            top: y(tile.rect.top),
+            bottom: y(tile.rect.bottom),
+        };
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            continue;
+        }
+        cells.push(CellTile { id: tile.id, rect });
+        let glyphs = match request.glyphs {
+            Glyphs::Ascii => ["#", ":", ".", "?"],
+            Glyphs::Utf8 => ["▓", "▒", "░", "·"],
+        };
+        let glyph = match tile.age.band {
+            AgeBand::Recent => glyphs[0],
+            AgeBand::Middle => glyphs[1],
+            AgeBand::Old => glyphs[2],
+            AgeBand::Unknown => glyphs[3],
+        };
+        for row in rect.top..rect.bottom {
+            for col in rect.left..rect.right {
+                symbols[usize::from(row - pane.top)][usize::from(col - pane.left)] =
+                    Cow::Borrowed(glyph);
+            }
+        }
+        if rect.right - rect.left >= 14 && rect.bottom - rect.top >= 5 {
+            let label = match tile.id {
+                TileId::Group(_) => "Other items",
+                TileId::Entry(snapshot::OLD) => "old.dat",
+                _ => "fixture tile",
+            };
+            let row = &mut symbols[usize::from(rect.top + 1 - pane.top)];
+            for (offset, byte) in label.bytes().enumerate() {
+                row[usize::from(rect.left + 1 - pane.left) + offset] =
+                    Cow::Owned(char::from(byte).to_string());
+            }
+        }
+    }
+    Ok(MapFrame {
+        layout,
+        cells: TerminalFrame::new(cells),
+        symbols,
+        age_legend: "Mtime <1d | 1-30d | >30d | unknown".into(),
+    })
+}
+
+type App<'a> = MapApp<'a, fn(&Snapshot, FrameRequest) -> Result<MapFrame, FrameError>>;
+
+fn draw(app: &mut MapApp<'_, impl FrameSource>, terminal: &mut Terminal<TestBackend>) {
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+}
+
+fn line(buf: &Buffer, row: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf[(x, row)].symbol())
+        .collect()
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn windows_reflow_details_and_keep_root_and_selection() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 120, 40);
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    for (width, height, details_row) in [(120, 40, 4), (80, 24, 4), (40, 12, 8), (22, 7, 4)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        assert!(line(buf, 0).contains("Root seed"));
+        assert!(line(buf, 1).contains("old.dat"));
+        assert!(line(buf, 3).contains("partial"));
+        assert!(
+            line(buf, details_row).contains("App 64 B | Alloc 40 B"),
+            "{width}x{height} {}",
+            line(buf, details_row)
+        );
+    }
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+}
+
+#[test]
+fn glyph_and_theme_choices_preserve_geometry_and_monochrome_focus() {
+    let seed = snapshot::snapshot(Path::new("tree-é"));
+    let area = Rect::new(0, 0, 80, 24);
+    for glyphs in [Glyphs::Ascii, Glyphs::Utf8] {
+        for theme in [Theme::Dark, Theme::Light, Theme::Monochrome] {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut app: App<'_> = MapApp::new(
+                &seed,
+                Options {
+                    glyphs,
+                    theme,
+                    ..Options::default()
+                },
+                fixture,
+            );
+            app.event(key(KeyCode::Down), area, 2.0).unwrap();
+            draw(&mut app, &mut terminal);
+            let buf = terminal.backend().buffer();
+            assert_eq!(buf[(0, 4)].symbol(), ">");
+            assert_eq!(
+                buf[(1, 4)].symbol(),
+                if glyphs == Glyphs::Ascii { "." } else { "░" }
+            );
+            assert_eq!(
+                buf[(0, 0)].bg,
+                match theme {
+                    Theme::Dark => Color::Rgb(13, 20, 32),
+                    Theme::Light => Color::Rgb(247, 249, 253),
+                    Theme::Monochrome => Color::Reset,
+                }
+            );
+            if glyphs == Glyphs::Ascii {
+                assert!(buf.content().iter().all(|cell| cell.symbol().is_ascii()));
+                assert!(line(buf, 0).contains("\\u{e9}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn shortcut_help_highlights_keys_in_each_theme() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    for theme in [Theme::Dark, Theme::Light, Theme::Monochrome] {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app: App<'_> = MapApp::new(
+            &seed,
+            Options {
+                theme,
+                ..Options::default()
+            },
+            fixture,
+        );
+        app.event(key(KeyCode::Char('?')), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        let row = line(buf, 9);
+        assert!(row.starts_with("Tab  List entries    D  Details"));
+        let second_key = row.find("D  Details").unwrap() as u16;
+        let accent = match theme {
+            Theme::Dark => Color::Rgb(89, 242, 223),
+            Theme::Light => Color::Rgb(0, 105, 93),
+            Theme::Monochrome => Color::Reset,
+        };
+        for column in [0, second_key] {
+            assert_eq!(buf[(column, 9)].fg, accent);
+            assert!(buf[(column, 9)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(column, 9)].bg, buf[(5, 9)].bg);
+        }
+        assert!(!buf[(5, 9)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 9)].fg == accent, theme == Theme::Monochrome);
+    }
+}
+
+#[test]
+fn mouse_uses_painted_cells_and_distinguishes_drag_from_click() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    draw(&mut app, &mut terminal);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    assert_eq!(terminal.backend().buffer()[(38, 5)].symbol(), "░");
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(drag, 39, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 39, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 3, 8), area, 2.0).unwrap();
+    app.event(mouse(up, 3, 8), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    app.event(mouse(MouseEventKind::ScrollUp, 38, 5), area, 2.0)
+        .unwrap();
+    let view = app.state().viewport();
+    assert!((view.origin().0 + (38.5 / 40.0) / view.scale() - 38.5 / 40.0).abs() < 1e-12);
+    app.event(mouse(MouseEventKind::ScrollUp, 38, 5), area, 2.0)
+        .unwrap();
+    draw(&mut app, &mut terminal);
+    // The group disappeared from the painted frame, but the previous identity
+    // is still available in details and the exposed member is pickable.
+    assert!(line(terminal.backend().buffer(), 1).contains("Other items"));
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(drag, 29, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 29, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    assert!(app.state().viewport().origin().0 > view.origin().0);
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 38, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+}
+
+#[test]
+fn keyboard_opens_directory_and_restores_view_without_mouse() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(
+        &seed,
+        Options {
+            mouse: false,
+            ..Options::default()
+        },
+        fixture,
+    );
+    app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
+    app.event(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)),
+        area,
+        2.0,
+    )
+    .unwrap();
+    let parent = app.state().viewport();
+    assert!(parent.origin().0 > 0.0);
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    assert_eq!(app.state().root(), snapshot::DOCS);
+    draw(&mut app, &mut terminal);
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
+    assert_eq!(app.state().viewport(), parent);
+    app.event(Event::Resize(40, 12), Rect::new(0, 0, 40, 12), 1.0)
+        .unwrap();
+    assert_eq!(app.state().viewport(), parent);
+    assert_eq!(
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            area,
+            2.0
+        )
+        .unwrap(),
+        Outcome::Quit
+    );
+}
+
+#[test]
+fn aggregate_leaves_open_details_with_enter_and_click() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 42, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 42, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+    assert!(line(terminal.backend().buffer(), 1).contains("tiny"));
+    assert!(line(terminal.backend().buffer(), 4).contains("App 8 B | Alloc 8 B"));
+
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 2, 6), area, 2.0).unwrap();
+    app.event(mouse(up, 2, 6), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::ALIAS))
+    );
+    assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
+    assert!(line(terminal.backend().buffer(), 4).contains("App 0 B | Alloc 0 B"));
+    assert!(line(terminal.backend().buffer(), 9).contains("Direct app 64 B | alloc 40 B"));
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
+}
+
+#[test]
+fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
+    let seed = snapshot::snapshot(Path::new("path-with-a-long-prefix/seed"));
+    let area = Rect::new(0, 0, 22, 7);
+    let mut terminal = Terminal::new(TestBackend::new(22, 7)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    for use_mouse in [false, true] {
+        app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+        app.event(key(KeyCode::End), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 5).contains("unknown"));
+        if use_mouse {
+            app.event(mouse(down, 2, 5), area, 2.0).unwrap();
+            app.event(mouse(up, 2, 5), area, 2.0).unwrap();
+        } else {
+            app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+        }
+        draw(&mut app, &mut terminal);
+        assert_eq!(
+            app.state().selection(),
+            Some(TileId::Entry(snapshot::UNKNOWN))
+        );
+        assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
+        assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
+        assert!(line(terminal.backend().buffer(), 4).contains("App 12 B | Alloc"));
+        assert!(line(terminal.backend().buffer(), 5).contains("unavailable"));
+        app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+        app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
+    }
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Home), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    assert_eq!(app.state().root(), snapshot::DOCS);
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::RECENT))
+    );
+    assert!(line(terminal.backend().buffer(), 3).starts_with("Dir complete"));
+    app.event(mouse(down, 2, 2), area, 2.0).unwrap();
+    app.event(mouse(up, 2, 2), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().root(), snapshot::ROOT);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
+    assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
+}
+
+#[test]
+fn queued_wheel_drag_and_resize_pick_only_painted_targets() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 80, 24);
+    let split = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let wheel = MouseEventKind::ScrollUp;
+    draw(&mut app, &mut terminal);
+    assert_eq!(terminal.backend().buffer()[(42, 5)].symbol(), "░");
+    for event in [
+        mouse(wheel, 42, 5),
+        mouse(wheel, 42, 5),
+        mouse(down, 42, 5),
+        mouse(up, 42, 5),
+    ] {
+        app.event(event, wide, 2.0).unwrap();
+    }
+    // The camera has advanced, but the click still hits the group the user saw.
+    assert_eq!(app.state().viewport().scale(), 2.0);
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(mouse(down, 42, 5), wide, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    // A redraw between press and release replaces the group at this cell.
+    assert_eq!(
+        app.event(mouse(up, 42, 5), wide, 2.0).unwrap(),
+        Outcome::Wait
+    );
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(mouse(down, 40, 5), wide, 2.0).unwrap();
+    app.event(mouse(drag, 30, 5), wide, 2.0).unwrap();
+    app.event(Event::Resize(40, 12), split, 2.0).unwrap();
+    for event in [
+        mouse(up, 30, 5),
+        mouse(down, 38, 5),
+        mouse(up, 38, 5),
+        mouse(wheel, 38, 5),
+    ] {
+        assert_eq!(app.event(event, split, 2.0).unwrap(), Outcome::Wait);
+    }
+    assert_eq!(app.state().viewport().scale(), 2.0);
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    terminal.backend_mut().resize(40, 12);
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 1).contains("Other items"));
+    app.event(mouse(down, 38, 5), split, 2.0).unwrap();
+    app.event(mouse(up, 38, 5), split, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+    assert!(line(terminal.backend().buffer(), 1).contains("tiny"));
+}
+
+#[test]
+fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 80, 24);
+    let split = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.event(key(KeyCode::Down), wide, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    for _ in 0..16 {
+        app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
+        let pan = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.event(pan, wide, 2.0).unwrap();
+        app.event(Event::Resize(40, 12), split, 1.0).unwrap();
+        app.event(
+            mouse(MouseEventKind::Down(MouseButton::Left), 38, 5),
+            split,
+            1.0,
+        )
+        .unwrap();
+        app.event(
+            mouse(MouseEventKind::Up(MouseButton::Left), 38, 5),
+            split,
+            1.0,
+        )
+        .unwrap();
+        app.event(key(KeyCode::Char('-')), split, 1.0).unwrap();
+        app.event(Event::Resize(80, 24), wide, 2.0).unwrap();
+    }
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+    assert_eq!(app.state().viewport().scale(), 1.0);
+    assert_eq!(app.state().viewport().origin(), (0.0, 0.0));
+    assert!(line(terminal.backend().buffer(), 1).contains("old.dat"));
+}
+
+#[test]
+fn empty_snapshot_identifies_root_and_measured_zero() {
+    let seed = snapshot::snapshot(Path::new("empty"));
+    let mut root = seed.root().clone();
+    root.coverage = Coverage::Complete;
+    root.descendants = Counts::default();
+    root.subtree_bytes = ByteSizes {
+        apparent: Bytes::Known(0),
+        allocated: Bytes::Known(0),
+    };
+    let empty = Snapshot::new(root.id, [root], seed.times(), seed.attribution(), vec![]).unwrap();
+    let mut app = MapApp::new(
+        &empty,
+        Options::default(),
+        |_: &Snapshot, request: FrameRequest| {
+            let mut layout = map::layout();
+            layout.root = request.root;
+            layout.metric = request.metric;
+            layout.bounds = request.layout_bounds();
+            layout.tiles.clear();
+            Ok(MapFrame {
+                layout,
+                cells: TerminalFrame::new(vec![]),
+                symbols: vec![],
+                age_legend: String::new(),
+            })
+        },
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(line(buf, 0).contains("Root empty"));
+    assert!(line(buf, 4).contains("Empty directory"));
+    assert!(line(buf, 4).contains("App 0 B | Alloc 0 B"));
+}
+
+#[test]
+fn production_frame_and_palette_drive_picking_details_and_resize() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let times = SnapshotTimes {
+        finished_at: seed.times().reference_at + Duration::from_secs(60),
+        ..seed.times()
+    };
+    let snapshot = Snapshot::new(
+        seed.root().id,
+        seed.entries().cloned(),
+        times,
+        seed.attribution(),
+        seed.issues().to_vec(),
+    )
+    .unwrap();
+    let reference = times.format_reference_utc();
+    let area = Rect::new(0, 0, 80, 24);
+    let pane = CellRect {
+        left: 0,
+        top: 4,
+        right: 46,
+        bottom: 22,
+    };
+    let leaf = TileId::Entry(snapshot::ARCHIVE);
+    for (depth, theme) in [
+        (ColorDepth::TrueColor, Theme::Dark),
+        (ColorDepth::Monochrome, Theme::Dark),
+        (ColorDepth::TrueColor, Theme::Monochrome),
+    ] {
+        let color_off = depth == ColorDepth::Monochrome || theme == Theme::Monochrome;
+        let palette = TerminalPalette {
+            theme: PaletteTheme::Light,
+            depth,
+        };
+        let mut source = TerminalMapSource::new(palette);
+        let mut app = MapApp::new(
+            &snapshot,
+            Options {
+                theme,
+                ..Options::default()
+            },
+            TerminalMapSource::new(palette),
+        );
+        let expected = source
+            .frame(
+                &snapshot,
+                FrameRequest {
+                    root: snapshot.root().id,
+                    metric: ByteMetric::Allocated,
+                    pane,
+                    cell_aspect: 2.0,
+                    viewport: app.state().viewport(),
+                    glyphs: Glyphs::Utf8,
+                },
+            )
+            .unwrap();
+        let (x, y) = (pane.top..pane.bottom)
+            .flat_map(|y| (pane.left..pane.right).map(move |x| (x, y)))
+            .find(|&(x, y)| expected.cells.hit_test(x, y) == Some(leaf))
+            .expect("archive has a selectable cell in the real treemap");
+        let role = expected
+            .layout
+            .tiles
+            .iter()
+            .find(|tile| tile.id == leaf)
+            .unwrap()
+            .style;
+        let style = palette.ratatui(role);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        draw(&mut app, &mut terminal);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer[(x, y)].symbol(),
+            expected.symbols[usize::from(y - pane.top)][usize::from(x - pane.left)]
+        );
+        assert_eq!(
+            buffer[(x, y)].fg,
+            if color_off {
+                Color::Reset
+            } else {
+                style.fg.unwrap()
+            }
+        );
+        assert_eq!(
+            buffer[(x, y)].bg,
+            if color_off {
+                Color::Reset
+            } else {
+                style.bg.unwrap()
+            }
+        );
+        assert!(line(buffer, 3).contains(&format!("Age reference {reference}")));
+
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.event(mouse(kind, x, y), area, 2.0).unwrap();
+        }
+        draw(&mut app, &mut terminal);
+        assert_eq!(app.state().selection(), Some(leaf));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(x, y)].symbol(), ">");
+        assert!(line(buffer, 1).contains("archive"));
+        assert!(line(buffer, 4).contains("App 40 B | Alloc 24 B"));
+
+        app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            area,
+            2.0,
+        )
+        .unwrap();
+        let split = Rect::new(0, 0, 40, 12);
+        app.event(Event::Resize(40, 12), split, 2.0).unwrap();
+        terminal.backend_mut().resize(40, 12);
+        draw(&mut app, &mut terminal);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(app.state().viewport().scale(), 1.5);
+        assert_eq!(app.state().selection(), Some(leaf));
+        assert!(line(buffer, 1).contains("archive"));
+        assert!(line(buffer, 8).contains("App 40 B | Alloc 24 B"));
+        if color_off {
+            assert!(
+                buffer
+                    .content()
+                    .iter()
+                    .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+            );
+        }
+
+        let tall = Rect::new(0, 0, 80, 24);
+        app.event(Event::Resize(80, 24), tall, 2.0).unwrap();
+        terminal.backend_mut().resize(80, 24);
+        app.event(key(KeyCode::Char('d')), tall, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        let details = (4..23)
+            .map(|row| line(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>();
+        assert!(
+            details
+                .iter()
+                .any(|row| row.contains(&format!("Age reference {reference}")))
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.contains("Scan finished 1800000060 UTC epoch s"))
+        );
+    }
+}
+
+#[test]
+fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let future = seed.times().reference_at + Duration::from_secs(60);
+    let entries = seed.entries().cloned().map(|mut entry| {
+        match entry.id {
+            snapshot::OLD | snapshot::ALIAS => {
+                entry.modified_at = Some(future);
+                entry.coverage = Coverage::Partial;
+            }
+            snapshot::TINY => entry.modified_at = None,
+            _ => {}
+        }
+        entry
+    });
+    let seed = Snapshot::new(
+        seed.root().id,
+        entries,
+        seed.times(),
+        seed.attribution(),
+        seed.issues().to_vec(),
+    )
+    .unwrap();
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let palette = TerminalPalette {
+        theme: PaletteTheme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut production = MapApp::new(&seed, Options::default(), TerminalMapSource::new(palette));
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Char('d'),
+    ] {
+        production.event(key(code), area, 2.0).unwrap();
+    }
+    draw(&mut production, &mut terminal);
+    let screen = |terminal: &Terminal<TestBackend>| {
+        (0..area.height)
+            .map(|y| line(terminal.backend().buffer(), y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let directory = screen(&terminal);
+    assert!(directory.contains("Newest file mtime 1800000000 UTC epoch s (partial)"));
+    assert!(directory.contains("Age evidence: mtime after age reference, incomplete scan"));
+    for code in [KeyCode::Backspace, KeyCode::End, KeyCode::Enter] {
+        production.event(key(code), area, 2.0).unwrap();
+    }
+    draw(&mut production, &mut terminal);
+    assert_eq!(
+        production.state().selection(),
+        Some(TileId::Entry(snapshot::UNKNOWN))
+    );
+    let offscreen = screen(&terminal);
+    assert!(offscreen.contains("Age evidence: missing mtime, incomplete scan"));
+    assert!(offscreen.contains("App 12 B | Alloc unavailable"));
+    for code in [KeyCode::Backspace, KeyCode::Backspace, KeyCode::Char('d')] {
+        production.event(key(code), area, 2.0).unwrap();
+    }
+    draw(&mut production, &mut terminal);
+    assert!(screen(&terminal).contains("Selection outside visible map"));
+    assert!(screen(&terminal).contains("Age evidence: missing mtime, incomplete scan"));
+
+    let mut sample: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    draw(&mut sample, &mut terminal);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        sample.event(mouse(kind, 42, 5), area, 2.0).unwrap();
+    }
+    assert_eq!(sample.state().selection(), Some(map::SMALL_ITEMS));
+    sample.event(key(KeyCode::Char('d')), area, 2.0).unwrap();
+    draw(&mut sample, &mut terminal);
+    let group = screen(&terminal);
+    assert!(group.contains("Newest file mtime unavailable (unobserved)"));
+    assert!(
+        group.contains("Age evidence: missing mtime, mtime after age reference, incomplete scan")
+    );
+}
+
+#[test]
+#[ignore = "requires an interactive terminal"]
+fn interactive_fixture() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let options = Options {
+        mouse: std::env::var_os("ZDIRSTAT_FIXTURE_NO_MOUSE").is_none(),
+        ..Options::default()
+    };
+    if std::env::var_os("ZDIRSTAT_FIXTURE_FAIL").is_some() {
+        let result = run(&seed, options, |_: &Snapshot, _: FrameRequest| {
+            Err(std::io::Error::other("fixture frame error").into())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "fixture frame error");
+    } else {
+        let palette = TerminalPalette {
+            theme: PaletteTheme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        run(&seed, options, TerminalMapSource::new(palette)).unwrap();
+    }
+}
