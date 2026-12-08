@@ -22,6 +22,7 @@ use zdirstat::{
     tui::{self, FrameError, TerminalMapSource},
 };
 
+mod config_cli;
 mod local_input;
 
 fn command() -> Command {
@@ -35,6 +36,8 @@ fn command() -> Command {
 
     Command::new("zdirstat")
         .about("Explore disk usage with a read-only local scan.")
+        .subcommand(config_cli::command())
+        .subcommand_precedence_over_arg(true)
         .args([
             Arg::new("path")
                 .value_name("PATH")
@@ -420,6 +423,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(("config", config)) = matches.subcommand() {
+        return config_cli::finish(config, |message| {
+            diagnostic(appearance, StyleRole::Error, message)
+        });
+    }
     let options = &matches;
     let root = options
         .get_one::<PathBuf>("path")
