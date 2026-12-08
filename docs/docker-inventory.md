@@ -18,6 +18,8 @@ For an SSH context, the provider resolves the host alias and verifies the server
 
 The provider checks the endpoint and Engine ID on both sides of collection. Diagnostic errors distinguish unavailable contexts and Engines, denied access, malformed responses, unsupported transports, and timeouts. Engine availability is independent of whether the Docker CLI is installed. Diagnostics omit endpoint addresses, credentials, and response bodies.
 
+Each HTTP response has a 64 MiB limit, including headers and chunk framing. An oversized object list fails inventory before deserialization. If the separate disk-usage request exceeds the limit, the inventory exposes the error with the measurements it could verify independently.
+
 ## Candidate evidence
 
 | Kind      | Candidate evidence                                                                                                                        | Size and reclaim estimate                                                                                                                |

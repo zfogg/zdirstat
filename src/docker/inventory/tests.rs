@@ -301,14 +301,16 @@ fn incomplete_or_external_volume_evidence_does_not_authorize_removal() {
     );
 
     fake.volumes = json!({"Volumes": [volume("fresh", Some(CREATED), None)]});
-    fake.usage = Err(DockerError::new(DockerErrorKind::PermissionDenied, "test"));
-    let inventory = read(&fake, None, None).unwrap().unwrap();
-    assert_eq!(
-        inventory.disk_usage_error.as_ref().unwrap().kind,
-        DockerErrorKind::PermissionDenied
-    );
-    assert_eq!(inventory.objects[0].size, None);
-    assert_eq!(inventory.candidates().count(), 0);
+    for kind in [
+        DockerErrorKind::PermissionDenied,
+        DockerErrorKind::ResponseTooLarge,
+    ] {
+        fake.usage = Err(DockerError::new(kind, "test"));
+        let inventory = read(&fake, None, None).unwrap().unwrap();
+        assert_eq!(inventory.disk_usage_error.as_ref().unwrap().kind, kind);
+        assert_eq!(get_row(&inventory, "fresh").size, None);
+        assert_eq!(inventory.candidates().count(), 0);
+    }
 
     fake.usage =
         Ok(json!({"Volumes": [volume("fresh", Some("2026-12-04T00:00:00Z"), Some((1, 0)))]}));

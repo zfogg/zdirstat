@@ -9,7 +9,7 @@ use serde::Serialize;
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use super::context::{ContextStore, Endpoint};
-use super::transport;
+use super::transport::{self, MAX_RESPONSE_BYTES, ResponseTooLarge};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -21,6 +21,7 @@ pub enum DockerErrorKind {
     UnsupportedApi,
     UnsupportedTransport,
     InvalidResponse,
+    ResponseTooLarge,
     Incomplete,
     TimedOut,
     Io,
@@ -56,6 +57,7 @@ impl fmt::Display for DockerError {
             }
             DockerErrorKind::UnsupportedTransport => "unsupported Docker endpoint transport",
             DockerErrorKind::InvalidResponse => "Docker returned an invalid response",
+            DockerErrorKind::ResponseTooLarge => "Docker returned an oversized response",
             DockerErrorKind::Incomplete => "Docker inventory is incomplete",
             DockerErrorKind::TimedOut => "Docker did not respond before the timeout",
             DockerErrorKind::Io => "Docker I/O failed",
@@ -114,6 +116,7 @@ impl DockerEngine {
                 runtime,
                 store: ContextStore::from_env(),
                 timeout: self.timeout,
+                response_limit: MAX_RESPONSE_BYTES,
             })
         };
         if Handle::try_current().is_ok() {
@@ -135,6 +138,7 @@ pub(super) struct NativeEngine {
     runtime: Runtime,
     store: ContextStore,
     timeout: Duration,
+    response_limit: usize,
 }
 
 impl Engine for NativeEngine {
@@ -157,11 +161,12 @@ impl Engine for NativeEngine {
         let route: hyper::http::uri::PathAndQuery = path
             .parse()
             .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))?;
+        let response_limit = self.response_limit;
         let client = Docker::connect_with_custom_transport(
             move |request: bollard::BollardRequest| {
                 let connector = connector.clone();
                 let route = route.clone();
-                async move { connector.request(request, route).await }
+                async move { connector.request(request, route, response_limit).await }
             },
             Some("http://docker"),
             self.timeout.as_secs().max(1),
@@ -233,6 +238,21 @@ fn encode<T: Serialize>(
 }
 
 fn classify(error: BollardError, operation: &'static str) -> DockerError {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(match &error {
+        BollardError::IOError { err } => err,
+        _ => &error,
+    });
+    while let Some(error) = cause {
+        if error.is::<ResponseTooLarge>()
+            || error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<ResponseTooLarge>())
+        {
+            return DockerError::new(DockerErrorKind::ResponseTooLarge, operation);
+        }
+        cause = error.source();
+    }
     let kind = match error {
         BollardError::DockerResponseServerError { status_code, .. } => {
             return DockerError {
@@ -278,6 +298,7 @@ mod tests {
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
             store: ContextStore::fixture(format!("tcp://{}", listener.local_addr().unwrap())),
             timeout,
+            response_limit: MAX_RESPONSE_BYTES,
         }
     }
 
@@ -291,8 +312,8 @@ mod tests {
         }
     }
 
-    fn respond(mut socket: impl std::io::Read + Write, path: &str, status: &str, body: &str) {
-        let mut reader = BufReader::new(&mut socket);
+    fn receive_request(socket: impl std::io::Read, path: &str) {
+        let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
@@ -302,6 +323,10 @@ mod tests {
                 break;
             }
         }
+    }
+
+    fn respond(mut socket: impl std::io::Read + Write, path: &str, status: &str, body: &str) {
+        receive_request(&mut socket, path);
         write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     }
 
@@ -315,6 +340,7 @@ mod tests {
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
             store: ContextStore::fixture(format!("unix://{}", path.display())),
             timeout: Duration::from_secs(3),
+            response_limit: MAX_RESPONSE_BYTES,
         };
         let server = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
@@ -423,6 +449,69 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, DockerErrorKind::TimedOut);
         stop.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn native_transport_rejects_an_oversized_content_length_before_waiting_for_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut engine = engine(&listener, Duration::from_secs(1));
+        engine.response_limit = 512;
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket, "/version");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 513\r\n\r\n")
+                .unwrap();
+            let _ = stopped.recv_timeout(Duration::from_secs(3));
+        });
+        let result = engine.get("default", "read fixture", "/version");
+        stop.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err().kind, DockerErrorKind::ResponseTooLarge);
+    }
+
+    #[test]
+    fn native_transport_enforces_a_cumulative_chunked_response_limit() {
+        const PATH: &str = "/v1.49/containers/json?all=1&size=1";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut engine = engine(&listener, Duration::from_secs(3));
+        let mut within_limit =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n".to_vec();
+        let chunk = format!("80\r\n{}\r\n", " ".repeat(128));
+        within_limit.extend_from_slice(chunk.as_bytes());
+        let mut oversized = within_limit.clone();
+        // The array alone is valid JSON, and neither individual chunk exceeds
+        // the limit. Returning a prefix as EOF would accept a partial response.
+        oversized.extend_from_slice(chunk.as_bytes());
+        for reply in [&mut within_limit, &mut oversized] {
+            reply.extend_from_slice(b"0\r\n\r\n");
+        }
+        engine.response_limit = within_limit.len();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket, PATH);
+            socket.write_all(&within_limit).unwrap();
+            drop(socket);
+
+            let (socket, _) = listener.accept().unwrap();
+            respond(
+                socket,
+                "/version",
+                "200 OK",
+                r#"{"ApiVersion":"1.49","MinAPIVersion":"1.40"}"#,
+            );
+            let (socket, _) = listener.accept().unwrap();
+            respond(socket, "/v1.49/info", "200 OK", r#"{"ID":"fixture"}"#);
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket, PATH);
+            socket.write_all(&oversized).unwrap();
+        });
+        assert_eq!(engine.get("default", "read fixture", PATH).unwrap(), b"[]");
+        let error = inventory::read(&engine, None, None).unwrap_err();
+        assert_eq!(error.kind, DockerErrorKind::ResponseTooLarge);
+        assert_eq!(error.operation, "list Docker containers");
         server.join().unwrap();
     }
 }

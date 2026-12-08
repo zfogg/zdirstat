@@ -2,17 +2,19 @@ use std::io;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use bollard::BollardRequest;
 use bollard::errors::Error as BollardError;
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
-use hyper::http::header::{CONNECTION, HOST};
+use hyper::http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use hyper::http::uri::PathAndQuery;
 use hyper::{Response, Uri};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use url::Url;
 
@@ -20,8 +22,79 @@ use super::context::Endpoint;
 use super::engine::{DockerError, DockerErrorKind};
 use super::{ssh, tls};
 
+pub(super) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 trait EngineStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> EngineStream for T {}
+
+#[derive(Debug)]
+pub(super) struct ResponseTooLarge;
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Docker response exceeds its byte limit")
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
+
+// Bollard accepts Hyper's concrete Incoming body. Bound the HTTP bytes below
+// Hyper so a streaming response cannot bypass the limit during collection.
+struct BoundedResponse<S> {
+    stream: S,
+    remaining: usize,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for BoundedResponse<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let stream = Pin::new(&mut this.stream);
+        if output.remaining() <= this.remaining {
+            let before = output.filled().len();
+            ready!(stream.poll_read(cx, output))?;
+            this.remaining -= output.filled().len() - before;
+        } else {
+            // Read at most one byte beyond the budget to distinguish actual
+            // EOF from an oversized response. Never present artificial EOF.
+            let mut scratch = [0; 8192];
+            let size = this.remaining.saturating_add(1).min(scratch.len());
+            let mut read = ReadBuf::new(&mut scratch[..size]);
+            ready!(stream.poll_read(cx, &mut read))?;
+            let bytes = read.filled();
+            let Some(remaining) = this.remaining.checked_sub(bytes.len()) else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ResponseTooLarge,
+                )));
+            };
+            this.remaining = remaining;
+            output.put_slice(bytes);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BoundedResponse<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Connector(Arc<Transport>);
@@ -102,6 +175,7 @@ impl Connector {
         &self,
         mut request: BollardRequest,
         path: PathAndQuery,
+        response_limit: usize,
     ) -> Result<Response<Incoming>, BollardError> {
         let host = match self.0.as_ref() {
             Transport::Tcp { host, port, .. } if host.contains(':') => format!("[{host}]:{port}"),
@@ -125,11 +199,26 @@ impl Connector {
             .connect()
             .await
             .map_err(|err| BollardError::IOError { err })?;
-        let (mut send, connection) = http1::handshake(TokioIo::new(stream)).await?;
+        let bounded = BoundedResponse {
+            stream,
+            remaining: response_limit,
+        };
+        let (mut send, connection) = http1::handshake(TokioIo::new(bounded)).await?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        Ok(send.send_request(request).await?)
+        let response = send.send_request(request).await?;
+        let length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if length.is_some_and(|length| length > response_limit as u64) {
+            return Err(BollardError::IOError {
+                err: io::Error::new(io::ErrorKind::InvalidData, ResponseTooLarge),
+            });
+        }
+        Ok(response)
     }
 
     async fn connect(&self) -> io::Result<Box<dyn EngineStream>> {
