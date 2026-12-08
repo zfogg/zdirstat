@@ -271,8 +271,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 wide
             } else {
                 let caption = match (metric, fallback) {
-                    (_, true) if is_archive => "Archive app (fallback)",
-                    (_, false) if is_archive => "Archive app",
+                    (_, true) if is_archive => "Archive uncompressed (fallback)",
+                    (_, false) if is_archive => "Archive uncompressed",
                     (ByteMetric::Allocated, _) => "Alloc",
                     (ByteMetric::Apparent, false) => "App",
                     (ByteMetric::Apparent, true) => "App (fallback)",
@@ -611,7 +611,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     archive.container_bytes()
                 ));
             } else if let Some(length) = archive.compressed_bytes(entry.id) {
-                info.push(format!("Packed ZIP bytes {length} B"));
+                info.push(format!("Packed ZIP length {length} B"));
             }
         }
         if let Some(details) = evidence {

@@ -518,22 +518,27 @@ fn archive_metric_and_fallback_match_across_stdout_tui_and_png() {
         Options::default(),
         TerminalMapSource::new(palette),
     );
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    terminal
-        .draw(|frame| app.draw(frame, 2.0).unwrap())
-        .unwrap();
-    let buffer = terminal.backend().buffer();
-    let rows = (0..40)
-        .map(|y| {
-            (0..120)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rows.contains("shared.zip"));
-    assert!(rows.contains("Archive uncompressed bytes (fallback)"));
-    assert!(rows.contains("8192"));
+    for (width, height, caption) in [
+        (120, 40, "Archive uncompressed bytes (fallback)"),
+        (80, 24, "Archive uncompressed (fallback)"),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, 2.0).unwrap())
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("shared.zip"));
+        assert!(rows.contains(caption), "{caption}: {rows}");
+        assert!(rows.contains("8192"));
+    }
 
     let options = PngOptions::new(480, 240)
         .unwrap()
