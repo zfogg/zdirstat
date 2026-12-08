@@ -184,7 +184,7 @@ pub(super) fn normalized(path: &Path) -> Result<PathBuf, Error> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub(super) struct NativePath(pub Vec<u8>);
+pub(crate) struct NativePath(pub Vec<u8>);
 
 impl NativePath {
     pub fn new(path: &Path) -> Self {
@@ -225,7 +225,7 @@ impl NativePath {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) struct Stamp(i128);
+pub(crate) struct Stamp(pub i128);
 
 impl From<SystemTime> for Stamp {
     fn from(time: SystemTime) -> Self {
@@ -237,7 +237,7 @@ impl From<SystemTime> for Stamp {
 }
 
 impl Stamp {
-    fn decode(self) -> Result<SystemTime, Error> {
+    pub(crate) fn decode(self) -> Result<SystemTime, Error> {
         let magnitude = self.0.unsigned_abs();
         let seconds = u64::try_from(magnitude / 1_000_000_000)
             .map_err(|_| Error::Invalid("invalid index timestamp"))?;
@@ -548,9 +548,29 @@ impl Scan {
     fn decode(self) -> Result<CompletedScan, Error> {
         let [started_at, finished_at, reference_at] = self.times;
         Ok(CompletedScan {
-            times: SnapshotTimes { started_at: started_at.decode()?, finished_at: finished_at.decode()?, reference_at: reference_at.decode()? },
-            issues: self.issues.into_iter().map(|(path, kind, message)| {
-                let kind = issue_kinds!(kind.as_str();
+            times: SnapshotTimes {
+                started_at: started_at.decode()?,
+                finished_at: finished_at.decode()?,
+                reference_at: reference_at.decode()?,
+            },
+            issues: self
+                .issues
+                .into_iter()
+                .map(|(path, kind, message)| {
+                    let kind = decode_issue_kind(&kind);
+                    Ok(ScanIssue {
+                        path: path.decode()?,
+                        kind,
+                        message,
+                    })
+                })
+                .collect::<Result<_, Error>>()?,
+        })
+    }
+}
+
+pub(crate) fn decode_issue_kind(kind: &str) -> io::ErrorKind {
+    issue_kinds!(kind;
                     NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable,
                     NetworkUnreachable, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable,
                     NetworkDown, BrokenPipe, AlreadyExists, WouldBlock, NotADirectory, IsADirectory,
@@ -559,11 +579,7 @@ impl Scan {
                     FileTooLarge, ResourceBusy, ExecutableFileBusy, Deadlock, CrossesDevices,
                     TooManyLinks, InvalidFilename, ArgumentListTooLong, Interrupted, Unsupported,
                     UnexpectedEof, OutOfMemory,
-                );
-                Ok(ScanIssue { path: path.decode()?, kind, message })
-            }).collect::<Result<_, Error>>()?,
-        })
-    }
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -660,6 +676,21 @@ impl Read {
 
     pub fn root_revision(&self, root: &Path) -> Result<Revision, Error> {
         root_revision(&self.connection, &NativePath::new(&normalized(root)?))
+    }
+
+    pub fn root_reference(&self, root: &Path) -> Result<Option<SystemTime>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let reference: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT reference FROM roots WHERE path=?",
+                [&root.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        reference
+            .map(|bytes| bincode::deserialize::<Stamp>(&bytes)?.decode())
+            .transpose()
     }
 
     pub fn by_path(&self, root: &Path, path: &Path) -> Result<Option<IndexedEntry>, Error> {
@@ -824,6 +855,28 @@ impl Read {
                 )
             },
         );
+        for scan in self.completed_subtree_scans(&root.decode()?)? {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        let entries = root_records(&self.connection, &root)?
+            .into_iter()
+            .map(|record| Ok(record.indexed()?.entry))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Snapshot::new(
+            entry.id,
+            entries,
+            times,
+            ByteAttribution::OncePerObject,
+            issues,
+        )
+        .map(Some)
+        .map_err(Error::Snapshot)
+    }
+
+    /// Current branch reports in overlay order, from earliest to latest scan.
+    pub fn completed_subtree_scans(&self, root: &Path) -> Result<Vec<CompletedSubtreeScan>, Error> {
+        let root = NativePath::new(&normalized(root)?);
         let mut scoped = self.connection.prepare(
             "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
              WHERE s.root=? AND s.path=e.path ORDER BY s.entry",
@@ -847,23 +900,7 @@ impl Read {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         scans.sort_by_key(|scan| scan.scan.times.finished_at);
-        for scan in scans {
-            issues.retain(|issue| !issue.path.starts_with(&scan.path));
-            issues.extend(scan.scan.issues);
-        }
-        let entries = root_records(&self.connection, &root)?
-            .into_iter()
-            .map(|record| Ok(record.indexed()?.entry))
-            .collect::<Result<Vec<_>, Error>>()?;
-        Snapshot::new(
-            entry.id,
-            entries,
-            times,
-            ByteAttribution::OncePerObject,
-            issues,
-        )
-        .map(Some)
-        .map_err(Error::Snapshot)
+        Ok(scans)
     }
 
     /// Ordered global commits after a consumer watermark, bounded by this read's watermark.
