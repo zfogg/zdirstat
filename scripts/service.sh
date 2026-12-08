@@ -131,7 +131,8 @@ systemctl_for_scope() {
     fi
 }
 
-systemd_quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')"; }
+systemd_path() { printf '%s' "$1" | sed 's/%/%%/g'; }
+systemd_quote() { printf '"%s"' "$(systemd_path "$1" | sed 's/[\\"]/\\&/g')"; }
 xml() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 xml_string() { printf '<string>%s</string>\n' "$(xml "$1")"; }
 
@@ -144,7 +145,7 @@ write_definition() {
         if [ "$scope" = system ]; then
             printf 'User=%s\nCPUQuota=50%%\nIOWeight=25\n' "$identity"
         fi
-        printf 'WorkingDirectory=%s\nExecStart=:' "$(systemd_quote "$data")"
+        printf 'WorkingDirectory=%s\nExecStart=:' "$(systemd_path "$data")"
         for argument in "$@"; do systemd_quote "$argument"; printf ' '; done
         printf '\nRestart=on-failure\nRestartSec=3s\nTimeoutStopSec=45s\nNice=10\nIOSchedulingClass=idle\nNoNewPrivileges=yes\nUMask=0077\n'
         if [ "$scope" = system ]; then
@@ -234,9 +235,12 @@ wait_stopped() {
 wait_ready() {
     attempt=0
     while :; do
-        if "$executable" daemon probe --data-dir "$data" --config "$config"; then return; fi
+        if report=$("$executable" daemon probe --data-dir "$data" --config "$config" 2>&1); then
+            printf '%s\n' "$report"
+            return
+        fi
         attempt=$((attempt + 1))
-        [ "$attempt" -lt 30 ] || die "API unavailable for $scope instance $name. See $logs. If the other scope owns the port, change [api].port in $config."
+        [ "$attempt" -lt 30 ] || die "API unavailable for $scope instance $name. $report See $logs. If the other scope owns the port, change [api].port in $config."
         sleep 1
     done
 }

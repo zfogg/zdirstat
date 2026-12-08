@@ -151,9 +151,13 @@ coalesces them for 200 ms, and applies branch scans to the existing root.
 Top-level changes, full queues or watcher gaps can require a full
 reconciliation. A full pass after startup catches offline changes. A
 periodic full pass catches silent losses and changes the native backend
-cannot report. The worker retries paths with incomplete coverage, checks
-watched root identities for replacement or remount, and deduplicates refresh
-requests against active, pending and recently refreshed roots.
+cannot report. The worker retries paths with incomplete coverage and
+deduplicates refresh requests against active, pending and recently refreshed
+roots. It compares the native volume identity with the committed root, so
+an unmounted volume leaves a stale snapshot even when an underlying mount
+directory is still visible. It reconciles when the expected volume returns.
+Use a separate instance or data directory to index a replacement volume at
+the same path.
 
 The native scan uses one metadata worker and spaces its batches using the
 observation budget. Individual filesystem operations can block and the

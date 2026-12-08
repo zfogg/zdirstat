@@ -89,7 +89,8 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         } else {
             "zdirstat.service"
         };
-        let definition = fs::read_to_string(stage.join(definition)).unwrap();
+        let definition_path = stage.join(definition);
+        let definition = fs::read_to_string(&definition_path).unwrap();
         assert!(definition.contains("--service-scope") && definition.contains(scope));
         assert!(definition.contains(&format!("{scope} test")));
         if cfg!(windows) {
@@ -105,11 +106,22 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
                 scope == "system"
             );
         } else {
-            assert!(definition.contains("WorkingDirectory=\""));
+            assert!(definition.contains("WorkingDirectory=/"));
             assert_eq!(
                 definition.contains("WantedBy=multi-user.target"),
                 scope == "system"
             );
+            if let Ok(verification) = Command::new("systemd-analyze")
+                .arg("verify")
+                .arg(definition_path)
+                .output()
+            {
+                assert!(
+                    verification.status.success(),
+                    "systemd definition: {}",
+                    String::from_utf8_lossy(&verification.stderr)
+                );
+            }
         }
     }
 }

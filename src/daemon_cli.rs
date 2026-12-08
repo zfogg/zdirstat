@@ -156,7 +156,7 @@ impl FileConfig {
         };
         Ok(Settings {
             roots: self.daemon.roots.clone(),
-            state_directory: Some(data_dir.to_path_buf()),
+            state_directory: Some(dunce::canonicalize(data_dir)?),
             reconcile_interval: self
                 .daemon
                 .reconcile_seconds

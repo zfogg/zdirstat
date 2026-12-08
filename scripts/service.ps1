@@ -48,6 +48,17 @@ function Assert-RegularFile([string] $Path) {
     }
 }
 
+function Get-BinaryHash([string] $Path) {
+    $file = [IO.File]::OpenRead($Path)
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        [Convert]::ToBase64String($algorithm.ComputeHash($file))
+    } finally {
+        $algorithm.Dispose()
+        $file.Dispose()
+    }
+}
+
 function Find-Service {
     Get-CimInstance -ClassName Win32_Service -Filter "Name='$backendName'"
 }
@@ -98,6 +109,11 @@ function Wait-State([string] $Description, [scriptblock] $Check, [int] $Seconds)
     throw "Timed out waiting for $Description for $scope instance $name. $lastDiagnostic See '$log'."
 }
 
+function Get-AccountSid([string] $Account) {
+    if ($Account -match '^S-1-') { return $Account }
+    ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
 function Assert-Installed {
     if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "No $scope installation for $name." }
     if ($scope -eq 'system') {
@@ -109,7 +125,7 @@ function Assert-Installed {
         $task = Find-Task
         if (!$task -or $task.Actions.Count -ne 1 -or $task.Actions[0].Execute -cne $executable -or
             $task.Actions[0].Arguments -cne $daemonArguments -or $task.Principal.RunLevel -ne 'Limited' -or
-            $task.Principal.UserId -notin @($identity, $sid)) {
+            $task.Principal.LogonType -ne 'Interactive' -or (Get-AccountSid $task.Principal.UserId) -ne $sid) {
             throw "No matching Scheduled Task registration for $backendName."
         }
     }
@@ -252,7 +268,7 @@ try {
                 }
             }
             if (!(Test-Path -LiteralPath $executable) -or
-                (Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $executable).Hash) {
+                (Get-BinaryHash $source) -cne (Get-BinaryHash $executable)) {
                 if (!$stage -and (Test-Path -LiteralPath $executable) -and !(Run-Control 'stopped' -Quiet)) {
                     throw 'Stop the installed instance before replacing its executable.'
                 }
