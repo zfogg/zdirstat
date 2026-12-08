@@ -857,9 +857,12 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
 #[test]
 fn conventional_scope_and_locate_resolve_verbatim_index_paths() {
     let fixture = Fixture::new();
-    let native = fs::canonicalize(&fixture.second).unwrap();
-    assert_ne!(native, fixture.second);
-    let path = fixture.second.join("Café.log");
+    let conventional = fixture.second.with_file_name("verbatim-only");
+    fs::create_dir(&conventional).unwrap();
+    let path = conventional.join("Café.log");
+    fs::write(&path, b"native").unwrap();
+    let native = fs::canonicalize(&conventional).unwrap();
+    assert_ne!(native, conventional);
     let index = Index::open(&fixture.db).unwrap();
     index
         .commit(&[index.scan(&native, |_| ControlFlow::Continue(())).unwrap()])
@@ -888,7 +891,7 @@ fn conventional_scope_and_locate_resolve_verbatim_index_paths() {
     );
 
     let mut request = query(View::Locate, path.to_str().unwrap(), "field=path");
-    request.scope = Some(fixture.second.clone());
+    request.scope = Some(conventional);
     let read = fixture.read();
     assert_eq!(
         query::page(&read, &request, 10, None, &|| false)

@@ -77,3 +77,25 @@ results. Select a hit and press `Enter` to open the committed map. For a file th
 opens its containing directory and selects the file. `Esc` returns to results with
 the selection and page intact. `Esc` cancels a running search. `?` opens shortcut
 help. The map jump checks the revision and root/entry identity before opening it.
+
+## Reopen baseline
+
+Run `cargo test --locked --release --test indexed_query indexed_reopen_search_baseline -- --ignored --nocapture`.
+The fixture commits 65,536 generated files, a 32-file subtree, and the small seed entries.
+The generated trees are removed before measurements. Each timed sample opens a new
+read-only SQLite connection. The OS page cache is uncontrolled. The harness counts entry
+rows delivered by the SQLite cursor, including the boundary and directory rows inspected
+by the filter. The separate exact scope point lookup can also decode the scope row.
+
+On Windows 11 with NTFS, a Ryzen 7 5800X and NVMe storage, one optimized run recorded:
+
+| Query                                       | Rows decoded | Wall time |
+| ------------------------------------------- | -----------: | --------: |
+| First page ranked by size                   |       65,573 |    539 ms |
+| Second page ranked by size                  |       65,573 |    468 ms |
+| Ranked query limited to the 32-file subtree |           33 |    2.3 ms |
+| First page ordered by path                  |           53 |    2.6 ms |
+| Page ordered by path after 60,000 hits      |           52 |    8.9 ms |
+
+The HTTP server uses the same SQLite plan and transfers just the selected page. Runtime
+search cancellation checks take place between decoded rows and during candidate evaluation.

@@ -425,8 +425,10 @@ impl Search {
         );
         let context = self.context();
         let key = |action| self.input.key_label(context, action);
-        let header = area.height.min(4);
+        let show_text = self.query.view != View::List;
+        let status_row = if show_text { 3 } else { 2 };
         let footer = u16::from(area.height > 1);
+        let header = (area.height - footer).min(status_row + 1);
         let body = Rect {
             y: area.y + header,
             height: area.height.saturating_sub(header + footer),
@@ -440,16 +442,15 @@ impl Search {
             style(StyleRole::Focus),
         );
 
-        let text_label = if self.query.view == View::List {
-            "Query (list uses filters)"
-        } else {
-            "Query"
-        };
         let editors = [
-            (text_label, &self.text, Focus::Text),
+            ("Query", &self.text, Focus::Text),
             ("Filters", &self.filters, Focus::Filters),
         ];
-        for (i, (label, editor, focus)) in editors.into_iter().enumerate() {
+        for (i, (label, editor, focus)) in editors
+            .into_iter()
+            .skip(usize::from(!show_text))
+            .enumerate()
+        {
             let active = self.focus == focus;
             let region = row(area, 1 + i as u16);
             if region.height > 0 && region.y < area.bottom() - footer {
@@ -476,7 +477,10 @@ impl Search {
                     let count = if page.hits.is_empty() {
                         "No matching paths".into()
                     } else {
-                        format!("{} rows", page.hits.len())
+                        match page.hits.len() {
+                            1 => "1 row".into(),
+                            count => format!("{count} rows"),
+                        }
                     };
                     format!(
                         "{count} | Page {} | Revision {}",
@@ -487,10 +491,10 @@ impl Search {
             );
             (content, StyleRole::Muted)
         });
-        if header == 4 && area.height > 4 {
+        if status_row < header {
             line(
                 frame,
-                row(area, 3),
+                row(area, status_row),
                 &escape_label(status.0.as_ref(), glyphs),
                 style(status.1),
             );
