@@ -162,6 +162,13 @@ impl Engine for NativeEngine {
             .parse()
             .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))?;
         let response_limit = self.response_limit;
+        // Bollard takes whole seconds. Keep that deadline at or beyond the
+        // precise Tokio deadline around the full request and response body.
+        let bollard_timeout = self
+            .timeout
+            .as_secs()
+            .saturating_add(u64::from(self.timeout.subsec_nanos() != 0))
+            .max(1);
         let client = Docker::connect_with_custom_transport(
             move |request: bollard::BollardRequest| {
                 let connector = connector.clone();
@@ -169,11 +176,10 @@ impl Engine for NativeEngine {
                 async move { connector.request(request, route, response_limit).await }
             },
             Some("http://docker"),
-            self.timeout.as_secs().max(1),
+            bollard_timeout,
             bollard::API_DEFAULT_VERSION,
         )
-        .map_err(|error| classify(error, operation))?
-        .with_timeout(self.timeout);
+        .map_err(|error| classify(error, operation))?;
 
         let resource = if path == "/version" {
             "version"
