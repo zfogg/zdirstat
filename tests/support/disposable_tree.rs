@@ -23,7 +23,9 @@ impl DisposableTree {
         let temp = TempDirectory::new()?;
         let root = temp.0.join("tree");
         let nested = root.join("mixed");
+        let adjacent = root.join("adjacent");
         fs::create_dir_all(&nested)?;
+        fs::create_dir(&adjacent)?;
         fs::create_dir(temp.0.join("empty"))?;
 
         let old = nested.join("old.dat");
@@ -33,8 +35,8 @@ impl DisposableTree {
             &[2],
             reference_time() - Duration::from_secs(60),
         )?;
-        write_file(&root.join("day.txt"), &[3; 32], days_ago(1))?;
-        write_file(&root.join("month.txt"), &[4; 32], days_ago(30))?;
+        write_file(&adjacent.join("day.txt"), &[3; 32], days_ago(1))?;
+        write_file(&adjacent.join("month.txt"), &[4; 32], days_ago(30))?;
 
         let sparse = sparse_file(&root.join("sparse.dat"))?;
         let hard_link = match fs::hard_link(old, root.join("old-link.dat")) {
@@ -95,6 +97,7 @@ fn sparse_file(path: &Path) -> io::Result<bool> {
     file.seek(SeekFrom::Start(SPARSE_BYTES - 1))?;
     file.write_all(&[1])?;
     file.set_times(FileTimes::new().set_modified(days_ago(31)))?;
+    file.sync_all()?;
     let metadata = file.metadata()?;
 
     #[cfg(unix)]

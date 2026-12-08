@@ -27,8 +27,9 @@ pub const SPARSE: EntryId = EntryId(7);
 pub const ALIAS: EntryId = EntryId(8);
 pub const MISSING_TIME: EntryId = EntryId(9);
 pub const FUTURE: EntryId = EntryId(10);
+pub const ADJACENT: EntryId = EntryId(11);
 
-/// Named expectations shared by stdout, terminal and image checks.
+/// Expected tile age and age-evidence coverage, independent of scan coverage.
 pub const AGE_CASES: [(EntryId, AgeBand, Coverage); 9] = [
     (MIXED, AgeBand::Recent, Coverage::Partial),
     (OLD, AgeBand::Old, Coverage::Complete),
@@ -37,8 +38,8 @@ pub const AGE_CASES: [(EntryId, AgeBand, Coverage); 9] = [
     (MONTH, AgeBand::Middle, Coverage::Complete),
     (SPARSE, AgeBand::Old, Coverage::Complete),
     (ALIAS, AgeBand::Old, Coverage::Complete),
-    (MISSING_TIME, AgeBand::Unknown, Coverage::Complete),
-    (FUTURE, AgeBand::Unknown, Coverage::Complete),
+    (MISSING_TIME, AgeBand::Unknown, Coverage::Unobserved),
+    (FUTURE, AgeBand::Unknown, Coverage::Unobserved),
 ];
 /// Ramps in recent, middle, old, unknown order.
 pub const ASCII_RAMP: [char; 4] = ['#', ':', '.', '?'];
@@ -59,6 +60,7 @@ pub enum MixedRevision {
 /// The synthetic allocated sizes deliberately reverse the apparent ordering of old and sparse.
 pub fn mixed_snapshot(root: &Path, revision: MixedRevision) -> Snapshot {
     let mixed = root.join("mixed");
+    let adjacent = root.join("adjacent");
     let mut old = file(
         OLD,
         MIXED,
@@ -97,7 +99,7 @@ pub fn mixed_snapshot(root: &Path, revision: MixedRevision) -> Snapshot {
                 32_768 + newest_allocation,
             ),
             7 + newest_count,
-            1,
+            2,
         ),
         directory(
             MIXED,
@@ -107,19 +109,20 @@ pub fn mixed_snapshot(root: &Path, revision: MixedRevision) -> Snapshot {
             1 + newest_count,
             0,
         ),
+        directory(ADJACENT, Some(ROOT), &adjacent, sizes(64, 8192), 2, 0),
         old,
         file(
             DAY,
-            ROOT,
-            root,
+            ADJACENT,
+            &adjacent,
             "day.txt",
             sizes(32, 4096),
             Some(days_ago(1)),
         ),
         file(
             MONTH,
-            ROOT,
-            root,
+            ADJACENT,
+            &adjacent,
             "month.txt",
             sizes(32, 4096),
             Some(days_ago(30)),

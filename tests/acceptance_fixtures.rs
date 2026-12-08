@@ -31,8 +31,8 @@ fn disposable_tree_has_fixed_observations_and_cleans_up() {
     let mut bytes = 0;
     for (relative, mtime) in [
         ("mixed/old.dat", days_ago(45)),
-        ("day.txt", days_ago(1)),
-        ("month.txt", days_ago(30)),
+        ("adjacent/day.txt", days_ago(1)),
+        ("adjacent/month.txt", days_ago(30)),
         ("sparse.dat", days_ago(31)),
     ] {
         let metadata = fs::metadata(root.join(relative)).unwrap();
@@ -159,9 +159,14 @@ fn age_inputs_pin_exact_boundaries_and_newest_file_deletion() {
         after.entry(scenarios::OLD).unwrap().modified_at,
         Some(days_ago(45))
     );
-    for (id, _, expected_coverage) in scenarios::AGE_CASES {
-        assert_eq!(before.entry(id).unwrap().coverage, expected_coverage);
-    }
+    assert_eq!(missing.coverage, Coverage::Complete);
+    assert_eq!(
+        scenarios::AGE_CASES.len(),
+        before
+            .entries()
+            .filter(|entry| entry.kind == EntryKind::File || entry.id == scenarios::MIXED)
+            .count()
+    );
 }
 
 #[test]
