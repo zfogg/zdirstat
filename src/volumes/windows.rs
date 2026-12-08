@@ -461,7 +461,7 @@ fn wsl_running() -> io::Result<BTreeSet<OsString>> {
         .map(u16::from_le_bytes)
         .collect();
     Ok(words
-        .split(|&word| word == b'\n'.into())
+        .split(|&word| word == u16::from(b'\n'))
         .map(|line| line.strip_prefix(&[0xfeff]).unwrap_or(line))
         .map(|line| line.strip_suffix(&[13]).unwrap_or(line))
         .map(|line| OsString::from_wide(&line[..nul(line)]))
