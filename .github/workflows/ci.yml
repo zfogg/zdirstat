@@ -24,3 +24,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: RUSTC_WRAPPER= cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty
+      - name: Exercise system service on the disposable runner
+        env:
+          RUSTC_WRAPPER: ""
+          ZDIRSTAT_TEST_SYSTEM_SERVICE: "1"
+        run: cargo test --locked --test service_scripts extensive::system_service_lifecycle -- --ignored --nocapture

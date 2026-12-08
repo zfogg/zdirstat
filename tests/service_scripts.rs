@@ -125,3 +125,207 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         }
     }
 }
+
+mod extensive {
+    use super::*;
+    use std::{
+        io,
+        net::{Ipv4Addr, TcpListener},
+        path::{Path, PathBuf},
+        process::Output,
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    fn system_script() -> Command {
+        if cfg!(windows) {
+            return script();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut command = Command::new("sudo");
+        command
+            .args(["-n", "sh"])
+            .arg(root.join("scripts/service.sh"));
+        command
+    }
+
+    struct Instance {
+        name: String,
+        config: PathBuf,
+        cleanup: bool,
+    }
+
+    impl Instance {
+        fn invoke(&self, verb: &str) -> Output {
+            let mut command = system_script();
+            let binary = env!("CARGO_BIN_EXE_zdirstat");
+            if cfg!(windows) {
+                if verb == "install" {
+                    command
+                        .args(["-Install=system", "-Binary", binary, "-Config"])
+                        .arg(&self.config);
+                } else {
+                    command.args([format!("-{verb}"), "-Scope".into(), "system".into()]);
+                }
+                command.args(["-Name", &self.name]);
+            } else {
+                if verb == "install" {
+                    command
+                        .args(["--install=system", &format!("--binary={binary}")])
+                        .arg(format!("--config={}", self.config.display()));
+                } else {
+                    command.args([format!("--{verb}"), "--scope=system".into()]);
+                }
+                command.arg(format!("--name={}", self.name));
+            }
+            command.output().unwrap()
+        }
+
+        fn run(&self, verb: &str) -> String {
+            let output = self.invoke(verb);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{verb} failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            stdout.into_owned()
+        }
+    }
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            if !self.cleanup {
+                return;
+            }
+            let output = self.invoke("remove");
+            if output.status.success() {
+                return;
+            }
+            eprintln!(
+                "disposable service cleanup: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn fixture() -> io::Result<tempfile::TempDir> {
+        let base = if cfg!(windows) {
+            PathBuf::from(
+                std::env::var_os("PUBLIC").ok_or_else(|| io::Error::other("PUBLIC unavailable"))?,
+            )
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let fixture = tempfile::Builder::new()
+            .prefix("zdirstat service ")
+            .tempdir_in(base)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755))?;
+        }
+        if cfg!(windows) {
+            let grant = Command::new("icacls.exe")
+                .arg(fixture.path())
+                .args(["/grant", "*S-1-5-19:(OI)(CI)RX"])
+                .output()?;
+            if !grant.status.success() {
+                return Err(io::Error::other(format!(
+                    "could not grant fixture access to LocalService: {}",
+                    String::from_utf8_lossy(&grant.stderr)
+                )));
+            }
+        }
+        Ok(fixture)
+    }
+
+    fn ready_pid(report: &str) -> &str {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix("State ready | PID "))
+            .and_then(|line| line.split_once(" | "))
+            .expect("expected probe to report the owning PID")
+            .0
+    }
+
+    #[test]
+    #[ignore = "extensive"]
+    fn system_service_lifecycle() {
+        if std::env::var_os("ZDIRSTAT_TEST_SYSTEM_SERVICE").is_none() {
+            return;
+        }
+        let fixture = fixture().unwrap();
+        let directory = dunce::canonicalize(fixture.path()).unwrap();
+        let root = directory.join("scan this tree");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("data");
+        fs::write(&file, b"123456789").unwrap();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let config = directory.join("service config.toml");
+        let root_literal = serde_json::to_string(root.to_str().unwrap()).unwrap();
+        fs::write(
+            &config,
+            format!("[daemon]\nroots = [{root_literal}]\n[api]\nport = {port}\n"),
+        )
+        .unwrap();
+        let when = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut service = Instance {
+            name: format!("zdirstat-test-{when}-{}", std::process::id()),
+            config,
+            cleanup: true,
+        };
+        assert!(service.run("install").contains("State installed"));
+        assert!(service.run("install").contains("State installed"));
+        let first = service.run("start");
+        assert_eq!(ready_pid(&first), ready_pid(&service.run("start")));
+        let status = service.run("status");
+        assert!(status.contains("system"));
+        assert!(status.contains("running") || status.contains("Running"));
+        let map = |size| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+                    .args([
+                        "--indexed",
+                        "--endpoint",
+                        &endpoint,
+                        "--metric",
+                        "apparent",
+                        "--color",
+                        "never",
+                    ])
+                    .arg(&root)
+                    .output()
+                    .unwrap();
+                if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(size)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected apparent bytes {size}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                thread::sleep(Duration::from_millis(80));
+            }
+        };
+        map("9 B");
+        service.run("stop");
+        fs::write(file, b"12345678901234567").unwrap();
+        let second = service.run("restart");
+        assert_ne!(ready_pid(&first), ready_pid(&second));
+        map("17 B");
+        assert!(service.run("remove").contains("State removed"));
+        service.cleanup = false;
+        assert!(!service.invoke("status").status.success());
+    }
+}

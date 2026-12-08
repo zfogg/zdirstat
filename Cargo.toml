@@ -37,8 +37,8 @@ hex = "0.4.3"
 http-body-util = "0.1"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
-percent-encoding = "2.3.2"
 notify = "8.2"
+percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 png = "0.18.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
