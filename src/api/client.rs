@@ -1,0 +1,390 @@
+use std::{io, path::Path, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, StatusCode, Uri,
+    body::Bytes,
+    header::{self, HeaderValue},
+    http::uri::Authority,
+};
+use hyper_util::rt::TokioIo;
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::{
+    WebSocketStream, client_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+use url::{Host, Url};
+
+use super::{
+    PATH_FORMAT_HEADER, QueryRequest, QueryResult, RefreshReply, RootRequest, SnapshotResponse,
+    Status, StreamEvent,
+    codec::path::FORMAT,
+    listener::{certificates, read_token, tls_provider},
+    server::MAX_STREAM_MESSAGE,
+};
+use crate::index::Revision;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(40);
+const MAX_RESPONSE: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(
+        "API endpoint must be an HTTP(S) origin without credentials, a path, query or fragment"
+    )]
+    InvalidEndpoint,
+    #[error("plaintext API endpoints must use localhost or a loopback address")]
+    PlaintextEndpoint,
+    #[error("an API CA file requires an HTTPS endpoint")]
+    CaRequiresTls,
+    #[error("API transport: {0}")]
+    Transport(#[from] io::Error),
+    #[error("API operation timed out")]
+    Timeout,
+    #[error("API protocol: {0}")]
+    Protocol(String),
+    #[error("API returned {status}: {message}")]
+    Response {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("API stream closed; reconnect from the last applied revision")]
+    Disconnected,
+    #[error("API stream expected revision {expected:?}, received {received:?}")]
+    UnexpectedRevision {
+        expected: Revision,
+        received: Revision,
+    },
+}
+
+impl Error {
+    pub fn watermark_changed(&self) -> bool {
+        matches!(self, Self::Response { status: 409, code, .. } if code == "watermark_changed")
+    }
+}
+
+trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+type Socket = Box<dyn Transport>;
+
+#[derive(Clone)]
+pub struct Client {
+    authority: Authority,
+    host: String,
+    port: u16,
+    tls: Option<TlsConnector>,
+    token: Option<HeaderValue>,
+}
+
+impl Client {
+    pub fn new(
+        endpoint: &str,
+        token_file: Option<&Path>,
+        ca_file: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let endpoint = Url::parse(endpoint).map_err(|_| Error::InvalidEndpoint)?;
+        let secure = match endpoint.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => return Err(Error::InvalidEndpoint),
+        };
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.path() != "/"
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(Error::InvalidEndpoint);
+        }
+        let port = endpoint
+            .port_or_known_default()
+            .ok_or(Error::InvalidEndpoint)?;
+        let host = match endpoint.host().ok_or(Error::InvalidEndpoint)? {
+            Host::Domain(host) if secure || host.eq_ignore_ascii_case("localhost") => {
+                host.to_owned()
+            }
+            Host::Ipv4(host) if secure || host.is_loopback() => host.to_string(),
+            Host::Ipv6(host) if secure || host.is_loopback() => host.to_string(),
+            _ => return Err(Error::PlaintextEndpoint),
+        };
+        if !secure && ca_file.is_some() {
+            return Err(Error::CaRequiresTls);
+        }
+        let authority = endpoint[url::Position::BeforeHost..url::Position::AfterPort]
+            .parse()
+            .map_err(|_| Error::InvalidEndpoint)?;
+        let token = token_file.map(read_token).transpose()?.map(|token| {
+            let bearer = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+            let mut header = HeaderValue::from_str(&bearer).expect("ASCII token");
+            header.set_sensitive(true);
+            header
+        });
+        let tls = secure.then(|| build_tls(ca_file)).transpose()?;
+        Ok(Self {
+            authority,
+            host,
+            port,
+            tls,
+            token,
+        })
+    }
+
+    pub async fn status(&self) -> Result<Status, Error> {
+        self.request(Method::GET, "/v1/status", Bytes::new(), false)
+            .await
+    }
+
+    pub fn endpoint(&self) -> String {
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        format!("{scheme}://{}", self.authority)
+    }
+
+    pub async fn snapshot(&self, root: &Path) -> Result<SnapshotResponse, Error> {
+        self.post("/v1/snapshot", &RootRequest { root: root.into() }, false)
+            .await
+    }
+
+    pub async fn query(&self, query: &QueryRequest) -> Result<QueryResult, Error> {
+        self.post("/v1/query", query, false).await
+    }
+
+    pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
+        self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
+            .await
+    }
+
+    /// Reconnect by passing the last revision the consumer successfully applied.
+    pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
+        timeout(CONNECT_TIMEOUT, async {
+            let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+            let mut request = format!("{scheme}://{}/v1/stream?after={}", self.authority, after.0)
+                .into_client_request()
+                .map_err(protocol)?;
+            request
+                .headers_mut()
+                .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
+            if let Some(token) = &self.token {
+                request
+                    .headers_mut()
+                    .insert(header::AUTHORIZATION, token.clone());
+            }
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_STREAM_MESSAGE))
+                .max_frame_size(Some(MAX_STREAM_MESSAGE))
+                .max_write_buffer_size(256 * 1024);
+            let (stream, _) =
+                client_async_with_config(request, self.connect().await?, Some(config))
+                    .await
+                    .map_err(websocket_error)?;
+            Ok(Subscription {
+                stream,
+                received: after,
+                finished: false,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn connect(&self) -> Result<Socket, Error> {
+        let stream = timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((self.host.as_str(), self.port)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if self.tls.is_none() && !stream.peer_addr()?.ip().is_loopback() {
+            return Err(Error::PlaintextEndpoint);
+        }
+        stream.set_nodelay(true)?;
+        if let Some(tls) = &self.tls {
+            let name =
+                ServerName::try_from(self.host.clone()).map_err(|_| Error::InvalidEndpoint)?;
+            let stream = timeout(CONNECT_TIMEOUT, tls.connect(name, stream))
+                .await
+                .map_err(|_| Error::Timeout)??;
+            return Ok(Box::new(stream));
+        }
+        Ok(Box::new(stream))
+    }
+
+    async fn post<Q: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Q,
+        allow_busy: bool,
+    ) -> Result<R, Error> {
+        let bytes = serde_json::to_vec(query).map_err(protocol)?;
+        self.request(Method::POST, path, bytes.into(), allow_busy)
+            .await
+    }
+
+    async fn request<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        allow_busy: bool,
+    ) -> Result<R, Error> {
+        let response = timeout(REQUEST_TIMEOUT, async {
+            let uri: Uri = path.parse().map_err(protocol)?;
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, self.authority.as_str())
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/json");
+            request = request.header(PATH_FORMAT_HEADER, FORMAT);
+            if let Some(token) = &self.token {
+                request = request.header(header::AUTHORIZATION, token.clone());
+            }
+            let request = request.body(Full::new(body)).map_err(protocol)?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(self.connect().await?))
+                    .await
+                    .map_err(protocol)?;
+            let result = async {
+                let response = sender.send_request(request).await.map_err(protocol)?;
+                let status = response.status();
+                let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+                    .collect()
+                    .await
+                    .map_err(protocol)?
+                    .to_bytes();
+                Ok::<_, Error>((status, bytes))
+            };
+            tokio::pin!(connection, result);
+            tokio::select! {
+                response = &mut result => response,
+                done = &mut connection => {
+                    done.map_err(protocol)?;
+                    result.await
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let (status, bytes) = response;
+        if status.is_success() || (allow_busy && status == StatusCode::TOO_MANY_REQUESTS) {
+            return serde_json::from_slice(&bytes).map_err(protocol);
+        }
+        #[derive(Deserialize)]
+        struct ApiFailure {
+            code: String,
+            message: String,
+        }
+        let failure = serde_json::from_slice(&bytes).unwrap_or_else(|_| ApiFailure {
+            code: "http_error".into(),
+            message: status.canonical_reason().unwrap_or("request failed").into(),
+        });
+        Err(Error::Response {
+            status: status.as_u16(),
+            code: failure.code,
+            message: failure.message,
+        })
+    }
+}
+
+fn build_tls(ca_file: Option<&Path>) -> Result<TlsConnector, Error> {
+    let mut trust = RootCertStore::empty();
+    if let Some(path) = ca_file {
+        for cert in certificates(path)? {
+            trust.add(cert).map_err(protocol)?;
+        }
+    } else {
+        trust.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    }
+    let config = ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(protocol)?
+        .with_root_certificates(trust)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn protocol(error: impl std::fmt::Display) -> Error {
+    Error::Protocol(error.to_string())
+}
+
+fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    match error {
+        WsError::Http(response) => Error::Response {
+            status: response.status().as_u16(),
+            code: "websocket_upgrade".into(),
+            message: response
+                .status()
+                .canonical_reason()
+                .unwrap_or("WebSocket upgrade failed")
+                .into(),
+        },
+        WsError::ConnectionClosed | WsError::AlreadyClosed | WsError::Io(_) => Error::Disconnected,
+        other => protocol(other),
+    }
+}
+
+pub struct Subscription {
+    stream: WebSocketStream<Socket>,
+    received: Revision,
+    finished: bool,
+}
+
+impl Subscription {
+    /// Receive in wire order. The consumer persists its own watermark after applying a commit.
+    pub async fn recv(&mut self) -> Result<StreamEvent, Error> {
+        if self.finished {
+            return Err(Error::Disconnected);
+        }
+        timeout(STREAM_TIMEOUT, self.receive())
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn receive(&mut self) -> Result<StreamEvent, Error> {
+        loop {
+            match self
+                .stream
+                .next()
+                .await
+                .transpose()
+                .map_err(websocket_error)?
+            {
+                Some(Message::Text(text)) => {
+                    let event: StreamEvent =
+                        serde_json::from_str(text.as_str()).map_err(protocol)?;
+                    match &event {
+                        StreamEvent::Commit { commit } => {
+                            let expected = Revision(self.received.0.saturating_add(1));
+                            if commit.revision != expected {
+                                self.finished = true;
+                                return Err(Error::UnexpectedRevision {
+                                    expected,
+                                    received: commit.revision,
+                                });
+                            }
+                            self.received = commit.revision;
+                        }
+                        StreamEvent::Resnapshot { .. } => self.finished = true,
+                        _ => {}
+                    }
+                    return Ok(event);
+                }
+                Some(Message::Ping(_)) => self.stream.flush().await.map_err(websocket_error)?,
+                Some(Message::Pong(_)) => {}
+                Some(Message::Close(_)) | None => return Err(Error::Disconnected),
+                Some(_) => return Err(protocol("expected a JSON text frame")),
+            }
+        }
+    }
+}

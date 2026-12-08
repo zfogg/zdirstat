@@ -1,3 +1,4 @@
+pub mod api;
 pub mod archive;
 pub mod candidates;
 pub mod config;

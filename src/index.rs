@@ -2,6 +2,7 @@
 
 mod storage;
 mod writer;
+pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
 
 pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {
     storage::NativePath::new(path).0
@@ -109,14 +110,16 @@ impl Error {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexedEntry {
     pub entry: Entry,
     /// Native link count when observed, including links outside this root.
     pub links: Option<u64>,
     /// Coverage of this entry's own observation or directory enumeration.
     pub direct_coverage: Coverage,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub newest_file_mtime: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub earliest_file_birth: Option<SystemTime>,
 }
 
@@ -159,35 +162,38 @@ impl Update {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EntryDelta {
     Upsert(Box<IndexedEntry>),
     Remove(EntryId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RootDelta {
+    #[serde(with = "crate::api::codec::path")]
     pub root: PathBuf,
     pub entries: Vec<EntryDelta>,
+    #[serde(with = "crate::api::codec::time")]
     pub reference_at: SystemTime,
     pub completed_scan: Option<CompletedScan>,
     pub subtree_scans: Vec<CompletedSubtreeScan>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompletedSubtreeScan {
     pub entry: EntryId,
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
     pub scan: CompletedScan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompletedScan {
     pub times: crate::snapshot::SnapshotTimes,
     pub issues: Vec<ScanIssue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
     pub revision: Revision,
     pub roots: Vec<RootDelta>,

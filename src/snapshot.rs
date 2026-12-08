@@ -93,11 +93,14 @@ impl Coverage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotTimes {
+    #[serde(with = "crate::api::codec::time")]
     pub started_at: SystemTime,
+    #[serde(with = "crate::api::codec::time")]
     pub finished_at: SystemTime,
     /// Fixed reference for age calculations across all consumers.
+    #[serde(with = "crate::api::codec::time")]
     pub reference_at: SystemTime,
 }
 
@@ -115,10 +118,11 @@ impl SnapshotTimes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub id: EntryId,
     pub parent: Option<EntryId>,
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
     pub kind: EntryKind,
     pub object: Option<ObjectId>,
@@ -128,18 +132,23 @@ pub struct Entry {
     /// For a leaf this is the amount attributed to the path.
     pub subtree_bytes: ByteSizes,
     pub descendants: Counts,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub observed_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub modified_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub created_at: Option<SystemTime>,
     pub coverage: Coverage,
     /// Retained from an earlier observation after a failed or skipped refresh.
     pub stale: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanIssue {
     /// Can refer to a path that could not be added to the snapshot.
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
+    #[serde(with = "crate::api::codec::issue_kind")]
     pub kind: std::io::ErrorKind,
     pub message: String,
 }
@@ -285,6 +294,10 @@ impl Snapshot {
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    pub(crate) fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
+        self.entries.into_values()
     }
 
     pub fn times(&self) -> SnapshotTimes {
