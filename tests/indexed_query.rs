@@ -373,14 +373,15 @@ impl Source for Candidates<'_> {
     fn candidates(
         &self,
         root: &Path,
-        category: &str,
+        category: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<CandidateMatch>, Error> {
         query::cancelled(cancel)?;
         assert_eq!(root, self.1);
-        assert_eq!(category, "cache");
+        assert_eq!(category, Some("cache"));
         Ok(vec![CandidateMatch {
             entry: self.2,
+            category: zdirstat::candidates::Reason::Cache,
             reason: "cache evidence".into(),
         }])
     }
@@ -600,6 +601,7 @@ fn cli_category_filter_uses_candidate_provider_and_keeps_grouped_matches() {
     let cache_root = root.join(".cache");
     fs::create_dir_all(&cache_root).unwrap();
     fs::write(cache_root.join("artifact.bin"), b"cache").unwrap();
+    fs::write(root.join("object.o"), b"build output").unwrap();
     let index = Index::open(&fixture.db).unwrap();
     index
         .commit(&[index.scan(root, |_| ControlFlow::Continue(())).unwrap()])
@@ -637,6 +639,38 @@ fn cli_category_filter_uses_candidate_provider_and_keeps_grouped_matches() {
         hits.iter()
             .all(|hit| !hit["path"]["text"].as_str().unwrap().ends_with(".log"))
     );
+
+    let ranked = json(
+        fixture
+            .cli()
+            .args([
+                "--view",
+                "list",
+                "--filter",
+                "sort=category",
+                "--filter",
+                "hidden=true",
+                "--results",
+                "json",
+            ])
+            .arg(root)
+            .output()
+            .unwrap(),
+    );
+    let hits = ranked["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["candidate_category"], "build");
+    assert_eq!(hits[1]["candidate_category"], "cache");
+    assert_eq!(hits[2]["candidate_category"], "cache");
+    assert!(
+        hits[3..]
+            .iter()
+            .all(|hit| hit["candidate_category"].is_null())
+    );
+
+    let by_type = query(View::List, "", "sort=type");
+    let page = query::page(&fixture.read(), &by_type, 20, None, &|| false).unwrap();
+    let kinds: Vec<_> = page.hits.iter().map(|hit| hit.kind()).collect();
+    assert!(kinds.windows(2).all(|pair| pair[0] <= pair[1]));
 }
 
 #[cfg(target_os = "linux")]
@@ -774,8 +808,8 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
     );
     assert_eq!(local, remote);
     assert_eq!(
-        *configured.requests.lock().unwrap(),
-        [fixture.first.clone()]
+        configured.requests.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fixture.first)
     );
 
     let cursor = remote["next"].as_str().unwrap();
@@ -791,8 +825,8 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
         String::from_utf8_lossy(&next.stderr)
     );
     assert_eq!(
-        *configured.requests.lock().unwrap(),
-        [fixture.first.clone()]
+        configured.requests.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fixture.first)
     );
 
     let pending = command().args(report).arg(&first_scan).output().unwrap();

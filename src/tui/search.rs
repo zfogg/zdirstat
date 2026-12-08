@@ -502,7 +502,7 @@ impl Search {
         if !body.is_empty() {
             if self.focus != Focus::Results {
                 let guide = if self.focus == Focus::Filters {
-                    "Separate filters with spaces.\ntype=file|directory|symlink|other  hidden=true\nmin-bytes=N  max-bytes=N  min-age=30d  max-age=2h\nsort=match|path|size|newest|oldest  category=cache|build|large|temporary\nfield=name|path|either  case=sensitive|insensitive|platform  pattern=true"
+                    "Separate filters with spaces.\ntype=file|directory|symlink|other  hidden=true\nmin-bytes=N  max-bytes=N  min-age=30d  max-age=2h\nsort=match|path|size|newest|oldest|type|category\ncategory=cache|build|large|temporary\nfield=name|path|either  case=sensitive|insensitive|platform  pattern=true"
                 } else {
                     "Search matches substrings. Locate matches whole names and paths. Set pattern=true to use * and ?. Use Ctrl+Q to type a literal ?."
                 };

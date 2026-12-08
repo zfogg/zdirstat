@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    candidates::{Reason, Report, Rules},
     index::{self, IndexedEntry, Revision},
     snapshot::{ByteMetric, Bytes, EntryId, EntryKind, Snapshot},
 };
@@ -106,7 +107,7 @@ pub trait Source {
     fn candidates(
         &self,
         _root: &Path,
-        _category: &str,
+        _category: Option<&str>,
         _cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<CandidateMatch>, Error> {
         Err(Error::NoCandidates)
@@ -183,6 +184,7 @@ impl Backend for Local {
 #[derive(Debug, Clone)]
 pub struct CandidateMatch {
     pub entry: EntryId,
+    pub category: Reason,
     pub reason: String,
 }
 
@@ -231,32 +233,27 @@ impl Source for index::Read {
     fn candidates(
         &self,
         root: &Path,
-        category: &str,
+        category: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<CandidateMatch>, Error> {
-        use crate::candidates::{Reason, Report, Rules};
-
-        let reason = match category {
-            "large" => Reason::Large,
-            "temporary" => Reason::Temporary,
-            "cache" => Reason::Cache,
-            "build" => Reason::Build,
-            _ => {
-                return Err(Error::Invalid(
-                    "category must be large, temporary, cache or build",
-                ));
-            }
-        };
         let report = Report::from_index_cancellable(self, root, &Rules::default(), cancel)
             .map_err(index_error)?
             .ok_or_else(|| Error::Unindexed(root.to_path_buf()))?;
         Ok(report
             .candidates()
             .iter()
-            .filter(|item| item.reasons.contains(&reason))
-            .map(|item| CandidateMatch {
-                entry: item.id,
-                reason: reason.description().to_owned(),
+            .filter_map(|item| {
+                let reason = item
+                    .reasons
+                    .iter()
+                    .copied()
+                    .filter(|reason| category.is_none_or(|category| reason.as_str() == category))
+                    .min_by_key(|reason| reason.as_str())?;
+                Some(CandidateMatch {
+                    entry: item.id,
+                    category: reason,
+                    reason: reason.description().to_owned(),
+                })
             })
             .collect())
     }
@@ -315,6 +312,8 @@ pub enum Sort {
     Size,
     Newest,
     Oldest,
+    Type,
+    Category,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +360,7 @@ pub struct Hit {
     pub root: PathBuf,
     pub indexed: IndexedEntry,
     pub matched: Match,
+    pub candidate_category: Option<Reason>,
     pub candidate_reason: Option<String>,
 }
 
@@ -428,6 +428,18 @@ impl Key {
             }
             Sort::Newest => age(hit, reference).map(|age| age.as_nanos()),
             Sort::Oldest => age(hit, reference).map(|age| u128::MAX - age.as_nanos()),
+            Sort::Type => Some(match hit.indexed.entry.kind {
+                EntryKind::Directory => 0,
+                EntryKind::File => 1,
+                EntryKind::Other => 2,
+                EntryKind::Symlink => 3,
+            }),
+            Sort::Category => hit.candidate_category.map(|category| match category {
+                Reason::Build => 0,
+                Reason::Cache => 1,
+                Reason::Large => 2,
+                Reason::Temporary => 3,
+            }),
         };
         Self {
             unknown: value.is_none(),
@@ -531,14 +543,12 @@ pub fn page(
         .map(|cursor| cursor.key.path.as_slice());
     for root in roots {
         cancelled(cancel)?;
-        let candidates = query
-            .filters
-            .category
-            .as_deref()
-            .map(|category| {
+        let category = query.filters.category.as_deref();
+        let candidates = (category.is_some() || query.filters.sort == Sort::Category)
+            .then(|| {
                 source.candidates(&root, category, cancel).map(|rows| {
                     rows.into_iter()
-                        .map(|row| (row.entry, row.reason))
+                        .map(|row| (row.entry, row))
                         .collect::<std::collections::HashMap<_, _>>()
                 })
             })
@@ -558,19 +568,16 @@ pub fn page(
             let Some(matched) = matcher.matches(&entry.path, &root) else {
                 return skip;
             };
-            let candidate_reason = if let Some(candidates) = &candidates {
-                let Some(reason) = candidates.get(&entry.id) else {
-                    return skip;
-                };
-                Some(reason.clone())
-            } else {
-                None
-            };
+            let candidate = candidates.as_ref().and_then(|rows| rows.get(&entry.id));
+            if category.is_some() && candidate.is_none() {
+                return skip;
+            }
             let hit = Hit {
                 root: root.clone(),
                 indexed,
                 matched,
-                candidate_reason,
+                candidate_category: candidate.map(|row| row.category),
+                candidate_reason: candidate.map(|row| row.reason.clone()),
             };
             if !query.filters.includes(&hit, query.metric, reference_at) {
                 return skip;

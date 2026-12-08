@@ -48,8 +48,10 @@ directory. Querying a snapshot works even when its original directory no longer 
 - `category=large|temporary|cache|build` uses the same default classification as the
   filesystem candidate report, including independently flaggable members of a proposed group.
   The category reason is evidence to inspect.
-- `sort=match|path|size|newest|oldest` chooses the order. Ties use native database path
-  order, root, and stable entry ID. Result freshness reports observation time, coverage,
+- `sort=match|path|size|newest|oldest|type|category` chooses the order. Type sorts by
+  its label. Category uses the first matching category alphabetically, with uncategorized
+  entries last. Ties use native database path order, root, and stable entry ID.
+  Result freshness reports observation time, coverage,
   explicit stale observations and the committed revision.
 
 ## Page and open results

@@ -343,14 +343,14 @@ impl CatchUp {
 }
 
 pub(super) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
-    Ok(config.api_client(
+    config.api_client(
         ClientOverrides {
             endpoint: args.get_one::<String>("endpoint").cloned(),
             token_file: args.get_one::<PathBuf>("api-token-file").cloned(),
             ca_file: args.get_one::<PathBuf>("api-ca-file").cloned(),
         },
         args.get_one::<PathBuf>("api-config").map(PathBuf::as_path),
-    )?)
+    )
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {

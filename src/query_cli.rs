@@ -247,6 +247,7 @@ fn hit_json(hit: &Hit) -> Value {
         "bytes": hit.sizes(),
         "descendants": (entry.kind == EntryKind::Directory).then_some(entry.descendants),
         "reason": hit.matched.label(),
+        "candidate_category": hit.candidate_category,
         "candidate_reason": hit.candidate_reason,
         "observed_at": entry.observed_at.map(|value| query::time(Some(value))),
         "modified_at": hit.modified().map(|value| query::time(Some(value))),

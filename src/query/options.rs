@@ -78,9 +78,11 @@ impl Filters {
                         "size" => Sort::Size,
                         "newest" => Sort::Newest,
                         "oldest" => Sort::Oldest,
+                        "type" => Sort::Type,
+                        "category" => Sort::Category,
                         _ => {
                             return Err(Error::Invalid(
-                                "sort must be match, path, size, newest or oldest",
+                                "sort must be match, path, size, newest, oldest, type or category",
                             ));
                         }
                     }
@@ -104,13 +106,12 @@ impl Filters {
         {
             return Err(Error::Invalid("a minimum filter exceeds its maximum"));
         }
-        if let Some(category) = &self.category
-            && (category.is_empty()
-                || !category
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+        if let Some(category) = self.category.as_deref()
+            && !matches!(category, "large" | "temporary" | "cache" | "build")
         {
-            return Err(Error::Invalid("invalid cleanup category"));
+            return Err(Error::Invalid(
+                "category must be large, temporary, cache or build",
+            ));
         }
         Ok(())
     }
