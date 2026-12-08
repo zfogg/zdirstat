@@ -408,7 +408,7 @@ async fn search(
     if let Some(scope) = &request.query.scope {
         roots = roots
             .into_iter()
-            .filter(|root| scope.starts_with(root))
+            .filter(|root| report::scope_in_root(scope, root).is_some())
             .max_by_key(|root| root.components().count())
             .into_iter()
             .collect();

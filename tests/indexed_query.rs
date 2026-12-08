@@ -852,3 +852,49 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
         "{message}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn conventional_scope_and_locate_resolve_verbatim_index_paths() {
+    let fixture = Fixture::new();
+    let native = fs::canonicalize(&fixture.second).unwrap();
+    assert_ne!(native, fixture.second);
+    let path = fixture.second.join("Café.log");
+    let index = Index::open(&fixture.db).unwrap();
+    index
+        .commit(&[index.scan(&native, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let result = json(
+        fixture
+            .cli()
+            .args([
+                "--view",
+                "locate",
+                "--filter",
+                "field=path",
+                "--results",
+                "json",
+                "--query",
+            ])
+            .arg(&path)
+            .arg(&native)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["hits"][0]["path"]["text"],
+        native.join("Café.log").to_str().unwrap()
+    );
+
+    let mut request = query(View::Locate, path.to_str().unwrap(), "field=path");
+    request.scope = Some(fixture.second.clone());
+    let read = fixture.read();
+    assert_eq!(
+        query::page(&read, &request, 10, None, &|| false)
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+}

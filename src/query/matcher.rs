@@ -81,10 +81,14 @@ impl Matcher {
         let path = (self.field != Field::Name)
             .then(|| {
                 let absolute = self.test(&self.path, entry.as_os_str().as_encoded_bytes(), true);
+                let simplified = dunce::simplified(entry);
+                let alternate = (simplified != entry)
+                    .then(|| self.test(&self.path, simplified.as_os_str().as_encoded_bytes(), true))
+                    .flatten();
                 let relative = entry.strip_prefix(root).ok().and_then(|relative| {
                     self.test(&self.path, relative.as_os_str().as_encoded_bytes(), true)
                 });
-                [absolute, relative].into_iter().flatten().min()
+                [absolute, alternate, relative].into_iter().flatten().min()
             })
             .flatten()
             .map(|matched| match matched {

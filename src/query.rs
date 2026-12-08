@@ -497,20 +497,19 @@ pub fn page(
     }
     let matcher = matcher::Matcher::new(query)?;
     let roots = source.roots()?;
-    let scope = query.scope.as_deref();
     // If roots overlap, an explicit scope chooses its most specific owner.
     // A whole-index query keeps each independently observed root's identity.
-    let roots = if let Some(scope) = scope {
-        vec![
-            roots
-                .into_iter()
-                .filter(|root| scope.starts_with(root))
-                .max_by_key(|root| root.components().count())
-                .ok_or_else(|| Error::Unindexed(scope.to_path_buf()))?,
-        ]
+    let (roots, scope) = if let Some(scope) = &query.scope {
+        let (root, scope) = roots
+            .into_iter()
+            .filter_map(|root| scope_in_root(scope, &root).map(|scope| (root, scope)))
+            .max_by_key(|(root, _)| root.components().count())
+            .ok_or_else(|| Error::Unindexed(scope.clone()))?;
+        (vec![root], Some(scope))
     } else {
-        roots
+        (roots, None)
     };
+    let scope = scope.as_deref();
     let reference_at = roots
         .iter()
         .try_fold(None, |latest: Option<SystemTime>, root| {
@@ -678,6 +677,16 @@ fn hidden(path: &Path, root: &Path) -> bool {
         path.iter()
             .any(|part| part.as_encoded_bytes().starts_with(b"."))
     })
+}
+
+/// Keep the spelling stored by the index when a conventional Windows path
+/// resolves to the same spelling as a verbatim path.
+pub(crate) fn scope_in_root(scope: &Path, root: &Path) -> Option<PathBuf> {
+    let relative = scope
+        .strip_prefix(root)
+        .or_else(|_| dunce::simplified(scope).strip_prefix(dunce::simplified(root)))
+        .ok()?;
+    Some(root.join(relative).components().collect())
 }
 
 pub fn measured(bytes: Bytes) -> Option<u64> {
