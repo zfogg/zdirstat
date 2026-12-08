@@ -16,6 +16,8 @@ Build the standalone example from the repository root with `cargo build --locked
 
 Replay both experiments with Python 3.11 or newer on Unix. The replay program allocates a TTY, optionally around an SSH client, and supplies the terminal bytes to that TTY. The timing replay requires all eight zoom keys to reach a drawn frame. The Rust process continues to use one Crossterm reader.
 
+The replay deadline also covers process exit. On failure the runner gives the PTY child 250 ms after SIGTERM, then sends SIGKILL and bounds the final reap. A test child closed its terminal descriptors, ignored SIGTERM, and stayed alive. With a one-second test deadline, the runner force-stopped and reaped it in 1.27 seconds on the Pi and 1.48 seconds on macOS.
+
 ```sh
 python3 examples/terminal_probe/replay.py osc 80 24 target/release/examples/terminal_probe osc
 python3 examples/terminal_probe/replay.py bench 120 40 target/release/examples/terminal_probe bench --crowded
@@ -59,24 +61,26 @@ The SSH client supplied pixel reports, but they were not consistently proportion
 
 ## Timing handoff for #18
 
-One release-mode sample per row uses the crowded 4,098-file fixture, dark truecolor, UTF-8, 240 synthetic revisions every 2 ms, and eight real zoom keystrokes about 55 ms apart. The probe applies every increment to its synthetic model, adds a revision marker to the frame, and caps frame starts at one per 33 ms. It verifies the presented revision reaches 240, then watches for an idle redraw for 200 ms. All rows reported 240 applied revisions, eight measured zoom events, and zero idle frames. The production snapshot stays fixed during the burst. Live snapshot application and reconnect/backpressure belong to #14.
+One release-mode sample per row uses the crowded 4,098-file fixture, dark truecolor, UTF-8, 240 synthetic revisions every 2 ms, and eight zoom keystrokes about 55 ms apart. Revision `n` adds `1024 + n` bytes to a measured fixture file and its ancestor rollups. Each draw batch freezes a new snapshot and gives it to the production map adapter, with the benchmark's zoom restored around the root center. Draw starts are capped at one per 33 ms.
 
-Input time starts when Crossterm delivers the key in the application and ends after the frame writer flushes. Draw time includes layout when invalidated, cell paint, diff, and the output write and flush. Byte counts are at the application writer before SSH or tmux encodes or redraws the output. First-frame bytes are separate from the later p50/p95 figures. These samples exclude scan time, system CPU counters, transport latency before input delivery, emulator painting after flush and network bytes. Small sample p95 values are descriptive.
+The benchmark checks the production root-details cells against an independent sum at every successful draw, including the final change from 36,864 to 311,544 bytes. All rows applied and presented all 240 revisions, measured all eight zoom inputs, and emitted zero frames in the 200 ms idle window. An additional 40×12 Windows ConPTY run under concurrent activity recorded only five zoom changes and was excluded from the complete-input samples. Live snapshot application and reconnect/backpressure belong to #14.
+
+Input time starts when Crossterm delivers the key in the application and ends after the frame writer flushes. Draw time starts before snapshot materialization on revision frames and includes application view preparation, layout, paint, buffer diff, write and flush. Byte counts are at the application writer before SSH or tmux encodes or redraws the output. First-frame bytes are separate from the later p50/p95 figures. These samples exclude scan time, system CPU counters, transport latency before input delivery, emulator painting after flush and network bytes. Small sample p95 values are descriptive.
 
 | Runtime path         | Cells  | Revision frames / largest batch | Input p50 / p95 ms | Draw p50 / p95 ms | Bytes p50 / p95 | First frame bytes |
 | -------------------- | ------ | ------------------------------: | -----------------: | ----------------: | --------------: | ----------------: |
-| Windows ConPTY       | 120×40 |                         13 / 24 |        20.8 / 31.8 |       2.04 / 2.69 |       697 / 858 |            11,234 |
-| Windows ConPTY       | 80×24  |                         13 / 24 |        27.3 / 45.0 |       1.89 / 2.33 |       338 / 339 |             4,034 |
-| Windows ConPTY       | 40×12  |                         13 / 24 |        27.7 / 47.1 |       1.86 / 2.71 |       157 / 158 |               846 |
-| macOS over SSH       | 120×40 |                         14 / 24 |        30.5 / 40.9 |      2.17 / 19.39 |      68 / 1,066 |            15,386 |
-| macOS over SSH       | 80×24  |                         15 / 17 |        30.2 / 51.4 |      2.11 / 19.14 |       489 / 490 |             6,330 |
-| macOS over SSH       | 40×12  |                         14 / 24 |        25.5 / 47.2 |      1.87 / 18.62 |       366 / 367 |             1,228 |
-| Pi 5 over SSH        | 120×40 |                         15 / 17 |        14.9 / 38.8 |       2.61 / 8.73 |     906 / 1,066 |            15,386 |
-| Pi 5 over SSH        | 80×24  |                         15 / 17 |        29.6 / 33.2 |       2.19 / 6.56 |       489 / 490 |             6,330 |
-| Pi 5 over SSH        | 40×12  |                         15 / 17 |        20.3 / 35.0 |       0.39 / 3.20 |        67 / 367 |             1,228 |
-| Pi 5 over SSH + tmux | 120×40 |                         15 / 17 |        30.0 / 35.5 |      0.74 / 10.46 |      67 / 1,066 |            15,386 |
-| Pi 5 over SSH + tmux | 80×24  |                         15 / 17 |        24.1 / 35.0 |       0.52 / 6.01 |        67 / 490 |             6,330 |
-| Pi 5 over SSH + tmux | 40×12  |                         15 / 17 |        24.9 / 35.4 |       0.41 / 3.58 |        67 / 367 |             1,228 |
+| Windows ConPTY       | 120×40 |                         13 / 27 |        21.1 / 41.4 |       4.47 / 5.37 |   1,559 / 3,514 |            11,234 |
+| Windows ConPTY       | 80×24  |                         13 / 22 |        27.4 / 48.8 |       7.27 / 9.63 |     593 / 1,328 |             4,034 |
+| Windows ConPTY       | 40×12  |                         12 / 23 |        36.2 / 49.2 |       6.49 / 8.24 |       136 / 261 |               846 |
+| macOS over SSH       | 120×40 |                         14 / 25 |        17.1 / 52.4 |      9.34 / 25.39 |   3,032 / 5,427 |            15,386 |
+| macOS over SSH       | 80×24  |                         14 / 23 |        27.3 / 53.9 |      8.53 / 25.53 |     580 / 2,452 |             6,330 |
+| macOS over SSH       | 40×12  |                         14 / 24 |        27.8 / 48.6 |      9.53 / 23.37 |       332 / 455 |             1,228 |
+| Pi 5 over SSH        | 120×40 |                         15 / 17 |        30.4 / 40.3 |      9.46 / 12.26 |   3,168 / 5,427 |            15,386 |
+| Pi 5 over SSH        | 80×24  |                         15 / 19 |        29.8 / 43.6 |     12.62 / 16.02 |     570 / 2,312 |             6,330 |
+| Pi 5 over SSH        | 40×12  |                         15 / 19 |        27.3 / 58.8 |     22.23 / 38.52 |       332 / 455 |             1,228 |
+| Pi 5 over SSH + tmux | 120×40 |                         14 / 28 |        31.4 / 67.7 |     23.09 / 56.72 |   1,901 / 5,521 |            15,386 |
+| Pi 5 over SSH + tmux | 80×24  |                         14 / 22 |        31.1 / 54.4 |     24.83 / 43.66 |     979 / 2,312 |             6,330 |
+| Pi 5 over SSH + tmux | 40×12  |                         15 / 17 |        30.5 / 42.9 |     11.99 / 19.47 |       333 / 466 |             1,228 |
 
 Keep this workload for terminal-to-terminal comparisons in [#18](https://github.com/zfogg/zdirstat/issues/18). Measure cold scan and scan-to-first-map separately with the actual scanner and record filesystem/cache state there. The synthetic fixture supplies no storage workload.
 
