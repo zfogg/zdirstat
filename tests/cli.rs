@@ -193,7 +193,9 @@ fn shared_native_tree_renders_through_stdout_text_and_decoded_png() {
             SystemTime::now(),
         );
         let all_gray = pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .all(|rgb| rgb[0] == rgb[1] && rgb[1] == rgb[2]);
         assert_eq!(all_gray, name == "mono");
     }
@@ -262,6 +264,15 @@ fn rejects_bad_requests_before_exporting() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported output extension"));
+    let output = render(root.path())
+        .args(["--format", "png", "--output-file"])
+        .arg(root.path().join("contradiction.jpg"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported output extension"));
+    assert!(!root.path().join("contradiction.jpg").exists());
 }
 
 #[test]
@@ -315,6 +326,30 @@ fn invalid_roots_and_failed_publication_report_stderr_only() {
     assert!(
         String::from_utf8_lossy(&redirected.stderr).contains("requires an interactive terminal")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_png_escapes_hostile_destination_in_diagnostics() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"bad\n\x1b[31m-\xff"))
+        .join("output.png");
+    let output = render(root.path())
+        .arg("--output-file")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert_plain(stderr, false);
+    assert_eq!(stderr.lines().count(), 1);
+    assert!(stderr.contains(r"bad\n\u{1b}[31m-\xFF"), "{stderr}");
+    assert!(!path.exists());
 }
 
 #[cfg(unix)]

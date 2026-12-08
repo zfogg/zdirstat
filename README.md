@@ -22,7 +22,7 @@ zdirstat render --scan . --metric apparent --format png --width 1200 --height 80
 zdirstat tui --scan .
 ```
 
-`render` defaults to UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly, and `--output` as an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
+`render` defaults to UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly. An extensionless file defaults to text, and a filename with an extension must use `.txt` or `.png` and agree with any explicit format. `--output` is an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
 
 Area defaults to allocated bytes, with a labeled switch to apparent bytes if allocation is unavailable across the root. Scan coverage and observation time appear with the map. In the TUI, arrows select, Enter opens, Backspace returns, `+`/`-` zoom, Shift+Arrow pans, and `q` exits. Use `--no-mouse` for a keyboard-only session. [Map controls](docs/map-tui.md)
 

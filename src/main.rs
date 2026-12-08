@@ -1,6 +1,6 @@
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -13,7 +13,7 @@ use clap_builder::{
 use zdirstat::{
     map::{
         CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame, TerminalMetrics,
-        TerminalText, TerminalViewport, Treemap, escape_label,
+        TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
     png_export::{PngOptions, write_png_file},
@@ -70,7 +70,7 @@ fn command() -> Command {
                     Arg::new("format")
                         .long("format")
                         .value_parser(["text", "png"])
-                        .help("Output format; infer it from .txt or .png when omitted"),
+                    .help("Output format; must agree with .txt or .png if present"),
                 )
                 .arg(
                     Arg::new("width")
@@ -166,6 +166,13 @@ impl<'a> Output<'a> {
                 None
             }
         });
+        if let Some(extension) = extension
+            && inferred.is_none()
+        {
+            return Err(format!(
+                "unsupported output extension {extension:?}. Use .txt, .png, or an extensionless path with --format"
+            ));
+        }
         if let (Some(format), Some(inferred)) = (format, inferred)
             && format != inferred
         {
@@ -190,10 +197,6 @@ impl<'a> Output<'a> {
             _ if width.is_some() || height.is_some() => {
                 Err("--width and --height apply to PNG output".into())
             }
-            (None, Some(_)) if extension.is_some() => Err(format!(
-                "unsupported output extension {:?}. Use .txt, .png, or --format",
-                extension.unwrap_or_default()
-            )),
             (_, Some(path)) => Ok(Self::Text(path)),
             (_, None) => Ok(Self::Stdout),
         }
@@ -228,22 +231,26 @@ fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
         diagnostic(
             appearance,
             StyleRole::Warning,
-            &format!(
-                "{:?}: {}",
-                issue.path,
-                escape_label(OsStr::new(&issue.message), Glyphs::Utf8)
-            ),
+            &format!("{:?}: {}", issue.path, issue.message),
         );
     }
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    let mut safe_message = String::with_capacity(message.len());
+    for ch in message.chars() {
+        if ch.is_control() {
+            safe_message.extend(ch.escape_default());
+        } else {
+            safe_message.push(ch);
+        }
+    }
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
     let style = palette.anstyle(role);
     let _ = writeln!(
         palette.stream(stderr.lock(), appearance.color),
-        "{style}zdirstat:{style:#} {message}"
+        "{style}zdirstat:{style:#} {safe_message}"
     );
 }
 
