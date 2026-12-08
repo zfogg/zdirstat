@@ -5,3 +5,7 @@ resolver = "3"
 name = "zdirstat"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }

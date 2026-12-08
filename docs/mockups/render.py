@@ -142,6 +142,7 @@ def tile(s, x, y, width, height, label, size, color, texture):
 
 
 def shortcut_help(s, context, vim_keys):
+    is_map = context.startswith("Map")
     s.box(3, 3, 98, 21, "panel")
     s.draw.rectangle(
         (PAD + 3 * CELL, PAD + 3 * LINE, PAD + 101 * CELL - 1, PAD + 24 * LINE - 1),
@@ -168,14 +169,18 @@ def shortcut_help(s, context, vim_keys):
             7,
             "NAVIGATION",
             [
-                ("Arrows", "h j k l", "Move focus or pan map"),
+                (
+                    "Arrows",
+                    "h j k l",
+                    "Select a visible tile" if is_map else "Move focus",
+                ),
                 ("Home End", "gg G", "First or last row"),
                 ("PgUp/PgDn", "Ctrl+B/F", "Page up or down"),
                 ("Enter", "", "Open selection"),
             ],
         ),
     ]
-    if context.startswith("Map"):
+    if is_map:
         groups.extend(
             [
                 (
@@ -183,21 +188,21 @@ def shortcut_help(s, context, vim_keys):
                     14,
                     "MAP ACTIONS",
                     [
-                        ("Enter", "", "Zoom into selection"),
-                        ("Backspace", "", "Zoom to parent"),
-                        ("F", "", "Flag selected item"),
-                        ("I", "", "Export map"),
+                        ("+ / -", "", "Zoom around selection"),
+                        ("Shift+Arrows", "", "Pan the viewport"),
+                        ("Enter", "", "Open directory or group"),
+                        ("Backspace", "", "Return to parent"),
                     ],
                 ),
                 (
                     54,
                     14,
-                    "JUMP TO A VIEW",
+                    "MAP POINTER",
                     [
-                        ("2", "", "Search indexed paths"),
-                        ("3", "", "Review cleanup candidates"),
-                        ("4", "", "Inspect volumes"),
-                        ("5", "", "Browse configuration"),
+                        ("Click", "", "Select a tile or breadcrumb"),
+                        ("Wheel", "", "Zoom around the pointer"),
+                        ("Drag", "", "Pan the viewport"),
+                        ("Open", "", "Open the selection"),
                     ],
                 ),
             ]
@@ -233,7 +238,7 @@ def shortcut_help(s, context, vim_keys):
     for x, y, title, rows in groups:
         s.text(x, y, title, "cyan", True)
         if not vim_keys:
-            offsets = (0, 11 if x == 6 else 13)
+            offsets = (0, 15 if x == 6 and is_map else 11 if x == 6 else 13)
             headings = ("KEY", "ACTION")
         elif x == 6:
             offsets = (0, 11, 15)
@@ -284,7 +289,7 @@ def overview(show_help=False):
         "dim",
     )
     s.footer(
-        "Enter Zoom   Backspace Parent   Arrows Pan   / Search   F Flag   I Export",
+        "Arrows Select   +/- Zoom   Shift+Arrows Pan   Enter Open   Backspace Parent",
         "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×",
     )
     if show_help:

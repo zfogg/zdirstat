@@ -1,0 +1,379 @@
+#[path = "support/map.rs"]
+mod map;
+#[path = "support/snapshot.rs"]
+mod snapshot;
+
+use std::{borrow::Cow, path::Path};
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
+use zdirstat::{
+    map::{AgeBand, CellRect, CellTile, TerminalFrame, TileId},
+    snapshot::{ByteSizes, Bytes, Counts, Coverage, Snapshot},
+    tui::{FrameError, FrameRequest, Glyphs, MapApp, MapFrame, Options, Outcome, Theme, run},
+};
+
+fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> {
+    let mut layout = map::layout();
+    layout.root = request.root;
+    layout.metric = request.metric;
+    if request.root == snapshot::DOCS {
+        layout
+            .tiles
+            .retain(|tile| matches!(tile.id, TileId::Entry(snapshot::OLD | snapshot::RECENT)));
+        layout.bounds.right = 48.0;
+    }
+    if request.viewport.scale() >= 2.0
+        && let Some(group) = layout
+            .tiles
+            .iter_mut()
+            .find(|tile| tile.id == map::SMALL_ITEMS)
+    {
+        // A zoom-dependent layout from the fixture double exposes the member.
+        group.id = TileId::Entry(snapshot::TINY);
+        group.members.clear();
+    }
+    let pane = request.pane;
+    let columns = pane.right - pane.left;
+    let rows = pane.bottom - pane.top;
+    let scale = request.viewport.scale();
+    let (left, top) = request.viewport.origin();
+    let x = |edge: f64| {
+        (f64::from(pane.left) + (edge / layout.bounds.right - left) * scale * f64::from(columns))
+            .round()
+            .clamp(f64::from(pane.left), f64::from(pane.right)) as u16
+    };
+    let y = |edge: f64| {
+        (f64::from(pane.top) + (edge / layout.bounds.bottom - top) * scale * f64::from(rows))
+            .round()
+            .clamp(f64::from(pane.top), f64::from(pane.bottom)) as u16
+    };
+    let mut cells = Vec::new();
+    let mut symbols = vec![vec![Cow::Borrowed(" "); usize::from(columns)]; usize::from(rows)];
+    for tile in &layout.tiles {
+        let rect = CellRect {
+            left: x(tile.rect.left),
+            right: x(tile.rect.right),
+            top: y(tile.rect.top),
+            bottom: y(tile.rect.bottom),
+        };
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            continue;
+        }
+        cells.push(CellTile { id: tile.id, rect });
+        let glyphs = match request.glyphs {
+            Glyphs::Ascii => ["#", ":", ".", "?"],
+            Glyphs::Utf8 => ["▓", "▒", "░", "·"],
+        };
+        let glyph = match tile.age.band {
+            AgeBand::Recent => glyphs[0],
+            AgeBand::Middle => glyphs[1],
+            AgeBand::Old => glyphs[2],
+            AgeBand::Unknown => glyphs[3],
+        };
+        for row in rect.top..rect.bottom {
+            for col in rect.left..rect.right {
+                symbols[usize::from(row - pane.top)][usize::from(col - pane.left)] =
+                    Cow::Borrowed(glyph);
+            }
+        }
+        if rect.right - rect.left >= 14 && rect.bottom - rect.top >= 5 {
+            let label = match tile.id {
+                TileId::Group(_) => "Other items",
+                TileId::Entry(snapshot::OLD) => "old.dat",
+                _ => "fixture tile",
+            };
+            let row = &mut symbols[usize::from(rect.top + 1 - pane.top)];
+            for (offset, byte) in label.bytes().enumerate() {
+                row[usize::from(rect.left + 1 - pane.left) + offset] =
+                    Cow::Owned(char::from(byte).to_string());
+            }
+        }
+    }
+    Ok(MapFrame {
+        layout,
+        cells: TerminalFrame::new(cells),
+        symbols,
+        age_legend: "Mtime <1d | 1-30d | >30d | unknown".into(),
+    })
+}
+
+type App<'a> = MapApp<'a, fn(&Snapshot, FrameRequest) -> Result<MapFrame, FrameError>>;
+
+fn draw(app: &mut App<'_>, terminal: &mut Terminal<TestBackend>) {
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+}
+
+fn line(buf: &Buffer, row: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf[(x, row)].symbol())
+        .collect()
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn windows_reflow_details_and_keep_root_and_selection() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 120, 40);
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    for (width, height, details_row) in [(120, 40, 4), (80, 24, 4), (40, 12, 8), (22, 7, 4)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        assert!(line(buf, 0).contains("Root seed"));
+        assert!(line(buf, 1).contains("old.dat"));
+        assert!(line(buf, 3).contains("partial"));
+        assert!(
+            line(buf, details_row).contains("App 64 B | Alloc 40 B"),
+            "{width}x{height} {}",
+            line(buf, details_row)
+        );
+    }
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+}
+
+#[test]
+fn glyph_and_theme_choices_preserve_geometry_and_monochrome_focus() {
+    let seed = snapshot::snapshot(Path::new("tree-é"));
+    let area = Rect::new(0, 0, 80, 24);
+    for glyphs in [Glyphs::Ascii, Glyphs::Utf8] {
+        for theme in [Theme::Dark, Theme::Light, Theme::Monochrome] {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut app: App<'_> = MapApp::new(
+                &seed,
+                Options {
+                    glyphs,
+                    theme,
+                    ..Options::default()
+                },
+                fixture,
+            );
+            app.event(key(KeyCode::Down), area, 2.0).unwrap();
+            draw(&mut app, &mut terminal);
+            let buf = terminal.backend().buffer();
+            assert_eq!(buf[(0, 4)].symbol(), ">");
+            assert_eq!(
+                buf[(1, 4)].symbol(),
+                if glyphs == Glyphs::Ascii { "." } else { "░" }
+            );
+            assert_eq!(
+                buf[(0, 0)].bg,
+                match theme {
+                    Theme::Dark => Color::Rgb(13, 20, 32),
+                    Theme::Light => Color::Rgb(247, 249, 253),
+                    Theme::Monochrome => Color::Reset,
+                }
+            );
+            if glyphs == Glyphs::Ascii {
+                assert!(buf.content().iter().all(|cell| cell.symbol().is_ascii()));
+                assert!(line(buf, 0).contains("\\u{e9}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn mouse_uses_painted_cells_and_distinguishes_drag_from_click() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    draw(&mut app, &mut terminal);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    assert_eq!(terminal.backend().buffer()[(38, 5)].symbol(), "░");
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(drag, 39, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 39, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 3, 8), area, 2.0).unwrap();
+    app.event(mouse(up, 3, 8), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    app.event(mouse(MouseEventKind::ScrollUp, 38, 5), area, 2.0)
+        .unwrap();
+    let view = app.state().viewport();
+    assert!((view.origin().0 + (38.5 / 40.0) / view.scale() - 38.5 / 40.0).abs() < 1e-12);
+    app.event(mouse(MouseEventKind::ScrollUp, 38, 5), area, 2.0)
+        .unwrap();
+    draw(&mut app, &mut terminal);
+    // The group disappeared from the painted frame, but the previous identity
+    // is still available in details and the exposed member is pickable.
+    assert!(line(terminal.backend().buffer(), 1).contains("Other items"));
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(drag, 29, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 29, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    assert!(app.state().viewport().origin().0 > view.origin().0);
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 38, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 38, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+}
+
+#[test]
+fn keyboard_opens_directory_and_restores_view_without_mouse() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(
+        &seed,
+        Options {
+            mouse: false,
+            ..Options::default()
+        },
+        fixture,
+    );
+    app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
+    app.event(
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)),
+        area,
+        2.0,
+    )
+    .unwrap();
+    let parent = app.state().viewport();
+    assert!(parent.origin().0 > 0.0);
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    assert_eq!(app.state().root(), snapshot::DOCS);
+    draw(&mut app, &mut terminal);
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
+    assert_eq!(app.state().viewport(), parent);
+    app.event(Event::Resize(40, 12), Rect::new(0, 0, 40, 12), 1.0)
+        .unwrap();
+    assert_eq!(app.state().viewport(), parent);
+    assert_eq!(
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            area,
+            2.0
+        )
+        .unwrap(),
+        Outcome::Quit
+    );
+}
+
+#[test]
+fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 80, 24);
+    let split = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.event(key(KeyCode::Down), wide, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    for _ in 0..16 {
+        app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
+        let pan = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.event(pan, wide, 2.0).unwrap();
+        app.event(Event::Resize(40, 12), split, 1.0).unwrap();
+        app.event(
+            mouse(MouseEventKind::Down(MouseButton::Left), 38, 5),
+            split,
+            1.0,
+        )
+        .unwrap();
+        app.event(
+            mouse(MouseEventKind::Up(MouseButton::Left), 38, 5),
+            split,
+            1.0,
+        )
+        .unwrap();
+        app.event(key(KeyCode::Char('-')), split, 1.0).unwrap();
+        app.event(Event::Resize(80, 24), wide, 2.0).unwrap();
+    }
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+    assert_eq!(app.state().viewport().scale(), 1.0);
+    assert_eq!(app.state().viewport().origin(), (0.0, 0.0));
+    assert!(line(terminal.backend().buffer(), 1).contains("old.dat"));
+}
+
+#[test]
+fn empty_snapshot_identifies_root_and_measured_zero() {
+    let seed = snapshot::snapshot(Path::new("empty"));
+    let mut root = seed.root().clone();
+    root.coverage = Coverage::Complete;
+    root.descendants = Counts::default();
+    root.subtree_bytes = ByteSizes {
+        apparent: Bytes::Known(0),
+        allocated: Bytes::Known(0),
+    };
+    let empty = Snapshot::new(root.id, [root], seed.times(), seed.attribution(), vec![]).unwrap();
+    let mut app = MapApp::new(
+        &empty,
+        Options::default(),
+        |_: &Snapshot, request: FrameRequest| {
+            let mut layout = map::layout();
+            layout.root = request.root;
+            layout.metric = request.metric;
+            layout.bounds = request.layout_bounds();
+            layout.tiles.clear();
+            Ok(MapFrame {
+                layout,
+                cells: TerminalFrame::new(vec![]),
+                symbols: vec![],
+                age_legend: String::new(),
+            })
+        },
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(line(buf, 0).contains("Root empty"));
+    assert!(line(buf, 4).contains("Empty directory"));
+    assert!(line(buf, 4).contains("App 0 B | Alloc 0 B"));
+}
+
+#[test]
+#[ignore = "requires an interactive terminal"]
+fn interactive_fixture() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let options = Options {
+        mouse: std::env::var_os("ZDIRSTAT_FIXTURE_NO_MOUSE").is_none(),
+        ..Options::default()
+    };
+    let fail = std::env::var_os("ZDIRSTAT_FIXTURE_FAIL").is_some();
+    let result = run(
+        &seed,
+        options,
+        |snapshot: &Snapshot, request: FrameRequest| {
+            if fail {
+                Err(std::io::Error::other("fixture frame error").into())
+            } else {
+                fixture(snapshot, request)
+            }
+        },
+    );
+    if fail {
+        assert_eq!(result.unwrap_err().to_string(), "fixture frame error");
+    } else {
+        result.unwrap();
+    }
+}
