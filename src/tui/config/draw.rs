@@ -133,7 +133,7 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
                     )));
                     lines.push(Line::default());
                 }
-                wrapped(frame, body, lines, *scroll, style(Text));
+                view.scroll_limit = wrapped(frame, body, lines, *scroll, style(Text));
             }
         }
         Screen::Form(form) => {
@@ -209,17 +209,13 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
         }
         Screen::Review(review) => {
             if let Some(draft) = review.alternate.as_deref().or(view.draft.as_ref()) {
-                let [target, details] =
-                    Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(body);
-                line(frame, target, 0, "Write target", style(Muted));
-                line(
-                    frame,
-                    target,
-                    1,
-                    safe(&draft.destination().display().to_string()),
-                    style(Focus),
-                );
-                let mut lines = Vec::new();
+                let mut lines = vec![
+                    Line::styled("Write target", style(Muted)),
+                    Line::styled(
+                        safe(&draft.destination().display().to_string()),
+                        style(Focus),
+                    ),
+                ];
                 for row in draft.changes() {
                     let title = match row.change.key() {
                         Some(key) => format!("{} {key}", row.change.action()),
@@ -260,7 +256,7 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
                         ));
                     }
                 }
-                wrapped(frame, details, lines, review.scroll, style(Text));
+                view.scroll_limit = wrapped(frame, body, lines, review.scroll, style(Text));
             }
         }
     }
@@ -512,17 +508,25 @@ fn line(frame: &mut Frame<'_>, area: Rect, row: u16, text: impl Into<String>, st
     }
 }
 
-fn wrapped(frame: &mut Frame<'_>, area: Rect, text: Vec<Line<'_>>, scroll: usize, style: Style) {
+fn wrapped(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text: Vec<Line<'_>>,
+    scroll: usize,
+    style: Style,
+) -> usize {
     if area.is_empty() {
-        return;
+        return 0;
     }
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).style(style);
     // Clamp home/end/page scrolling to the last complete viewport.
     let rows = paragraph.line_count(area.width);
-    let offset = scroll
-        .min(rows.saturating_sub(area.height.into()))
+    let limit = rows
+        .saturating_sub(area.height.into())
         .min(usize::from(u16::MAX));
+    let offset = scroll.min(limit);
     frame.render_widget(paragraph.scroll((offset as u16, 0)), area);
+    limit
 }
 
 fn safe(text: &str) -> String {

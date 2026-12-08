@@ -53,7 +53,7 @@ impl Access {
         if result == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(control & SE_DACL_PROTECTED as u16 != 0)
+        Ok(control & SE_DACL_PROTECTED != 0)
     }
 
     fn bytes(&self) -> io::Result<Option<&[u8]>> {

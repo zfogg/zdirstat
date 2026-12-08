@@ -131,9 +131,9 @@ fn create_edit_list_get_delete_in_each_scope_preserve_the_document() {
         let mut draft = fixture.config.open(scope.clone()).unwrap();
         assert_eq!(
             draft.path(),
-            dunce::canonicalize(path.parent().unwrap())
-                .unwrap_or_else(|_| path.parent().unwrap().to_path_buf())
-                .join(path.file_name().unwrap())
+            dunce::canonicalize(fixture._temp.path())
+                .unwrap()
+                .join(path.strip_prefix(fixture._temp.path()).unwrap())
         );
         assert!(!draft.exists());
         draft.stage(Change::CreateFile).unwrap();
@@ -487,4 +487,126 @@ fn runtime_overrides_and_personal_default_do_not_enter_toml() {
         .unwrap_err()
         .to_string();
     assert!(!error.contains("private-text"));
+}
+
+#[test]
+fn cooperating_writers_do_not_overwrite_each_others_changes() {
+    let fixture = Fixture::new();
+    Fixture::write(&fixture.user, "setting = 0\n");
+    let mut left = fixture.config.open(Scope::User).unwrap();
+    let mut right = left.clone();
+    left.stage(Change::Edit(key("setting"), 1.into())).unwrap();
+    right.stage(Change::Edit(key("setting"), 2.into())).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (left, right) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            left.save()
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            right.save()
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(left.is_ok(), right.is_ok());
+    let expected = if left.is_ok() {
+        "setting = 1\n"
+    } else {
+        "setting = 2\n"
+    };
+    assert_eq!(fs::read_to_string(fixture.user).unwrap(), expected);
+    assert!(
+        left.err()
+            .or_else(|| right.err())
+            .unwrap()
+            .to_string()
+            .contains("file changed")
+    );
+}
+
+#[test]
+fn toml_kinds_time_values_and_arrays_of_tables_keep_their_identity() {
+    let fixture = Fixture::new();
+    Fixture::write(
+        &fixture.user,
+        "[[jobs]]\nname = 'compile'\n[[jobs]]\nname = 'test'\n",
+    );
+    let mut draft = fixture.config.open(Scope::User).unwrap();
+    for (name, raw, kind) in [
+        ("str", r#""\tline\n""#, ValueKind::String),
+        ("int", "-9_223_372_036_854_775_808", ValueKind::Integer),
+        ("float", "-inf", ValueKind::Float),
+        ("flag", "false", ValueKind::Boolean),
+        ("date", "1979-05-27", ValueKind::LocalDate),
+        ("time", "07:32:00", ValueKind::LocalTime),
+        ("stamp", "1979-05-27T07:32:00", ValueKind::LocalDateTime),
+        (
+            "offset",
+            "1979-05-27T07:32:00-07:00",
+            ValueKind::OffsetDateTime,
+        ),
+        (
+            "array",
+            r#"[false, 1.0, "str", 1979-05-27]"#,
+            ValueKind::Array,
+        ),
+        (
+            "table",
+            r#"{ "" = true, "a.b" = 'value' }"#,
+            ValueKind::Table,
+        ),
+    ] {
+        draft
+            .stage(Change::Create(key(name), raw.parse().unwrap()))
+            .unwrap();
+        let entry = draft.get(&key(name)).unwrap().unwrap().effective.unwrap();
+        assert_eq!(entry.kind(), kind);
+        assert!(zdirstat::config::parse_value(&entry.toml()).is_ok());
+    }
+    assert!(draft.get(&key("jobs.0.name")).unwrap().is_none());
+    assert_eq!(
+        draft
+            .get(&key("jobs"))
+            .unwrap()
+            .unwrap()
+            .effective
+            .unwrap()
+            .kind(),
+        ValueKind::Array
+    );
+    draft.save().unwrap();
+    let raw = fs::read_to_string(&fixture.user).unwrap();
+    assert!(raw.contains("[[jobs]]") && raw.contains("name = 'compile'"));
+    let saved = fixture.config.open(Scope::User).unwrap();
+    assert_eq!(
+        saved
+            .get(&key(r#"table."""#))
+            .unwrap()
+            .unwrap()
+            .effective
+            .unwrap()
+            .value
+            .as_bool(),
+        Some(true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn editing_a_symlink_preserves_it_and_confirmed_removal_preserves_its_target() {
+    let fixture = Fixture::new();
+    Fixture::write(&fixture.user, "item = false\n");
+    let alias = fixture.cwd.join("preferences.toml");
+    std::os::unix::fs::symlink(&fixture.user, &alias).unwrap();
+    let mut draft = fixture.config.open(Scope::File(alias.clone())).unwrap();
+    assert_ne!(draft.path(), draft.destination());
+    draft.stage(Change::Edit(key("item"), true.into())).unwrap();
+    draft.save().unwrap();
+    assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&fixture.user).unwrap(), "item = true\n");
+    draft.stage(Change::DeleteFile).unwrap();
+    draft.save().unwrap();
+    assert!(!alias.exists());
+    assert_eq!(fs::read_to_string(&fixture.user).unwrap(), "item = true\n");
 }

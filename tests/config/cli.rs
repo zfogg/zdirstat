@@ -253,3 +253,49 @@ fn native_shells_pass_literal_inner_quotes_and_escaped_dots() {
     );
     assert!(output.contains(r"cache\.ci.enabled: true"), "{output}");
 }
+
+#[test]
+fn legacy_configs_remain_available_and_conflicts_require_a_specific_file() {
+    let cli = Cli::new();
+    let legacy = cli.home.join(".config/zwindirstat/config.toml");
+    let canonical = cli.home.join(".config/zdirstat/config.toml");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "# old config\nvimBindings = true\n").unwrap();
+    let read = successful(cli.run(&["config", "get", "vimBindings"]));
+    assert!(read.contains("vimBindings: true") && read.contains("zwindirstat"));
+    assert!(!canonical.exists());
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    fs::write(&canonical, "vimBindings = false\n").unwrap();
+    failed(cli.run(&["config", "list"]), "Both legacy config");
+    for (path, value) in [(&legacy, "true"), (&canonical, "false")] {
+        let result = successful(cli.run(&[
+            "config",
+            "get",
+            "vimBindings",
+            "--config",
+            path.to_str().unwrap(),
+        ]));
+        assert!(result.contains(&format!("vimBindings: {value}")));
+    }
+    assert_eq!(
+        fs::read_to_string(legacy).unwrap(),
+        "# old config\nvimBindings = true\n"
+    );
+    assert_eq!(
+        fs::read_to_string(canonical).unwrap(),
+        "vimBindings = false\n"
+    );
+}
+
+#[test]
+fn repo_scope_without_a_repository_reports_its_launch_directory() {
+    let cli = Cli::new();
+    let cwd = cli._temp.path();
+    let output = cli
+        .command(env!("CARGO_BIN_EXE_zdirstat"))
+        .current_dir(cwd)
+        .args(["config", "list", "--config", "repo"])
+        .output()
+        .unwrap();
+    failed(output, "Cannot locate the repository root");
+}

@@ -14,7 +14,7 @@ use super::{
     input::{Action, Context, Input, LineEditor, ShortcutHelp},
 };
 use crate::{
-    config::{Change, Config, Draft, Entry, Error, KeyPath, Scope},
+    config::{Change, Config, Draft, Entry, Error, KeyPath, Scope, parse_value},
     palette::TerminalPalette,
 };
 
@@ -29,6 +29,7 @@ pub(super) struct ConfigView {
     filter: String,
     focus: usize,
     page: usize,
+    scroll_limit: usize,
     notice: Option<(bool, String)>,
 }
 
@@ -82,6 +83,7 @@ impl ConfigView {
             filter: String::new(),
             focus: 0,
             page: 1,
+            scroll_limit: 0,
             notice: None,
         };
         match view.config.open(initial) {
@@ -163,7 +165,7 @@ impl ConfigView {
             }
             Screen::Inspect(scroll) => match action {
                 Action::Escape | Action::Activate => Screen::Browse,
-                _ => Screen::Inspect(move_focus(scroll, usize::MAX / 2, self.page, action)),
+                _ => Screen::Inspect(move_focus(scroll, self.scroll_limit + 1, self.page, action)),
             },
             Screen::Filter(mut editor) => match action {
                 Action::Activate => {
@@ -406,6 +408,10 @@ impl ConfigView {
                 let Some(draft) = review.alternate.as_deref_mut().or(self.draft.as_mut()) else {
                     return Screen::Browse;
                 };
+                let remove_file = draft
+                    .changes()
+                    .iter()
+                    .any(|row| matches!(row.change, Change::DeleteFile));
                 if let Err(error) = draft.save() {
                     self.problem(error);
                     return Screen::Review(review);
@@ -418,7 +424,8 @@ impl ConfigView {
                 if let Some(alternate) = review.alternate {
                     self.draft = Some(*alternate);
                 }
-                self.notice = Some((false, format!("Saved {saved_path}")));
+                let action = if remove_file { "Removed" } else { "Saved" };
+                self.notice = Some((false, format!("{action} {saved_path}")));
                 self.refresh();
                 if let Some(scope) = review.next_scope {
                     match self.config.open(scope) {
@@ -446,7 +453,7 @@ impl ConfigView {
                 Screen::Browse
             }
             _ => {
-                review.scroll = move_focus(review.scroll, usize::MAX / 2, self.page, action);
+                review.scroll = move_focus(review.scroll, self.scroll_limit + 1, self.page, action);
                 Screen::Review(review)
             }
         }
@@ -546,11 +553,7 @@ impl Form {
             return Ok(Change::CreateFile);
         }
         let key: KeyPath = self.key.text().parse()?;
-        let value = self
-            .value
-            .text()
-            .parse()
-            .map_err(|error| Error::message(format!("Invalid TOML value: {error}")))?;
+        let value = parse_value(self.value.text())?;
         Ok(if self.edit {
             Change::Edit(key, value)
         } else {
@@ -577,6 +580,7 @@ impl Form {
 
 fn move_focus(index: usize, len: usize, page: usize, action: Action) -> usize {
     let end = len.saturating_sub(1);
+    let index = index.min(end);
     match action {
         Action::Move(Direction::Up | Direction::Left) | Action::FocusPrevious => {
             index.saturating_sub(1)

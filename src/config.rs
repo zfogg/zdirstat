@@ -33,9 +33,35 @@ impl Error {
         Self(format!("Cannot {action} {}: {error}", path.display()))
     }
 
-    fn parse(path: &Path, error: &toml_edit::TomlError) -> Self {
-        Self::at("parse config", path, error)
+    fn parse(path: &Path, input: &str, error: &toml_edit::TomlError) -> Self {
+        if let Some(span) = error.span() {
+            let prefix = &input.as_bytes()[..span.start.min(input.len())];
+            let mut lines = prefix.rsplit(|&byte| byte == b'\n');
+            let column = lines.next().map_or(1, |line| line.len() + 1);
+            return Self::at(
+                "parse config",
+                path,
+                format!(
+                    "line {}, column {column}: {}",
+                    lines.count() + 1,
+                    error.message()
+                ),
+            );
+        }
+        Self::at("parse config", path, error.message())
     }
+}
+
+/// Parse a single TOML expression. Diagnostics identify the error without
+/// echoing the user-supplied value.
+pub fn parse_value(input: &str) -> Result<toml_edit::Value, Error> {
+    input.parse().map_err(|error: toml_edit::TomlError| {
+        let offset = error.span().map_or(1, |span| span.start + 1);
+        Error::message(format!(
+            "Invalid TOML value at byte {offset}: {}",
+            error.message()
+        ))
+    })
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

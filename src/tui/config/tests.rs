@@ -234,3 +234,45 @@ fn concurrent_save_can_be_reviewed_against_fresh_target_and_refresh_vim() {
         "# changed on disk\nother = 1\nvimBindings = true\n"
     );
 }
+
+#[test]
+fn readonly_save_can_review_and_save_to_an_arbitrary_path() {
+    let mut app = Fixture::new(false);
+    fs::write(&app.user, "original = 1\n").unwrap();
+    let permissions = fs::metadata(&app.user).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&app.user, readonly).unwrap();
+    app.view.load(app.view.config.open(Scope::User).unwrap());
+    let target = app.user.with_file_name("other settings.toml");
+    fs::write(&target, "# unrelated\nexisting = true\n").unwrap();
+    app.char('c');
+    app.paste("new_value");
+    app.key(KeyCode::Tab);
+    app.paste("'new'");
+    app.key(KeyCode::Enter);
+    app.char('s');
+    app.key(KeyCode::Enter);
+    assert!(app.view.notice.as_ref().unwrap().1.contains("read-only"));
+    assert!(app.view.draft.as_ref().unwrap().dirty());
+    app.char('o');
+    app.key(KeyCode::End);
+    app.key(KeyCode::Enter);
+    app.paste(&target.to_string_lossy());
+    app.key(KeyCode::Enter);
+    let review = app.draw(100, 24);
+    assert!(
+        review.contains("other settings.toml") && review.contains("'new'"),
+        "{review}"
+    );
+    assert!(!fs::read_to_string(&target).unwrap().contains("new_value"));
+    app.key(KeyCode::Enter);
+    assert!(matches!(
+        app.view.draft.as_ref().unwrap().scope(),
+        Scope::File(_)
+    ));
+    let raw = fs::read_to_string(target).unwrap();
+    assert!(raw.contains("# unrelated\nexisting = true\n") && raw.contains("new_value = 'new'"));
+    assert_eq!(fs::read_to_string(&app.user).unwrap(), "original = 1\n");
+    fs::set_permissions(app.user, permissions).unwrap();
+}

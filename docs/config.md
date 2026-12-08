@@ -19,7 +19,7 @@ Repository settings are opt-in. Choose Repo in Config, pass `--config repo` to u
 
 For `vimBindings`, an explicit `--vim-bindings[=true|false]` or `--vim-keys` wins, followed by `ZDIRSTAT_VIM_KEYS` from the process, the same key from `.env` in the launch directory, and the merged TOML value. Accepted environment values are `true/false`, `yes/no`, `on/off`, and `1/0`, with surrounding whitespace and case ignored. A missing `.env` is allowed. Resolution reports malformed input with its source. Transient values are shown alongside saved values and stay out of the file. The read alias `tui.vim_keys` is accepted. When both spellings are present in one file, their boolean values must agree. Editing this setting writes `vimBindings`.
 
-The canonical user file does not automatically replace a `zwindirstat/config.toml` in the same configuration home. If a legacy file is detected, inspect both files for conflicts before moving or merging their settings.
+If only `zwindirstat/config.toml` exists in the configuration home, user scope continues to use it and displays its path. If both files exist, the application reports the conflict. Select each by explicit path to inspect the settings before moving or merging them.
 
 ## Commands
 
@@ -34,7 +34,7 @@ zdirstat config delete --file --yes
 
 `create` with no key initializes a missing file. With a key, it adds a missing local setting or an override. `edit` requires an existing local setting. `delete KEY` removes a local setting and displays the inherited result. Use `--config user|system|repo|PATH` on any of these commands. For writes, `--dry-run` shows the resolved target, values and result without creating directories, lock files, or documents. Use `--dry-run` without `--yes` to preview deletion of a whole file.
 
-Values use TOML syntax, including the inner quotes around string values. Arrays are single values, including arrays of tables. Keys with spaces or punctuation use TOML-style double quotes. An unquoted dot delimits segments. In a bare segment use `\\.` for a literal dot. `"cache.ci"` and `cache\\.ci` refer to the same segment. Printed keys use escaped bare dots where possible and otherwise use double quotes.
+Values use TOML syntax, including the inner quotes around string values. Arrays are single values, including arrays of tables. Keys with spaces or punctuation use TOML-style double quotes. An unquoted dot delimits segments. In a bare segment use `\.` for a literal dot. `"cache.ci"` and `cache\.ci` refer to the same segment. Printed keys use escaped bare dots where possible and otherwise use double quotes.
 
 ### POSIX shells
 
@@ -54,13 +54,14 @@ zdirstat config create 'profiles."build cache".roots' --value '["C:/build"]' --c
 zdirstat config get 'profiles.cache\.ci.enabled' --config user
 ```
 
-Use `--format json` or `--json` for machine-readable output. Each setting contains the canonical `key` and raw `segments`, with `local`, `saved`, `effective`, and `default` value records when available. A record contains `type`, a lossless `toml` expression, and `origin`. TOML types such as dates, non-finite floats, and mixed arrays retain their meaning. Errors go to stderr.
+Use `--format json` or `--json` for machine-readable output. Each setting contains the canonical `key` and raw `segments`, with `local`, `saved`, `effective`, `default`, and `shadowed` value records when available. A record contains `type`, a lossless `toml` expression, and `origin`. TOML types such as dates, non-finite floats, and mixed arrays retain their meaning. The write target and errors go to stderr.
 
 ## Config in the TUI
 
 - Use the arrows to move and **Enter** to inspect. Press **/** to filter keys, values, or origins. **O** opens the scope picker and reloads the selected file. If there are changes, choose whether to review and save, discard and load, or cancel.
 - Press **C** to create an entry. For a missing file, submit the empty form to stage file creation. Press **E** to edit a selected local value. **D** stages deletion of the selected override. **Ctrl+D** opens review for removing the whole file.
 - **Tab** moves between key and value, **Enter** stages the form, and **Esc** returns to the list. Standard cursor movement, word movement, deletion, and supported bracketed paste work in fields. With Vim enabled, **i** enters Insert mode and **Esc** returns to Normal mode before closing the form. To enter a literal question mark, paste it or use **Ctrl+Q** then **?**.
+- On Windows use **Ctrl+V** or **Ctrl+Y** to paste clipboard text into a field. Use **Ctrl+Y** if the terminal handles **Ctrl+V** itself.
 - Press **S** to review changes and **Enter** to save. In review, **O** chooses another destination or reloads the write target for a fresh review after a conflict. Confirm the new target and projected effective values before saving. Escape returns to the draft.
 - **?** opens shortcut help. **Esc** closes help and returns to the current editor and caret. Previewing and browsing leave the running Vim preference in place. A successful save refreshes it.
 

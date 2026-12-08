@@ -32,11 +32,10 @@ impl ConfigFile {
             resolve_file(&path).map_err(|error| Error::at("resolve config", &path, error))?;
         let original =
             read(&destination).map_err(|error| Error::at("read config", &destination, error))?;
-        let document = original
-            .as_deref()
-            .unwrap_or_default()
+        let content = original.as_deref().unwrap_or_default();
+        let document = content
             .parse()
-            .map_err(|error| Error::parse(&destination, &error))?;
+            .map_err(|error| Error::parse(&destination, content, &error))?;
         Ok(Self {
             path,
             destination,

@@ -9,7 +9,7 @@ use clap_builder::{
     builder::{OsStringValueParser, PossibleValuesParser},
 };
 use serde_json::{Value as Json, json};
-use zdirstat::config::{Change, Config, Draft, Entry, Error, Located, Review, Scope};
+use zdirstat::config::{Change, Config, Draft, Entry, Error, Located, Review, Scope, parse_value};
 
 pub fn selector(global: bool) -> Arg {
     Arg::new("config")
@@ -160,9 +160,8 @@ pub fn run(
         ("create", None) => Change::CreateFile,
         ("create" | "edit", Some(key)) => {
             let text = args.get_one::<String>("value").expect("validated value");
-            let value = text.parse().map_err(|error| {
-                Error::message(format!("Invalid TOML value for {key}: {error}"))
-            })?;
+            let value =
+                parse_value(text).map_err(|error| Error::message(format!("{key}: {error}")))?;
             if action == "create" {
                 Change::Create(key, value)
             } else {
