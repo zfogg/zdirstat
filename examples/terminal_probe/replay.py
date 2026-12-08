@@ -108,6 +108,8 @@ def main():
         )
         if len(report) != 5:
             raise RuntimeError("missing benchmark diagnostics")
+        if not any(line.startswith(b"input_us n=8 ") for line in report):
+            raise RuntimeError("expected all eight replayed zoom keys to reach a frame")
         for line in report:
             print(line.decode("utf-8").strip())
 

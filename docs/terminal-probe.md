@@ -14,7 +14,7 @@ Build the standalone example from the repository root with `cargo build --locked
 - Run `input` and try keys, paste, resize, click, wheel and drag. It prints the tagged, escaped Crossterm events after Ctrl+C or a ten-second deadline. `osc` adds one OSC 11 query for the isolated input experiment.
 - Run `bench --crowded` at a fixed size. Press Enter at the prompt, then alternate `+` and `-` during the burst. The probe requires a zoom change during the burst and a frame that accounts for the event. Repeat at 120×40, 80×24 and 40×12.
 
-Replay both experiments with Python 3.11 or newer on Unix. The replay program allocates a TTY, optionally around an SSH client, and supplies the terminal bytes to that TTY. The Rust process continues to use one Crossterm reader.
+Replay both experiments with Python 3.11 or newer on Unix. The replay program allocates a TTY, optionally around an SSH client, and supplies the terminal bytes to that TTY. The timing replay requires all eight zoom keys to reach a drawn frame. The Rust process continues to use one Crossterm reader.
 
 ```sh
 python3 examples/terminal_probe/replay.py osc 80 24 target/release/examples/terminal_probe osc
