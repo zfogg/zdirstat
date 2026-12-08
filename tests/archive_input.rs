@@ -353,7 +353,7 @@ fn inaccessible_archive_reports_the_original_io_error() {
 
     let temp = tempfile::tempdir().unwrap();
     let path = input(&temp, "unreadable.tar", &tar_files(&[]));
-    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
     let result = open_archive(&path);
     let denied = fs::File::open(&path).is_err();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
