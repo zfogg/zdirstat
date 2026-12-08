@@ -57,8 +57,12 @@ impl<R: FrameSource> MapApp<'_, R> {
         if matches!(event, Event::Mouse(_)) && !self.options.mouse {
             return Ok(Outcome::Wait);
         }
-        if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+        if matches!(event, Event::Resize(_, _)) {
             self.reset_input();
+        }
+        if matches!(event, Event::FocusLost) {
+            self.input.clear();
+            self.drag = None;
         }
         if matches!(event, Event::Paste(_)) {
             self.input.clear();

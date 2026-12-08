@@ -1,7 +1,7 @@
 use crossterm::event::{Event, KeyEventKind, MouseEventKind};
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{Clear, Paragraph, Widget},
@@ -19,6 +19,7 @@ pub struct ShortcutHelp {
     page: usize,
     limit: usize,
     key_style: Style,
+    area: Rect,
 }
 
 impl ShortcutHelp {
@@ -43,6 +44,7 @@ impl ShortcutHelp {
             {
                 self.open = true;
                 self.scroll = 0;
+                self.area = Rect::default();
                 input.clear();
                 return Some(Outcome::Redraw);
             }
@@ -51,16 +53,21 @@ impl ShortcutHelp {
 
         let action = match event {
             Event::Key(key) => input.resolve(*key, Context::Help),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => Some(Action::Move(Direction::Up)),
-                MouseEventKind::ScrollDown => Some(Action::Move(Direction::Down)),
-                _ => None,
-            },
+            Event::Mouse(mouse) if self.area.contains(Position::new(mouse.column, mouse.row)) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => Some(Action::Move(Direction::Up)),
+                    MouseEventKind::ScrollDown => Some(Action::Move(Direction::Down)),
+                    _ => None,
+                }
+            }
             Event::FocusLost | Event::Paste(_) => {
                 input.clear();
                 None
             }
-            Event::Resize(_, _) => return Some(Outcome::Redraw),
+            Event::Resize(_, _) => {
+                self.area = Rect::default();
+                return Some(Outcome::Redraw);
+            }
             _ => None,
         };
         let before = self.scroll;
@@ -93,7 +100,11 @@ impl ShortcutHelp {
         input: &Input,
         context: Context,
     ) {
-        if !self.open || area.is_empty() {
+        if !self.open {
+            return;
+        }
+        self.area = area;
+        if area.is_empty() {
             return;
         }
         let body = Rect::new(area.x, area.y, area.width, area.height - 1);
