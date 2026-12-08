@@ -115,6 +115,11 @@ fn whole_directories_collapse_at_highest_supported_ancestor_and_can_expand() {
 
     let collapsed = stdout(cli(root, &[]));
     assert!(collapsed.contains("Whole directory: 2 files"));
+    assert!(collapsed.contains(&format!(
+        "Grouping evidence: Cargo target directory with marker {:?}",
+        Path::new("app").join("Cargo.toml")
+    )));
+    assert!(collapsed.contains("Grouping evidence: recognized cache directory name \"Caches\""));
     assert!(!collapsed.contains("crate.rlib"));
     assert!(stdout(cli(root, &["--expand-candidates"])).contains("crate.rlib"));
     let flagged = stdout(cli(
@@ -261,13 +266,26 @@ fn project_and_output_markers_require_the_right_location_and_kind() {
             None
         );
     }
-    for directory in [
-        "real-manifest/target",
-        "real-cache-tag/target",
-        "pnpm-real/node_modules",
+    for (directory, marker) in [
+        ("real-manifest/target", "real-manifest/Cargo.toml"),
+        (
+            "real-cache-tag/target",
+            "real-cache-tag/target/CACHEDIR.TAG",
+        ),
+        ("pnpm-real/node_modules", "pnpm-real/node_modules/.pnpm"),
     ] {
-        assert_eq!(at(&report, directory).unwrap().kind, EntryKind::Directory);
+        let group = at(&report, directory).unwrap();
+        assert_eq!(group.kind, EntryKind::Directory);
+        assert_eq!(
+            group.grouping.as_ref().unwrap().marker,
+            Some(root.join(marker))
+        );
     }
+    let display = stdout(cli(root, &[]));
+    assert!(display.contains(&format!(
+        "Grouping evidence: JavaScript dependency directory with marker {:?}",
+        Path::new("pnpm-real").join("node_modules").join(".pnpm")
+    )));
 }
 
 #[test]
@@ -311,6 +329,23 @@ fn indexed_candidates_and_link_estimates_use_one_pinned_revision() {
         report.estimate([zdirstat::snapshot::EntryId(u64::MAX)]),
         None
     );
+    let Bytes::Known(allocated) = first.observed_bytes.allocated else {
+        panic!("the hard-link fixture must expose allocated bytes");
+    };
+    let local = stdout(cli(
+        &root,
+        &[
+            "--flag-candidate",
+            ".cache",
+            "--flag-candidate",
+            ".cache/first.cache",
+            "--flag-candidate",
+            "second.cache",
+        ],
+    ));
+    assert!(local.contains(&format!(
+        "Flagged 3 path(s) | combined estimated reclaim {allocated} B"
+    )));
 
     index
         .commit(&[Update::changes(
@@ -446,13 +481,28 @@ fn symlinks_veto_grouping_and_non_unicode_names_keep_native_identity() {
     let root = temp.path();
     write(root, ".cache/known.cache", b"contents");
     symlink("../outside", root.join(".cache/link.cache")).unwrap();
-    let hostile = root.join(OsString::from_vec(b"bad\x1b\xff.cache".to_vec()));
+    let hostile = root.join("bad\u{1b} 雪.cache");
     fs::write(&hostile, b"native").unwrap();
+    let non_unicode = root.join(OsString::from_vec(b"native\xff.cache".to_vec()));
+    let supports_non_unicode = match fs::write(&non_unicode, b"native") {
+        Ok(()) => true,
+        // APFS requires valid UTF-8 for names.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("create non-Unicode fixture: {error}"),
+    };
     let snapshot = NativeSnapshotProvider.open(root).unwrap();
     let report = Report::from_snapshot(&snapshot, &Rules::default(), |_| None);
     assert!(at(&report, ".cache").is_none());
     assert!(at(&report, ".cache/link.cache").is_none());
     assert!(report.candidates().iter().any(|item| item.path == hostile));
+    if supports_non_unicode {
+        assert!(
+            report
+                .candidates()
+                .iter()
+                .any(|item| item.path == non_unicode)
+        );
+    }
     let output = stdout(cli(root, &[]));
     assert!(!output.as_bytes().contains(&0x1b));
     assert!(output.contains(".cache"));

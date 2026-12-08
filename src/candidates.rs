@@ -64,6 +64,13 @@ impl Default for Rules {
 }
 
 #[derive(Debug, Clone)]
+pub struct GroupEvidence {
+    pub rule: &'static str,
+    /// The observed project manifest or output marker used by the rule.
+    pub marker: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Candidate {
     pub id: EntryId,
     pub path: PathBuf,
@@ -75,6 +82,8 @@ pub struct Candidate {
     pub context_path: Option<PathBuf>,
     /// Nearest proposed whole directory, if collapsed in the default view.
     pub group: Option<EntryId>,
+    /// The rule and observed marker qualifying this whole-directory proposal.
+    pub grouping: Option<GroupEvidence>,
     pub attributed_bytes: ByteSizes,
     pub observed_bytes: ByteSizes,
     pub descendants: Counts,
@@ -104,7 +113,7 @@ struct Node<'a> {
     entry: &'a Entry,
     parent: Option<usize>,
     context: Option<(Reason, &'a Entry)>,
-    directory_rule: Option<Reason>,
+    directory_rule: Option<rules::DirectoryMatch<'a>>,
     file_rule: Option<Reason>,
     large: bool,
     complete: bool,
@@ -221,23 +230,28 @@ impl Report {
                             rules::MarkerScope::OutputFile => (branches, EntryKind::File),
                             rules::MarkerScope::OutputDirectory => (branches, EntryKind::Directory),
                         };
-                        entries.iter().any(|marker| {
-                            marker.id != entry.id
-                                && !marker.stale
-                                && marker.coverage == Coverage::Complete
-                                && marker.observed_at.is_some()
-                                && marker.kind == kind
-                                && !issues.contains(marker.path.as_path())
-                                && !exclusions.contains(dunce::simplified(&marker.path))
-                                && rules::marker(
-                                    marker.path.file_name().unwrap_or_default(),
-                                    markers,
-                                )
-                        })
+                        entries
+                            .iter()
+                            .find(|marker| {
+                                marker.id != entry.id
+                                    && !marker.stale
+                                    && marker.coverage == Coverage::Complete
+                                    && marker.observed_at.is_some()
+                                    && marker.kind == kind
+                                    && !issues.contains(marker.path.as_path())
+                                    && !exclusions.contains(dunce::simplified(&marker.path))
+                                    && rules::marker(
+                                        marker.path.file_name().unwrap_or_default(),
+                                        markers,
+                                    )
+                            })
+                            .map(|marker| marker.path.as_path())
                     })
                 })
                 .flatten();
-            let context = directory_rule.map(|reason| (reason, entry)).or(inherited);
+            let context = directory_rule
+                .map(|matched| (matched.reason, entry))
+                .or(inherited);
             let is_file = entry.kind == EntryKind::File && !excluded;
             let age = entry
                 .modified_at
@@ -358,6 +372,7 @@ impl Report {
                 .directory_rule
                 .filter(|_| node.parent.is_some() && node.explained && node.file_count > 0);
             let reasons: Vec<_> = group_rule
+                .map(|matched| matched.reason)
                 .into_iter()
                 .chain(node.file_rule)
                 .chain(node.large.then_some(Reason::Large))
@@ -379,6 +394,10 @@ impl Report {
                 context: node.context.map(|(_, entry)| entry.id),
                 context_path: node.context.map(|(_, entry)| entry.path.clone()),
                 group,
+                grouping: group_rule.map(|matched| GroupEvidence {
+                    rule: matched.rule,
+                    marker: matched.marker.map(Path::to_owned),
+                }),
                 attributed_bytes: entry.subtree_bytes,
                 observed_bytes: entry.observed_bytes,
                 descendants: entry.descendants,

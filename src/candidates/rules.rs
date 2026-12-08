@@ -15,11 +15,32 @@ pub(super) enum MarkerScope {
     OutputDirectory,
 }
 
-pub(super) fn directory(
+#[derive(Clone, Copy)]
+pub(super) struct DirectoryMatch<'a> {
+    pub(super) reason: Reason,
+    pub(super) rule: &'static str,
+    pub(super) marker: Option<&'a Path>,
+}
+
+pub(super) fn directory<'a>(
     name: &OsStr,
-    has_marker: impl Fn(MarkerScope, &[&str]) -> bool,
-) -> Option<Reason> {
+    find_marker: impl Fn(MarkerScope, &[&str]) -> Option<&'a Path>,
+) -> Option<DirectoryMatch<'a>> {
     use MarkerScope::{OutputDirectory, OutputFile, ProjectFile};
+    let named_directory = |reason, rule| {
+        Some(DirectoryMatch {
+            reason,
+            rule,
+            marker: None,
+        })
+    };
+    let marked_build = |rule, marker: Option<&'a Path>| {
+        marker.map(|marker| DirectoryMatch {
+            reason: Reason::Build,
+            rule,
+            marker: Some(marker),
+        })
+    };
     if named(
         name,
         &[
@@ -32,27 +53,39 @@ pub(super) fn directory(
             "INetCache",
         ],
     ) {
-        Some(Reason::Cache)
+        named_directory(Reason::Cache, "recognized cache directory name")
     } else if named(name, &["tmp", "temp"]) {
-        Some(Reason::Temporary)
-    } else if (named(name, &["target"])
-        && (has_marker(ProjectFile, &["Cargo.toml"])
-            || has_marker(OutputFile, &[".rustc_info.json", "CACHEDIR.TAG"])))
-        || (named(name, &["build", "dist", "out"])
-            && (has_marker(
+        named_directory(Reason::Temporary, "recognized temporary directory name")
+    } else if named(name, &["target"]) {
+        marked_build(
+            "Cargo target directory",
+            find_marker(ProjectFile, &["Cargo.toml"])
+                .or_else(|| find_marker(OutputFile, &[".rustc_info.json", "CACHEDIR.TAG"])),
+        )
+    } else if named(name, &["build", "dist", "out"]) {
+        marked_build(
+            "project build output directory",
+            find_marker(
                 ProjectFile,
                 &["package.json", "pyproject.toml", "CMakeLists.txt"],
-            ) || has_marker(OutputFile, &["CMakeCache.txt"])
-                || has_marker(OutputDirectory, &["CMakeFiles"])))
-        || (named(name, &["bin", "obj"])
-            && has_marker(ProjectFile, &["*.csproj", "*.fsproj", "*.vbproj"]))
-        || (named(name, &["node_modules"])
-            && (has_marker(ProjectFile, &["package.json"])
-                || has_marker(OutputFile, &[".package-lock.json"])
-                || has_marker(OutputDirectory, &[".pnpm"])))
-        || named(name, &["DerivedData", ".next", ".gradle"])
-    {
-        Some(Reason::Build)
+            )
+            .or_else(|| find_marker(OutputFile, &["CMakeCache.txt"]))
+            .or_else(|| find_marker(OutputDirectory, &["CMakeFiles"])),
+        )
+    } else if named(name, &["bin", "obj"]) {
+        marked_build(
+            ".NET build output directory",
+            find_marker(ProjectFile, &["*.csproj", "*.fsproj", "*.vbproj"]),
+        )
+    } else if named(name, &["node_modules"]) {
+        marked_build(
+            "JavaScript dependency directory",
+            find_marker(ProjectFile, &["package.json"])
+                .or_else(|| find_marker(OutputFile, &[".package-lock.json"]))
+                .or_else(|| find_marker(OutputDirectory, &[".pnpm"])),
+        )
+    } else if named(name, &["DerivedData", ".next", ".gradle"]) {
+        named_directory(Reason::Build, "recognized build directory name")
     } else {
         None
     }

@@ -966,6 +966,10 @@ impl Read {
 
     /// Current branch reports in overlay order, from earliest to latest scan.
     pub fn completed_subtree_scans(&self, root: &Path) -> Result<Vec<CompletedSubtreeScan>, Error> {
+        // Version 1 stored only full-root scan reports.
+        if schema_version(&self.connection)? == 1 {
+            return Ok(Vec::new());
+        }
         let root = NativePath::new(&normalized(root)?);
         let mut scoped = self.connection.prepare(
             "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
@@ -1067,6 +1071,19 @@ mod tests {
             )
             .unwrap();
         drop(connection);
+        {
+            use crate::candidates::{Report, Rules};
+
+            let read = Index::read_existing(&database).unwrap();
+            let rules = Rules {
+                large_bytes: 1,
+                ..Rules::default()
+            };
+            let candidates = Report::from_index(&read, &root, &rules).unwrap().unwrap();
+            assert_eq!(candidates.revision, Some(original.revision));
+            assert_eq!(candidates.candidates().len(), 2);
+            assert_eq!(schema_version(&read.connection).unwrap(), 1);
+        }
         let migrated = Index::open(&database).unwrap();
         let read = migrated.read().unwrap();
         assert_eq!(read.watermark(), original.revision);
