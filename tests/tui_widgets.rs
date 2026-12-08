@@ -319,6 +319,155 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
 }
 
 #[test]
+fn aggregate_leaves_open_details_with_enter_and_click() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 42, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 42, 5), area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+    assert!(line(terminal.backend().buffer(), 1).contains("tiny"));
+    assert!(line(terminal.backend().buffer(), 4).contains("App 8 B | Alloc 8 B"));
+
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    app.event(mouse(down, 2, 6), area, 2.0).unwrap();
+    app.event(mouse(up, 2, 6), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::ALIAS))
+    );
+    assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
+    assert!(line(terminal.backend().buffer(), 4).contains("App 0 B | Alloc 0 B"));
+    assert!(line(terminal.backend().buffer(), 9).contains("Direct app 64 B | alloc 40 B"));
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
+}
+
+#[test]
+fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
+    let seed = snapshot::snapshot(Path::new("path-with-a-long-prefix/seed"));
+    let area = Rect::new(0, 0, 22, 7);
+    let mut terminal = Terminal::new(TestBackend::new(22, 7)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    for use_mouse in [false, true] {
+        app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+        app.event(key(KeyCode::End), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 5).contains("unknown"));
+        if use_mouse {
+            app.event(mouse(down, 2, 5), area, 2.0).unwrap();
+            app.event(mouse(up, 2, 5), area, 2.0).unwrap();
+        } else {
+            app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+        }
+        draw(&mut app, &mut terminal);
+        assert_eq!(
+            app.state().selection(),
+            Some(TileId::Entry(snapshot::UNKNOWN))
+        );
+        assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
+        assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
+        assert!(line(terminal.backend().buffer(), 4).contains("App 12 B | Alloc"));
+        assert!(line(terminal.backend().buffer(), 5).contains("unavailable"));
+        app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+        app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
+    }
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Home), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Down), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    assert_eq!(app.state().root(), snapshot::DOCS);
+    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Enter), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::RECENT))
+    );
+    assert!(line(terminal.backend().buffer(), 3).starts_with("Dir complete"));
+    app.event(mouse(down, 2, 2), area, 2.0).unwrap();
+    app.event(mouse(up, 2, 2), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().root(), snapshot::ROOT);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
+    assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
+}
+
+#[test]
+fn queued_wheel_drag_and_resize_pick_only_painted_targets() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 80, 24);
+    let split = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let wheel = MouseEventKind::ScrollUp;
+    draw(&mut app, &mut terminal);
+    assert_eq!(terminal.backend().buffer()[(42, 5)].symbol(), "░");
+    for event in [
+        mouse(wheel, 42, 5),
+        mouse(wheel, 42, 5),
+        mouse(down, 42, 5),
+        mouse(up, 42, 5),
+    ] {
+        app.event(event, wide, 2.0).unwrap();
+    }
+    // The camera has advanced, but the click still hits the group the user saw.
+    assert_eq!(app.state().viewport().scale(), 2.0);
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(mouse(down, 42, 5), wide, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    // A redraw between press and release replaces the group at this cell.
+    assert_eq!(
+        app.event(mouse(up, 42, 5), wide, 2.0).unwrap(),
+        Outcome::Wait
+    );
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    app.event(mouse(down, 40, 5), wide, 2.0).unwrap();
+    app.event(mouse(drag, 30, 5), wide, 2.0).unwrap();
+    app.event(Event::Resize(40, 12), split, 2.0).unwrap();
+    for event in [
+        mouse(up, 30, 5),
+        mouse(down, 38, 5),
+        mouse(up, 38, 5),
+        mouse(wheel, 38, 5),
+    ] {
+        assert_eq!(app.event(event, split, 2.0).unwrap(), Outcome::Wait);
+    }
+    assert_eq!(app.state().viewport().scale(), 2.0);
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    terminal.backend_mut().resize(40, 12);
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 1).contains("Other items"));
+    app.event(mouse(down, 38, 5), split, 2.0).unwrap();
+    app.event(mouse(up, 38, 5), split, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
+    assert!(line(terminal.backend().buffer(), 1).contains("tiny"));
+}
+
+#[test]
 fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
     let seed = snapshot::snapshot(Path::new("seed"));
     let wide = Rect::new(0, 0, 80, 24);

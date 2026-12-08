@@ -7,7 +7,7 @@ use super::{
     Direction, FrameError, FrameSource, MapApp,
     widgets::{EntryList, Overlay, cell_rect},
 };
-use crate::map::TileId;
+use crate::{map::TileId, snapshot::EntryId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -21,6 +21,15 @@ pub(super) struct Drag {
     last: Position,
     pane: Rect,
     moved: bool,
+    hit: Option<Hit>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Ancestor(EntryId),
+    Open(TileId),
+    Row(EntryId),
+    Tile(TileId),
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
@@ -35,15 +44,14 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.key(key, area, cell_aspect)
             }
             Event::Resize(_, _) => {
-                self.drag = None;
-                self.painted = Default::default();
+                self.invalidate_pointer_targets();
                 Ok(Outcome::Redraw)
             }
             Event::FocusLost => {
                 self.drag = None;
                 Ok(Outcome::Wait)
             }
-            Event::Mouse(mouse) if self.options.mouse && self.overlay.is_none() => {
+            Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
                 Ok(self.mouse(mouse))
             }
             _ => Ok(Outcome::Wait),
@@ -69,6 +77,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('?' | 'd')
             ) {
                 self.overlay = None;
+                self.invalidate_pointer_targets();
                 return Ok(Outcome::Redraw);
             }
             if let Overlay::Details { scroll } = overlay {
@@ -82,11 +91,14 @@ impl<R: FrameSource> MapApp<'_, R> {
             return Ok(Outcome::Wait);
         }
         match key.code {
-            KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
-            KeyCode::Char('d') => self.overlay = Some(Overlay::Details { scroll: 0 }),
+            KeyCode::Char('?') => {
+                self.overlay = Some(Overlay::Help);
+                self.invalidate_pointer_targets();
+            }
+            KeyCode::Char('d') => self.inspect(),
             KeyCode::Tab => {
                 if self.list.is_some() {
-                    self.list = None
+                    self.close_list()
                 } else {
                     self.show_entries()
                 }
@@ -97,7 +109,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 if !self.state.back(self.snapshot) {
                     return Ok(Outcome::Wait);
                 }
-                self.drag = None;
+                self.invalidate_pointer_targets();
             }
             KeyCode::Enter => {
                 return Ok(self
@@ -147,7 +159,7 @@ impl<R: FrameSource> MapApp<'_, R> {
     fn list_key(&mut self, code: KeyCode) -> Outcome {
         let list = self.list.as_mut().unwrap();
         match code {
-            KeyCode::Backspace | KeyCode::Esc => self.list = None,
+            KeyCode::Backspace | KeyCode::Esc => self.close_list(),
             KeyCode::Up => list.focus = list.focus.saturating_sub(1),
             KeyCode::Down => {
                 list.focus = (list.focus + 1).min(list.entries.len().saturating_sub(1))
@@ -156,12 +168,32 @@ impl<R: FrameSource> MapApp<'_, R> {
             KeyCode::End => list.focus = list.entries.len().saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(id) = list.entries.get(list.focus).copied() {
-                    return self.open(TileId::Entry(id));
+                    return self.activate_list_entry(id);
                 }
                 return Outcome::Wait;
             }
             _ => return Outcome::Wait,
         }
+        Outcome::Redraw
+    }
+
+    fn close_list(&mut self) {
+        self.list = None;
+        self.invalidate_pointer_targets();
+    }
+
+    fn inspect(&mut self) {
+        self.overlay = Some(Overlay::Details { scroll: 0 });
+        self.invalidate_pointer_targets();
+    }
+
+    fn activate_list_entry(&mut self, id: EntryId) -> Outcome {
+        let target = TileId::Entry(id);
+        if self.can_open(target) {
+            return self.open(target);
+        }
+        self.select(target);
+        self.inspect();
         Outcome::Redraw
     }
 
@@ -180,8 +212,13 @@ impl<R: FrameSource> MapApp<'_, R> {
             }
             _ => return Outcome::Wait,
         }
-        self.drag = None;
+        self.invalidate_pointer_targets();
         Outcome::Redraw
+    }
+
+    pub(super) fn invalidate_pointer_targets(&mut self) {
+        self.drag = None;
+        self.painted = Default::default();
     }
 
     fn mouse(&mut self, event: MouseEvent) -> Outcome {
@@ -199,6 +236,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                     last: position,
                     pane: if over_map { pane } else { Rect::default() },
                     moved: false,
+                    hit: self.hit(position),
                 });
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -219,12 +257,13 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if self
-                    .drag
-                    .take()
-                    .is_some_and(|drag| !drag.moved && drag_distance(drag.start, position) < 2)
+                if let Some(drag) = self.drag.take()
+                    && !drag.moved
+                    && drag_distance(drag.start, position) < 2
+                    && let Some(hit) = drag.hit
+                    && self.hit(position) == Some(hit)
                 {
-                    return self.click(position);
+                    return self.click(hit);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if over_map => {
@@ -242,34 +281,27 @@ impl<R: FrameSource> MapApp<'_, R> {
         Outcome::Wait
     }
 
-    fn click(&mut self, position: Position) -> Outcome {
+    fn hit(&self, position: Position) -> Option<Hit> {
         if let Some((_, id)) = self
             .painted
             .ancestors
             .iter()
             .find(|(rect, _)| rect.contains(position))
         {
-            if self.state.go_to_ancestor(self.snapshot, *id) {
-                self.list = None;
-                return Outcome::Redraw;
-            }
+            Some(Hit::Ancestor(*id))
         } else if let Some((_, id)) = self
             .painted
             .open
             .filter(|(rect, _)| rect.contains(position))
         {
-            return self.open(id);
-        } else if let Some(list) = &mut self.list {
-            if let Some((_, id)) = self
-                .painted
-                .rows
-                .iter()
-                .find(|(rect, _)| rect.contains(position))
-                && let Some(focus) = list.entries.iter().position(|entry| entry == id)
-            {
-                list.focus = focus;
-                return Outcome::Redraw;
-            }
+            Some(Hit::Open(id))
+        } else if let Some((_, id)) = self
+            .painted
+            .rows
+            .iter()
+            .find(|(rect, _)| rect.contains(position))
+        {
+            Some(Hit::Row(*id))
         } else if self.painted.pane.contains(position)
             && let Some(id) = self
                 .painted
@@ -277,10 +309,38 @@ impl<R: FrameSource> MapApp<'_, R> {
                 .as_ref()
                 .and_then(|cells| cells.hit_test(position.x, position.y))
         {
-            self.pick(id);
-            return Outcome::Redraw;
+            Some(Hit::Tile(id))
+        } else {
+            None
         }
-        Outcome::Wait
+    }
+
+    fn click(&mut self, hit: Hit) -> Outcome {
+        match hit {
+            Hit::Ancestor(id) => {
+                if !self.state.go_to_ancestor(self.snapshot, id) {
+                    return Outcome::Wait;
+                }
+                self.overlay = None;
+                self.close_list();
+            }
+            Hit::Open(id) => return self.open(id),
+            Hit::Row(id) => {
+                let Some(list) = &mut self.list else {
+                    return Outcome::Wait;
+                };
+                let Some(focus) = list.entries.iter().position(|entry| *entry == id) else {
+                    return Outcome::Wait;
+                };
+                list.focus = focus;
+                if !self.can_open(TileId::Entry(id)) {
+                    return self.activate_list_entry(id);
+                }
+                self.select(TileId::Entry(id));
+            }
+            Hit::Tile(id) => self.pick(id),
+        }
+        Outcome::Redraw
     }
 }
 

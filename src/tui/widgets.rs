@@ -24,7 +24,7 @@ const HELP: &[&[(&str, &str)]] = &[
     &[("Arrows", "Select visible tile")],
     &[("+ / -", "Zoom around selection")],
     &[("Shift+Arrows", "Pan")],
-    &[("Enter", "Open directory or group")],
+    &[("Enter", "Open or inspect selection")],
     &[("Backspace", "Parent / close list")],
     &[("Tab", "List entries"), ("D", "Details")],
     &[("Mouse", "Click, wheel zoom, drag")],
@@ -47,6 +47,7 @@ pub struct MapApp<'a, R> {
 
 #[derive(Default)]
 pub(super) struct Painted {
+    pub area: Option<Rect>,
     pub root: Option<EntryId>,
     pub pane: Rect,
     pub cells: Option<TerminalFrame>,
@@ -118,6 +119,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             entries,
             focus,
         });
+        self.invalidate_pointer_targets();
     }
 
     pub(super) fn group_members(&self, id: TileId) -> Option<Vec<EntryId>> {
@@ -179,8 +181,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, cell_aspect: f64) -> Result<(), FrameError> {
         let area = frame.area();
+        if self.painted.area != Some(area) {
+            self.invalidate_pointer_targets();
+        }
         let regions = Regions::new(area);
         let mut painted = Painted {
+            area: Some(area),
             root: Some(self.state.root()),
             pane: regions.map,
             ..Painted::default()
@@ -202,23 +208,24 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         let (path, info) = self.details();
         let root = self.snapshot.root();
+        let root_path = self.label(root.path.as_os_str());
         if area.height == 1 {
-            text(
-                buf,
-                area,
-                format!("{} > {}", self.label(root.path.as_os_str()), path),
-                colors.focus,
-            );
+            let (root_area, active_area) = if area.width >= 12 && root_path != path {
+                let half = area.width / 2;
+                (
+                    Rect::new(area.x, area.y, half, 1),
+                    Rect::new(area.x + half, area.y, area.width - half, 1),
+                )
+            } else {
+                (Rect::default(), area)
+            };
+            path_header(buf, root_area, "", &root_path, colors.base);
+            path_header(buf, active_area, "> ", &path, colors.focus);
             self.painted = painted;
             return Ok(());
         }
-        text(
-            buf,
-            row(area, 0),
-            format!("Root {}", self.label(root.path.as_os_str())),
-            colors.base,
-        );
-        text(buf, row(area, 1), format!("> {path}"), colors.focus);
+        path_header(buf, row(area, 0), "Root ", &root_path, colors.base);
+        path_header(buf, row(area, 1), "> ", &path, colors.focus);
         if area.height >= 4 {
             self.draw_breadcrumbs(buf, row(area, 2), colors, &mut painted);
         }
@@ -228,21 +235,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .as_ref()
                 .filter(|(request, _, _)| request.root == self.state.root())
                 .map_or(self.options.metric, |(_, frame, _)| frame.layout.metric);
-            let switched = if metric != self.options.metric {
-                " (fallback)"
-            } else {
-                ""
-            };
-            let coverage = coverage(root.coverage);
-            let status = if area.width < 28 {
-                let metric = match metric {
-                    ByteMetric::Allocated => "Alloc",
-                    ByteMetric::Apparent => "App",
+            let fallback = metric != self.options.metric;
+            let current = self.snapshot.entry(self.state.root()).unwrap();
+            let coverage = coverage(current.coverage);
+            let status = if area.width < 60 {
+                let caption = match (metric, fallback) {
+                    (ByteMetric::Allocated, _) => "Alloc",
+                    (ByteMetric::Apparent, false) => "App",
+                    (ByteMetric::Apparent, true) => "App (fallback)",
                 };
-                format!("{metric} | {coverage}{switched}")
+                let scan_time = epoch_seconds(self.snapshot.times().finished_at);
+                format!("Dir {coverage} | {caption} | Scan {scan_time}")
             } else {
+                let switched = if fallback { " (fallback)" } else { "" };
                 format!(
-                    "{}{switched} | {coverage} | Snapshot {} | {} issue(s)",
+                    "Dir {coverage} | {}{switched} | Scan {} | {} scan issue(s)",
                     metric_name(metric),
                     time(Some(self.snapshot.times().finished_at)),
                     self.snapshot.issues().len()
@@ -261,11 +268,24 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             text(buf, row(area, area.height - 1), footer, colors.base);
         }
         if let Some(overlay) = &self.overlay {
-            painted.ancestors.clear();
             match overlay {
-                Overlay::Help => self.shortcut_help(colors.panel).render(regions.body, buf),
+                Overlay::Help => {
+                    painted.ancestors.clear();
+                    self.shortcut_help(colors.panel).render(regions.body, buf);
+                }
                 Overlay::Details { scroll } => {
-                    Paragraph::new(format!("{path}\n{}", info.join("\n")))
+                    let current = self.snapshot.entry(self.state.root()).unwrap();
+                    let mut details = info;
+                    if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
+                        details.push(path);
+                    }
+                    details.push(format!("Directory coverage {}", coverage(current.coverage)));
+                    details.push(format!(
+                        "Snapshot {}",
+                        time(Some(self.snapshot.times().finished_at))
+                    ));
+                    details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
+                    Paragraph::new(details.join("\n"))
                         .style(colors.panel)
                         .wrap(Wrap { trim: false })
                         .scroll((*scroll, 0))
@@ -795,11 +815,15 @@ fn coverage(coverage: Coverage) -> &'static str {
 fn time(value: Option<SystemTime>) -> String {
     value.map_or_else(
         || "unavailable".into(),
-        |value| match value.duration_since(UNIX_EPOCH) {
-            Ok(duration) => format!("{} UTC epoch s", duration.as_secs()),
-            Err(error) => format!("-{} UTC epoch s", error.duration().as_secs()),
-        },
+        |value| format!("{} UTC epoch s", epoch_seconds(value)),
     )
+}
+
+fn epoch_seconds(value: SystemTime) -> String {
+    match value.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs().to_string(),
+        Err(error) => format!("-{}", error.duration().as_secs()),
+    }
 }
 
 fn row(area: Rect, offset: u16) -> Rect {
@@ -842,4 +866,26 @@ fn blank(buf: &mut Buffer, area: Rect, style: Style) {
 
 fn text(buf: &mut Buffer, area: Rect, value: impl Into<Line<'static>>, style: Style) {
     value.into().style(style).render(area, buf);
+}
+
+fn path_header(buf: &mut Buffer, area: Rect, prefix: &'static str, path: &str, style: Style) {
+    if area.is_empty() {
+        return;
+    }
+    let label = Line::from(path);
+    if prefix.len() + label.width() <= usize::from(area.width) {
+        Line::from(vec![Span::raw(prefix), Span::raw(path)])
+            .style(style)
+            .render(area, buf);
+        return;
+    }
+    let prefix = format!("{prefix}...");
+    text(buf, area, prefix.clone(), style);
+    let width = area.width.saturating_sub(prefix.len() as u16);
+    if width != 0 {
+        label
+            .right_aligned()
+            .style(style)
+            .render(Rect::new(area.right() - width, area.y, width, 1), buf);
+    }
 }

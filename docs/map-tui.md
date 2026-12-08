@@ -8,11 +8,12 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Zoom                      | **+** and **-** around the selection, or the center | Wheel around the pointer                |
 | Pan                       | **Shift** + arrows                                  | Drag two or more cells before releasing |
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
+| Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Return to an ancestor     | **Backspace**                                       | Click a breadcrumb ancestor             |
 | Show shortcuts            | **?**                                               |                                         |
 | Quit                      | **Q**, **Esc**, or **Ctrl+C**                       |                                         |
 
-An aggregate opens an entry list. Backspace returns to the map from a list or details view. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
+An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand, with at least 33 ms between frame starts. It processes input in order and waits for input while idle.
 
