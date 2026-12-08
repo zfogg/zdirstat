@@ -146,7 +146,7 @@ def interactive(exe, root, env):
         term.until(QUERY, count=2)
         phase = len(term.output)
         term.write(b"\x1b]11;bad+q?\x07" + BLACK + b"?")
-        term.until(b"List entries")
+        term.until(b"Mouse")
         term.write(b"q")
         output = term.finish()
         assert output.count(QUERY) == 2
@@ -156,7 +156,7 @@ def interactive(exe, root, env):
         term.until(QUERY)
         time.sleep(0.18)
         term.write(WHITE + b"+-+-?")
-        term.until(b"List entries")
+        term.until(b"Mouse")
         term.write(b"\x03")
         output = term.finish()
         assert output.count(QUERY) == 1 and LIGHT not in output
