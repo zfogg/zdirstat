@@ -108,6 +108,36 @@ fn modification_buckets_reconcile_in_the_active_metric() {
 }
 
 #[test]
+fn modification_buckets_use_inclusive_middle_band_boundaries() {
+    let seed = fixture::snapshot(Path::new("tree"));
+    let reference = seed.times().reference_at;
+    let day = Duration::from_secs(86_400);
+    let tick = Duration::from_micros(1);
+    for (age, buckets) in [
+        (day - tick, (32, 0, 64)),
+        (day, (0, 32, 64)),
+        (day * 30, (0, 32, 64)),
+        (day * 30 + tick, (0, 0, 96)),
+    ] {
+        let entries = seed.entries().cloned().map(|mut entry| {
+            if entry.id == RECENT {
+                entry.modified_at = Some(reference - age);
+            }
+            entry
+        });
+        let snapshot =
+            Snapshot::new(ROOT, entries, seed.times(), seed.attribution(), vec![]).unwrap();
+        let result =
+            ModificationBytes::for_directory(&snapshot, DOCS, ByteMetric::Apparent).unwrap();
+        assert_eq!(
+            (result.recent, result.middle, result.old),
+            buckets,
+            "{age:?}"
+        );
+    }
+}
+
+#[test]
 fn birth_overlay_uses_descendant_creation_and_preserves_map_identity() {
     let snapshot = varied_ages();
     for (width, height) in [(2000.0, 1000.0), (12.0, 8.0)] {
@@ -244,6 +274,7 @@ fn tui_toggle_and_details_use_the_production_map() {
         };
         let original = read(&mut app, &mut terminal);
         assert!(original.iter().any(|row| row.contains("Mtime:")));
+        assert!(!original.iter().any(|row| row.contains("Mtime by bytes")));
         assert!(original.last().unwrap().contains("a Age"));
         app.event(press(KeyCode::Char('d')), area, 2.0).unwrap();
         let details = read(&mut app, &mut terminal).join("\n");

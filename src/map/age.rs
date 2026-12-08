@@ -152,23 +152,24 @@ impl ModificationBytes {
         let mut unknown = 0u128;
         let mut partial_scan = false;
         let mut files_with_incomplete_sizes = 0;
-        for entry in snapshot
-            .entries()
-            .filter(|entry| entry.path.starts_with(&dir.path))
-        {
+        let mut pending = vec![dir];
+        while let Some(entry) = pending.pop() {
             partial_scan |= entry.coverage != Coverage::Complete || entry.stale;
-            if entry.kind != EntryKind::File {
-                continue;
+            match entry.kind {
+                EntryKind::Directory => pending.extend(snapshot.children(entry.id)),
+                EntryKind::File => {
+                    let size = entry.subtree_bytes.get(metric);
+                    files_with_incomplete_sizes += usize::from(!matches!(size, Bytes::Known(_)));
+                    let bucket = match AgeBand::at(entry.modified_at, reference) {
+                        AgeBand::Recent => &mut recent,
+                        AgeBand::Middle => &mut middle,
+                        AgeBand::Old => &mut old,
+                        AgeBand::Unknown => &mut unknown,
+                    };
+                    *bucket += u128::from(amount(size));
+                }
+                _ => {}
             }
-            let size = entry.subtree_bytes.get(metric);
-            files_with_incomplete_sizes += usize::from(!matches!(size, Bytes::Known(_)));
-            let bucket = match AgeBand::at(entry.modified_at, reference) {
-                AgeBand::Recent => &mut recent,
-                AgeBand::Middle => &mut middle,
-                AgeBand::Old => &mut old,
-                AgeBand::Unknown => &mut unknown,
-            };
-            *bucket += u128::from(amount(size));
         }
         let measured = amount(total);
         let file_bytes = recent + middle + old + unknown;

@@ -171,6 +171,7 @@ impl std::error::Error for InvalidSnapshot {}
 pub struct Snapshot {
     root: EntryId,
     entries: BTreeMap<EntryId, Entry>,
+    children: BTreeMap<EntryId, Vec<EntryId>>,
     times: SnapshotTimes,
     attribution: ByteAttribution,
     issues: Vec<ScanIssue>,
@@ -224,6 +225,7 @@ impl Snapshot {
         }
 
         let mut paths = HashSet::with_capacity(by_id.len());
+        let mut children = BTreeMap::<_, Vec<_>>::new();
         for entry in by_id.values() {
             if !paths.insert(entry.path.as_path()) {
                 return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
@@ -243,11 +245,15 @@ impl Snapshot {
             if !valid_parent {
                 return Err(InvalidSnapshot::InvalidParent(entry.id));
             }
+            if let Some(parent) = entry.parent {
+                children.entry(parent).or_default().push(entry.id);
+            }
         }
 
         Ok(Self {
             root,
             entries: by_id,
+            children,
             times,
             attribution,
             issues,
@@ -285,6 +291,14 @@ impl Snapshot {
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    pub(crate) fn children(&self, parent: EntryId) -> impl ExactSizeIterator<Item = &Entry> {
+        self.children
+            .get(&parent)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|id| &self.entries[id])
     }
 
     pub fn times(&self) -> SnapshotTimes {

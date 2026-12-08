@@ -33,7 +33,6 @@ pub struct MapApp<'a, R> {
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
-    children: HashMap<EntryId, Vec<EntryId>>,
     cached: Option<(FrameRequest, MapFrame, VisibleTiles)>,
     groups: HashMap<TileId, Tile>,
     detail_cache: Option<DetailCache<'a>>,
@@ -78,27 +77,11 @@ pub(super) enum Overlay {
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
-        let mut children = HashMap::<EntryId, Vec<EntryId>>::new();
-        for entry in snapshot.entries() {
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry.id);
-            }
-        }
-        for entries in children.values_mut() {
-            entries.sort_by(|a, b| {
-                snapshot
-                    .entry(*a)
-                    .unwrap()
-                    .path
-                    .cmp(&snapshot.entry(*b).unwrap().path)
-            });
-        }
         Self {
             snapshot,
             state: MapState::new(snapshot),
             options,
             renderer,
-            children,
             cached: None,
             groups: HashMap::new(),
             detail_cache: None,
@@ -116,11 +99,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn show_entries(&mut self) {
-        let entries = self
-            .children
-            .get(&self.state.root())
-            .cloned()
-            .unwrap_or_default();
+        let mut children: Vec<_> = self.snapshot.children(self.state.root()).collect();
+        children.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
         let focus = entries
             .iter()
             .position(|id| Some(TileId::Entry(*id)) == self.state.selection())
@@ -433,12 +414,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if map.cells.tiles().is_empty() {
             let root = self.snapshot.entry(self.state.root()).unwrap();
-            let message =
-                if !self.children.contains_key(&root.id) && root.coverage == Coverage::Complete {
-                    "Empty directory"
-                } else {
-                    "No measurable tiles. Tab lists entries."
-                };
+            let message = if self.snapshot.children(root.id).len() == 0
+                && root.coverage == Coverage::Complete
+            {
+                "Empty directory"
+            } else {
+                "No measurable tiles. Tab lists entries."
+            };
             text(buf, row(regions.map, 0), message, colors.base);
         }
         if let Some(legend) = regions.legend {
@@ -575,28 +557,34 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let members = group.map_or(&[][..], |tile| tile.members.as_slice());
         let source = self.options.age_source;
         let metric = self.area_metric();
-        if self.detail_cache.as_ref().is_some_and(|cache| {
+        if !self.detail_cache.as_ref().is_some_and(|cache| {
             cache.id == id
                 && cache.members == members
                 && cache.source == source
                 && cache.metric == metric
         }) {
-            return;
+            let details = match id {
+                TileId::Entry(id) => TileDetails::for_entry_with_age(self.snapshot, id, source),
+                TileId::Group(_) => {
+                    group.and_then(|tile| tile.details_with_age(self.snapshot, source))
+                }
+            };
+            self.detail_cache = details.map(|details| DetailCache {
+                id,
+                members: members.to_vec(),
+                source,
+                metric,
+                modification: None,
+                details,
+            });
         }
-        let details = match id {
-            TileId::Entry(id) => TileDetails::for_entry_with_age(self.snapshot, id, source),
-            TileId::Group(_) => group.and_then(|tile| tile.details_with_age(self.snapshot, source)),
-        };
-        self.detail_cache = details.map(|details| DetailCache {
-            id,
-            members: members.to_vec(),
-            source,
-            metric,
-            modification: details.entry.and_then(|entry| {
-                ModificationBytes::for_directory(self.snapshot, entry.id, metric)
-            }),
-            details,
-        });
+        if self.overlay.is_some()
+            && let Some(cache) = self.detail_cache.as_mut()
+            && cache.modification.is_none()
+            && let Some(entry) = cache.details.entry
+        {
+            cache.modification = ModificationBytes::for_directory(self.snapshot, entry.id, metric);
+        }
     }
 
     fn details(&self) -> (String, Vec<String>) {
@@ -645,10 +633,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 entry.coverage.as_str()
             ),
         ];
-        if let Some(breakdown) = self
-            .detail_cache
-            .as_ref()
-            .and_then(|cache| cache.modification)
+        if self.overlay.is_some()
+            && let Some(breakdown) = self
+                .detail_cache
+                .as_ref()
+                .and_then(|cache| cache.modification)
         {
             append_modification_bytes(&mut info, breakdown, self.snapshot.archive().is_some());
         }

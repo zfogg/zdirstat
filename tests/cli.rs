@@ -330,14 +330,16 @@ fn shared_native_tree_renders_through_stdout_text_and_decoded_png() {
 fn birth_age_renders_through_stdout_plain_text_and_png() {
     let directory = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
-    let file = directory.path().join("old.dat");
+    let file = directory.path().join("future.dat");
     fs::write(&file, [1; 4096]).unwrap();
-    let old = SystemTime::now() - std::time::Duration::from_secs(45 * 86_400);
+    // APFS can move birth time backwards when mtime is backdated.
+    // A future mtime gives a distinct band without rewriting birth time.
+    let future = SystemTime::now() + std::time::Duration::from_secs(2 * 86_400);
     fs::File::options()
         .write(true)
         .open(&file)
         .unwrap()
-        .set_modified(old)
+        .set_modified(future)
         .unwrap();
     let expected_birth = if fs::metadata(&file).unwrap().created().is_ok() {
         '#'
@@ -367,9 +369,9 @@ fn birth_age_renders_through_stdout_plain_text_and_png() {
         text.lines()
             .any(|line| line.starts_with('|') && line.contains(&symbol.to_string().repeat(5)))
     };
-    assert!(interior(&modification, '.'));
+    assert!(interior(&modification, '?'));
     assert!(interior(&birth, expected_birth));
-    assert!(!interior(&birth, '.'));
+    assert_eq!(interior(&birth, '?'), expected_birth == '?');
 
     let text_path = destination.path().join("birth.txt");
     assert_success(
@@ -430,7 +432,10 @@ fn birth_age_renders_through_stdout_plain_text_and_png() {
     let birth_pixels = image("birth", "Creation age");
     let rows = |first: usize, last: usize| (first * 640 * 3)..(last * 640 * 3);
     assert_eq!(&mtime_pixels[rows(85, 250)], &birth_pixels[rows(85, 250)]);
-    assert_ne!(&mtime_pixels[rows(268, 275)], &birth_pixels[rows(268, 275)]);
+    assert_eq!(
+        mtime_pixels[rows(268, 275)] == birth_pixels[rows(268, 275)],
+        expected_birth == '?'
+    );
 }
 
 #[test]

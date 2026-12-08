@@ -112,31 +112,28 @@ impl Layout {
 
 struct Tree<'a> {
     snapshot: &'a Snapshot,
-    children: HashMap<EntryId, Vec<&'a Entry>>,
     ages: HashMap<EntryId, AgeSummary>,
     age_source: AgeSource,
 }
 
 impl<'a> Tree<'a> {
-    fn new(snapshot: &'a Snapshot, root: &'a Entry, age_source: AgeSource) -> Self {
+    fn new(
+        snapshot: &'a Snapshot,
+        roots: impl IntoIterator<Item = &'a Entry>,
+        age_source: AgeSource,
+    ) -> Self {
         let reference = snapshot.times().reference_at;
-        let mut children = HashMap::<_, Vec<_>>::new();
-        for entry in snapshot.entries() {
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry);
-            }
-        }
-        let mut order = vec![root];
+        let mut order: Vec<_> = roots.into_iter().collect();
         let mut index = 0;
         while let Some(entry) = order.get(index) {
-            order.extend(children.get(&entry.id).into_iter().flatten().copied());
+            order.extend(snapshot.children(entry.id));
             index += 1;
         }
         let mut ages = HashMap::new();
         for entry in order.into_iter().rev() {
             let mut summary = AgeSummary::for_entry(entry, reference, age_source);
             if entry.kind == EntryKind::Directory {
-                for child in children.get(&entry.id).into_iter().flatten() {
+                for child in snapshot.children(entry.id) {
                     if age_source == AgeSource::Birth
                         || matches!(child.kind, EntryKind::File | EntryKind::Directory)
                     {
@@ -151,7 +148,6 @@ impl<'a> Tree<'a> {
         }
         Self {
             snapshot,
-            children,
             ages,
             age_source,
         }
@@ -202,11 +198,8 @@ impl TileDetails<'_> {
     ) -> Option<TileDetails<'_>> {
         let entry = snapshot.entry(id)?;
         let (age, children) = if entry.kind == EntryKind::Directory {
-            let tree = Tree::new(snapshot, entry, age_source);
-            (
-                tree.age(id, &[]),
-                tree.children.get(&id).cloned().unwrap_or_default(),
-            )
+            let tree = Tree::new(snapshot, [entry], age_source);
+            (tree.age(id, &[]), snapshot.children(id).collect())
         } else {
             let reference = snapshot.times().reference_at;
             (
@@ -237,15 +230,17 @@ impl Tile {
         match self.id {
             TileId::Entry(id) => TileDetails::for_entry_with_age(snapshot, id, age_source),
             TileId::Group(id) => {
-                let tree = Tree::new(snapshot, snapshot.entry(id.parent)?, age_source);
                 let children = self
                     .members
                     .iter()
                     .map(|id| snapshot.entry(*id))
                     .collect::<Option<Vec<_>>>()?;
-                if children.iter().any(|entry| entry.parent != Some(id.parent)) {
+                if children.is_empty()
+                    || children.iter().any(|entry| entry.parent != Some(id.parent))
+                {
                     return None;
                 }
+                let tree = Tree::new(snapshot, children.iter().copied(), age_source);
                 let attributed = ByteSizes {
                     apparent: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.apparent)),
                     allocated: sum_bytes(
@@ -406,11 +401,11 @@ impl Treemap {
     fn partition(
         self,
         parent: &Entry,
-        tree: &Tree<'_>,
+        snapshot: &Snapshot,
         metric: ByteMetric,
         rect: LayoutRect,
     ) -> Vec<(Part, LayoutRect)> {
-        let mut entries = tree.children.get(&parent.id).cloned().unwrap_or_default();
+        let mut entries: Vec<_> = snapshot.children(parent.id).collect();
         if entries.is_empty() {
             return Vec::new();
         }
@@ -500,7 +495,7 @@ impl MapLayout for Treemap {
         if bounds.width() == 0.0 || bounds.height() == 0.0 || amount(weight) == 0 {
             return Ok(layout);
         }
-        let tree = Tree::new(snapshot, root, self.age_source);
+        let tree = Tree::new(snapshot, [root], self.age_source);
         let mut pending = vec![Tile {
             id: TileId::Entry(root.id),
             rect: bounds,
@@ -513,7 +508,8 @@ impl MapLayout for Treemap {
             if let TileId::Entry(id) = tile.id
                 && self.fits(tile.rect)
             {
-                let parts = self.partition(snapshot.entry(id).unwrap(), &tree, metric, tile.rect);
+                let parts =
+                    self.partition(snapshot.entry(id).unwrap(), snapshot, metric, tile.rect);
                 // An unbranched nested directory remains a single tile at this scale.
                 if id == root.id || parts.len() > 1 {
                     pending.extend(parts.into_iter().rev().filter_map(|(part, rect)| {
