@@ -219,12 +219,27 @@ pub(super) fn write(
         if let Some(observed_at) = item.observed_at {
             writeln!(writer, "  Observed {}", timestamp(observed_at))?;
         }
-        if item.kind == EntryKind::Directory {
+        if let Some(grouping) = &item.grouping {
             writeln!(
                 writer,
                 "  Whole directory: {} files, {} subdirectories. All observed files matched cleanup rules.",
                 item.descendants.files, item.descendants.directories
             )?;
+            if let Some(marker) = &grouping.marker {
+                writeln!(
+                    writer,
+                    "  Grouping evidence: {} with marker {:?}",
+                    grouping.rule,
+                    marker.strip_prefix(&report.root).unwrap_or(marker)
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "  Grouping evidence: {} {:?}",
+                    grouping.rule,
+                    item.path.file_name().unwrap_or_default()
+                )?;
+            }
         } else {
             if let Some(context) = &item.context_path {
                 writeln!(
