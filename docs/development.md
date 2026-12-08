@@ -54,3 +54,9 @@ The [nested seed](../tests/support/snapshot.rs) has eight entries, a charged har
 | [Integration #27](https://github.com/zfogg/zdirstat/issues/27)              | Wire both commands in `src/main.rs` and run the scan-to-output acceptance cases. Use `cargo test --locked --bin zdirstat` and `cargo test --locked --test cli` for the dispatch and executable boundaries. |
 
 The accounting experiment [#2](https://github.com/zfogg/zdirstat/issues/2) and terminal probe [#22](https://github.com/zfogg/zdirstat/issues/22) can proceed independently. The full command and settings rollout is tracked in [#1](https://github.com/zfogg/zdirstat/issues/1).
+
+## Palette adapters
+
+- Terminal text uses `TerminalPalette::anstyle` and wraps each output destination with `TerminalPalette::stream`. Help and parser errors use `clap_styles` with the policy for their own stream. Resolve it with `ColorDepth::for_stream` for stdout or stderr, and use `Monochrome` for plain text files. In automatic mode a pipe, a dumb terminal or a nonempty `NO_COLOR` disables color. An explicit always mode overrides automatic suppression. Always mode uses basic ANSI on redirects.
+- The TUI uses `TerminalPalette::ratatui`. The adapter depends on `ratatui-core` 0.1, the style and buffer types shared with Ratatui 0.30. PNG can use `Theme::rgb` for individual semantic colors and `Theme::png_style` for paired tile ink and fill.
+- Use the explicit theme override or `Theme::default()` for dark. Choose glyphs separately. Sibling fills repeat across five slots based on the stable group entry ID. Keep outlines, labels, age marks and status indicators in the renderer so the map still reads in monochrome. Use `Rule` for decorative separators and `Text` for an outline that must remain visible.

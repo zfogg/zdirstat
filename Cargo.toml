@@ -5,3 +5,9 @@ resolver = "3"
 name = "zdirstat"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+anstream = "1"
+anstyle = "1"
+clap_builder = { version = "4.6", default-features = false, features = ["std"] }
+ratatui-core = "0.1"
