@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import tempfile
@@ -19,11 +20,18 @@ SPARSE_LENGTH = 8 * 1024 * 1024
 DENSE_LENGTH = 8192
 
 
-def run(argv, *, env=None):
-    result = subprocess.run(argv, env=env, capture_output=True)
+def run(argv, *, env=None, timeout=120, capture=True):
+    args = [os.fspath(arg) for arg in argv]
+    command = subprocess.list2cmdline(args) if WINDOWS else shlex.join(args)
+    try:
+        result = subprocess.run(args, env=env, capture_output=capture, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"timed out after {timeout}s: {command}") from error
     if result.returncode:
-        message = result.stderr.decode(errors="replace").strip()
-        raise RuntimeError(f"{argv[0]} exited {result.returncode}: {message}")
+        message = (
+            (result.stderr or result.stdout or b"").decode(errors="replace").strip()
+        )
+        raise RuntimeError(f"exit {result.returncode}: {command}\n{message}")
     return result
 
 
@@ -231,6 +239,12 @@ def compare_features(native, dust, root):
             )
     for name in directories:
         assert entries[name][0] == "Directory" and entries[name][-2] == "true", name
+        prefix = "" if name == "." else name + "/"
+        attributed = [file for file in unique if file.startswith(prefix)]
+        assert entries[name][5:7] == [
+            str(sum(files[file] for file in attributed)),
+            str(sum(allocations[file] for file in attributed)),
+        ], name
     print(f"native features: {header[:6]}, directory birth time={entries['.'][-1]}")
     sparse_allocation = allocations["left/deep/sparse"]
     if sparse_flag and sparse_allocation >= SPARSE_LENGTH:
@@ -252,7 +266,7 @@ def compare_features(native, dust, root):
         )
         charged_leaves = files.keys() & usage.keys()
         assert len(charged_leaves) == len(unique)
-        assert sum(usage[name] for name in charged_leaves) == unique_allocated
+        assert all(usage[name] == allocations[name] for name in charged_leaves)
         assert (
             usage["."] - sum(allocated(root / name) for name in directories)
             == unique_allocated
@@ -262,6 +276,9 @@ def compare_features(native, dust, root):
         # The ordinary-file fast path returns lengths under both flags and has no ID.
         assert common_leaves <= usage.keys()
         assert all(usage[name] == files[name] for name in common_leaves)
+        if sparse_flag:
+            assert apparent["left/deep/sparse"] == sparse_allocation
+            assert usage["left/deep/sparse"] == files["left/deep/sparse"]
     print(
         f"Dust features: apparent={apparent['.']}, allocated={usage['.']}, count={counts['.']}"
     )
@@ -364,7 +381,7 @@ def benchmark(args, dust, common, files, rg_env):
                 str(expected_dirs),
                 str(len(files) * DENSE_LENGTH),
             ]
-            assert header[4:6] == ["complete", "0"]
+            assert header[3:6] == [str(native_allocated), "complete", "0"], header
             return int(header[6]) / 1e6
         if name == "rg path list":
             paths = output.rstrip(b"\0").split(b"\0")
@@ -379,15 +396,14 @@ def benchmark(args, dust, common, files, rg_env):
             assert rows == {".": expected}, (name, rows, expected)
         return None
 
-    header, _, _ = native_rows(run(native).stdout)
-    assert header[3].isdigit(), header
-    native_allocated = int(header[3])
+    native_allocated = sum(allocated(root / file) for file in files)
+    directories = [Path(directory) for directory, _, _ in os.walk(root)]
     if WINDOWS:
-        dust_allocation = len(files) * DENSE_LENGTH
-    else:
-        dust_allocation = native_allocated + sum(
-            allocated(Path(directory)) for directory, _, _ in os.walk(root)
+        dust_allocation = len(files) * DENSE_LENGTH + sum(
+            directory.stat().st_size for directory in directories
         )
+    else:
+        dust_allocation = native_allocated + sum(map(allocated, directories))
     print(
         f"common: {len(files)} files, {expected_dirs} directories, {DENSE_LENGTH} bytes/file"
     )
@@ -400,10 +416,12 @@ def benchmark(args, dust, common, files, rg_env):
     for trial in range(args.trials):
         for name in order[trial % len(order) :] + order[: trial % len(order)]:
             if args.prepare:
-                subprocess.run([*args.prepare, root], check=True)
+                run([*args.prepare, root], timeout=args.timeout, capture=False)
             before = time.perf_counter_ns()
             output = run(
-                commands[name], env=rg_env if name == "rg path list" else None
+                commands[name],
+                env=rg_env if name == "rg path list" else None,
+                timeout=args.timeout,
             ).stdout
             samples[name].append((time.perf_counter_ns() - before) / 1e6)
             measured = check(name, output)
@@ -434,6 +452,12 @@ def main():
     parser.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--trials", type=int, default=4)
     parser.add_argument(
+        "--timeout",
+        type=int,
+        default=120,
+        help="seconds per timed command or cache preparation",
+    )
+    parser.add_argument(
         "--cache-state",
         required=True,
         help="describe filesystem, storage and cache condition",
@@ -446,15 +470,22 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled")
-    if min(args.groups, args.files_per_group, args.threads, args.trials) < 1:
-        parser.error("groups, files per group, threads and trials must be positive")
+    if (
+        min(args.groups, args.files_per_group, args.threads, args.trials, args.timeout)
+        < 1
+    ):
+        parser.error(
+            "groups, files per group, threads, trials and timeout must be positive"
+        )
+    if args.prepare == []:
+        parser.error("--prepare requires a command")
     args.native = args.native.resolve(strict=True)
     dust = build_dust(args.dust_source.resolve(strict=True))
     rg_env = os.environ.copy()
     rg_env.pop("RIPGREP_CONFIG_PATH", None)
     print(platform.platform())
     print(f"Cache/storage: {args.cache_state}; prepare={args.prepare!r}")
-    print(f"Dust {DUST_REVISION}, comparison worker budget={args.threads}")
+    print(f"Dust {DUST_REVISION}, Dust/rg worker limit={args.threads}")
     print(run([args.rg, "--version"], env=rg_env).stdout.decode().splitlines()[0])
     with (
         tempfile.TemporaryDirectory() as settings,
