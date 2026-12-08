@@ -75,7 +75,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
-        self.scan_with_ancestors(root, previous, &[], on_event)
+        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, on_event)
     }
 
     pub(crate) fn scan_with_ancestors(
@@ -83,6 +83,7 @@ impl NativeSnapshotProvider {
         root: &Path,
         previous: Option<&Snapshot>,
         ancestors: &[Entry],
+        worker_limit: usize,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();
@@ -103,7 +104,7 @@ impl NativeSnapshotProvider {
             match native::observe(&root) {
                 Ok((observation, issues)) => {
                     scan.add(None, observation, issues);
-                    scan.walk();
+                    scan.walk(worker_limit);
                 }
                 Err(error) => {
                     scan.issue(&root, &error);
@@ -260,7 +261,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         None
     }
 
-    fn walk(&mut self) {
+    fn walk(&mut self, worker_limit: usize) {
         if self.cancelled || self.directories.is_empty() {
             return;
         }
@@ -271,7 +272,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         let paths = &paths;
         let (results, read_results) = mpsc::channel();
         thread::scope(move |scope| {
-            for _ in 0..workers.min(MAX_WORKERS) {
+            for _ in 0..workers.min(MAX_WORKERS).min(worker_limit) {
                 let results = results.clone();
                 scope.spawn(move || {
                     loop {

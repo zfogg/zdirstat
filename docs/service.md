@@ -1,0 +1,166 @@
+# Managed indexing
+
+The managed service watches configured directories and keeps a last-known map in
+SQLite. Use the local commands without a service, or select an indexed endpoint
+explicitly with `--indexed` and `--endpoint`. Both stdout and TUI open the
+committed snapshot and submit a catch-up hint. During the first scan there may
+be no committed snapshot yet. Status reports progress and the last committed
+revision while a scan runs.
+
+## Install and configure
+
+Build with `make build DEBUG=0`. The service scripts copy a built executable
+into the chosen scope's installation directory and make it the persistent
+entry point. Use an absolute `--binary=PATH` or `-Binary PATH` if the built
+executable is outside PATH. Supply a seed TOML file with `--config=PATH` or
+`-Config PATH`, or edit the config path printed at installation. Subsequent
+installs preserve that config. The default configuration has no scan roots.
+
+```toml
+[daemon]
+roots = ["/absolute/path/to/scan"]
+reconcile_seconds = 900
+observations_per_second = 1000
+
+[api]
+port = 8118
+# endpoint = "http://127.0.0.1:8118"
+# address = "127.0.0.1"
+# address6 = "::1"
+# token_file = "/path/to/api-token"
+# ca_file = "/path/to/ca.pem"
+# tls_cert = "/path/to/cert.pem"
+# tls_key = "/path/to/key.pem"
+# tls_key_password_file = "/path/to/password-file"
+```
+
+Use absolute scan roots and grant the service identity directory listing,
+traversal, and metadata access. On Windows TOML single quotes work for roots
+such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
+accounting and revision. An unavailable root with an existing snapshot retains
+its last-known entries. Configuration, index state, and service identity are
+specific to the selected scope and instance.
+
+The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
+ports for simultaneously running user and system scopes. The helper reports
+the selected service, configuration and logs, and checks that the API responds
+with the expected process ID. An occupied port appears in the service logs and
+startup fails. Set `api.endpoint` when the probe needs a specific IPv6 address
+or certificate hostname. API certificate, key, CA, credential paths and TLS
+password file paths can be absolute or relative to the installed config.
+Store the key, token and TLS password in files readable by the intended
+identity. Use the shared API endpoint, trust and token settings on clients.
+See [API configuration and access](api.md).
+
+The worker uses the installed TOML and optional sibling `.env`. The optional
+`ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND` setting takes the process environment
+value first, then the sibling dotenv value and then the TOML value. A scanned
+directory does not supply launch configuration.
+
+```sh
+./scripts/service.sh --install=user --binary="/absolute/path/to/zdirstat"
+./scripts/service.sh --start
+zdirstat --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
+zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
+./scripts/service.sh --status
+./scripts/service.sh --restart
+./scripts/service.sh --stop
+./scripts/service.sh --remove
+```
+
+```powershell
+.\scripts\service.ps1 -Install user -Binary 'C:\path with spaces\zdirstat.exe'
+.\scripts\service.ps1 -Start
+zdirstat --indexed --endpoint http://127.0.0.1:8118 'C:\Scan Fixture'
+.\scripts\service.ps1 -Status
+.\scripts\service.ps1 -Restart
+.\scripts\service.ps1 -Stop
+.\scripts\service.ps1 -Remove
+```
+
+Use `--name=NAME` or `-Name NAME` on every operation for a named instance.
+`--stage=DIR` or `-Stage DIR` renders an inspectable install in an absolute
+directory without registering a system job or requesting elevation. Stop keeps
+the installation and data. Restart waits for shutdown and the index lease to
+be released before starting the process and probing the API again. Remove
+unregisters the job and retains the config, binary and data for later reuse.
+
+## Linux systemd
+
+Run user operations as the intended user with an active systemd user manager.
+The script uses `systemctl --user` and enables the service in the user's
+`default.target`. User data defaults to
+`${XDG_STATE_HOME:-$HOME/.local/state}/zdirstat/<name>`. On headless Raspberry
+Pi and BeaglePlay systems, `loginctl enable-linger USER` lets the user manager
+start at boot and stay active after logout. Follow the system's privilege
+policy for enabling linger. Read logs with `journalctl --user -u NAME.service`.
+
+For a system unit, use
+`sudo ./scripts/service.sh --install=system --run-as=USER --binary=/absolute/path/to/zdirstat`.
+The system executable and configuration are under `/usr/local/lib/zdirstat`
+and `/etc/zdirstat`. The state directory under `/var/lib/zdirstat` belongs to
+the selected non-root identity. Without `--run-as` it uses `nobody`, which
+can only scan paths that account can access. Use an account dedicated to this
+service for private roots. Pass `--scope=system` to lifecycle commands and
+read logs with `journalctl -u NAME.service`. The script leaves authentication
+and any console or askpass prompt to your explicitly invoked sudo.
+
+## macOS launchd
+
+User installs use a LaunchAgent in the user's `gui/<uid>` domain.
+Install and start from that user's signed-in session. System scope uses a
+LaunchDaemon in the system domain, installed with explicit sudo and the same
+non-root `--run-as=USER` option. The program, config and instance state
+live below the scope's `Library/Application Support/zdirstat` directory.
+Follow the printed `daemon.log` path for both stdout and stderr.
+
+LaunchAgents start at login and enabled LaunchDaemons load at boot. Stop
+disables and unloads a job. Start enables and loads it again. User Agents
+inherit the account's filesystem access and macOS privacy restrictions.
+
+## Windows
+
+User scope registers a Task Scheduler background task with an at-logon
+trigger, interactive logon type and limited privileges. Manage it from the
+same account. State and logs are in the instance directory under
+`%LOCALAPPDATA%\zdirstat-service`. Start enables the task and waits for its
+API. Stop disables the logon trigger and requests the process to stop through
+its private state directory, allowing the index writer to drain.
+
+System scope registers a real automatically started SCM service running as
+LocalService. It handles SCM start, stop and shutdown controls. The program
+and configuration are installed under `%ProgramFiles%\zdirstat-service`.
+LocalService can write to the instance's state directory. Give it read
+access to the chosen roots and any TLS and API credential files. Use an
+already elevated PowerShell for system install and changes. For example,
+`.\scripts\service.ps1 -Install system` and
+`.\scripts\service.ps1 -Restart -Scope system`.
+
+Windows 11 24H2 and newer include optional Microsoft Sudo for Windows.
+If it is already enabled, one launcher example is
+`sudo.exe --new-window pwsh -NoProfile -File C:\path\to\zdirstat\scripts\service.ps1 -Install system`.
+Use an absolute script and binary path. Force New Window displays output and
+errors in the elevated window. Inline mode depends on Windows settings and
+policy. The script leaves sudo settings to the user.
+[Microsoft Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/)
+
+## Resource and freshness behavior
+
+A single refresh worker collects native watcher hints into bounded queues,
+coalesces them for 200 ms, and applies branch scans to the existing root.
+Top-level changes, full queues or watcher gaps can require a full
+reconciliation. A full pass after startup catches offline changes. A
+periodic full pass catches silent losses and changes the native backend
+cannot report. The worker retries paths with incomplete coverage, checks
+watched root identities for replacement or remount, and deduplicates refresh
+requests against active, pending and recently refreshed roots.
+
+The native scan uses one metadata worker and spaces its batches using the
+observation budget. Individual filesystem operations can block and the
+scanner can issue a burst of up to 32 metadata reads before pacing. The
+budget governs traversal work. OS service settings additionally lower CPU
+and I/O priority where supported. The Linux system unit also sets a 50%
+CPU quota and reduced I/O weight. The index writer commits through the
+shared batcher (maximum 60 commit and publication batches per second).
+Cancelled scans leave the previous snapshot visible. Complete admitted
+updates drain during shutdown when storage is available.

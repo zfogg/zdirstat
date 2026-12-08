@@ -1,0 +1,859 @@
+//! Managed index refresh. The listener reads durable snapshots independently
+//! of the worker and submits a catch-up hint through `RefreshHandle`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle, Thread},
+    time::{Duration, Instant, SystemTime},
+};
+
+use notify::{
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{MetadataKind, ModifyKind},
+};
+
+use crate::{
+    index::{Change, Commit, Error, Index, IndexWriter, Read, Submission, Update},
+    scan::{ScanEvent, observe_file},
+    snapshot::{EntryKind, ObjectId},
+};
+
+pub mod service;
+use service::RunResult;
+
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+const WATCH_CHECK: Duration = Duration::from_secs(2);
+const DEBOUNCE: Duration = Duration::from_millis(200);
+const MAX_DIRTY_BRANCHES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub roots: Vec<PathBuf>,
+    pub reconcile_interval: Duration,
+    pub observations_per_second: NonZeroU32,
+    /// The daemon's own state (journal, logs, and control files) should not
+    /// schedule further refreshes when it is under a watched root.
+    pub state_directory: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            reconcile_interval: Duration::from_secs(15 * 60),
+            observations_per_second: NonZeroU32::new(1000).unwrap(),
+            state_directory: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshRequest {
+    Queued,
+    AlreadyPending,
+    Fresh,
+    UnknownRoot,
+    Stopping,
+}
+
+#[derive(Debug, Clone)]
+pub struct Progress {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub active: bool,
+    pub committing: bool,
+    pub observed: u64,
+    pub issues: u64,
+    pub last_completed: Option<SystemTime>,
+    pub error: Option<String>,
+}
+
+struct RootState {
+    pending: BTreeSet<PathBuf>,
+    retries: BTreeMap<PathBuf, Instant>,
+    ready_at: Instant,
+    reconcile_at: Instant,
+    active: bool,
+    last_completed: Option<SystemTime>,
+}
+
+impl RootState {
+    fn enqueue(&mut self, root: &Path, branch: PathBuf, now: Instant) {
+        if self.pending.iter().any(|path| branch.starts_with(path)) {
+            return;
+        }
+        if self.pending.is_empty() {
+            self.ready_at = now + DEBOUNCE;
+        }
+        self.pending.retain(|path| !path.starts_with(&branch));
+        if self.pending.len() >= MAX_DIRTY_BRANCHES {
+            self.pending.clear();
+            self.pending.insert(root.to_path_buf());
+        } else {
+            self.pending.insert(branch);
+        }
+    }
+
+    fn retry(&mut self, root: &Path, mut branch: PathBuf, at: Instant) {
+        if self.retries.keys().any(|path| branch.starts_with(path)) {
+            return;
+        }
+        if self.retries.len() >= MAX_DIRTY_BRANCHES {
+            branch = root.to_path_buf();
+        }
+        self.retries.retain(|path, _| !path.starts_with(&branch));
+        self.retries.insert(branch, at);
+    }
+}
+
+struct Shared {
+    roots: Mutex<BTreeMap<PathBuf, RootState>>,
+    stop: AtomicBool,
+    worker: Mutex<Option<Thread>>,
+}
+
+impl Shared {
+    fn wake(&self) {
+        if let Some(worker) = &*self.worker.lock().unwrap() {
+            worker.unpark();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone)]
+pub struct RefreshHandle(Arc<Shared>);
+
+impl RefreshHandle {
+    pub fn new(mut roots: Vec<PathBuf>) -> io::Result<Self> {
+        for root in &mut roots {
+            if !root.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("daemon root {root:?} must be absolute"),
+                ));
+            }
+            // Keep the recorded path of an offline/removable root. Existing
+            // roots are resolved once so watches and the index agree on identity.
+            match dunce::canonicalize(&*root) {
+                Ok(resolved) if resolved.is_dir() => *root = resolved,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("daemon root {root:?} must be a directory"),
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            *root = root.components().collect();
+        }
+        let now = Instant::now();
+        let roots = roots
+            .into_iter()
+            .map(|root| {
+                let state = RootState {
+                    pending: BTreeSet::from([root.clone()]),
+                    retries: BTreeMap::new(),
+                    ready_at: now,
+                    reconcile_at: now,
+                    active: false,
+                    last_completed: None,
+                };
+                (root, state)
+            })
+            .collect();
+        Ok(Self(Arc::new(Shared {
+            roots: Mutex::new(roots),
+            stop: AtomicBool::new(false),
+            worker: Mutex::new(None),
+        })))
+    }
+
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.0.roots.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn request_refresh(&self, root: &Path) -> RefreshRequest {
+        if self.0.stopping() {
+            return RefreshRequest::Stopping;
+        }
+        let mut states = self.0.roots.lock().unwrap();
+        let Some(state) = states.get_mut(root) else {
+            return RefreshRequest::UnknownRoot;
+        };
+        if state.active || !state.retries.is_empty() || !state.pending.is_empty() {
+            return RefreshRequest::AlreadyPending;
+        }
+        let now = Instant::now();
+        if state.reconcile_at > now {
+            return RefreshRequest::Fresh;
+        }
+        state.enqueue(root, root.to_path_buf(), now);
+        state.ready_at = now;
+        drop(states);
+        self.0.wake();
+        RefreshRequest::Queued
+    }
+}
+
+/// Owns the worker. Dropping it cancels scans, drains any completed update
+/// admitted to the writer, and joins the thread.
+pub struct Runtime {
+    handle: RefreshHandle,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    pub fn start(
+        index: Index,
+        settings: Settings,
+        handle: RefreshHandle,
+        publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
+        progress: impl Fn(Progress) + Send + 'static,
+    ) -> io::Result<Self> {
+        if settings.reconcile_interval.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reconciliation interval must be positive",
+            ));
+        }
+        let mut registration = handle.0.worker.lock().unwrap();
+        if registration.is_some() || handle.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "refresh handle is already in use",
+            ));
+        }
+        let shared = Arc::clone(&handle.0);
+        let worker = thread::Builder::new()
+            .name("zdirstat-refresh".into())
+            .spawn(move || work(&index, &settings, &shared, publish, progress))?;
+        *registration = Some(worker.thread().clone());
+        drop(registration);
+        Ok(Self {
+            handle,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.handle.0.stop.store(true, Ordering::Release);
+        self.handle.0.wake();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("zdirstat refresh worker panicked");
+        }
+    }
+}
+
+struct RootWatch {
+    path: PathBuf,
+    current: Option<(Option<ObjectId>, RecommendedWatcher)>,
+    overflow: Arc<AtomicBool>,
+    reported_error: bool,
+}
+
+impl RootWatch {
+    fn check(
+        &mut self,
+        sender: &SyncSender<(usize, Event)>,
+        root_id: usize,
+        shared: &Arc<Shared>,
+        state_directory: Option<&Path>,
+    ) {
+        let identity = resolved_root(&self.path)
+            .and_then(|()| observe_file(&self.path))
+            .ok()
+            .filter(|(entry, _)| entry.kind == EntryKind::Directory)
+            .map(|(entry, _)| entry.object);
+        if self.current.as_ref().map(|(identity, _)| *identity) == identity
+            && !self.overflow.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        self.current = None;
+        self.overflow.store(false, Ordering::Release);
+        if let Some(identity) = identity {
+            let sender = sender.clone();
+            let shared = Arc::clone(shared);
+            let overflow = Arc::clone(&self.overflow);
+            let state_directory = state_directory.map(Path::to_path_buf);
+            let watch = notify::recommended_watcher(move |event: notify::Result<Event>| {
+                match event {
+                    Ok(mut event) if !event.need_rescan() => {
+                        if matches!(
+                            event.kind,
+                            EventKind::Access(_)
+                                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+                        ) {
+                            return;
+                        }
+                        if let Some(directory) = &state_directory
+                            && !event.paths.is_empty()
+                        {
+                            event.paths.retain(|path| !path.starts_with(directory));
+                            if event.paths.is_empty() {
+                                return;
+                            }
+                        }
+                        if matches!(
+                            sender.try_send((root_id, event)),
+                            Err(TrySendError::Full(_))
+                        ) {
+                            overflow.store(true, Ordering::Release);
+                        }
+                    }
+                    _ => overflow.store(true, Ordering::Release),
+                }
+                shared.wake();
+            })
+            .and_then(|mut watcher| {
+                watcher.watch(&self.path, RecursiveMode::Recursive)?;
+                Ok(watcher)
+            });
+            match watch {
+                Ok(watcher) => {
+                    self.current = Some((identity, watcher));
+                    self.reported_error = false;
+                }
+                Err(error) if !self.reported_error => {
+                    eprintln!(
+                        "cannot watch {:?}; using reconciliation: {error}",
+                        self.path
+                    );
+                    self.reported_error = true;
+                }
+                Err(_) => return,
+            }
+        }
+        self.enqueue(shared, self.path.clone(), Instant::now());
+    }
+
+    fn enqueue(&self, shared: &Shared, branch: PathBuf, now: Instant) {
+        shared
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&self.path)
+            .unwrap()
+            .enqueue(&self.path, branch, now);
+    }
+
+    fn record(&self, event: Event, shared: &Shared, read: Option<&Read>) {
+        let now = Instant::now();
+        if event.paths.is_empty() {
+            self.enqueue(shared, self.path.clone(), now);
+        }
+        for path in event.paths {
+            if !path.starts_with(&self.path) {
+                continue;
+            }
+            if cfg!(windows)
+                && event.kind == EventKind::Modify(ModifyKind::Any)
+                && let Some(entry) =
+                    read.and_then(|read| read.by_path(&self.path, &path).ok().flatten())
+                && entry.entry.kind == EntryKind::Directory
+                && let Ok((current, issues)) = observe_file(&path)
+                && issues.is_empty()
+                && current.kind == EntryKind::Directory
+                && current.object == entry.entry.object
+                && current.modified_at == entry.entry.modified_at
+                && current.created_at == entry.entry.created_at
+            {
+                // Windows can emit directory attribute notifications during
+                // enumeration. Real child changes have their own events.
+                continue;
+            }
+            // The parent observes deletions and both sides of a rename. Resolve
+            // it against the committed index when the worker starts the scan.
+            let branch = path.parent().filter(|path| path.starts_with(&self.path));
+            self.enqueue(shared, branch.unwrap_or(&self.path).to_path_buf(), now);
+        }
+    }
+}
+
+fn work(
+    index: &Index,
+    settings: &Settings,
+    shared: &Arc<Shared>,
+    publish: impl Fn(&[Commit]) -> RunResult,
+    progress: impl Fn(Progress),
+) {
+    let mut watches: Vec<_> = shared
+        .roots
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .map(|path| RootWatch {
+            path,
+            current: None,
+            overflow: Arc::new(AtomicBool::new(false)),
+            reported_error: false,
+        })
+        .collect();
+    let (sender, events) = mpsc::sync_channel(256);
+    let mut writer = IndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
+    let mut watch_at = Instant::now();
+    let mut last_root = None;
+    while !shared.stopping() {
+        let now = Instant::now();
+        if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
+            for (id, watch) in watches.iter_mut().enumerate() {
+                watch.check(&sender, id, shared, settings.state_directory.as_deref());
+            }
+            watch_at = now + WATCH_CHECK;
+        }
+        apply_events(index, &events, &watches, shared);
+        let Some((root, branch, last_completed)) = take_job(shared, last_root.as_deref(), now)
+        else {
+            thread::park_timeout(IDLE_WAIT);
+            continue;
+        };
+        last_root = Some(root.clone());
+        let mut status = Progress {
+            root: root.clone(),
+            path: branch.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed,
+            error: None,
+        };
+        progress(status.clone());
+        let mut retries = BTreeSet::new();
+        let result = refresh(
+            index,
+            settings,
+            shared,
+            &mut status,
+            &mut retries,
+            &progress,
+            inspect_root,
+        )
+        .map_err(service::RunError::from)
+        .and_then(|update| {
+            status.committing = true;
+            progress(status.clone());
+            submit(&mut writer, update, shared, &publish)
+        });
+        status.active = false;
+        status.committing = false;
+        let now = Instant::now();
+        if let Err(error) = result {
+            if !shared.stopping() {
+                eprintln!("refresh of {branch:?} failed: {error}");
+            }
+            status.error = Some(error.to_string());
+            retries.insert(status.path.clone());
+        } else if status.error.is_none() {
+            status.last_completed = Some(SystemTime::now());
+        }
+        {
+            let mut states = shared.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            state.last_completed = status.last_completed;
+            if status.path == root {
+                state.reconcile_at = now + settings.reconcile_interval;
+            }
+            let retry_at = now + settings.reconcile_interval.min(Duration::from_secs(30));
+            for path in retries {
+                state.retry(&root, path, retry_at);
+            }
+        }
+        progress(status);
+    }
+    writer.close();
+    while !writer.is_finished() {
+        if let Err(error) = drive(&mut writer, &publish) {
+            eprintln!("could not drain index writer: {error}");
+            break;
+        }
+    }
+}
+
+fn apply_events(
+    index: &Index,
+    events: &Receiver<(usize, Event)>,
+    watches: &[RootWatch],
+    shared: &Shared,
+) {
+    // Keep making progress toward a scan during a sustained event burst.
+    let mut batch = events.try_iter().take(256).peekable();
+    let read = if cfg!(windows) && batch.peek().is_some() {
+        index.read().ok()
+    } else {
+        None
+    };
+    for (id, event) in batch {
+        watches[id].record(event, shared, read.as_ref());
+    }
+}
+
+fn take_job(
+    shared: &Shared,
+    last_root: Option<&Path>,
+    now: Instant,
+) -> Option<(PathBuf, PathBuf, Option<SystemTime>)> {
+    let mut states = shared.roots.lock().unwrap();
+    let eligible = |state: &RootState| {
+        (!state.pending.is_empty() && state.ready_at <= now)
+            || state.reconcile_at <= now
+            || state.retries.values().any(|deadline| *deadline <= now)
+    };
+    let root = states
+        .iter()
+        .find(|(root, state)| last_root.is_none_or(|last| root.as_path() > last) && eligible(state))
+        .or_else(|| states.iter().find(|(_, state)| eligible(state)))?
+        .0
+        .clone();
+    let state = states.get_mut(&root).unwrap();
+    let branch = if state.reconcile_at <= now {
+        state.pending.clear();
+        root.clone()
+    } else if state.ready_at <= now
+        && let Some(branch) = state.pending.pop_first()
+    {
+        branch
+    } else {
+        state
+            .retries
+            .iter()
+            .find(|(_, deadline)| **deadline <= now)?
+            .0
+            .clone()
+    };
+    state.retries.retain(|path, _| !path.starts_with(&branch));
+    state.active = true;
+    Some((root, branch, state.last_completed))
+}
+
+fn refresh(
+    index: &Index,
+    settings: &Settings,
+    shared: &Shared,
+    status: &mut Progress,
+    retries: &mut BTreeSet<PathBuf>,
+    report: &impl Fn(Progress),
+    inspect: impl Fn(&Path) -> io::Result<Option<ObjectId>>,
+) -> Result<Update, Error> {
+    let read = index.read()?;
+    let previous = read.by_path(&status.root, &status.root)?;
+    let previous_object = previous.as_ref().and_then(|entry| entry.entry.object);
+    let current = inspect(&status.root).and_then(|current| {
+        if let Some(expected) = previous_object
+            && current.is_none_or(|current| current.volume != expected.volume)
+        {
+            return Err(io::Error::other(
+                "indexed volume is unavailable at its configured path",
+            ));
+        }
+        Ok(current)
+    });
+    let current = match current {
+        Ok(current) => current,
+        Err(error) if previous.is_some() => {
+            let revision = read.root_revision(&status.root)?;
+            status.path = status.root.clone();
+            status.issues = 1;
+            status.error = Some(error.to_string());
+            retries.insert(status.root.clone());
+            return Ok(Update::changes(
+                status.root.clone(),
+                revision,
+                vec![Change::MarkStale {
+                    path: status.root.clone(),
+                    at: SystemTime::now(),
+                }],
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut subtree = None;
+    let mut scanned_path = status.root.clone();
+    for path in status
+        .path
+        .ancestors()
+        .take_while(|path| *path != status.root && current == previous_object)
+    {
+        if let Some(entry) = read.by_path(&status.root, path)?
+            && entry.entry.kind == EntryKind::Directory
+        {
+            subtree = Some(entry.entry.id);
+            scanned_path = path.to_path_buf();
+            break;
+        }
+    }
+    drop(read);
+    status.path = scanned_path;
+    let mut last_report = Instant::now();
+    let interval = Duration::from_nanos(
+        1_000_000_000_u64.div_ceil(u64::from(settings.observations_per_second.get())),
+    );
+    let root = status.root.clone();
+    let mut changed = false;
+    let update = index.prepare_scan(&root, subtree, 1, |event| {
+        if shared.stopping() {
+            return ControlFlow::Break(());
+        }
+        if let ScanEvent::Observed(observation) = &event
+            && observation.path == root
+            && current.is_some_and(|expected| observation.object != Some(expected))
+        {
+            changed = true;
+            return ControlFlow::Break(());
+        }
+        if let ScanEvent::Issue(issue) = &event {
+            status.issues += 1;
+            if !retries.contains(&root) {
+                if retries.len() >= MAX_DIRTY_BRANCHES {
+                    retries.clear();
+                    retries.insert(root.clone());
+                } else {
+                    let branch = issue
+                        .path
+                        .parent()
+                        .filter(|path| path.starts_with(&root))
+                        .unwrap_or(&root);
+                    retries.insert(branch.to_path_buf());
+                }
+            }
+        }
+        if matches!(event, ScanEvent::Observed(_) | ScanEvent::Issue(_)) {
+            status.observed += u64::from(matches!(event, ScanEvent::Observed(_)));
+            let until = Instant::now() + interval;
+            while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                if shared.stopping() {
+                    return ControlFlow::Break(());
+                }
+                thread::park_timeout(remaining.min(IDLE_WAIT));
+            }
+        }
+        if last_report.elapsed() >= IDLE_WAIT {
+            report(status.clone());
+            last_report = Instant::now();
+        }
+        ControlFlow::Continue(())
+    });
+    if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {
+        return Err(io::Error::other(
+            "configured root changed during refresh; retaining the committed snapshot",
+        )
+        .into());
+    }
+    update
+}
+
+fn inspect_root(root: &Path) -> io::Result<Option<ObjectId>> {
+    resolved_root(root)?;
+    let (entry, _) = observe_file(root)?;
+    if entry.kind != EntryKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "configured root is not a directory",
+        ));
+    }
+    Ok(entry.object)
+}
+
+fn resolved_root(root: &Path) -> io::Result<()> {
+    if dunce::canonicalize(root)? != root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configured root no longer resolves to its indexed path",
+        ));
+    }
+    Ok(())
+}
+
+fn drive(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunResult) -> RunResult {
+    if let Some(deadline) = writer.next_deadline() {
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+    let result = writer.drive(Instant::now, publish);
+    if let Some(result) = result.stages.commit {
+        result?;
+    }
+    if let Some(rejected) = result.rejected.into_iter().next() {
+        return Err(rejected.error.into());
+    }
+    if let Some(result) = result.stages.publish {
+        result?;
+    }
+    Ok(())
+}
+
+fn submit(
+    writer: &mut IndexWriter,
+    update: crate::index::Update,
+    shared: &Shared,
+    publish: &impl Fn(&[Commit]) -> RunResult,
+) -> RunResult {
+    if writer
+        .try_push(Submission { ticket: 0, update }, Instant::now())
+        .is_err()
+    {
+        return Err(Error::Invalid("index writer still has a pending update").into());
+    }
+    // Write failures retain the batch. Retry transient storage errors with a
+    // backoff, leaving the previous snapshot visible throughout.
+    let mut delay = Duration::from_millis(200);
+    while writer.next_deadline().is_some() {
+        match drive(writer, publish) {
+            Ok(()) => {}
+            Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
+                eprintln!("index commit failed, retrying: {error}");
+                let until = Instant::now() + delay;
+                while !shared.stopping() && Instant::now() < until {
+                    thread::park_timeout(
+                        until
+                            .saturating_duration_since(Instant::now())
+                            .min(IDLE_WAIT),
+                    );
+                }
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_preserves_offline_volume_then_reconciles_the_returning_volume() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("mount");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = &handle.roots()[0];
+        let marker = root.join("on the volume");
+        std::fs::write(&marker, b"previously committed").unwrap();
+        let database = fixture.path().join("index.sqlite3");
+        let index = Index::open(&database).unwrap();
+        index
+            .commit(&[index.scan(root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let mounted = inspect_root(root).unwrap().unwrap();
+
+        // Simulate exposing an underlying mountpoint with a different volume
+        // identity while the process was down. Leave a real path there so a
+        // scan that started anyway would replace the committed contents.
+        std::fs::remove_file(&marker).unwrap();
+        let underlying = root.join("underlying directory contents");
+        std::fs::write(&underlying, b"must not be indexed").unwrap();
+        let index = Index::open(&database).unwrap();
+        let settings = Settings::default();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+        };
+        let mut retries = BTreeSet::new();
+        let refresh_offline = refresh(
+            &index,
+            &settings,
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            |_| {
+                Ok(Some(ObjectId {
+                    volume: mounted.volume ^ 1,
+                    file: mounted.file,
+                }))
+            },
+        )
+        .unwrap();
+        assert!(
+            status
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("volume is unavailable")
+        );
+        assert_eq!(retries, BTreeSet::from([root.clone()]));
+        index.commit(&[refresh_offline]).unwrap();
+        let read = index.read().unwrap();
+        let retained = read.by_path(root, &marker).unwrap().unwrap().entry;
+        assert!(retained.stale);
+        assert!(read.by_path(root, &underlying).unwrap().is_none());
+        drop(read);
+
+        std::fs::remove_file(underlying).unwrap();
+        std::fs::write(&marker, b"changed offline").unwrap();
+        let update = refresh(
+            &index,
+            &settings,
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            inspect_root,
+        )
+        .unwrap();
+        index.commit(&[update]).unwrap();
+        let entry = index
+            .read()
+            .unwrap()
+            .by_path(root, &marker)
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(entry.id, retained.id);
+        assert!(!entry.stale);
+        assert_ne!(entry.subtree_bytes, retained.subtree_bytes);
+
+        // A new directory on the same device is an ordinary path
+        // replacement, and it gets reconciled.
+        std::fs::rename(root, fixture.path().join("previous-root")).unwrap();
+        std::fs::create_dir(root).unwrap();
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, b"ordinary replacement").unwrap();
+        let update = refresh(
+            &index,
+            &settings,
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            inspect_root,
+        )
+        .unwrap();
+        index.commit(&[update]).unwrap();
+        let read = index.read().unwrap();
+        assert!(read.by_path(root, &marker).unwrap().is_none());
+        assert!(read.by_path(root, &replacement).unwrap().is_some());
+    }
+}
