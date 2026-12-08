@@ -1,0 +1,322 @@
+//! Shared configuration resolution, inspection and persistence for CLI and TUI.
+
+mod document;
+mod file;
+mod key;
+
+pub use document::{Change, Draft, Entry, Located, Origin, Review, ValueKind};
+pub use key::KeyPath;
+
+use std::{
+    env,
+    ffi::OsStr,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+};
+
+use crate::util::env::{Environment, parse_boolean};
+use file::ConfigFile;
+
+const VIM_ENV: &str = "ZDIRSTAT_VIM_KEYS";
+const FILENAME: &str = "config.toml";
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{0}")]
+pub struct Error(String);
+
+impl Error {
+    pub fn message(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    fn at(action: &str, path: &Path, error: impl fmt::Display) -> Self {
+        Self(format!("Cannot {action} {}: {error}", path.display()))
+    }
+
+    fn parse(path: &Path, input: &str, error: &toml_edit::TomlError) -> Self {
+        if let Some(span) = error.span() {
+            let prefix = &input.as_bytes()[..span.start.min(input.len())];
+            let mut lines = prefix.rsplit(|&byte| byte == b'\n');
+            let column = lines.next().map_or(1, |line| line.len() + 1);
+            return Self::at(
+                "parse config",
+                path,
+                format!(
+                    "line {}, column {column}: {}",
+                    lines.count() + 1,
+                    error.message()
+                ),
+            );
+        }
+        Self::at("parse config", path, error.message())
+    }
+}
+
+/// Parse a single TOML expression. Diagnostics identify the error without
+/// echoing the user-supplied value.
+pub fn parse_value(input: &str) -> Result<toml_edit::Value, Error> {
+    input.parse().map_err(|error: toml_edit::TomlError| {
+        let offset = error.span().map_or(1, |span| span.start + 1);
+        Error::message(format!(
+            "Invalid TOML value at byte {offset}: {}",
+            error.message()
+        ))
+    })
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Scope {
+    #[default]
+    User,
+    System,
+    Repo,
+    File(PathBuf),
+}
+
+impl Scope {
+    pub fn parse(name: &OsStr) -> Self {
+        match name.to_str() {
+            Some("user") => Self::User,
+            Some("system") => Self::System,
+            Some("repo") => Self::Repo,
+            _ => Self::File(name.into()),
+        }
+    }
+
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+            Self::Repo => "repo",
+            Self::File(_) => "file",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    cwd: PathBuf,
+    system: PathBuf,
+    user: Option<PathBuf>,
+    legacy_user: Option<PathBuf>,
+    environment: Environment,
+    cli_vim: Option<bool>,
+    trusted_repo: bool,
+    verified_personal: bool,
+}
+
+impl Config {
+    /// Capture environment once. `cwd` is the launch directory or the explicitly
+    /// configured environment location of a service, never a scan argument.
+    pub fn startup(cwd: PathBuf, cli_vim: Option<bool>, trusted_repo: bool) -> Result<Self, Error> {
+        let dotenv = cwd.join(".env");
+        let env = Environment::capture()
+            .with_dotenv(&dotenv)
+            .map_err(|error| Error::at("load dotenv", &dotenv, error))?;
+        let home = env::home_dir();
+        let config_home = env
+            .process("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home.as_ref().map(|path| path.join(".config")));
+        let program_data = env
+            .process("PROGRAMDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let system_base = if cfg!(windows) {
+            program_data.unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from("/Library/Application Support")
+        } else {
+            PathBuf::from("/etc")
+        };
+        let system = system_base.join("zdirstat").join(FILENAME);
+        let user = config_home
+            .as_ref()
+            .map(|path| path.join("zdirstat").join(FILENAME));
+        let legacy_user = config_home.map(|path| path.join("zwindirstat").join(FILENAME));
+        Ok(Self {
+            legacy_user,
+            ..Self::new(cwd, system, user, env, cli_vim, trusted_repo)
+        })
+    }
+
+    /// Construct a resolver with injected paths and environment.
+    pub fn new(
+        cwd: PathBuf,
+        system: PathBuf,
+        user: Option<PathBuf>,
+        environment: Environment,
+        cli_vim: Option<bool>,
+        trusted_repo: bool,
+    ) -> Self {
+        Self {
+            cwd,
+            system,
+            user,
+            legacy_user: None,
+            environment,
+            cli_vim,
+            trusted_repo,
+            verified_personal: false,
+        }
+    }
+
+    /// #21 supplies this fact after a successful proof or valid positive cache.
+    pub fn with_verified_personal(mut self, verified: bool) -> Self {
+        self.verified_personal = verified;
+        self
+    }
+
+    pub fn vim_bindings(&self) -> Result<bool, Error> {
+        let files = self.layers(None)?;
+        let file_value = files
+            .iter()
+            .rev()
+            .find_map(|(_, file)| document::vim_value(&file.document));
+        Ok(self.resolve_vim(file_value)?.0)
+    }
+
+    pub fn open(&self, scope: Scope) -> Result<Draft, Error> {
+        Draft::new(self.clone(), scope)
+    }
+
+    fn resolve_vim(&self, file_value: Option<bool>) -> Result<(bool, Option<Origin>), Error> {
+        if let Some(value) = self.cli_vim {
+            return Ok((value, Some(Origin::CommandLine)));
+        }
+        if let Some(value) = self.environment.process(VIM_ENV) {
+            let parsed = parse_boolean(value).ok_or_else(|| {
+                Error::message(format!(
+                    "Invalid boolean for {VIM_ENV} from the process environment; use true or false"
+                ))
+            })?;
+            return Ok((parsed, Some(Origin::Environment)));
+        }
+        if let Some((value, path)) = self.environment.dotenv(VIM_ENV) {
+            let parsed = parse_boolean(value.as_ref()).ok_or_else(|| {
+                Error::at(
+                    "resolve dotenv setting",
+                    path,
+                    format!("invalid boolean for {VIM_ENV}; use true or false"),
+                )
+            })?;
+            return Ok((parsed, Some(Origin::Dotenv(path.into()))));
+        }
+        match file_value {
+            Some(value) => Ok((value, None)),
+            None if self.verified_personal => Ok((true, Some(Origin::Personal))),
+            None => Ok((false, Some(Origin::Default))),
+        }
+    }
+
+    fn layers(&self, selected: Option<&Scope>) -> Result<Vec<(Scope, ConfigFile)>, Error> {
+        let mut scopes = vec![Scope::System];
+        let selecting_user_path = if let Some(scope @ Scope::File(_)) = selected {
+            let explicit = self.path(scope)?;
+            [self.user.as_ref(), self.legacy_user.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|candidate| {
+                    explicit == *candidate
+                        || dunce::canonicalize(candidate)
+                            .ok()
+                            .is_some_and(|candidate| {
+                                dunce::canonicalize(&explicit)
+                                    .is_ok_and(|explicit| explicit == candidate)
+                            })
+                })
+        } else {
+            false
+        };
+        if !selecting_user_path && (self.user.is_some() || selected == Some(&Scope::User)) {
+            scopes.push(Scope::User);
+        }
+        if selected == Some(&Scope::Repo) || (self.trusted_repo && self.repository()?.is_some()) {
+            scopes.push(Scope::Repo);
+        }
+        if let Some(scope @ Scope::File(_)) = selected {
+            scopes.push(scope.clone());
+        }
+        scopes
+            .into_iter()
+            .map(|scope| {
+                let path = self.path(&scope)?;
+                let file = ConfigFile::load(&path)?;
+                document::validate(&file.document)
+                    .map_err(|error| Error::at("validate config", &file.destination, error))?;
+                Ok((scope, file))
+            })
+            .collect()
+    }
+
+    fn path(&self, scope: &Scope) -> Result<PathBuf, Error> {
+        match scope {
+            Scope::System => Ok(self.system.clone()),
+            Scope::User => self.user_path(),
+            Scope::Repo => self
+                .repository()?
+                .map(|root| root.join(".zdirstat.toml"))
+                .ok_or_else(|| {
+                    Error::message(format!(
+                        "Cannot locate the repository root above {}",
+                        self.cwd.display()
+                    ))
+                }),
+            Scope::File(path) => {
+                if path.as_os_str().is_empty() {
+                    return Err(Error::message("Enter a config filename"));
+                }
+                if let Ok(tail) = path.strip_prefix("~") {
+                    let home = self
+                        .environment
+                        .process(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .and_then(|path| Path::new(path).is_absolute().then(|| PathBuf::from(path)))
+                        .ok_or_else(|| {
+                            Error::message("Cannot determine the current user's home directory")
+                        })?;
+                    return Ok(home.join(tail));
+                }
+                // absolutize resolves Windows drive-relative paths before walking parents.
+                std::path::absolute(self.cwd.join(path))
+                    .map_err(|error| Error::at("resolve config", path, error))
+            }
+        }
+    }
+
+    fn user_path(&self) -> Result<PathBuf, Error> {
+        let path = self.user.as_ref().ok_or_else(|| {
+            Error::message("Cannot determine the user config path; set an absolute XDG_CONFIG_HOME or use --config PATH")
+        })?;
+        if let Some(legacy) = &self.legacy_user
+            && file_exists(legacy)?
+        {
+            if !file_exists(path)? {
+                return Ok(legacy.clone());
+            }
+            return Err(Error::message(format!(
+                "Both legacy config {} and canonical config {} exist. Check for conflicts before migrating; use --config PATH to work on one file at a time",
+                legacy.display(),
+                path.display(),
+            )));
+        }
+        Ok(path.clone())
+    }
+
+    fn repository(&self) -> Result<Option<PathBuf>, Error> {
+        for parent in self.cwd.ancestors() {
+            if file_exists(&parent.join(".git"))? {
+                return Ok(Some(parent.into()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn file_exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::at("inspect config location", path, error)),
+    }
+}

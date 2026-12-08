@@ -51,7 +51,7 @@ Watch a tree change as a build runs or a cleanup frees space. The daemon will co
 
 The map, list, help, and status messages share a visual style. Bright accents mark things like your current selection or a warning. Labels and texture carry meaning when colors are unavailable. The terminal's background picks the light or dark palette when it can be detected, with a dark fallback and an explicit `--colorscheme light|dark` override.
 
-The planned personal TOML path is `~/.config/zdirstat/config.toml` where that layout applies. Manage settings with `zdirstat config` or the TUI's Config view. Set `vimBindings = true` in your TOML or run `zdirstat tui --vim-bindings` to use Vim bindings. Press `?` in the TUI to see the active shortcuts.
+Manage settings with `zdirstat config` or press **F2** in the TUI to open Config. Use `zdirstat config create vimBindings --value true` to add a local Vim preference, or run `zdirstat --tui --vim-bindings` to enable it for one session. Press **?** for the active shortcuts. [Configuration commands, scopes, and defaults](docs/config.md)
 
 The performance target is the experience of using `dust` or `rg`. Measure a cold scan and an indexed reopen separately. Check that live updates still feel responsive when a lot of little files change, and that the service can keep up without monopolizing a small ARM machine. Size accounting should tell you when apparent file size and bytes allocated on disk differ, because that matters when you're trying to free space.
 

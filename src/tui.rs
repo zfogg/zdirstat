@@ -1,5 +1,6 @@
 //! Read-only snapshot navigation and terminal presentation.
 
+mod config;
 pub mod input;
 mod map_input;
 mod renderer;
@@ -10,7 +11,7 @@ mod widgets;
 
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_with_vim};
+pub use terminal::{run, run_configured, run_with_vim};
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
 

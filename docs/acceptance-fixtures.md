@@ -39,3 +39,13 @@ The [adapter tests](../tests/adapters/acceptance.rs) call the production library
 Cargo runs `tests/adapter_acceptance.rs` in the existing locked workspace CI matrix once the adapter PRs are present together. Use `cargo test --locked --test adapter_acceptance -- --nocapture` for a focused run. Before all adapters merge, run it in a temporary checkout composed from the adapter PRs and their corresponding dependencies.
 
 The library test checks control-free rendered text. [#27](https://github.com/zfogg/zdirstat/issues/27) verifies redirected executable I/O and plain output files, including the absence of terminal queries. Actual terminal display goes through [#22](https://github.com/zfogg/zdirstat/issues/22), and text-field input ownership follows [#26](https://github.com/zfogg/zdirstat/issues/26).
+
+## Config acceptance
+
+| Case                 | Observable checks                                                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config-scopes`      | Create, list, get, edit and delete in each target scope. Verify typed output, selected path and origin, quotes and escaped dots, dry-run isolation, and the inherited value after deletion.                           |
+| `config-persistence` | Exercise foreign edits, read-only files, comments and atomic replacement. Verify Windows protected DACLs, Linux POSIX ACLs, macOS extended ACLs and Unix mode bits on filesystems supporting those permission models. |
+| `config-keyboard`    | Use ordinary and Vim bindings at 80×24 and 40×12. Verify typed create/edit/delete, different-target review, load with a dirty draft, recoverable save failure, and help restoring the editor and caret.               |
+
+Run `cargo test --locked --test config` and `cargo test --locked --lib tui::config`. [Configuration contract](https://github.com/zfogg/zdirstat/issues/20)

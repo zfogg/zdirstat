@@ -23,6 +23,7 @@ use zdirstat::{
     volumes,
 };
 
+mod config_cli;
 mod local_input;
 
 fn command() -> Command {
@@ -36,6 +37,8 @@ fn command() -> Command {
 
     Command::new("zdirstat")
         .about("Explore disk usage with a read-only local scan.")
+        .subcommand(config_cli::command())
+        .subcommand_precedence_over_arg(true)
         .args([
             Arg::new("path")
                 .value_name("PATH")
@@ -68,16 +71,9 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires("tui")
                 .help("Use the interactive map without enabling mouse capture"),
-            Arg::new("vim-bindings")
-                .long("vim-bindings")
-                .alias("vim-keys")
-                .num_args(0..=1)
-                .require_equals(true)
-                .default_missing_value("true")
-                .value_parser(clap_builder::value_parser!(bool))
-                .value_name("true|false")
-                .requires("tui")
-                .help("Enable Vim shortcuts in interactive views"),
+            config_cli::vim_flag(false).requires("tui"),
+            config_cli::selector(false).requires("tui"),
+            config_cli::trust_repo(false).requires("tui"),
             Arg::new("output-file")
                 .long("output-file")
                 .visible_alias("output")
@@ -443,6 +439,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(("config", config)) = matches.subcommand() {
+        return config_cli::finish(config, |message| {
+            diagnostic(appearance, StyleRole::Error, message)
+        });
+    }
     let options = &matches;
     let root = options
         .get_one::<PathBuf>("path")
@@ -456,10 +457,6 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
-    let vim = options
-        .get_one::<bool>("vim-bindings")
-        .copied()
-        .unwrap_or(false);
     if options.get_flag("volumes") {
         let paths: Vec<_> = options
             .get_many::<PathBuf>("disk-image")
@@ -469,7 +466,10 @@ fn main() -> ExitCode {
             .collect();
         let report = volumes::inspect(&paths);
         let result = if options.get_flag("tui") {
-            tui::run_volumes(&report, glyphs, output_palette, vim)
+            config_cli::startup(options).and_then(|config| {
+                let vim = config.open(config_cli::scope(options))?.vim_bindings()?;
+                tui::run_volumes(&report, glyphs, output_palette, vim)
+            })
         } else {
             let mut stdout = stdout.lock();
             report
@@ -507,7 +507,7 @@ fn main() -> ExitCode {
         if let Some(output) = output {
             render(&snapshot, output, metric, glyphs, appearance)
         } else {
-            tui::run_with_vim(
+            tui::run_configured(
                 &snapshot,
                 tui::Options {
                     metric,
@@ -516,7 +516,9 @@ fn main() -> ExitCode {
                     ..tui::Options::default()
                 },
                 TerminalMapSource::new(output_palette),
-                vim,
+                config_cli::startup(options)?,
+                config_cli::scope(options),
+                output_palette,
             )
         }
     });
