@@ -13,6 +13,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::accounting::{incomplete, sum};
 use crate::snapshot::{
     ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
     LocalSnapshotProvider, ObjectId, ScanIssue, Snapshot, SnapshotTimes,
@@ -26,7 +27,7 @@ const ZERO: ByteSizes = ByteSizes {
 };
 
 /// A direct observation before snapshot-wide hard-link attribution.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub path: PathBuf,
     pub kind: EntryKind,
@@ -72,6 +73,16 @@ impl NativeSnapshotProvider {
         &self,
         root: &Path,
         previous: Option<&Snapshot>,
+        on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        self.scan_with_ancestors(root, previous, &[], on_event)
+    }
+
+    pub(crate) fn scan_with_ancestors(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        ancestors: &[Entry],
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();
@@ -82,7 +93,11 @@ impl NativeSnapshotProvider {
                 "previous snapshot is for a different scan root",
             ));
         }
+        for ancestor in ancestors {
+            check_directory(ancestor)?;
+        }
         let mut scan = Scan::new(&mut on_event);
+        scan.enclosing = ancestors;
         scan.emit(ScanEvent::Started(&root));
         if !scan.cancelled {
             match native::observe(&root) {
@@ -104,6 +119,9 @@ impl NativeSnapshotProvider {
             if scan.nodes.is_empty() && previous.is_none() {
                 return Err(error);
             }
+        }
+        for ancestor in ancestors {
+            check_directory(ancestor)?;
         }
         scan.finish(previous, started_at)
     }
@@ -131,6 +149,7 @@ type StatResult = (PathBuf, io::Result<(Observation, Vec<io::Error>)>);
 
 struct Scan<'a, F> {
     on_event: &'a mut F,
+    enclosing: &'a [Entry],
     cancelled: bool,
     nodes: Vec<Node>,
     directories: VecDeque<usize>,
@@ -142,6 +161,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
     fn new(on_event: &'a mut F) -> Self {
         Self {
             on_event,
+            enclosing: &[],
             cancelled: false,
             nodes: Vec::new(),
             directories: VecDeque::new(),
@@ -213,13 +233,22 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         object: Option<ObjectId>,
     ) -> Option<&'static str> {
         let object = object?;
-        let root = self.nodes.first()?;
+        let root = self
+            .enclosing
+            .first()
+            .or_else(|| self.nodes.first().map(|node| &node.entry));
         if root
-            .entry
-            .object
+            .and_then(|entry| entry.object)
             .is_some_and(|root| root.volume != object.volume)
         {
             return Some("directory is on a different filesystem");
+        }
+        if self
+            .enclosing
+            .iter()
+            .any(|entry| entry.object == Some(object))
+        {
+            return Some("directory repeats an ancestor filesystem object");
         }
         while let Some(index) = parent {
             let ancestor = &self.nodes[index];
@@ -562,30 +591,6 @@ fn account(nodes: &mut [Node]) {
     }
 }
 
-fn incomplete(bytes: ByteSizes) -> ByteSizes {
-    let partial = |value| match value {
-        Bytes::Known(bytes) => Bytes::Partial(bytes),
-        _ => value,
-    };
-    ByteSizes {
-        apparent: partial(bytes.apparent),
-        allocated: partial(bytes.allocated),
-    }
-}
-
-fn sum(left: Bytes, right: Bytes) -> Bytes {
-    match (left, right) {
-        (Bytes::Known(a), Bytes::Known(b)) => a
-            .checked_add(b)
-            .map_or(Bytes::Partial(u64::MAX), Bytes::Known),
-        (Bytes::Unknown, Bytes::Unknown) => Bytes::Unknown,
-        (Bytes::Unknown, Bytes::Known(bytes) | Bytes::Partial(bytes))
-        | (Bytes::Known(bytes) | Bytes::Partial(bytes), Bytes::Unknown) => Bytes::Partial(bytes),
-        (Bytes::Partial(a), Bytes::Partial(b) | Bytes::Known(b))
-        | (Bytes::Known(a), Bytes::Partial(b)) => Bytes::Partial(a.saturating_add(b)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +718,33 @@ mod tests {
         );
         assert_eq!(snapshot.issues()[1].path, cycle);
         assert!(snapshot.issues()[1].message.contains("ancestor"));
+    }
+
+    #[test]
+    fn scoped_root_respects_enclosing_volume_and_ancestor_identity() {
+        let root = PathBuf::from("test-root");
+        let object = ObjectId { volume: 1, file: 2 };
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut root_scan = Scan::new(&mut on_event);
+        root_scan.add(
+            None,
+            observation(root.clone(), EntryKind::Directory, Some(object)),
+            vec![],
+        );
+        let enclosing = [root_scan.nodes.remove(0).entry];
+        for other in [object, ObjectId { volume: 2, file: 3 }] {
+            let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+            let mut branch = Scan::new(&mut on_event);
+            branch.enclosing = &enclosing;
+            branch.add(
+                None,
+                observation(root.join("branch"), EntryKind::Directory, Some(other)),
+                vec![],
+            );
+            assert!(branch.directories.is_empty());
+            assert_eq!(branch.nodes[0].entry.coverage, Coverage::Unobserved);
+            assert_eq!(branch.issues.len(), 1);
+        }
     }
 
     #[test]
