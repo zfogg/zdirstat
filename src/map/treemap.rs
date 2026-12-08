@@ -120,6 +120,21 @@ struct AgeSummary {
 }
 
 impl AgeSummary {
+    fn for_entry(entry: &Entry, reference: SystemTime) -> Self {
+        let mut summary = Self {
+            incomplete: entry.coverage != Coverage::Complete,
+            ..Self::default()
+        };
+        if entry.kind != EntryKind::Directory {
+            match entry.modified_at {
+                Some(time) if time <= reference => summary.newest = Some(time),
+                Some(_) => summary.future = true,
+                None => summary.missing = true,
+            }
+        }
+        summary
+    }
+
     fn include(&mut self, other: Self) {
         self.newest = self.newest.max(other.newest);
         self.missing |= other.missing;
@@ -178,23 +193,13 @@ impl<'a> Tree<'a> {
         }
         let mut ages = HashMap::new();
         for entry in order.into_iter().rev() {
-            let mut summary = AgeSummary {
-                incomplete: entry.coverage != Coverage::Complete,
-                ..AgeSummary::default()
-            };
-            match entry.kind {
-                EntryKind::Directory => {
-                    for child in children.get(&entry.id).into_iter().flatten() {
-                        if matches!(child.kind, EntryKind::File | EntryKind::Directory) {
-                            summary.include(ages[&child.id]);
-                        }
+            let mut summary = AgeSummary::for_entry(entry, reference);
+            if entry.kind == EntryKind::Directory {
+                for child in children.get(&entry.id).into_iter().flatten() {
+                    if matches!(child.kind, EntryKind::File | EntryKind::Directory) {
+                        summary.include(ages[&child.id]);
                     }
                 }
-                _ => match entry.modified_at {
-                    Some(time) if time <= reference => summary.newest = Some(time),
-                    Some(_) => summary.future = true,
-                    None => summary.missing = true,
-                },
             }
             ages.insert(entry.id, summary);
         }
@@ -233,13 +238,25 @@ pub struct TileDetails<'a> {
 impl TileDetails<'_> {
     pub fn for_entry(snapshot: &Snapshot, id: EntryId) -> Option<TileDetails<'_>> {
         let entry = snapshot.entry(id)?;
-        let tree = Tree::new(snapshot, entry);
+        let (age, children) = if entry.kind == EntryKind::Directory {
+            let tree = Tree::new(snapshot, entry);
+            (
+                tree.age(id, &[]),
+                tree.children.get(&id).cloned().unwrap_or_default(),
+            )
+        } else {
+            let reference = snapshot.times().reference_at;
+            (
+                AgeSummary::for_entry(entry, reference).evidence(reference),
+                Vec::new(),
+            )
+        };
         Some(TileDetails {
             entry: Some(entry),
             attributed: entry.subtree_bytes,
             counts: entry.descendants,
-            age: tree.age(id, &[]),
-            children: tree.children.get(&id).cloned().unwrap_or_default(),
+            age,
+            children,
         })
     }
 }
