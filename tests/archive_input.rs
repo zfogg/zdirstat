@@ -279,6 +279,13 @@ fn classifies_error_categories_before_returning_any_snapshot() {
             .unwrap()
             .is_none()
     );
+    let mut padded = vec![0; 512];
+    padded.extend(b"ordinary file data");
+    assert!(
+        open_archive(&input(&temp, "padded.bin", &padded))
+            .unwrap()
+            .is_none()
+    );
     assert!(open_archive(temp.path()).unwrap().is_none());
     assert!(matches!(
         open_archive(&temp.path().join("missing.zip")),
@@ -325,6 +332,24 @@ fn classifies_error_categories_before_returning_any_snapshot() {
                 Err(ArchiveError::Corrupt(_))
             ),
             "{name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_archive_reports_the_original_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = input(&temp, "unreadable.tar", &tar_files(&[]));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    let result = open_archive(&path);
+    let denied = fs::File::open(&path).is_err();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if denied {
+        assert!(
+            matches!(result, Err(ArchiveError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
         );
     }
 }

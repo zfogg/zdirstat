@@ -96,12 +96,18 @@ pub fn open_archive_with_limits(
     let Some((mut file, container_bytes)) = open_regular(&path)? else {
         return Ok(None);
     };
-    let mut header = Vec::with_capacity(tar::BLOCK);
+    let mut header = Vec::with_capacity(2 * tar::BLOCK);
     (&mut file)
         .take(tar::BLOCK as u64)
         .read_to_end(&mut header)
         .map_err(ArchiveError::Io)?;
-    let Some(format) = detect(&header, container_bytes, &path)? else {
+    if header.len() == tar::BLOCK && header.iter().all(|&byte| byte == 0) {
+        (&mut file)
+            .take(tar::BLOCK as u64)
+            .read_to_end(&mut header)
+            .map_err(ArchiveError::Io)?;
+    }
+    let Some(format) = detect(&header, &path)? else {
         return Ok(None);
     };
     file.rewind().map_err(ArchiveError::Io)?;
@@ -137,7 +143,7 @@ enum Format {
     Gzip,
 }
 
-fn detect(header: &[u8], length: u64, path: &Path) -> Result<Option<Format>, ArchiveError> {
+fn detect(header: &[u8], path: &Path) -> Result<Option<Format>, ArchiveError> {
     let format = if matches!(header.get(..4), Some(b"PK\x03\x04" | b"PK\x05\x06")) {
         if header.starts_with(b"PK\x03\x04")
             && header.get(6..8).is_some_and(|bits| bits[1] & 0x20 != 0)
@@ -157,9 +163,7 @@ fn detect(header: &[u8], length: u64, path: &Path) -> Result<Option<Format>, Arc
         || matches!(header.get(..4), Some([0x50..=0x5f, 0x2a, 0x4d, 0x18]))
     {
         return Err(ArchiveError::Unsupported("Zstandard wrapper"));
-    } else if tar::looks_like_tar(header)
-        && (length >= 1024 || header.iter().any(|&byte| byte != 0))
-    {
+    } else if tar::has_signature(header) {
         Format::Tar
     } else if suffix(path, b".zip") {
         Format::Zip

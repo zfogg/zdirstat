@@ -16,8 +16,15 @@ use super::{
 
 pub(super) const BLOCK: usize = 512;
 
-pub(super) fn looks_like_tar(bytes: &[u8]) -> bool {
-    bytes.len() == BLOCK && (zero(bytes) || valid_header(Header::from_byte_slice(bytes)))
+pub(super) fn has_signature(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..BLOCK) else {
+        return false;
+    };
+    if zero(header) {
+        bytes.get(BLOCK..2 * BLOCK).is_some_and(zero)
+    } else {
+        valid_header(Header::from_byte_slice(header))
+    }
 }
 
 fn valid_header(header: &Header) -> bool {
@@ -36,6 +43,7 @@ pub(super) fn read_plain(file: File, length: u64, tree: &mut Tree) -> Result<(),
         Input::Plain {
             reader: BufReader::new(file),
             length,
+            position: 0,
         },
         tree,
         false,
@@ -65,7 +73,7 @@ fn walk(mut input: Input, tree: &mut Tree, gzip: bool) -> Result<(), ArchiveErro
     let mut global_modified = None;
     loop {
         let count = input.fill(&mut bytes)?;
-        if first && gzip && !looks_like_tar(&bytes[..count]) {
+        if first && gzip && !(count == BLOCK && zero(&bytes)) && !has_signature(&bytes[..count]) {
             return if bytes.get(257..262) == Some(b"ustar") {
                 Err(ArchiveError::corrupt("invalid TAR header inside gzip"))
             } else {
@@ -150,8 +158,14 @@ fn walk(mut input: Input, tree: &mut Tree, gzip: bool) -> Result<(), ArchiveErro
             EntryKind::Directory
         } else if ty.is_file() || ty.is_contiguous() {
             EntryKind::File
-        } else {
+        } else if ty.is_hard_link()
+            || ty.is_character_special()
+            || ty.is_block_special()
+            || ty.is_fifo()
+        {
             EntryKind::Other
+        } else {
+            return Err(ArchiveError::Unsupported("TAR member type"));
         };
         let modified = pax.modified.unwrap_or_else(|| {
             global_modified.or_else(|| {
@@ -288,6 +302,7 @@ enum Input {
     Plain {
         reader: BufReader<File>,
         length: u64,
+        position: u64,
     },
     Gzip {
         reader: MultiGzDecoder<BufReader<Take<File>>>,
@@ -298,7 +313,16 @@ enum Input {
 impl Input {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, ArchiveError> {
         match self {
-            Self::Plain { reader, .. } => read(reader, buffer).map_err(ArchiveError::Io),
+            Self::Plain {
+                reader,
+                length,
+                position,
+            } => {
+                let allowed = (*length - *position).min(buffer.len() as u64) as usize;
+                let count = read(reader, &mut buffer[..allowed]).map_err(ArchiveError::Io)?;
+                *position += count as u64;
+                Ok(count)
+            }
             Self::Gzip { reader, remaining } => {
                 let allowed = (*remaining).min(buffer.len() as u64) as usize;
                 if allowed == 0 {
@@ -328,15 +352,24 @@ impl Input {
     }
 
     fn skip(&mut self, count: u64) -> Result<(), ArchiveError> {
-        if let Self::Plain { reader, length } = self {
-            let start = reader.stream_position().map_err(ArchiveError::Io)?;
-            let end = start
+        if let Self::Plain {
+            reader,
+            length,
+            position,
+        } = self
+        {
+            let end = position
                 .checked_add(count)
                 .filter(|&end| end <= *length)
                 .ok_or_else(|| ArchiveError::corrupt("truncated TAR member"))?;
-            reader
-                .seek(SeekFrom::Start(end))
-                .map_err(ArchiveError::Io)?;
+            if let Ok(distance) = i64::try_from(count) {
+                reader.seek_relative(distance).map_err(ArchiveError::Io)?;
+            } else {
+                reader
+                    .seek(SeekFrom::Start(end))
+                    .map_err(ArchiveError::Io)?;
+            }
+            *position = end;
             return Ok(());
         }
         let mut buffer = [0; 8192];
