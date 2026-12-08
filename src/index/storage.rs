@@ -836,32 +836,35 @@ impl Read {
                 )
             },
         );
-        let mut scoped = self.connection.prepare(
-            "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
+        // Version 1 stored only full-root scan reports.
+        if schema_version(&self.connection)? != 1 {
+            let mut scoped = self.connection.prepare(
+                "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
              WHERE s.root=? AND s.path=e.path ORDER BY s.entry",
-        )?;
-        let mut scans = scoped
-            .query_map([&root.0], |row| {
-                Ok((
-                    EntryId(row.get::<_, i64>(0)? as u64),
-                    NativePath(row.get(1)?),
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .map(|row| {
-                let (entry, path, bytes) = row?;
-                StoredSubtreeScan {
-                    entry,
-                    path,
-                    scan: bincode::deserialize(&bytes)?,
-                }
-                .decode()
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        scans.sort_by_key(|scan| scan.scan.times.finished_at);
-        for scan in scans {
-            issues.retain(|issue| !issue.path.starts_with(&scan.path));
-            issues.extend(scan.scan.issues);
+            )?;
+            let mut scans = scoped
+                .query_map([&root.0], |row| {
+                    Ok((
+                        EntryId(row.get::<_, i64>(0)? as u64),
+                        NativePath(row.get(1)?),
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?
+                .map(|row| {
+                    let (entry, path, bytes) = row?;
+                    StoredSubtreeScan {
+                        entry,
+                        path,
+                        scan: bincode::deserialize(&bytes)?,
+                    }
+                    .decode()
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            scans.sort_by_key(|scan| scan.scan.times.finished_at);
+            for scan in scans {
+                issues.retain(|issue| !issue.path.starts_with(&scan.path));
+                issues.extend(scan.scan.issues);
+            }
         }
         let mut records = self
             .connection
@@ -959,6 +962,19 @@ mod tests {
             )
             .unwrap();
         drop(connection);
+        {
+            use crate::candidates::{Report, Rules};
+
+            let read = Index::read_existing(&database).unwrap();
+            let rules = Rules {
+                large_bytes: 1,
+                ..Rules::default()
+            };
+            let candidates = Report::from_index(&read, &root, &rules).unwrap().unwrap();
+            assert_eq!(candidates.revision, Some(original.revision));
+            assert_eq!(candidates.candidates().len(), 2);
+            assert_eq!(schema_version(&read.connection).unwrap(), 1);
+        }
         let migrated = Index::open(&database).unwrap();
         let read = migrated.read().unwrap();
         assert_eq!(read.watermark(), original.revision);
