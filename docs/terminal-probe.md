@@ -22,6 +22,20 @@ python3 examples/terminal_probe/replay.py bench 120 40 target/release/examples/t
 python3 examples/terminal_probe/replay.py bench 40 12 ssh -tt benchmark-host /path/to/terminal_probe bench --crowded
 ```
 
+## Production binary replay
+
+With the [#27 positional CLI](https://github.com/zfogg/zdirstat/issues/27), start the read-only map on an explicit fixture path or run from the fixture directory and omit the path. Use a build of `zdirstat` on PATH or invoke the executable by its absolute path when changing directories.
+
+```sh
+zdirstat --tui "/path/to/fixture"
+cd "/path/to/fixture"
+zdirstat --tui
+```
+
+Use the same resize, navigation and exit checks as for the standalone map. The terminal matrix and the timing samples below were captured with the standalone example and its shared fixtures. The injected layout error is reproduced with the standalone `fault` command.
+
+An earlier Windows ConPTY check used `zdirstat tui --scan PATH` at [#38 head `196140c`](https://github.com/zfogg/zdirstat/commit/196140cdec81adbb79a322b5ae861cd9d9f6560e). It opened a real path containing spaces and exited cleanly. That build rejected the new flag form.
+
 ## Terminal results
 
 The Windows ConPTY driver sent key sequences, SGR mouse reports and resize requests. The remote tests used the same driver over OpenSSH_for_Windows 9.8p1 and a forced PTY. tmux used an isolated server with its status line off for matching pane dimensions. The tmux pane transcript preserves early diagnostic lines that scroll off the client view.
