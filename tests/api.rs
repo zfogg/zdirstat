@@ -180,12 +180,12 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let root = dir.join("tree with spaces");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("initial.txt"), b"123456789").unwrap();
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let native_name = {
         use std::os::unix::ffi::OsStringExt;
         std::ffi::OsString::from_vec(b"native-\xFF".to_vec())
     };
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let native_name = std::ffi::OsString::from("native-λ");
     fs::write(root.join(&native_name), b"!").unwrap();
     let state = dir.join("database");
@@ -235,7 +235,11 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
         .args(["--indexed", "--api-config"])
         .arg(&config)
         .args(["--metric", "apparent", "--color", "never"])
-        .arg(&root)
+        .arg(
+            Path::new("tree with spaces")
+                .join("..")
+                .join("tree with spaces"),
+        )
         .output()
         .unwrap();
     assert!(

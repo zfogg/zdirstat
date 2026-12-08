@@ -271,7 +271,9 @@ pub(super) fn open(
     let cached = runtime
         .block_on(async {
             match client.snapshot(&root).await {
-                Err(api::Error::Response { status: 404, .. }) if canonical != root => {
+                Err(api::Error::Response { status, code, .. })
+                    if canonical != root && (status == 404 || code == "invalid_request") =>
+                {
                     root = canonical;
                     client.snapshot(&root).await
                 }
