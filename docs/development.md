@@ -59,6 +59,13 @@ The accounting experiment [#2](https://github.com/zfogg/zdirstat/issues/2) and t
 
 Use `PngOptions::default()` for a 1600 × 1000 image or `PngOptions::new(width, height)` for an override. The minimum is 480 × 240 so the header and age key have space. Each side can be up to 8192 pixels, with a total budget of 16,777,216 pixels. Pass `options.map_bounds()` to `LayoutRequest` so the layout runs in the plot's physical pixel space. Use `with_requested_metric` to show an allocated-to-apparent fallback. Use `write_png_file` with a style callback that supplies the shared palette's ink and fill. Output format selection and CLI dimensions are wired in [#27](https://github.com/zfogg/zdirstat/issues/27).
 
-The 8 × 8 bitmap font is fixed by the lockfile and uses integer scaling. Labels fit whole graphemes. Wide clusters reserve two cells and use a fallback box when the font cannot draw them. A narrow combining cluster uses its base glyph when available. Embedded controls are escaped and invalid native text uses the Unicode replacement character. The full display root, metric and exact byte total, coverage, reference time, and legend are also stored in PNG international text chunks.
+The fixed 8 × 8 bitmap font uses integer scaling. Unsupported code points, including wide characters and combining marks outside the font, use readable Unicode escapes. Labels clip only between whole graphemes or native escape units. The PNG `Root` text field preserves valid Unicode, escapes literal backslashes and controls, and records invalid Unix bytes as `\xNN` or unpaired Windows UTF-16 units as `\u{hhhh}`. PNG text fields also carry the metric and exact byte total, coverage, reference time, and legend.
 
 The [dark](mockups/treemap-dark.png) and [light](mockups/treemap-light.png) references use the same fixed snapshot as the map contract tests. To refresh them after a deliberate rendering change, set `UPDATE_PNG_REFERENCES=1` and run `cargo test --locked --test png_export`. Review both images and rerun the test with the variable unset to compare decoded pixels and metadata with the checked-in references.
+
+The [cross-output test](../tests/support/png_cross_output.rs) uses the layout and terminal renderer from #13, the palette from #15, and the mixed fixture from #19. In a checkout that includes those adapters, add this test entry point as `tests/png_cross_output.rs` and run `cargo test --locked --test png_cross_output`.
+
+```rust
+#[path = "support/png_cross_output.rs"]
+mod png_cross_output;
+```

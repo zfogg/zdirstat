@@ -10,10 +10,14 @@ use std::{
     path::Path,
 };
 
+#[cfg(any(unix, windows))]
+use std::ffi::OsString;
+
+use font8x8::{BASIC_FONTS, LATIN_FONTS, UnicodeFonts};
 use zdirstat::{
     map::{AgeBand, Layout, StyleRole},
     png_export::{PngColors, PngOptions, Rgb, encode_png, write_png_file},
-    snapshot::{ByteMetric, Snapshot},
+    snapshot::{ByteMetric, Coverage, Snapshot},
 };
 
 #[derive(Clone, Copy)]
@@ -77,6 +81,27 @@ impl Image {
 
     fn color_in(&self, x: u32, y: u32, width: u32, height: u32, color: Rgb) -> bool {
         (y..y + height).any(|row| (x..x + width).any(|col| self.pixel(col, row) == color))
+    }
+
+    fn assert_text(&self, x: u32, y: u32, scale: u32, text: &str, ink: Rgb, background: Rgb) {
+        for (index, ch) in text.chars().enumerate() {
+            let glyph = BASIC_FONTS.get(ch).or_else(|| LATIN_FONTS.get(ch)).unwrap();
+            for row in 0..8 * scale {
+                for col in 0..8 * scale {
+                    let bits = glyph[(row / scale) as usize];
+                    let expected = if bits & (1 << (col / scale)) != 0 {
+                        ink
+                    } else {
+                        background
+                    };
+                    assert_eq!(
+                        self.pixel(x + index as u32 * 8 * scale + col, y + row),
+                        expected,
+                        "glyph {ch:?} at index {index}, pixel {col},{row} of {text:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -142,7 +167,10 @@ fn decodes_both_themes_with_shared_geometry_metadata_and_age_patterns() {
         let archive = theme.colors(StyleRole::SiblingGroup(snapshot::ARCHIVE));
         let grouped = theme.colors(StyleRole::SiblingGroup(snapshot::TINY));
         let rule = theme.colors(StyleRole::Rule).ink;
-        assert_eq!(image.pixel(0, 0), theme.colors(StyleRole::Canvas).fill);
+        let canvas = theme.colors(StyleRole::Canvas);
+        let panel = theme.colors(StyleRole::Panel);
+        let muted = theme.colors(StyleRole::Muted).ink;
+        assert_eq!(image.pixel(0, 0), canvas.fill);
         // The 48:24:8 byte split snaps to 922:460:154 pixels. The
         // directory's 40:8 split snaps to 570:114. Both pairs share edges.
         for (x, expected) in [
@@ -164,9 +192,45 @@ fn decodes_both_themes_with_shared_geometry_metadata_and_age_patterns() {
         assert_eq!(image.pixel(500, 717), rule);
         assert_eq!(image.pixel(500, 718), rule);
         assert_eq!(image.pixel(500, 719), docs.fill);
-        assert!(image.color_in(43, 159, 112, 16, docs.ink)); // old.dat
-        assert!(image.color_in(43, 183, 64, 16, docs.ink)); // 40 B
-        assert!(image.color_in(32, 860, 250, 16, theme.colors(StyleRole::Text).ink));
+        image.assert_text(43, 159, 2, "old.dat", docs.ink, docs.fill);
+        image.assert_text(43, 183, 2, "40 B", docs.ink, docs.fill);
+        image.assert_text(1425, 159, 2, "Other: 2", grouped.ink, grouped.fill);
+        image.assert_text(32, 92, 2, "Coverage: partial", muted, canvas.fill);
+        image.assert_text(868, 914, 2, "Unknown", canvas.ink, canvas.fill);
+        image.assert_text(32, 948, 2, &image.text["Summary"], muted, canvas.fill);
+        for x in 0..48 {
+            assert_eq!(
+                image.pixel(800 + x, 920),
+                if x / 2 % 6 < 3 { panel.ink } else { panel.fill }
+            );
+        }
+
+        // Recover painted dimensions from decoded scan lines, including each
+        // tile's two one-pixel strokes. Each quantized edge moves by at most
+        // half a pixel, so each tile's dimensions can change by at most one.
+        let span = |color| (32..1568).filter(|&x| image.pixel(x, 400) == color).count() + 2;
+        let height = |start, end| {
+            (start..end)
+                .filter(|&y| image.pixel(500, y) != rule)
+                .count()
+                + 2
+        };
+        let (old_height, recent_height) = (height(148, 718), height(718, 832));
+        let (docs_width, archive_width, group_width) =
+            (span(docs.fill), span(archive.fill), span(grouped.fill));
+        assert_eq!(docs_width + archive_width + group_width, 1536);
+        assert_eq!(old_height + recent_height, 684);
+        let scale_x = bounds.right / 80.0;
+        let scale_y = bounds.bottom / 60.0;
+        for (width, height, ideal_width, ideal_height) in [
+            (docs_width, old_height, 48.0 * scale_x, 50.0 * scale_y),
+            (docs_width, recent_height, 48.0 * scale_x, 10.0 * scale_y),
+            (archive_width, 684, 24.0 * scale_x, bounds.bottom),
+            (group_width, 684, 8.0 * scale_x, bounds.bottom),
+        ] {
+            let area_error = ((width * height) as f64 - ideal_width * ideal_height).abs();
+            assert!(area_error <= ideal_width + ideal_height + 1.0);
+        }
 
         let sample = |x, y, width, height, ink| {
             (y..y + height)
@@ -213,19 +277,35 @@ fn clips_edges_and_suppresses_small_labels_without_losing_age_or_groups() {
     layout.tiles[3].rect.left = 70.0;
     layout.tiles[3].rect.right = 74.0;
     layout.tiles[4].rect.left = 79.999;
-    let image = decode(&render(&snapshot, &layout, options, Theme::Dark));
-
-    let archive = Theme::Dark.colors(StyleRole::SiblingGroup(snapshot::ARCHIVE));
-    let canvas = Theme::Dark.colors(StyleRole::Canvas);
-    assert_eq!(image.size, (480, 240));
-    assert_eq!(image.pixel(464, 100), canvas.fill);
-    assert_eq!(image.pixel(420, 110), archive.fill);
-    assert!(!image.color_in(409, 80, 21, 64, archive.ink));
-    assert!(image.color_in(409, 148, 21, 7, archive.ink));
-    assert_eq!(
-        image.text["Summary"],
-        "Unknown sizes: 1  |  Grouped items: 2  |  Groups: 1"
-    );
+    for theme in [Theme::Dark, Theme::Light] {
+        let image = decode(&render(&snapshot, &layout, options, theme));
+        let archive = theme.colors(StyleRole::SiblingGroup(snapshot::ARCHIVE));
+        let canvas = theme.colors(StyleRole::Canvas);
+        assert_eq!(image.size, (480, 240));
+        assert_eq!(image.pixel(464, 100), canvas.fill);
+        assert_eq!(image.pixel(420, 110), archive.fill);
+        assert!(!image.color_in(409, 80, 21, 64, archive.ink));
+        for x in 409..429 {
+            let expected = if (x - 409) % 6 < 3 {
+                archive.ink
+            } else {
+                archive.fill
+            };
+            assert_eq!(image.pixel(x, 151), expected);
+        }
+        assert_eq!(
+            image.text["Summary"],
+            "Unknown sizes: 1  |  Grouped items: 2  |  Groups: 1"
+        );
+        image.assert_text(
+            16,
+            214,
+            1,
+            &image.text["Summary"],
+            theme.colors(StyleRole::Muted).ink,
+            canvas.fill,
+        );
+    }
 }
 
 #[test]
@@ -267,6 +347,134 @@ fn empty_map_keeps_the_apparent_metric_and_readable_legend() {
 }
 
 #[test]
+fn decodes_readable_unicode_and_control_escapes_without_clipping_an_escape() {
+    let options = PngOptions::new(480, 240).unwrap();
+    let theme = Theme::Dark;
+    let canvas = theme.colors(StyleRole::Canvas);
+    let layout = map::layout();
+    let prefix = "a".repeat(24);
+    let clipped = format!("{prefix}界-rest");
+    for (path, metadata, pixels) in [
+        (
+            "界e\u{301}\n\u{202e}",
+            "界e\u{301}\\n\\u{202e}",
+            "\\u{754c}e\\u{301}\\n\\u{202e}",
+        ),
+        ("海", "海", "\\u{6d77}"),
+        (r"before\n", r"before\\n", r"before\\n"),
+        (&clipped, &clipped, &format!("{prefix}...")),
+    ] {
+        let snapshot = snapshot::snapshot(Path::new(path));
+        let image = decode(&render(&snapshot, &layout, options, theme));
+        assert_eq!(image.text["Root"], metadata);
+        image.assert_text(16, 11, 2, pixels, canvas.ink, canvas.fill);
+        let right = 16 + pixels.chars().count() as u32 * 16;
+        assert!(!image.color_in(right, 11, 480 - right, 16, canvas.ink));
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn distinguishes_native_encoding_errors_from_each_other_and_from_literal_text() {
+    #[cfg(unix)]
+    let roots = {
+        use std::os::unix::ffi::OsStringExt;
+        [
+            (
+                OsString::from_vec(b"bad-\x80".to_vec()),
+                "bad-\\x80",
+                "bad-\\x80",
+            ),
+            (
+                OsString::from_vec(b"bad-\x81".to_vec()),
+                "bad-\\x81",
+                "bad-\\x81",
+            ),
+            (
+                OsString::from("bad-\u{fffd}"),
+                "bad-\u{fffd}",
+                "bad-\\u{fffd}",
+            ),
+            (OsString::from(r"bad-\x80"), r"bad-\\x80", r"bad-\\x80"),
+        ]
+    };
+    #[cfg(windows)]
+    let roots = {
+        use std::os::windows::ffi::OsStringExt;
+        let native = |surrogate| {
+            OsString::from_wide(&[
+                b'b' as u16,
+                b'a' as u16,
+                b'd' as u16,
+                b'-' as u16,
+                surrogate,
+            ])
+        };
+        [
+            (native(0xd800), r"bad-\u{d800}", r"bad-\u{d800}"),
+            (native(0xd801), r"bad-\u{d801}", r"bad-\u{d801}"),
+            (
+                OsString::from("bad-\u{fffd}"),
+                "bad-\u{fffd}",
+                r"bad-\u{fffd}",
+            ),
+            (
+                OsString::from(r"bad-\u{d800}"),
+                r"bad-\\u{d800}",
+                r"bad-\\u{d800}",
+            ),
+        ]
+    };
+    let options = PngOptions::new(480, 240).unwrap();
+    let canvas = Theme::Light.colors(StyleRole::Canvas);
+    for (path, metadata, pixels) in roots {
+        let snapshot = snapshot::snapshot(Path::new(&path));
+        let image = decode(&render(&snapshot, &map::layout(), options, Theme::Light));
+        assert_eq!(image.text["Root"], metadata);
+        image.assert_text(16, 11, 2, pixels, canvas.ink, canvas.fill);
+    }
+}
+
+#[test]
+fn renders_complete_and_unobserved_coverage_on_both_themes() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let layout = map::layout();
+    let options = PngOptions::new(480, 240).unwrap();
+    for (coverage, legend) in [
+        (Coverage::Complete, "Coverage: complete"),
+        (Coverage::Unobserved, "Coverage: unobserved"),
+    ] {
+        let mut entries = seed.entries().cloned().collect::<Vec<_>>();
+        entries
+            .iter_mut()
+            .find(|entry| entry.id == seed.root().id)
+            .unwrap()
+            .coverage = coverage;
+        let snapshot = Snapshot::new(
+            seed.root().id,
+            entries,
+            seed.times(),
+            seed.attribution(),
+            vec![],
+        )
+        .unwrap();
+        for theme in [Theme::Dark, Theme::Light] {
+            let canvas = theme.colors(StyleRole::Canvas);
+            let image = decode(&render(&snapshot, &layout, options, theme));
+            assert_eq!(image.text["Coverage"], legend);
+            image.assert_text(
+                16,
+                46,
+                1,
+                legend,
+                theme.colors(StyleRole::Muted).ink,
+                canvas.fill,
+            );
+        }
+    }
+}
+
+#[test]
 fn rejects_invalid_sizes_and_failed_exports_without_replacing_a_good_file() {
     for size in [(0, 1000), (479, 240), (480, 239), (8193, 480), (8192, 8192)] {
         assert!(PngOptions::new(size.0, size.1).is_err());
@@ -284,11 +492,30 @@ fn rejects_invalid_sizes_and_failed_exports_without_replacing_a_good_file() {
     let good = fs::read(&path).unwrap();
     assert_eq!(decode(&good).size, (480, 240));
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(write_png_file(&path, &snapshot, &layout, options, color).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+
+    let occupied = temp.path().join("occupied.png");
+    fs::create_dir(&occupied).unwrap();
+    let occupant = occupied.join("existing");
+    fs::write(&occupant, b"existing contents").unwrap();
     let missing = temp.path().join("missing").join("result.png");
-    for bad in [temp.path(), &missing] {
+    for bad in [&occupied, &missing] {
         let error = write_png_file(bad, &snapshot, &layout, options, color).unwrap_err();
         assert!(error.to_string().contains(&bad.display().to_string()));
     }
+    assert_eq!(fs::read(occupant).unwrap(), b"existing contents");
+    assert_eq!(occupied.read_dir().unwrap().count(), 1);
 
     layout.tiles[3].rect.left = f64::NAN;
     assert_eq!(
@@ -298,5 +525,5 @@ fn rejects_invalid_sizes_and_failed_exports_without_replacing_a_good_file() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(fs::read(&path).unwrap(), good);
-    assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    assert_eq!(temp.path().read_dir().unwrap().count(), 2);
 }

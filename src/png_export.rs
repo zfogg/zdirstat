@@ -3,6 +3,7 @@
 //! Request layout using [PngOptions::map_bounds]. This adapter snaps the resulting
 //! edges to image pixels and consumes the tiles in their original paint order.
 
+mod path_label;
 mod raster;
 
 use std::{
@@ -18,7 +19,10 @@ use crate::{
     snapshot::{ByteMetric, Bytes, Coverage, Snapshot},
 };
 
-use self::raster::{Canvas, Rect, text_width};
+use self::{
+    path_label::PathLabel,
+    raster::{Canvas, Rect, text_width},
+};
 
 pub type Rgb = [u8; 3];
 
@@ -169,7 +173,7 @@ pub fn encode_png(
     let muted = color(StyleRole::Muted).ink;
     let rule = color(StyleRole::Rule).ink;
     let panel = color(StyleRole::Panel);
-    let root_path = display_name(&root.path.to_string_lossy());
+    let root_path = PathLabel::new(root.path.as_os_str());
     let metric = match layout.metric {
         ByteMetric::Apparent => "Apparent bytes",
         ByteMetric::Allocated => "Allocated bytes",
@@ -196,7 +200,7 @@ pub fn encode_png(
         })
         .count();
 
-    canvas.text(margin, 11 * scale, 2 * scale, map.width(), text, &root_path);
+    canvas.path_text(margin, 11 * scale, 2 * scale, map.width(), text, &root_path);
     canvas.text(margin, 33 * scale, scale, map.width(), text, &total);
     canvas.text(margin, 46 * scale, scale, map.width(), muted, coverage);
     canvas.text(
@@ -247,31 +251,26 @@ pub fn encode_png(
         if label.height() < 8 * scale + band_height || label.width() < 32 * scale {
             continue;
         }
-        let name = match tile.id {
+        match tile.id {
             TileId::Entry(id) => {
                 let entry = snapshot.entry(id).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "PNG tile entry is missing")
                 })?;
-                display_name(
-                    &entry
-                        .path
-                        .file_name()
-                        .unwrap_or(entry.path.as_os_str())
-                        .to_string_lossy(),
-                )
+                let name = PathLabel::new(entry.path.file_name().unwrap_or(entry.path.as_os_str()));
+                canvas.path_text(label.left, label.top, scale, label.width(), ink, &name)
             }
             TileId::Group(_) => {
                 let count = tile.members.len();
                 let full = format!("Other items ({count})");
-                if text_width(&full, scale) <= label.width() {
+                let name = if text_width(&full, scale) <= label.width() {
                     full
                 } else {
                     format!("Other: {count}")
-                }
+                };
+                canvas.text(label.left, label.top, scale, label.width(), ink, &name);
             }
-        };
+        }
         let bytes = byte_label(tile.weight);
-        canvas.text(label.left, label.top, scale, label.width(), ink, &name);
         if label.height() >= 20 * scale + band_height && text_width(&bytes, scale) <= label.width()
         {
             canvas.text(
@@ -333,7 +332,7 @@ pub fn encode_png(
     let mut encoder = png::Encoder::new(writer, options.width, options.height);
     encoder.set_color(png::ColorType::Rgb);
     for (key, value) in [
-        ("Root", root_path),
+        ("Root", root_path.into_escaped()),
         ("Total", total),
         ("Coverage", coverage.into()),
         ("Snapshot time", snapshot_time),
@@ -424,18 +423,6 @@ fn byte_label(bytes: Bytes) -> String {
         Bytes::Partial(bytes) => format!("{bytes} B known"),
         Bytes::Unknown => "Unknown size".into(),
     }
-}
-
-fn display_name(path: &str) -> String {
-    let mut visible = String::with_capacity(path.len());
-    for ch in path.chars() {
-        if ch.is_control() {
-            visible.extend(ch.escape_default());
-        } else {
-            visible.push(ch);
-        }
-    }
-    visible
 }
 
 fn timestamp(at: SystemTime) -> String {

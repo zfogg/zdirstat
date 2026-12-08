@@ -12,4 +12,3 @@ png = "0.18.1"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
-unicode-width = "0.2"
