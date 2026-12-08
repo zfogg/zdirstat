@@ -25,7 +25,7 @@ use url::{Host, Url};
 
 use super::{
     PATH_FORMAT_HEADER, QueryRequest, QueryResult, RefreshReply, RootRequest, SnapshotResponse,
-    Status, StreamEvent,
+    Status, StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
@@ -386,6 +386,14 @@ impl Subscription {
                                     received: commit.revision,
                                 });
                             }
+                            let ack = serde_json::to_string(&StreamAck {
+                                ack: commit.revision,
+                            })
+                            .map_err(protocol)?;
+                            self.stream
+                                .send(Message::Text(ack.into()))
+                                .await
+                                .map_err(websocket_error)?;
                             self.received = commit.revision;
                         }
                         StreamEvent::Resnapshot { .. } => self.finished = true,

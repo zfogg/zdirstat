@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{self, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -26,7 +27,7 @@ use tokio::{
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
     QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SnapshotData,
-    SnapshotResponse, Status, StreamEvent, codec::path::FORMAT, listener::Token,
+    SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -35,6 +36,9 @@ use crate::{
 
 const REPLAY_LIMIT: u64 = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_UNACKED: usize = 8;
+const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
 
@@ -470,6 +474,55 @@ async fn resnapshot(
     send(socket, Message::Close(None)).await
 }
 
+struct CommitFrame(Vec<u8>);
+
+impl Write for CommitFrame {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_STREAM_MESSAGE - self.0.len() {
+            return Err(io::Error::other(
+                "commit exceeds the WebSocket message limit",
+            ));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_commit_frame(
+    read: Read,
+    cursor: Revision,
+) -> Result<(Revision, Result<String, Gap>), Failure> {
+    let watermark = read.watermark();
+    let expected = Revision(cursor.0 + 1);
+    let Some(size) = read.commit_size(expected)? else {
+        return Ok((watermark, Err(Gap::Missing)));
+    };
+    if size > MAX_STREAM_MESSAGE as i64 {
+        return Ok((watermark, Err(Gap::OversizedCommit)));
+    }
+    let Some(commit) = read
+        .commits_after(cursor, 1)?
+        .pop()
+        .filter(|commit| commit.revision == expected)
+    else {
+        return Ok((watermark, Err(Gap::Missing)));
+    };
+    drop(read);
+    let mut message = CommitFrame(Vec::new());
+    match serde_json::to_writer(&mut message, &StreamEvent::Commit { commit }) {
+        Ok(()) => {
+            let json = String::from_utf8(message.0).map_err(|_| Failure::Internal)?;
+            Ok((watermark, Ok(json)))
+        }
+        Err(error) if error.is_io() => Ok((watermark, Err(Gap::OversizedCommit))),
+        Err(_) => Err(Failure::Internal),
+    }
+}
+
 async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result<(), StreamError> {
     let mut published = api.inner.published.subscribe();
     let mut progress = api.inner.progress.subscribe();
@@ -484,6 +537,8 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
     let mut pending_progress = true;
     let mut ping = Instant::now() + HEARTBEAT;
     let mut awaiting_pong = false;
+    let mut unacked = VecDeque::<(Revision, usize, Instant)>::new();
+    let mut unacked_bytes = 0;
 
     loop {
         let available = *published.borrow_and_update();
@@ -493,23 +548,22 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
         if available.0.saturating_sub(cursor.0) > REPLAY_LIMIT {
             return resnapshot(&mut socket, available, Gap::ReplayLimit).await;
         }
+        let ack_deadline = unacked.front().map(|&(_, _, deadline)| deadline);
         tokio::select! {
             _ = shutdown.changed() => {}
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
-            _ = sleep_until(next_commit), if cursor < available => {
-                let (commit, watermark) = api.read(move |read| {
-                    Ok((read.commits_after(cursor, 1)?.pop(), read.watermark()))
-                }).await?;
-                let Some(commit) = commit.filter(|commit| cursor.0.checked_add(1) == Some(commit.revision.0)) else {
-                    return resnapshot(&mut socket, watermark, Gap::Missing).await;
+            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD => {
+                let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
+                let json = match frame {
+                    Ok(json) => json,
+                    Err(reason) => return resnapshot(&mut socket, watermark, reason).await,
                 };
-                cursor = commit.revision;
-                let json = serde_json::to_string(&StreamEvent::Commit { commit })?;
-                if json.len() > MAX_STREAM_MESSAGE {
-                    return resnapshot(&mut socket, watermark, Gap::OversizedCommit).await;
-                }
+                let size = json.len();
                 send(&mut socket, Message::Text(json.into())).await?;
+                cursor.0 += 1;
+                unacked_bytes += size;
+                unacked.push_back((cursor, size, Instant::now() + ACK_TIMEOUT));
                 next_commit = Instant::now() + MIN_BATCH_INTERVAL;
             }
             _ = sleep_until(next_progress), if pending_progress => {
@@ -526,7 +580,22 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                 awaiting_pong = true;
                 ping = Instant::now() + HEARTBEAT;
             }
+            _ = sleep_until(ack_deadline.unwrap_or(ping)), if ack_deadline.is_some() => {
+                return send(&mut socket, Message::Close(None)).await;
+            }
             message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(StreamAck { ack }) = serde_json::from_str(text.as_str()) else {
+                        return send(&mut socket, Message::Close(None)).await;
+                    };
+                    if ack > cursor {
+                        return send(&mut socket, Message::Close(None)).await;
+                    }
+                    while unacked.front().is_some_and(|&(revision, _, _)| revision <= ack) {
+                        let (_, bytes, _) = unacked.pop_front().expect("an acknowledged revision");
+                        unacked_bytes -= bytes;
+                    }
+                }
                 Some(Ok(Message::Pong(_))) => awaiting_pong = false,
                 Some(Ok(Message::Ping(data))) => {
                     send(&mut socket, Message::Pong(data)).await?;
