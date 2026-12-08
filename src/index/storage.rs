@@ -866,6 +866,15 @@ impl Read {
     }
 
     pub fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_with(root, |_| Ok(()))
+    }
+
+    /// Inspect link evidence while building the same pinned snapshot used by the map.
+    pub(crate) fn snapshot_with(
+        &self,
+        root: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
         let root = NativePath::new(&normalized(root)?);
         let Some(entry) = by_path(&self.connection, &root, &root)? else {
             return Ok(None);
@@ -925,9 +934,16 @@ impl Read {
             issues.retain(|issue| !issue.path.starts_with(&scan.path));
             issues.extend(scan.scan.issues);
         }
-        let entries = root_records(&self.connection, &root)?
-            .into_iter()
-            .map(|record| Ok(record.indexed()?.entry))
+        let mut records = self
+            .connection
+            .prepare_cached("SELECT id,path,parent,data FROM entries WHERE root=? ORDER BY id")?;
+        let entries = records
+            .query_map([&root.0], Record::from_row)?
+            .map(|row| {
+                let indexed = record(row?)?.indexed()?;
+                inspect(&indexed)?;
+                Ok(indexed.entry)
+            })
             .collect::<Result<Vec<_>, Error>>()?;
         Snapshot::new(
             entry.id,

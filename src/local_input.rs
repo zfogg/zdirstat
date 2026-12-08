@@ -6,7 +6,7 @@ use std::{
 
 use zdirstat::{
     archive::{ArchiveError, open_archive},
-    scan::{NativeSnapshotProvider, ScanEvent},
+    scan::{NativeSnapshotProvider, Observation, ScanEvent},
     snapshot::{EntryKind, ScanIssue, Snapshot},
     tui::FrameError,
 };
@@ -19,18 +19,36 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_with_archive(requested, |path| match open_archive(path) {
+    open_input(requested, open_supported_archive, |_| {})
+}
+
+pub(super) fn open_observed(
+    requested: &Path,
+    observe: impl FnMut(&Observation),
+) -> Result<Snapshot, FrameError> {
+    open_input(
+        requested,
+        |path| {
+            Err(format!("open {path:?}: cleanup candidates require a filesystem directory").into())
+        },
+        observe,
+    )
+}
+
+fn open_supported_archive(path: &Path) -> Result<Option<Snapshot>, FrameError> {
+    match open_archive(path) {
         Ok(snapshot) => Ok(snapshot),
         Err(ArchiveError::Io(error)) => Err(path_error("open", path, error)),
         Err(error) => Err(format!("open {path:?}: {error}").into()),
-    })
+    }
 }
 
 /// #40 supplies the regular-file provider. It receives the resolved native
 /// path. None identifies an ordinary file; provider errors remain distinct.
-fn open_with_archive(
+fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
+    mut observe: impl FnMut(&Observation),
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -41,7 +59,15 @@ fn open_with_archive(
         let volume_root = platform::is_volume_root(&path, &metadata)
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
         check_root_access(&path, volume_root, platform::is_elevated)?;
-        scan_directory(&path)
+        strict_directory_scan(&path, |on_event| {
+            NativeSnapshotProvider.scan(&path, None, |event| {
+                // The strict reader owns permission failures and cancellation.
+                if let ScanEvent::Observed(observation) = &event {
+                    observe(observation);
+                }
+                on_event(event)
+            })
+        })
     } else if metadata.is_file() {
         open_archive(&path)?.ok_or_else(|| {
             format!("open {path:?}: expected a directory or a supported archive").into()
@@ -51,7 +77,7 @@ fn open_with_archive(
     }
 }
 
-fn expand_home(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
     let mut components = path.components();
     if components.next() == Some(Component::Normal("~".as_ref())) {
         let home = env::home_dir()
@@ -79,12 +105,6 @@ fn check_root_access(
         }
     }
     Ok(())
-}
-
-fn scan_directory(path: &Path) -> Result<Snapshot, FrameError> {
-    strict_directory_scan(path, |on_event| {
-        NativeSnapshotProvider.scan(path, None, on_event)
-    })
 }
 
 fn strict_directory_scan(
@@ -133,6 +153,13 @@ fn permission_error(action: &str, path: &Path, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_with_archive(
+        requested: &Path,
+        open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
+    ) -> Result<Snapshot, FrameError> {
+        open_input(requested, open_archive, |_| {})
+    }
 
     #[test]
     fn only_volume_roots_require_a_successful_elevation_check() {

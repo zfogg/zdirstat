@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod candidates;
 pub mod config;
 pub mod docker;
 pub mod file_type;
