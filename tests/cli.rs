@@ -640,19 +640,32 @@ fn listing_and_search_denials_stop_foreground_outputs() {
 #[cfg(windows)]
 #[test]
 fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
     let temp = tempfile::tempdir().unwrap();
     let blocked = temp.path().join("blocked directory");
     fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("listed file"), "payload").unwrap();
     with_deny_acl(&blocked, "RD", || {
-        assert_eq!(
-            fs::read_dir(&blocked).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_foreground_denied(temp.path(), &blocked);
-        assert_foreground_denied(&blocked, &blocked);
+        let path = fs::canonicalize(&blocked).unwrap();
+        match fs::read_dir(&path).and_then(|mut entries| entries.next().transpose()) {
+            Ok(_) => writeln!(
+                std::io::stderr(),
+                "ACL capability: the effective token could still enumerate after the deny ACL"
+            )
+            .unwrap(),
+            Err(denied) => {
+                assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_foreground_denied(temp.path(), &blocked);
+                assert_foreground_denied(&blocked, &blocked);
+                writeln!(
+                    std::io::stderr(),
+                    "ACL capability: verified native listing denial"
+                )
+                .unwrap();
+            }
+        }
     });
 
     let no_metadata = temp.path().join("blocked metadata");
@@ -662,7 +675,11 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
             .access_mode(FILE_READ_ATTRIBUTES)
             .open(&no_metadata);
         match result {
-            Ok(_) => eprintln!("the filesystem still granted FILE_READ_ATTRIBUTES"),
+            Ok(_) => writeln!(
+                std::io::stderr(),
+                "ACL capability: the filesystem still granted FILE_READ_ATTRIBUTES"
+            )
+            .unwrap(),
             Err(denied) => {
                 assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
                 assert_foreground_denied(temp.path(), &no_metadata);
@@ -673,6 +690,8 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
 
 #[cfg(windows)]
 fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::UnwindSafe) {
+    use std::io::Write;
+
     let identity = Command::new("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -690,7 +709,11 @@ fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::Un
         .output()
         .unwrap();
     if !output.status.success() {
-        eprintln!("fixture filesystem could not set a deny ACL: {output:?}");
+        writeln!(
+            std::io::stderr(),
+            "ACL capability: fixture could not set the {right} deny ACL: {output:?}"
+        )
+        .unwrap();
         return;
     }
     let result = std::panic::catch_unwind(check);
