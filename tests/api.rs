@@ -564,7 +564,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let certfile = dir.join("cert.pem");
     fs::write(&certfile, cert.pem()).unwrap();
     let key = dir.join("key.pem");
-    let password = "throwaway-test-credential";
+    let password = "--throwaway-test-credential";
     let encoded = signing_key.serialize_der();
     let encrypted = PrivateKeyInfoRef::from_der(&encoded)
         .unwrap()
@@ -626,6 +626,12 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
         untrusted.subscribe(Revision(0)).await,
         Err(Error::Transport(_))
     ));
+    let mut inline = binary(dir);
+    tls(&mut inline, "inline-password");
+    let (_inline, inline_endpoint) =
+        Server::start(inline.args(["--port", "0", "--tls-key-password", password]));
+    let inline = Client::new(&inline_endpoint, Some(&token), Some(&certfile)).unwrap();
+    assert_eq!(inline.status().await.unwrap().watermark, Revision(0));
 
     let root = root.as_path();
     let separated_secret = "wrong password WITH spaces";
@@ -729,6 +735,11 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
         ],
         vec!["--tls-cert", "missing.pem"],
         vec!["--tls-key-password=sensitive-value", "--does-not-exist"],
+        vec![
+            "--tls-key-password",
+            "--sensitive-value",
+            "--does-not-exist",
+        ],
     ] {
         let failed = binary(dir).arg("server").args(command).output().unwrap();
         assert!(!failed.status.success());

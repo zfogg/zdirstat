@@ -119,7 +119,6 @@ pub(super) fn redact_password(args: &mut [OsString]) -> Option<Zeroizing<Vec<u8>
             args[index] = "--tls-key-password=REDACTED".into();
         } else if bytes == b"--tls-key-password"
             && let Some(secret) = args.get_mut(index + 1)
-            && !secret.as_encoded_bytes().starts_with(b"-")
         {
             password = Some(Zeroizing::new(secret.as_encoded_bytes().to_vec()));
             *secret = "REDACTED".into();
