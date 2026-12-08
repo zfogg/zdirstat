@@ -1,7 +1,11 @@
 #[path = "support/snapshot.rs"]
 mod seed;
 
-use std::{ffi::OsStr, path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use unicode_width::UnicodeWidthStr;
 use zdirstat::{
@@ -34,6 +38,238 @@ fn terminal_map(snapshot: &Snapshot, columns: u16, rows: u16, metrics: TerminalM
             },
         )
         .unwrap()
+}
+
+fn ascii_render(snapshot: &Snapshot, clip: CellRect) -> String {
+    let metrics = TerminalMetrics::default();
+    let layout = terminal_map(snapshot, clip.width(), clip.height(), metrics);
+    let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+    TerminalText {
+        glyphs: Glyphs::Ascii,
+    }
+    .render(snapshot, &layout, &frame, clip, ByteMetric::Allocated)
+}
+
+#[test]
+fn plain_output_reports_root_coverage_and_precise_reference_time() {
+    let seed = seed::snapshot(Path::new("seed-界-\u{1b}\u{7}\n"));
+    let mut times = seed.times();
+    times.reference_at = UNIX_EPOCH + Duration::from_millis(1_800_000_000_125);
+    for (coverage, label) in [
+        (Coverage::Partial, "partial"),
+        (Coverage::Complete, "complete"),
+    ] {
+        let entries = seed.entries().cloned().map(|mut entry| {
+            if entry.id == seed.root().id {
+                entry.coverage = coverage;
+            }
+            entry
+        });
+        let snapshot = Snapshot::new(
+            seed.root().id,
+            entries,
+            times,
+            seed.attribution(),
+            Vec::new(),
+        )
+        .unwrap();
+        let text = ascii_render(&snapshot, clip(80, 24));
+        assert!(text.starts_with("seed-\\u{754c}-\\x1b\\x07\\n\n"));
+        assert!(
+            text.lines()
+                .any(|line| line == format!("Coverage: {label}"))
+        );
+        assert!(
+            text.lines()
+                .any(|line| line == "Snapshot time: 2027-01-15T08:00:00.125Z")
+        );
+        assert!(text.bytes().all(|byte| matches!(byte, b'\n' | b' '..=b'~')));
+    }
+    times.reference_at = UNIX_EPOCH - Duration::from_millis(125);
+    assert_eq!(times.format_reference_utc(), "1969-12-31T23:59:59.875Z");
+}
+
+#[test]
+fn plain_output_distinguishes_empty_unknown_and_tiny_maps() {
+    let seed = seed::snapshot(Path::new("seed"));
+    let with_bytes = |name: &str, value| {
+        let mut root = seed.root().clone();
+        root.path = name.into();
+        root.subtree_bytes = ByteSizes {
+            apparent: value,
+            allocated: value,
+        };
+        root.descendants = Counts::default();
+        root.coverage = if value == Bytes::Unknown {
+            Coverage::Unobserved
+        } else {
+            Coverage::Complete
+        };
+        Snapshot::new(
+            root.id,
+            [root],
+            seed.times(),
+            seed.attribution(),
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let empty = ascii_render(&with_bytes("empty", Bytes::Known(0)), clip(40, 12));
+    assert!(empty.starts_with("empty\nAllocated: 0 B\nApparent: 0 B\nCoverage: complete\n"));
+    assert!(empty.contains(
+        "Map summary: no bytes to draw for the selected metric\nDescendants: 0 files, 0 directories"
+    ));
+    let unknown = ascii_render(&with_bytes("unknown", Bytes::Unknown), clip(40, 12));
+    assert!(
+        unknown
+            .starts_with("unknown\nAllocated: unknown\nApparent: unknown\nCoverage: unobserved\n")
+    );
+    assert!(unknown.contains("Map summary: no measurements for the selected metric"));
+    let partial = ascii_render(&with_bytes("partial", Bytes::Partial(0)), clip(40, 12));
+    assert!(partial.contains("Map summary: no positive measured bytes in the partial total"));
+    let tiny = ascii_render(&seed, clip(3, 2));
+    assert!(tiny.starts_with("seed\nAllocated: 80+ B\nApparent: 156+ B\nCoverage: partial\n"));
+    assert!(tiny.contains(
+        "Map summary: map viewport is too small for tiles\nDescendants: 6 files, 1 directory"
+    ));
+    for (columns, rows) in [(0, 12), (20, 0)] {
+        assert!(
+            ascii_render(&seed, clip(columns, rows)).contains("Map summary: map viewport is empty")
+        );
+    }
+    assert!(!ascii_render(&seed, clip(4, 2)).contains("Map summary:"));
+}
+
+fn adjacent_seed() -> Snapshot {
+    let seed = seed::snapshot(Path::new("adjacent"));
+    let sizes = |value| ByteSizes {
+        apparent: Bytes::Known(value),
+        allocated: Bytes::Known(value),
+    };
+    let mut root = seed.root().clone();
+    root.subtree_bytes = sizes(100);
+    root.coverage = Coverage::Complete;
+    root.descendants = Counts {
+        files: 2,
+        directories: 0,
+    };
+    let children =
+        [(seed::RECENT, "alpha", 51), (seed::OLD, "beta", 49)].map(|(id, name, weight)| {
+            let mut entry = seed.entry(id).unwrap().clone();
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(name);
+            entry.modified_at = Some(seed.times().reference_at);
+            entry.observed_bytes = sizes(weight);
+            entry.subtree_bytes = sizes(weight);
+            entry
+        });
+    Snapshot::new(
+        root.id,
+        [root].into_iter().chain(children),
+        seed.times(),
+        seed.attribution(),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn shared_edges_and_grouping_hold_around_the_footprint_at_both_aspects() {
+    let snapshot = adjacent_seed();
+    for ratio in [1, 2] {
+        let metrics = TerminalMetrics::from_viewport(40, 20, Some((400, 200 * ratio)));
+        for (columns, rows, grouped) in [(8, 2, true), (9, 2, false), (9, 5, false)] {
+            let layout = terminal_map(&snapshot, columns, rows, metrics);
+            let frame = TerminalFrame::quantize(
+                &layout,
+                metrics,
+                TerminalViewport::new(clip(columns, rows)),
+            );
+            let tiles = &layout.tiles[1..];
+            assert_eq!(tiles.len(), 2);
+            assert_eq!(matches!(tiles[1].id, TileId::Group(_)), grouped);
+            let area =
+                |rectangle: LayoutRect| rectangle.width() * rectangle.height() / f64::from(ratio);
+            assert_eq!(
+                area(tiles[0].rect) + area(tiles[1].rect),
+                f64::from(columns * rows)
+            );
+            let cells = &frame.tiles()[1..];
+            if ratio == 2 && rows == 5 {
+                assert_eq!(cells[0].rect.bottom, cells[1].rect.top);
+            } else {
+                assert_eq!(cells[0].rect.right, cells[1].rect.left);
+            }
+            let mut occupied = 0;
+            for (tile, cell) in tiles.iter().zip(cells) {
+                assert_eq!(tile.id, cell.id);
+                let rect = cell.rect;
+                let snapped = rect.width() * rect.height();
+                occupied += snapped;
+                let continuous = area(tile.rect);
+                let bound = tile.rect.width() + tile.rect.height() / f64::from(ratio) + 1.0;
+                assert!((f64::from(snapped) - continuous).abs() <= bound);
+                for row in rect.top..rect.bottom {
+                    for column in rect.left..rect.right {
+                        assert_eq!(frame.hit_test(column, row), Some(tile.id));
+                    }
+                }
+            }
+            assert_eq!(occupied, columns * rows);
+        }
+    }
+}
+
+#[test]
+fn same_age_neighbors_keep_their_labels_boundaries_and_pick_ids() {
+    let snapshot = adjacent_seed();
+    for ratio in [1, 2] {
+        let metrics = TerminalMetrics::from_viewport(28, 4, Some((280, 40 * ratio)));
+        let layout = terminal_map(&snapshot, 28, 4, metrics);
+        assert!(
+            layout
+                .tiles
+                .iter()
+                .all(|tile| tile.age.band == AgeBand::Recent)
+        );
+        for origin_column in [0.0, -1.0] {
+            let viewport = TerminalViewport {
+                origin_column,
+                ..TerminalViewport::new(clip(28, 4))
+            };
+            let frame = TerminalFrame::quantize(&layout, metrics, viewport);
+            let split = 14 - u16::from(origin_column < 0.0);
+            for (glyphs, border, corner, fill) in [
+                (Glyphs::Ascii, "|", "+", "#"),
+                (Glyphs::Utf8, "│", "┌", "▓"),
+            ] {
+                let painted =
+                    TerminalText { glyphs }.paint(&snapshot, &layout, &frame, viewport.clip);
+                let label: String = painted[1].iter().map(|cell| cell.symbol.as_ref()).collect();
+                assert!(label.contains(&format!("beta 49 B {fill}")));
+                if origin_column == 0.0 {
+                    assert!(label.contains(&format!("alpha 51 B {fill}{border}{border}")));
+                } else {
+                    assert!(label.contains(&format!("alpha 51 B {border}{border}")));
+                }
+                assert_eq!(painted[0][usize::from(split)].symbol, corner);
+                assert_eq!(painted[2][usize::from(split - 1)].symbol, border);
+                assert_eq!(painted[2][usize::from(split)].symbol, border);
+                assert_eq!(painted[2][usize::from(split - 2)].symbol, fill);
+                assert_eq!(painted[2][usize::from(split + 1)].symbol, fill);
+                assert_eq!(
+                    frame.hit_test(split - 1, 2),
+                    Some(TileId::Entry(seed::RECENT))
+                );
+                assert_eq!(frame.hit_test(split, 2), Some(TileId::Entry(seed::OLD)));
+                for (row, cells) in painted.iter().enumerate() {
+                    for (column, cell) in cells.iter().enumerate() {
+                        assert_eq!(cell.tile, frame.hit_test(column as u16, row as u16));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -171,6 +407,8 @@ fn directory_overhead_keeps_its_own_area_and_zoom_reveals_group_members() {
     let details = group.details(&snapshot).unwrap();
     assert_eq!(details.attributed.allocated, group.weight);
     assert!(matches!(group.weight, Bytes::Partial(_)));
+    assert_eq!(details.age.age.coverage, Coverage::Partial);
+    assert!(details.age.missing_timestamp && details.age.incomplete_scan);
 
     let zoomed = terminal_map(&snapshot, 100, 40, metrics);
     let frame = TerminalFrame::quantize(&zoomed, metrics, TerminalViewport::new(clip(100, 40)));
@@ -444,6 +682,11 @@ fn age_boundaries_missing_future_and_recomputed_directory_maximum() {
     let future = TileDetails::for_entry(&updated, seed::RECENT).unwrap().age;
     assert_eq!(future.age.band, AgeBand::Unknown);
     assert!(future.future_timestamp);
+    assert!(!future.missing_timestamp);
+    let missing = TileDetails::for_entry(&updated, seed::UNKNOWN).unwrap().age;
+    assert_eq!(missing.age.band, AgeBand::Unknown);
+    assert_eq!(missing.age.coverage, Coverage::Unobserved);
+    assert!(missing.missing_timestamp && !missing.future_timestamp);
     let docs = TileDetails::for_entry(&updated, seed::DOCS).unwrap().age;
     assert_eq!(docs.age.modified_at, Some(seed::days_ago(45)));
     assert_eq!(docs.age.coverage, Coverage::Partial);

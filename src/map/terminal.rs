@@ -382,7 +382,7 @@ impl TerminalText {
         rows
     }
 
-    /// Plain terminal text, with the exact root path and both byte totals.
+    /// Plain terminal text with root metadata and the snapshot age reference.
     pub fn render(
         self,
         snapshot: &Snapshot,
@@ -392,7 +392,8 @@ impl TerminalText {
         requested: ByteMetric,
     ) -> String {
         let mut output = String::new();
-        if let Some(root) = snapshot.entry(layout.root) {
+        let root = snapshot.entry(layout.root);
+        if let Some(root) = root {
             writeln!(
                 output,
                 "{}",
@@ -402,6 +403,7 @@ impl TerminalText {
             let sizes = root.subtree_bytes;
             writeln!(output, "Allocated: {}", bytes_label(sizes.allocated)).unwrap();
             writeln!(output, "Apparent: {}", bytes_label(sizes.apparent)).unwrap();
+            writeln!(output, "Coverage: {}", root.coverage.as_str()).unwrap();
             let unknown = layout.entries_without_bytes(snapshot).count();
             if unknown > 0 {
                 writeln!(
@@ -413,7 +415,44 @@ impl TerminalText {
                 .unwrap();
             }
         }
-        if clip.width() >= 4 && clip.height() >= 2 && !frame.tiles().is_empty() {
+        writeln!(
+            output,
+            "Snapshot time: {}",
+            snapshot.times().format_reference_utc()
+        )
+        .unwrap();
+
+        let summary = match root.map(|entry| entry.subtree_bytes.get(layout.metric)) {
+            None => Some("map root is unavailable"),
+            Some(Bytes::Unknown) => Some("no measurements for the selected metric"),
+            Some(Bytes::Partial(0)) => Some("no positive measured bytes in the partial total"),
+            Some(Bytes::Known(0)) => Some("no bytes to draw for the selected metric"),
+            _ if clip.width() == 0 || clip.height() == 0 => Some("map viewport is empty"),
+            _ if clip.width() < 4 || clip.height() < 2 => {
+                Some("map viewport is too small for tiles")
+            }
+            _ if frame.tiles().is_empty() => Some("no tiles in the current viewport"),
+            _ => None,
+        };
+        if let Some(reason) = summary {
+            writeln!(output, "Map summary: {reason}").unwrap();
+            if let Some(root) = root {
+                let counts = root.descendants;
+                writeln!(
+                    output,
+                    "Descendants: {} {}, {} {}",
+                    counts.files,
+                    if counts.files == 1 { "file" } else { "files" },
+                    counts.directories,
+                    if counts.directories == 1 {
+                        "directory"
+                    } else {
+                        "directories"
+                    },
+                )
+                .unwrap();
+            }
+        } else {
             for row in self.paint(snapshot, layout, frame, clip) {
                 for cell in row {
                     output.push_str(&cell.symbol);

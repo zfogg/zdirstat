@@ -101,9 +101,13 @@ impl Layout {
 /// Explain the evidence behind a tile age. Directory mtimes remain on their entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgeEvidence {
+    /// When a usable maximum exists alongside missing evidence, coverage is partial.
     pub age: TileAge,
+    /// An eligible entry has no recorded mtime.
     pub missing_timestamp: bool,
+    /// An eligible entry has an mtime later than the snapshot reference.
     pub future_timestamp: bool,
+    /// The scanner reported incomplete coverage for at least one contributing entry.
     pub incomplete_scan: bool,
 }
 
