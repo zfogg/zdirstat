@@ -349,7 +349,16 @@ fn scan_and_text_destination_keep_native_path_bytes() {
     let destination = temp
         .path()
         .join(std::ffi::OsStr::from_bytes(b"result-\xfe.txt"));
-    fs::create_dir(&root).unwrap();
+    match fs::create_dir(&root) {
+        Ok(()) => {}
+        // APFS can reject names with invalid UTF-8 before the scanner runs.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(92) => {
+            eprintln!("filesystem rejected a non-UTF-8 filename: {error}");
+            return;
+        }
+        Err(error) => panic!("could not create the non-UTF-8 test root: {error}"),
+    }
     fs::write(root.join("file"), b"contents").unwrap();
     let output = render(&root)
         .args(["--glyphs", "ascii", "--output-file"])
