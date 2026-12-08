@@ -34,6 +34,8 @@ zdirstat --tui
 
 Use the same resize, navigation and exit checks as for the standalone map. The terminal matrix and the timing samples below were captured with the standalone example and its shared fixtures. The injected layout error is reproduced with the standalone `fault` command.
 
+Windows ConPTY replay with the production binary at [#38 head `59338f5`](https://github.com/zfogg/zdirstat/commit/59338f5345fc466672d77f620f4b3a479fd1da0e) opened the same real fixture using `--tui PATH`, `PATH --tui`, `--tui` from the fixture directory, `--tui .`, and `--tui` with a relative path containing spaces. Each showed the expected root and file, redrew after resize, and exited with status 0 while restoring the alternate screen. The runs used both `q` and Ctrl+C.
+
 An earlier Windows ConPTY check used `zdirstat tui --scan PATH` at [#38 head `196140c`](https://github.com/zfogg/zdirstat/commit/196140cdec81adbb79a322b5ae861cd9d9f6560e). It opened a real path containing spaces and exited cleanly. That build rejected the new flag form.
 
 ## Terminal results
