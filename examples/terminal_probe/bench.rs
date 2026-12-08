@@ -178,14 +178,22 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
         if event::poll(wake.saturating_duration_since(Instant::now()))? {
             let event = event::read()?;
             let received = Instant::now();
-            if matches!(event, Event::Resize(_, _)) {
-                return Err(io::Error::other("terminal resized during fixed-size sample").into());
+            if let Event::Resize(width, height) = event {
+                if (width, height) != (area.width, area.height) {
+                    return Err(
+                        io::Error::other("terminal resized during fixed-size sample").into(),
+                    );
+                }
+                continue;
             }
             if received < start + ACTIVE {
+                let scale = app.state().viewport().scale();
                 match app.event(event, area, aspect)? {
                     Outcome::Redraw => {
-                        input_during_burst += usize::from(revisions.latest() < REVISIONS);
-                        inputs.push(received);
+                        if app.state().viewport().scale() != scale {
+                            input_during_burst += usize::from(revisions.latest() < REVISIONS);
+                            inputs.push(received);
+                        }
                         dirty = true;
                     }
                     Outcome::Wait => {}
@@ -200,6 +208,11 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
         || idle_draws != 0
     {
         return Err(io::Error::other("revision ordering, coalescing or idle check failed").into());
+    }
+    if input_during_burst == 0 || latencies.is_empty() || !inputs.is_empty() {
+        return Err(
+            io::Error::other("send zoom keys during the burst to measure responsiveness").into(),
+        );
     }
     let (first_time, first_bytes) = first.expect("startup frame");
     report.push(format!(
