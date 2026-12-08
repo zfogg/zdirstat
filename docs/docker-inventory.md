@@ -3,16 +3,20 @@
 The [Docker inventory issue](https://github.com/zfogg/zdirstat/issues/10) is implemented as the public `zdirstat::docker` provider. The cleanup CLI and TUI can consume the same inventory and selection tokens when [cleanup review](https://github.com/zfogg/zdirstat/issues/12) is wired.
 
 ```rust
-use zdirstat::docker::DockerCli;
+use zdirstat::docker::DockerEngine;
 
-let docker = DockerCli::default();
+let docker = DockerEngine::default();
 let inventory = docker.inventory(Some("desktop-linux"))?;
 for candidate in inventory.candidates() {
     println!("{:?} {} {:?}", candidate.object_ref.kind(), candidate.object_ref.id(), candidate.reclaim);
 }
 ```
 
-Pass `None` to resolve the Docker CLI's effective context, including its environment overrides, once per inventory. Each request then names that context explicitly. The CLI's `system dial-stdio` transport applies the existing context's SSH, TLS, Unix socket or Windows named pipe configuration. The provider uses Docker Engine API GET operations and negotiates versions 1.40 through 1.49 for their inventory response shape. It checks the endpoint and Engine ID on both sides of collection. Missing Docker, an unavailable context or Engine, access denial, malformed responses and timeouts have distinct diagnostic kinds where Docker exposes the distinction. Raw endpoint addresses, driver options, stderr and response bodies are excluded from diagnostics. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/) · [Engine disk usage API](https://docs.docker.com/reference/api/engine/version/v1.49/)
+Pass `None` to resolve the effective Docker context from `DOCKER_CONTEXT`, `DOCKER_HOST`, the active context in Docker's configuration, or the platform default. A supplied context name wins. The provider reads named contexts from the Docker configuration directory, including Docker Desktop and rootless contexts. It uses Bollard for Engine API responses with in-process Unix socket, Windows named pipe, TCP/TLS, and SSH transports. The Engine API version negotiates between 1.40 and 1.49 to preserve per-object disk usage on the supported Docker releases. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/) · [Bollard client](https://docs.rs/bollard/0.19.4/bollard/)
+
+For an SSH context, the provider resolves the host alias and verifies the server's public key against known hosts. It uses the configured private key files or local SSH agent and opens the Docker Unix socket through SSH stream-local forwarding. The SSH server must permit that forwarding. The socket defaults to `/var/run/docker.sock`. Include the socket path in the SSH endpoint for a rootless remote Engine, for example `ssh://engine.example.test/run/user/1000/docker.sock`. SSH proxy commands, jump hosts, and host certificates are currently unsupported.
+
+The provider checks the endpoint and Engine ID on both sides of collection. Diagnostic errors distinguish unavailable contexts and Engines, denied access, malformed responses, unsupported transports, and timeouts. Engine availability is independent of whether the Docker CLI is installed. Diagnostics omit endpoint addresses, credentials, and response bodies.
 
 ## Candidate evidence
 
@@ -28,15 +32,15 @@ Image estimates exclude shared bytes, even if a whole selection would release so
 
 ## Cleanup handoff
 
-- Keep the `DockerObjectRef` from the reviewed row. It retains the context and Engine identity, object kind and full ID or volume name, and image aliases or volume creation evidence. The details view can show container dependencies, including their activity, associated image IDs, and the estimate state.
-- Call `DockerCli::revalidate` immediately before each explicitly confirmed operation. It targets the saved context, refreshes dependencies independently of the index, and returns `Eligible`, `Blocked`, `Gone`, `ObjectChanged` or `ContextChanged`. Only an eligible result permits the cleanup lane to attempt the operation. Treat transport or discovery errors as a failed check.
+- Build the candidate list from `DockerInventory::candidates()` and use `DockerInventory::objects` for inspection of held and unverified rows. Show the disposition, container references and their activity, dependent image IDs, and the estimate state. A flag keeps the reviewed `DockerObjectRef`, which retains the context and Engine identity, the object kind and full ID or volume name, and image aliases or volume creation evidence.
+- Call `DockerEngine::revalidate` immediately before each explicitly confirmed operation. It targets the saved context, refreshes dependencies independently of the index, and returns `Eligible`, `Blocked`, `Gone`, `ObjectChanged` or `ContextChanged`. Only an eligible result permits the cleanup lane to attempt the operation. Treat transport or discovery errors as a failed check.
 - A selection from Docker's `default` context retains its resolved endpoint. If `DOCKER_HOST` redirects `default`, revalidation returns `ContextChanged` before sending an Engine API request to the new endpoint. The context label and transport scheme are safe to show alongside that result.
-- Use the supported single-object Docker removal command or API with the validated context and full reference. Use ordinary container removal without removing volumes, ordinary volume removal, and image removal with pruning of parent images disabled. Keep Docker's dependency checks enabled and surface conflicts, including images with aliases that need explicit review. Treat an object that vanishes between check and execution as gone and report each outcome.
+- Use Docker's single-object Engine API with the validated context and full reference. Use ordinary container removal without removing volumes, ordinary volume removal, and image removal with pruning of parent images disabled. Keep Docker's dependency checks enabled and surface conflicts, including images with aliases that need explicit review. Treat an object that vanishes between check and execution as gone and report each outcome.
 - Docker volume identity evidence combines the name with the creation timestamp and driver metadata. Docker can report creation time at second precision and does not expose a local volume generation token. A same-name recreation with identical metadata within that precision can be indistinguishable. Docker's check and removal are separate operations. Keep this limitation in review and refresh the affected inventory after any attempted removal.
 
 ## Verification
 
-`cargo test --locked --lib docker` runs the fake Engine tests. The extensive test creates uniquely named, disposable containers, images and volumes in an explicitly selected Engine and cleans those fixtures up on exit. Use a Linux Docker Engine and an image that already exists in that Engine with `/bin/sh` and `sleep`. The default test image is `busybox:1.37`.
+`cargo test --locked --lib docker` runs the fake Engine tests. The extensive test uses the Docker CLI to create and clean up uniquely named disposable containers, images and volumes in an explicitly selected Engine. The provider itself connects directly to the Engine. Set `ZDIRSTAT_TEST_DOCKER_CLI` to an absolute CLI path to run the fixture with Docker absent from `PATH`. Use a Linux Docker Engine and an image that already exists in that Engine with `/bin/sh` and `sleep`. The default test image is `busybox:1.37`.
 
 ```sh
 ZDIRSTAT_TEST_DOCKER_CONTEXT=desktop-linux ZDIRSTAT_TEST_DOCKER_IMAGE=busybox:1.37 \

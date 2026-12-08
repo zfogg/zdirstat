@@ -1,29 +1,25 @@
 use std::error::Error;
-use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::process::Stdio;
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use process_wrap::std::CommandWrap;
-#[cfg(windows)]
-use process_wrap::std::JobObject;
-#[cfg(unix)]
-use process_wrap::std::ProcessGroup;
-use serde::Deserialize;
+use bollard::Docker;
+use bollard::errors::Error as BollardError;
+use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListVolumesOptions};
+use serde::Serialize;
+use tokio::runtime::{Builder, Handle, Runtime};
 
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+use super::context::{ContextStore, Endpoint};
+use super::transport;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockerErrorKind {
-    CliMissing,
     ContextUnavailable,
     EngineUnavailable,
     PermissionDenied,
     UnsupportedApi,
+    UnsupportedTransport,
     InvalidResponse,
     Incomplete,
     TimedOut,
@@ -50,7 +46,6 @@ impl DockerError {
 impl fmt::Display for DockerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reason = match self.kind {
-            DockerErrorKind::CliMissing => "Docker CLI executable was not found",
             DockerErrorKind::ContextUnavailable => "Docker context is unavailable",
             DockerErrorKind::EngineUnavailable => {
                 "Docker Engine is unavailable for the selected context"
@@ -59,7 +54,8 @@ impl fmt::Display for DockerError {
             DockerErrorKind::UnsupportedApi => {
                 "Docker Engine does not support an inventory API version"
             }
-            DockerErrorKind::InvalidResponse => "Docker returned an invalid or oversized response",
+            DockerErrorKind::UnsupportedTransport => "unsupported Docker endpoint transport",
+            DockerErrorKind::InvalidResponse => "Docker returned an invalid response",
             DockerErrorKind::Incomplete => "Docker inventory is incomplete",
             DockerErrorKind::TimedOut => "Docker did not respond before the timeout",
             DockerErrorKind::Io => "Docker I/O failed",
@@ -74,14 +70,6 @@ impl fmt::Display for DockerError {
 
 impl Error for DockerError {}
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(super) struct Endpoint {
-    pub host: String,
-    #[serde(rename = "SkipTLSVerify")]
-    skip_tls_verify: bool,
-}
-
 pub(super) trait Engine {
     fn context_name(&self) -> Result<String, DockerError>;
     fn endpoint(&self, context: &str) -> Result<Endpoint, DockerError>;
@@ -93,169 +81,69 @@ pub(super) trait Engine {
     ) -> Result<Vec<u8>, DockerError>;
 }
 
-/// Docker CLI and its Engine transport. The CLI resolves SSH, TCP/TLS, named
-/// pipes and Unix sockets using the selected context's existing configuration.
+/// Native Docker Engine access using existing Docker context configuration.
 #[derive(Debug, Clone)]
-pub struct DockerCli {
-    executable: OsString,
+pub struct DockerEngine {
     timeout: Duration,
 }
 
-impl Default for DockerCli {
+impl Default for DockerEngine {
     fn default() -> Self {
-        Self::new("docker")
-    }
-}
-
-impl DockerCli {
-    pub fn new(executable: impl Into<OsString>) -> Self {
         Self {
-            executable: executable.into(),
             timeout: DEFAULT_TIMEOUT,
         }
     }
+}
 
+impl DockerEngine {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    fn run(
+    pub(super) fn run<T: Send>(
         &self,
-        args: &[&str],
-        input: Option<&[u8]>,
-        operation: &'static str,
-        failed: DockerErrorKind,
-    ) -> Result<Vec<u8>, DockerError> {
-        let started = Instant::now();
-        let io_error = |_| DockerError::new(DockerErrorKind::Io, operation);
-        let timed_out = || DockerError::new(DockerErrorKind::TimedOut, operation);
-        let mut command = CommandWrap::with_new(&self.executable, |command| {
-            command
-                .args(args)
-                .stdin(if input.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-        });
-        #[cfg(windows)]
-        command.wrap(JobObject);
-        #[cfg(unix)]
-        command.wrap(ProcessGroup::leader());
-        let mut child = command.spawn().map_err(|error| {
-            DockerError::new(
-                match error.kind() {
-                    io::ErrorKind::NotFound => DockerErrorKind::CliMissing,
-                    io::ErrorKind::PermissionDenied => DockerErrorKind::PermissionDenied,
-                    _ => DockerErrorKind::Io,
-                },
-                operation,
-            )
-        })?;
-        let result = (|| {
-            // Keep stdin open while Docker proxies the response. Closing it
-            // early can interrupt the daemon connection on Docker Desktop.
-            let mut stdin = child.stdin().take();
-            if let (Some(input), Some(stdin)) = (input, &mut stdin) {
-                stdin
-                    .write_all(input)
-                    .map_err(|_| DockerError::new(failed, operation))?;
-            }
-
-            let stdout = child.stdout().take().expect("Docker stdout is piped");
-            let (send, receive) = mpsc::sync_channel(1);
-            thread::Builder::new()
-                .spawn(move || {
-                    let mut output = Vec::new();
-                    let result = stdout.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut output);
-                    let _ = send.send(result.map(|_| output));
-                })
-                .map_err(io_error)?;
-
-            // Wait for EOF before reaping the leader. A child may have exited
-            // while an SSH helper still owns the pipe.
-            let output = receive
-                .recv_timeout(self.timeout.saturating_sub(started.elapsed()))
-                .map_err(|error| match error {
-                    mpsc::RecvTimeoutError::Timeout => timed_out(),
-                    mpsc::RecvTimeoutError::Disconnected => {
-                        DockerError::new(DockerErrorKind::Io, operation)
-                    }
-                })?
-                .map_err(io_error)?;
-            if output.len() as u64 > MAX_RESPONSE_BYTES {
-                return Err(DockerError::new(
-                    DockerErrorKind::InvalidResponse,
-                    operation,
-                ));
-            }
-            let status = loop {
-                if let Some(status) = child.try_wait().map_err(io_error)? {
-                    break status;
-                }
-                let remaining = self.timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(timed_out());
-                }
-                thread::sleep(remaining.min(Duration::from_millis(10)));
-            };
-            if !status.success() {
-                return Err(DockerError::new(failed, operation));
-            }
-            Ok(output)
-        })();
-        if result.is_err() {
-            let _ = child.start_kill();
-            let _ = thread::Builder::new().spawn(move || child.wait());
+        task: impl FnOnce(&NativeEngine) -> Result<T, DockerError> + Send,
+    ) -> Result<T, DockerError> {
+        let execute = || {
+            let runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| DockerError::new(DockerErrorKind::Io, "start Docker runtime"))?;
+            task(&NativeEngine {
+                runtime,
+                store: ContextStore::from_env(),
+                timeout: self.timeout,
+            })
+        };
+        if Handle::try_current().is_ok() {
+            // The caller may already be running an async service. This provider
+            // is blocking, but it can never nest Tokio's block_on on that thread.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(execute)
+                    .join()
+                    .expect("Docker provider panicked")
+            })
+        } else {
+            execute()
         }
-        result
     }
 }
 
-impl Engine for DockerCli {
+pub(super) struct NativeEngine {
+    runtime: Runtime,
+    store: ContextStore,
+    timeout: Duration,
+}
+
+impl Engine for NativeEngine {
     fn context_name(&self) -> Result<String, DockerError> {
-        const OPERATION: &str = "resolve Docker context";
-        let data = self.run(
-            &["context", "show"],
-            None,
-            OPERATION,
-            DockerErrorKind::ContextUnavailable,
-        )?;
-        String::from_utf8(data)
-            .ok()
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty() && !name.contains(['\n', '\r']))
-            .ok_or_else(|| DockerError::new(DockerErrorKind::InvalidResponse, OPERATION))
+        self.store.current()
     }
 
     fn endpoint(&self, context: &str) -> Result<Endpoint, DockerError> {
-        const OPERATION: &str = "inspect Docker context";
-        let data = self.run(
-            &[
-                "--context",
-                context,
-                "context",
-                "inspect",
-                "--format",
-                "{{json .Endpoints.docker}}",
-                "--",
-                context,
-            ],
-            None,
-            OPERATION,
-            DockerErrorKind::ContextUnavailable,
-        )?;
-        let endpoint: Endpoint = decode(&data, OPERATION)?;
-        if endpoint.host.is_empty() {
-            return Err(DockerError::new(
-                DockerErrorKind::InvalidResponse,
-                OPERATION,
-            ));
-        }
-        Ok(endpoint)
+        self.store.endpoint(context)
     }
 
     fn get(
@@ -264,59 +152,108 @@ impl Engine for DockerCli {
         operation: &'static str,
         path: &str,
     ) -> Result<Vec<u8>, DockerError> {
-        let request = format!("GET {path} HTTP/1.0\r\nHost: docker\r\nConnection: close\r\n\r\n");
-        let response = self.run(
-            &["--context", context, "system", "dial-stdio"],
-            Some(request.as_bytes()),
-            operation,
-            DockerErrorKind::EngineUnavailable,
-        )?;
-        http_body(response, operation)
+        let endpoint = self.endpoint(context)?;
+        let connector = transport::Connector::new(endpoint, self.store.home.as_deref(), operation)?;
+        let route: hyper::http::uri::PathAndQuery = path
+            .parse()
+            .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))?;
+        let client = Docker::connect_with_custom_transport(
+            move |request: bollard::BollardRequest| {
+                let connector = connector.clone();
+                let route = route.clone();
+                async move { connector.request(request, route).await }
+            },
+            Some("http://docker"),
+            self.timeout.as_secs().max(1),
+            bollard::API_DEFAULT_VERSION,
+        )
+        .map_err(|error| classify(error, operation))?
+        .with_timeout(self.timeout);
+
+        let resource = if path == "/version" {
+            "version"
+        } else {
+            path[1..]
+                .split_once('/')
+                .map_or("", |(_, resource)| resource)
+        };
+        // The selected path carries the negotiated version and repeatable df
+        // filters. Bollard supplies the response model for each native request.
+        self.runtime.block_on(async {
+            tokio::time::timeout(self.timeout, async {
+                match resource {
+                    "version" => encode(client.version().await, operation),
+                    "info" => encode(client.info().await, operation),
+                    "containers/json?all=1&size=1" | "containers/json?all=1" => encode(
+                        client
+                            .list_containers(Some(ListContainersOptions {
+                                all: true,
+                                size: resource.ends_with("&size=1"),
+                                ..Default::default()
+                            }))
+                            .await,
+                        operation,
+                    ),
+                    "images/json?all=1&digests=1&manifests=1" => encode(
+                        client
+                            .list_images(Some(ListImagesOptions {
+                                all: true,
+                                digests: true,
+                                manifests: true,
+                                ..Default::default()
+                            }))
+                            .await,
+                        operation,
+                    ),
+                    "volumes" => encode(
+                        client.list_volumes(None::<ListVolumesOptions>).await,
+                        operation,
+                    ),
+                    path if path.starts_with("system/df?type=") => {
+                        encode(client.df(None).await, operation)
+                    }
+                    _ => Err(DockerError::new(
+                        DockerErrorKind::InvalidResponse,
+                        operation,
+                    )),
+                }
+            })
+            .await
+            .map_err(|_| DockerError::new(DockerErrorKind::TimedOut, operation))?
+        })
     }
 }
 
-fn http_body(mut response: Vec<u8>, operation: &'static str) -> Result<Vec<u8>, DockerError> {
-    let invalid = || DockerError::new(DockerErrorKind::InvalidResponse, operation);
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut parsed = httparse::Response::new(&mut headers);
-    let length = match parsed.parse(&response).map_err(|_| invalid())? {
-        httparse::Status::Complete(length) => length,
-        httparse::Status::Partial => return Err(invalid()),
-    };
-    if parsed.code != Some(200) {
-        let kind = match parsed.code {
-            Some(401 | 403) => DockerErrorKind::PermissionDenied,
-            _ => DockerErrorKind::EngineUnavailable,
-        };
-        return Err(DockerError {
-            kind,
-            operation,
-            http_status: parsed.code,
-        });
-    }
+fn encode<T: Serialize>(
+    result: Result<T, BollardError>,
+    operation: &'static str,
+) -> Result<Vec<u8>, DockerError> {
+    serde_json::to_vec(&result.map_err(|error| classify(error, operation))?)
+        .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))
+}
 
-    // Docker honors HTTP/1.0 close framing. Reject any unexpected transfer
-    // encoding and detect truncation when Content-Length is present.
-    let mut lengths = parsed
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("Content-Length"));
-    if let Some(header) = lengths.next() {
-        let expected = std::str::from_utf8(header.value)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok());
-        if expected != Some(response.len() - length) || lengths.next().is_some() {
-            return Err(invalid());
+fn classify(error: BollardError, operation: &'static str) -> DockerError {
+    let kind = match error {
+        BollardError::DockerResponseServerError { status_code, .. } => {
+            return DockerError {
+                kind: match status_code {
+                    401 | 403 => DockerErrorKind::PermissionDenied,
+                    _ => DockerErrorKind::EngineUnavailable,
+                },
+                operation,
+                http_status: Some(status_code),
+            };
         }
-    }
-    if parsed
-        .headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case("Transfer-Encoding"))
-    {
-        return Err(invalid());
-    }
-    Ok(response.split_off(length))
+        BollardError::RequestTimeoutError => DockerErrorKind::TimedOut,
+        BollardError::IOError { err } if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            DockerErrorKind::PermissionDenied
+        }
+        BollardError::JsonDataError { .. } | BollardError::JsonSerdeError { .. } => {
+            DockerErrorKind::InvalidResponse
+        }
+        _ => DockerErrorKind::EngineUnavailable,
+    };
+    DockerError::new(kind, operation)
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(
@@ -329,74 +266,163 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
+    use crate::docker::inventory;
 
+    fn engine(listener: &TcpListener, timeout: Duration) -> NativeEngine {
+        NativeEngine {
+            runtime: Builder::new_current_thread().enable_all().build().unwrap(),
+            store: ContextStore::fixture(format!("tcp://{}", listener.local_addr().unwrap())),
+            timeout,
+        }
+    }
+
+    fn serve(listener: TcpListener, responses: &[(&str, &str, &str)]) {
+        for &(path, status, body) in responses {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            respond(socket, path, status, body);
+        }
+    }
+
+    fn respond(mut socket: impl std::io::Read + Write, path: &str, status: &str, body: &str) {
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn deadline_covers_stdout_inherited_after_cli_exits() {
-        #[cfg(unix)]
-        let (cli, args) = ("sh", &["-c", "sleep 6 & exit 0"][..]);
-        #[cfg(windows)]
-        let (cli, args) = (
-            "cmd.exe",
-            &[
-                "/d",
-                "/c",
-                "start",
-                "/b",
-                "ping.exe",
-                "-n",
-                "7",
-                "127.0.0.1",
-            ][..],
-        );
-
-        let started = Instant::now();
-        let error = DockerCli::new(cli)
-            .with_timeout(Duration::from_secs(1))
-            .run(
-                args,
-                None,
-                "fake Docker CLI",
-                DockerErrorKind::EngineUnavailable,
-            )
-            .unwrap_err();
-        assert_eq!(error.kind, DockerErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(4), "{started:?}");
+    fn native_inventory_connects_to_a_unix_docker_socket() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("docker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let engine = NativeEngine {
+            runtime: Builder::new_current_thread().enable_all().build().unwrap(),
+            store: ContextStore::fixture(format!("unix://{}", path.display())),
+            timeout: Duration::from_secs(3),
+        };
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            respond(
+                socket,
+                "/version",
+                "200 OK",
+                r#"{"ApiVersion":"1.49","MinAPIVersion":"1.40"}"#,
+            );
+        });
+        let data = engine
+            .get("default", "read Unix fixture", "/version")
+            .unwrap();
+        let version: serde_json::Value = decode(&data, "read Unix fixture").unwrap();
+        assert_eq!(version["ApiVersion"], "1.49");
+        server.join().unwrap();
     }
 
     #[test]
-    fn http_close_framing_and_errors() {
-        for (response, expected) in [
-            (&b"HTTP/1.0 200 OK\r\n\r\n{}"[..], Ok(b"{}".to_vec())),
-            (
-                b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-                Ok(b"{}".to_vec()),
-            ),
-            (
-                b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n{}",
-                Err(DockerErrorKind::InvalidResponse),
-            ),
-            (
-                b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
-                Err(DockerErrorKind::InvalidResponse),
-            ),
-            (
-                b"HTTP/1.0 403 Forbidden\r\n\r\nsecret",
-                Err(DockerErrorKind::PermissionDenied),
-            ),
-            (
-                b"HTTP/1.0 503 Unavailable\r\n\r\nsecret",
-                Err(DockerErrorKind::EngineUnavailable),
-            ),
-            (
-                b"HTTP/1.0 200 OK\r\n",
-                Err(DockerErrorKind::InvalidResponse),
-            ),
-        ] {
-            assert_eq!(
-                http_body(response.to_vec(), "test").map_err(|error| error.kind),
-                expected
-            );
-        }
+    fn native_inventory_uses_negotiated_docker_api_and_filtered_disk_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = engine(&listener, Duration::from_secs(3));
+        let server = thread::spawn(move || {
+            serve(
+                listener,
+                &[
+                    (
+                        "/version",
+                        "200 OK",
+                        r#"{"ApiVersion":"1.41","MinAPIVersion":"1.40"}"#,
+                    ),
+                    (
+                        "/v1.41/info",
+                        "200 OK",
+                        r#"{"ID":"fixture","SecurityOptions":["name=rootless"]}"#,
+                    ),
+                    ("/v1.41/containers/json?all=1&size=1", "200 OK", "[]"),
+                    (
+                        "/v1.41/images/json?all=1&digests=1&manifests=1",
+                        "200 OK",
+                        "[]",
+                    ),
+                    (
+                        "/v1.41/volumes",
+                        "200 OK",
+                        r#"{"Volumes":[],"Warnings":[]}"#,
+                    ),
+                    (
+                        "/v1.41/system/df?type=image&type=volume",
+                        "200 OK",
+                        r#"{"Images":[],"Volumes":[]}"#,
+                    ),
+                    (
+                        "/v1.41/info",
+                        "200 OK",
+                        r#"{"ID":"fixture","SecurityOptions":["name=rootless"]}"#,
+                    ),
+                ],
+            )
+        });
+        let inventory = inventory::read(&engine, None, None).unwrap().unwrap();
+        assert_eq!(inventory.context.name(), "default");
+        assert_eq!(inventory.context.transport(), Some("tcp"));
+        assert!(inventory.context.rootless());
+        assert!(inventory.objects.is_empty());
+        assert!(inventory.disk_usage_error.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn native_inventory_redacts_engine_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = engine(&listener, Duration::from_secs(3));
+        let server = thread::spawn(move || {
+            serve(
+                listener,
+                &[(
+                    "/version",
+                    "403 Forbidden",
+                    r#"{"message":"private endpoint token"}"#,
+                )],
+            )
+        });
+        let error = inventory::read(&engine, None, None).unwrap_err();
+        assert_eq!(error.kind, DockerErrorKind::PermissionDenied);
+        assert_eq!(error.http_status, Some(403));
+        assert!(!format!("{error} {error:?}").contains("private endpoint token"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn native_timeout_includes_an_incomplete_http_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let engine = engine(&listener, Duration::from_millis(300));
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            writeln!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r").unwrap();
+            let _ = stopped.recv_timeout(Duration::from_secs(3));
+        });
+        let error = engine
+            .get("default", "read fixture", "/version")
+            .unwrap_err();
+        assert_eq!(error.kind, DockerErrorKind::TimedOut);
+        stop.send(()).unwrap();
+        server.join().unwrap();
     }
 }

@@ -1,22 +1,26 @@
 use std::process::{Command, Output};
 
 use zdirstat::docker::{
-    DockerActivity, DockerCli, DockerDisposition, DockerErrorKind, DockerInventory, DockerKind,
+    DockerActivity, DockerDisposition, DockerEngine, DockerErrorKind, DockerInventory, DockerKind,
     DockerObject, DockerReclaim, DockerRevalidation,
 };
 
 #[test]
-fn missing_cli_is_distinct_from_an_engine_error() {
-    let temp = tempfile::tempdir().unwrap();
-    let cli = DockerCli::new(temp.path().join("missing-docker"));
-    let error = cli.inventory(None).unwrap_err();
-    assert_eq!(error.kind, DockerErrorKind::CliMissing);
+fn missing_docker_context_is_reported_without_an_engine_connection() {
+    let temp = tempfile::Builder::new()
+        .prefix("zdirstat-unknown-context-")
+        .tempdir()
+        .unwrap();
+    let name = temp.path().file_name().unwrap().to_str().unwrap();
+    let error = DockerEngine::default().inventory(Some(name)).unwrap_err();
+    assert_eq!(error.kind, DockerErrorKind::ContextUnavailable);
 }
 
 mod extensive {
     use super::*;
 
     struct Fixture {
+        executable: std::ffi::OsString,
         context: String,
         containers: Vec<String>,
         tags: Vec<String>,
@@ -25,7 +29,7 @@ mod extensive {
 
     impl Fixture {
         fn command(&self, args: &[&str]) -> Output {
-            Command::new("docker")
+            Command::new(&self.executable)
                 .args(["--context", &self.context])
                 .args(args)
                 .output()
@@ -92,6 +96,8 @@ mod extensive {
         let held_volume = format!("{name}-held");
         let unused_volume = format!("{name}-unused");
         let fixture = Fixture {
+            executable: std::env::var_os("ZDIRSTAT_TEST_DOCKER_CLI")
+                .unwrap_or_else(|| "docker".into()),
             context,
             containers: vec![active.clone(), stopped.clone()],
             tags: vec![used_tag.clone(), unused_tag.clone()],
@@ -160,7 +166,7 @@ mod extensive {
         ]);
         fixture.docker(&["start", "--attach", &stopped]);
 
-        let cli = DockerCli::default();
+        let cli = DockerEngine::default();
         let inventory = cli.inventory(Some(&fixture.context)).unwrap();
         assert_eq!(inventory.context.name(), fixture.context);
         assert_eq!(inventory.disk_usage_error, None);

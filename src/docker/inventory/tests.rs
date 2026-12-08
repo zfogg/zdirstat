@@ -72,7 +72,7 @@ impl Engine for Fake {
         Ok(self.context.to_owned())
     }
 
-    fn endpoint(&self, context: &str) -> Result<super::super::engine::Endpoint, DockerError> {
+    fn endpoint(&self, context: &str) -> Result<super::super::context::Endpoint, DockerError> {
         assert_eq!(context, self.context);
         Ok(serde_json::from_value(json!({"Host": self.endpoint, "SkipTLSVerify": false})).unwrap())
     }

@@ -1,19 +1,23 @@
 //! Read-only Docker cleanup discovery and pre-execution revalidation.
 
+mod context;
 mod engine;
 mod inventory;
+mod ssh;
+mod tls;
+mod transport;
 
 use std::fmt;
 use std::time::SystemTime;
 
 use engine::Engine;
-pub use engine::{DockerCli, DockerError, DockerErrorKind};
+pub use engine::{DockerEngine, DockerError, DockerErrorKind};
 
 /// The effective Docker context and Engine at observation time.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DockerContext {
     name: String,
-    endpoint: engine::Endpoint,
+    endpoint: context::Endpoint,
     daemon_id: String,
     rootless: bool,
 }
@@ -26,7 +30,7 @@ impl DockerContext {
     /// The endpoint scheme, for example `ssh`, `tcp`, `unix` or `npipe`.
     pub fn transport(&self) -> Option<&str> {
         let (scheme, _) = self.endpoint.host.split_once("://")?;
-        matches!(scheme, "ssh" | "tcp" | "unix" | "npipe").then_some(scheme)
+        matches!(scheme, "ssh" | "tcp" | "http" | "https" | "unix" | "npipe").then_some(scheme)
     }
 
     pub fn rootless(&self) -> bool {
@@ -174,11 +178,13 @@ pub enum DockerRevalidation {
     Gone,
 }
 
-impl DockerCli {
+impl DockerEngine {
     /// Inventory the selected context, or Docker's effective context with `None`.
     pub fn inventory(&self, context: Option<&str>) -> Result<DockerInventory, DockerError> {
-        inventory::read(self, context, None).map(|inventory| {
-            inventory.expect("context cannot mismatch without an expected identity")
+        self.run(|engine| {
+            inventory::read(engine, context, None).map(|inventory| {
+                inventory.expect("context cannot mismatch without an expected identity")
+            })
         })
     }
 
@@ -188,7 +194,7 @@ impl DockerCli {
         &self,
         selected: &DockerObjectRef,
     ) -> Result<DockerRevalidation, DockerError> {
-        revalidate(self, selected)
+        self.run(|engine| revalidate(engine, selected))
     }
 }
 
