@@ -10,10 +10,18 @@ make format
 make format-check
 make lint
 cargo fmt --all -- --check
-cargo test --locked --workspace
+make test
 ```
 
 `make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the staged local commands. Both require `--scan PATH` and share a snapshot provider. The binary reports an error until [#27](https://github.com/zfogg/zdirstat/issues/27) wires production scanning and output.
+
+## Test suites
+
+- `make test` runs the same default Cargo suite as CI, including doctests.
+- `make test-extensive` runs only ignored tests in an `extensive` module. Add `#[ignore = "extensive"]` to each `#[test]` in that suite.
+- `make test-benchmarks` runs only ignored tests in a `benchmark` module, with release optimization. Add `#[ignore = "benchmark"]` to each `#[test]` in that suite.
+
+Put each opt-in test in exactly one of the two named modules. Rust skips both suites by default, and each opt-in target filters by the module name and requires the test to be ignored. [Rust test filtering](https://doc.rust-lang.org/rustc/tests/index.html)
 
 ## Compiler cache
 

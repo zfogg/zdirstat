@@ -1,6 +1,6 @@
 DEBUG ?= 1
 
-.PHONY: build format format-check setup lint
+.PHONY: build format format-check setup lint test test-extensive test-benchmarks
 
 build:
 ifeq ($(DEBUG),1)
@@ -28,3 +28,12 @@ endif
 
 lint:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+
+test:
+	cargo test --locked --workspace
+
+test-extensive:
+	cargo test --locked --workspace --lib --bins --tests -- --ignored extensive::
+
+test-benchmarks:
+	cargo test --locked --workspace --release --lib --bins --tests -- --ignored benchmark::
