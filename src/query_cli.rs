@@ -10,10 +10,9 @@ use clap_builder::{
 };
 use serde_json::{Value, json};
 use zdirstat::{
-    index::Index,
     map::{Glyphs, escape_label},
     palette::TerminalPalette,
-    query::{self, Filters, Hit, Page, Query, Source, View},
+    query::{self, Backend, Filters, Hit, Page, Query, View},
     snapshot::{ByteMetric, EntryKind},
     tui::{self, FrameError, Options},
 };
@@ -27,6 +26,7 @@ pub fn args() -> [Arg; 7] {
             .value_parser(["search", "locate", "list"])
             .conflicts_with_all([
                 "volumes",
+                "candidates",
                 "scan",
                 "output-file",
                 "format",
@@ -102,7 +102,11 @@ pub fn run(
             .unwrap_or_default(),
         scope: args
             .get_one::<PathBuf>("path")
-            .map(|path| query::absolute_scope(path))
+            .map(|path| {
+                let expanded = crate::local_input::expand_home(path)
+                    .map_err(|error| query::Error::Source(Box::new(error)))?;
+                query::absolute_scope(&expanded)
+            })
             .transpose()?,
         metric,
         filters: Filters::parse(&filter_text)?,
@@ -112,18 +116,13 @@ pub fn run(
         .get_one::<PathBuf>("index-file")
         .cloned()
         .ok_or("indexed views require --index-file DB")?;
-    let connect = move || -> Result<Box<dyn Source>, query::Error> {
-        let read = Index::read_existing(&database).map_err(|error| {
-            query::Error::Source(format!("cannot read index {database:?}: {error}").into())
-        })?;
-        Ok(Box::new(read))
-    };
+    let backend = Box::new(query::Local(database));
     if args.get_flag("tui") {
         let vim = config_cli::startup(args)?
             .open(config_cli::scope(args))?
             .vim_bindings()?;
         return tui::run_search(
-            connect,
+            backend,
             query,
             filter_text,
             limit,
@@ -138,9 +137,7 @@ pub fn run(
         );
     }
 
-    let read = connect()?;
-    let page = query::page(
-        read.as_ref(),
+    let page = backend.page(
         &query,
         limit,
         args.get_one::<String>("cursor").map(String::as_str),

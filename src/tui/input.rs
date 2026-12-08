@@ -265,7 +265,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         ],
         Search => &[
             (Group::Global, QUIT),
-            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT],
+            ),
             (
                 Group::Navigation,
                 &[

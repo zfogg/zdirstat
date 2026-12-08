@@ -109,6 +109,73 @@ pub trait Source {
     }
 }
 
+/// The report and map operations shared by stdout and the terminal UI.
+pub trait Backend: Send {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, Error>;
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Error>;
+}
+
+/// Each call opens a fresh, pinned, read-only SQLite transaction.
+pub struct Local(pub PathBuf);
+
+impl Local {
+    fn open(&self) -> Result<index::Read, Error> {
+        index::Index::read_existing(&self.0).map_err(|error| {
+            Error::Source(format!("cannot read index {:?}: {error}", self.0).into())
+        })
+    }
+}
+
+impl Backend for Local {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, Error> {
+        cancelled(cancel)?;
+        page(&self.open()?, query, limit, cursor, cancel)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Error> {
+        cancelled(cancel)?;
+        let read = self.open()?;
+        check_revision(&read, revision)?;
+        let snapshot = read
+            .snapshot_with(&hit.root, |_| {
+                if cancel() {
+                    Err(
+                        std::io::Error::new(std::io::ErrorKind::Interrupted, "map jump cancelled")
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(index_error)?;
+        cancelled(cancel)?;
+        hit.check_snapshot(snapshot)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CandidateMatch {
     pub entry: EntryId,
@@ -118,6 +185,15 @@ pub struct CandidateMatch {
 impl From<index::Error> for Error {
     fn from(error: index::Error) -> Self {
         Self::Source(Box::new(error))
+    }
+}
+
+fn index_error(error: index::Error) -> Error {
+    if matches!(&error, index::Error::Scan(error) if error.kind() == std::io::ErrorKind::Interrupted)
+    {
+        Error::Cancelled
+    } else {
+        error.into()
     }
 }
 
@@ -146,6 +222,39 @@ impl Source for index::Read {
 
     fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {
         Ok(self.snapshot(root)?)
+    }
+
+    fn candidates(
+        &self,
+        root: &Path,
+        category: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<CandidateMatch>, Error> {
+        use crate::candidates::{Reason, Report, Rules};
+
+        let reason = match category {
+            "large" => Reason::Large,
+            "temporary" => Reason::Temporary,
+            "cache" => Reason::Cache,
+            "build" => Reason::Build,
+            _ => {
+                return Err(Error::Invalid(
+                    "category must be large, temporary, cache or build",
+                ));
+            }
+        };
+        let report = Report::from_index_cancellable(self, root, &Rules::default(), cancel)
+            .map_err(index_error)?
+            .ok_or_else(|| Error::Unindexed(root.to_path_buf()))?;
+        Ok(report
+            .candidates()
+            .iter()
+            .filter(|item| item.reasons.contains(&reason))
+            .map(|item| CandidateMatch {
+                entry: item.id,
+                reason: reason.description().to_owned(),
+            })
+            .collect())
     }
 
     fn orders_by_native_path(&self) -> bool {
@@ -262,8 +371,11 @@ impl Hit {
 
     pub fn map(&self, source: &dyn Source, revision: Revision) -> Result<Snapshot, Error> {
         check_revision(source, revision)?;
-        source
-            .snapshot(&self.root)?
+        self.check_snapshot(source.snapshot(&self.root)?)
+    }
+
+    pub(crate) fn check_snapshot(&self, snapshot: Option<Snapshot>) -> Result<Snapshot, Error> {
+        snapshot
             .filter(|snapshot| {
                 snapshot
                     .entry(self.indexed.entry.id)

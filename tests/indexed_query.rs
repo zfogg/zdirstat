@@ -592,3 +592,84 @@ fn indexed_reopen_search_baseline() {
         deep.hits[0].indexed.entry.id
     );
 }
+
+#[test]
+fn cli_category_filter_uses_candidate_provider_and_keeps_grouped_matches() {
+    let fixture = Fixture::new();
+    let root = &fixture.first;
+    let cache_root = root.join(".cache");
+    fs::create_dir_all(&cache_root).unwrap();
+    fs::write(cache_root.join("artifact.bin"), b"cache").unwrap();
+    let index = Index::open(&fixture.db).unwrap();
+    index
+        .commit(&[index.scan(root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let report = json(
+        fixture
+            .cli()
+            .args([
+                "--view",
+                "list",
+                "--filter",
+                "category=cache",
+                "--filter",
+                "hidden=true",
+                "--results",
+                "json",
+            ])
+            .arg(root)
+            .output()
+            .unwrap(),
+    );
+    let hits = report["hits"].as_array().unwrap();
+    assert!(
+        hits.iter()
+            .any(|hit| hit["path"]["text"].as_str().unwrap().ends_with(".cache"))
+    );
+    assert!(hits.iter().any(|hit| {
+        hit["path"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("artifact.bin")
+            && hit["candidate_reason"].is_string()
+    }));
+    assert!(
+        hits.iter()
+            .all(|hit| !hit["path"]["text"].as_str().unwrap().ends_with(".log"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn searches_independent_volume_identities() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    if fs::metadata(other.path()).unwrap().dev() == fs::metadata(&fixture.first).unwrap().dev() {
+        return;
+    }
+    fs::write(other.path().join("Café.log"), b"tmpfs").unwrap();
+    let index = Index::open(&fixture.db).unwrap();
+    index
+        .commit(&[index
+            .scan(other.path(), |_| ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    let hits = query::page(
+        &fixture.read(),
+        &query(View::Locate, "Café.log", ""),
+        10,
+        None,
+        &|| false,
+    )
+    .unwrap()
+    .hits;
+    assert_eq!(hits.len(), 3);
+    let volumes: std::collections::HashSet<_> = hits
+        .iter()
+        .map(|hit| hit.indexed.entry.object.unwrap().volume)
+        .collect();
+    assert_eq!(volumes.len(), 2);
+}

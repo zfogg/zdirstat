@@ -26,7 +26,7 @@ use crate::{
     index::Revision,
     map::{Glyphs, StyleRole, escape_label},
     palette::TerminalPalette,
-    query::{self, Filters, Hit, Page, Query, Source, View},
+    query::{self, Backend, Filters, Hit, Page, Query, View},
     snapshot::{EntryId, EntryKind, Snapshot},
 };
 
@@ -34,13 +34,14 @@ use super::{
     Direction, FrameError, MapApp, MapState, Options, Outcome, TerminalMapSource,
     input::{Action, Context, Input, LineEditor, ShortcutHelp},
     terminal::{cell_aspect, with_terminal},
+    widgets::path_header,
 };
 
 const POLL: Duration = Duration::from_millis(24);
 type Result<T> = std::result::Result<T, query::Error>;
 
 pub fn run_search(
-    open: impl Fn() -> Result<Box<dyn Source>> + Send + 'static,
+    backend: Box<dyn Backend>,
     query: Query,
     filter_text: String,
     limit: u32,
@@ -54,7 +55,7 @@ pub fn run_search(
         );
     }
     with_terminal("indexed search", options.mouse, |terminal| {
-        let worker = Worker::start(open)?;
+        let worker = Worker::start(backend)?;
         let mut view = Search::new(query, filter_text, limit, vim);
         let mut maps = HashMap::new();
         if view.query.view == View::Locate && view.query.text.is_empty() {
@@ -63,14 +64,14 @@ pub fn run_search(
             view.submit(&worker, None, false);
         }
         loop {
-            if let Some(reply) = worker.reply()? {
-                if let Some((root, revision, id, snapshot)) = view.receive(reply) {
-                    let state = maps
-                        .remove(&root)
-                        .and_then(|(previous, state)| (previous == revision).then_some(state));
-                    let state = map(terminal, &snapshot, id, state, options, palette, vim)?;
-                    maps.insert(root, (revision, state));
-                }
+            if let Some(reply) = worker.reply()?
+                && let Some((root, revision, id, snapshot)) = view.receive(reply)
+            {
+                let state = maps
+                    .remove(&root)
+                    .and_then(|(previous, state)| (previous == revision).then_some(state));
+                let state = map(terminal, &snapshot, id, state, options, palette, vim)?;
+                maps.insert(root, (revision, state));
             }
             terminal.draw(|frame| view.draw(frame, palette, options.glyphs))?;
             if view.pending && !event::poll(POLL)? {
@@ -100,7 +101,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(open: impl Fn() -> Result<Box<dyn Source>> + Send + 'static) -> io::Result<Self> {
+    fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
         let (jobs, next) = mpsc::channel();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -112,19 +113,11 @@ impl Worker {
                 while let Ok(job) = next.recv() {
                     let reply = match job {
                         Request::Page(query, limit, cursor) => {
-                            Reply::Page(query::cancelled(&cancelled).and_then(|()| {
-                                query::page(
-                                    open()?.as_ref(),
-                                    &query,
-                                    limit,
-                                    cursor.as_deref(),
-                                    &cancelled,
-                                )
-                            }))
+                            Reply::Page(backend.page(&query, limit, cursor.as_deref(), &cancelled))
                         }
                         Request::Jump(hit, revision) => {
                             Reply::Jump(query::cancelled(&cancelled).and_then(|()| {
-                                let snapshot = hit.map(open()?.as_ref(), revision)?;
+                                let snapshot = backend.jump(&hit, revision, &cancelled)?;
                                 query::cancelled(&cancelled)?;
                                 Ok((hit.root, revision, hit.indexed.entry.id, snapshot))
                             }))
@@ -390,12 +383,12 @@ impl Search {
                     );
                 }
             }
-            Action::PageUp if self.focus == Focus::Results => {
+            Action::PageUp | Action::Move(Direction::Left) if self.focus == Focus::Results => {
                 if let Some(cursor) = self.previous.last().cloned() {
                     self.submit(worker, cursor, false);
                 }
             }
-            Action::PageDown if self.focus == Focus::Results => {
+            Action::PageDown | Action::Move(Direction::Right) if self.focus == Focus::Results => {
                 if let Some(cursor) = self.page.as_ref().and_then(|page| page.next.clone()) {
                     self.submit(worker, Some(cursor), false);
                 }
@@ -432,7 +425,6 @@ impl Search {
         );
         let context = self.context();
         let key = |action| self.input.key_label(context, action);
-        let title = format!("{view}  |  {scope}");
         let header = area.height.min(4);
         let footer = u16::from(area.height > 1);
         let body = Rect {
@@ -440,7 +432,13 @@ impl Search {
             height: area.height.saturating_sub(header + footer),
             ..area
         };
-        line(frame, row(area, 0), &title, style(StyleRole::Focus));
+        path_header(
+            frame.buffer_mut(),
+            row(area, 0),
+            &format!("{view}  |  "),
+            &scope,
+            style(StyleRole::Focus),
+        );
 
         let text_label = if self.query.view == View::List {
             "Query (list uses filters)"
@@ -609,13 +607,19 @@ impl Search {
             let marker = if active { '>' } else { ' ' };
             let path = escape_label(hit.indexed.entry.path.as_os_str(), glyphs);
             let bytes = query::bytes(hit.sizes().get(self.query.metric));
-            let content = format!("{marker} {bytes:>10}  {path}");
+            let prefix = format!("{marker} {bytes:>10}  ");
             let row_style = if active {
                 style(StyleRole::Selection).add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 style(StyleRole::Text)
             };
-            line(frame, row(list, (i - start) as u16), &content, row_style);
+            path_header(
+                frame.buffer_mut(),
+                row(list, (i - start) as u16),
+                &prefix,
+                &path,
+                row_style,
+            );
         }
         if !details.is_empty() {
             let entry = &selected.indexed.entry;
@@ -724,5 +728,119 @@ fn map(
                 Outcome::Wait | Outcome::Config => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        index::Index,
+        map::TileId,
+        palette::{ColorDepth, Theme},
+        snapshot::ByteMetric,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use std::{fs, ops::ControlFlow, time::Instant};
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn wait(worker: &Worker) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(reply) = worker.reply().unwrap() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "query worker did not reply");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn render(search: &mut Search, width: u16, height: u16, theme: Theme) -> String {
+        let palette = TerminalPalette {
+            theme,
+            depth: ColorDepth::TrueColor,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| search.draw(frame, palette, Glyphs::Utf8))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn interactive_edit_page_help_and_map_jump_use_the_committed_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("root");
+        let sub = root.join("reports");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("01-report"), b"first").unwrap();
+        fs::write(sub.join("02-report"), b"second").unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+
+        let worker = Worker::start(Box::new(query::Local(database))).unwrap();
+        let mut search = Search::new(
+            Query {
+                view: View::Search,
+                text: "".into(),
+                scope: None,
+                metric: ByteMetric::Apparent,
+                filters: Filters::parse("type=file").unwrap(),
+            },
+            "type=file".into(),
+            1,
+            false,
+        );
+        search.event(&key(KeyCode::Char('/')), &worker);
+        search.event(&Event::Paste("report".into()), &worker);
+        search.event(&key(KeyCode::Char('?')), &worker);
+        assert!(search.help.is_open());
+        search.event(&Event::Paste("discard this paste".into()), &worker);
+        search.event(&key(KeyCode::Esc), &worker);
+        assert_eq!(search.text.text(), "report");
+        search.event(&key(KeyCode::Enter), &worker);
+        assert!(search.receive(wait(&worker)).is_none());
+        let wide = render(&mut search, 120, 30, Theme::Dark);
+        assert!(
+            wide.contains("01-report") && wide.contains("5 B apparent"),
+            "{wide}"
+        );
+        let narrow = render(&mut search, 38, 10, Theme::Light);
+        assert!(
+            narrow.contains("Page 1") && narrow.contains("Enter Map"),
+            "{narrow}"
+        );
+
+        search.event(&key(KeyCode::PageDown), &worker);
+        assert!(search.receive(wait(&worker)).is_none());
+        assert_eq!(search.previous.len(), 1);
+        search.event(&key(KeyCode::Enter), &worker);
+        let (_, _, id, snapshot) = search.receive(wait(&worker)).unwrap();
+        let mut map = MapState::new(&snapshot);
+        map.jump(&snapshot, id);
+        assert_eq!(map.selection(), Some(TileId::Entry(id)));
+        assert_eq!(snapshot.entry(id).unwrap().path, sub.join("02-report"));
+        assert_eq!(snapshot.entry(map.root()).unwrap().path, sub);
+        assert_eq!(search.previous.len(), 1);
+        assert_eq!(search.selection, 0);
+
+        search.event(&key(KeyCode::PageUp), &worker);
+        search.receive(wait(&worker));
+        assert!(search.previous.is_empty());
     }
 }
