@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod map;
 pub mod palette;
 pub mod png_export;

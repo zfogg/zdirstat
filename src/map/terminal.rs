@@ -4,7 +4,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{AgeBand, CellRect, CellTile, Layout, LayoutRect, TerminalFrame, TileId, Treemap};
-use crate::snapshot::{ByteMetric, Bytes, Snapshot};
+use crate::snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot};
 
 /// Physical geometry normalized to a cell width of one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,14 +279,21 @@ pub struct TerminalText {
 
 impl TerminalText {
     pub fn legend(self, requested: ByteMetric, effective: ByteMetric) -> String {
-        let area = metric_name(effective);
+        self.legend_with_area(
+            requested,
+            effective,
+            &format!("{} bytes", metric_name(effective)),
+        )
+    }
+
+    fn legend_with_area(self, requested: ByteMetric, effective: ByteMetric, area: &str) -> String {
         let fallback = if requested != effective {
             " (allocated unavailable)"
         } else {
             ""
         };
         let age_legend = self.age_legend();
-        format!("Area: {area} bytes{fallback}\n{age_legend}")
+        format!("Area: {area}{fallback}\n{age_legend}")
     }
 
     pub fn age_legend(self) -> String {
@@ -352,7 +359,8 @@ impl TerminalText {
             }
             let name = match tile.id {
                 TileId::Entry(id) => snapshot.entry(id).map_or_else(String::new, |entry| {
-                    let name = entry.path.file_name().unwrap_or(entry.path.as_os_str());
+                    let path = snapshot.display_path(entry);
+                    let name = path.file_name().unwrap_or(path.as_os_str());
                     escape_label(name, self.glyphs)
                 }),
                 TileId::Group(_) => "Other items".to_owned(),
@@ -408,12 +416,20 @@ impl TerminalText {
             writeln!(
                 output,
                 "{}",
-                escape_label(root.path.as_os_str(), self.glyphs)
+                escape_label(snapshot.display_path(root).as_os_str(), self.glyphs)
             )
             .unwrap();
             let sizes = root.subtree_bytes;
             writeln!(output, "Allocated: {}", bytes_label(sizes.allocated)).unwrap();
             writeln!(output, "Apparent: {}", bytes_label(sizes.apparent)).unwrap();
+            if let Some(archive) = snapshot.archive() {
+                writeln!(
+                    output,
+                    "Container file length: {} B",
+                    archive.container_bytes()
+                )
+                .unwrap();
+            }
             writeln!(output, "Coverage: {}", root.coverage.as_str()).unwrap();
             let unknown = layout.entries_without_bytes(snapshot).count();
             if unknown > 0 {
@@ -471,7 +487,12 @@ impl TerminalText {
                 output.push('\n');
             }
         }
-        writeln!(output, "{}", self.legend(requested, layout.metric)).unwrap();
+        let legend = if snapshot.archive().is_some() && layout.metric == ByteMetric::Apparent {
+            self.legend_with_area(requested, layout.metric, ARCHIVE_METRIC_LABEL)
+        } else {
+            self.legend(requested, layout.metric)
+        };
+        writeln!(output, "{legend}").unwrap();
         output
     }
 }
