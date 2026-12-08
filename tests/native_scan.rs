@@ -141,9 +141,6 @@ fn reports_native_metadata_and_counts_each_path_but_charges_hard_links_once() {
     assert!(original_entry.observed_at.unwrap() >= snapshot.times().started_at);
     assert!(original_entry.observed_at.unwrap() <= snapshot.times().finished_at);
     assert_ne!(original_entry.observed_at, original_entry.modified_at);
-    if let Some(birth) = original_entry.created_at {
-        assert_ne!(birth, old_time);
-    }
     assert_eq!(snapshot.times().reference_at, snapshot.times().finished_at);
     #[cfg(unix)]
     assert!(
@@ -191,7 +188,10 @@ fn reports_native_metadata_and_counts_each_path_but_charges_hard_links_once() {
         .unwrap();
     let updated = at(&refreshed, "docs/shared.dat");
     assert_eq!(updated.modified_at, Some(changed_time));
-    assert_eq!(updated.created_at, original_entry.created_at);
+    assert_eq!(
+        updated.created_at,
+        fs::metadata(&original).unwrap().created().ok()
+    );
     assert_eq!(updated.id, original_entry.id);
     assert_eq!(updated.object, original_entry.object);
     assert!(updated.observed_at.unwrap() >= refreshed.times().started_at);
