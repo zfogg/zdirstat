@@ -46,7 +46,7 @@ use windows_sys::{
 
 use super::{
     Activity, BackingImage, Compaction, FilesystemSpace, ImageTarget, MountedVolume, Report,
-    existing_file,
+    existing_file, mount_usage,
 };
 
 pub(super) fn discover(report: &mut Report) -> Vec<ImageTarget> {
@@ -80,35 +80,18 @@ pub(super) fn discover(report: &mut Report) -> Vec<ImageTarget> {
     }
     report
         .mounts
-        .extend(mounts.into_iter().map(|(mount, source)| {
-            let path = wide(mount.as_os_str());
-            let (space, issue) = match space(&path) {
-                Ok(space) => (Some(space), None),
-                Err(error) => (None, Some(error.to_string())),
-            };
-            let mut fs = [0; 128];
-            // SAFETY: The root is NUL terminated and the filesystem name buffer is writable.
-            let filesystem = (unsafe {
-                GetVolumeInformationW(
-                    path.as_ptr(),
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    fs.as_mut_ptr(),
-                    fs.len() as u32,
-                )
-            } != 0)
-                .then(|| String::from_utf16_lossy(&fs[..nul(&fs)]));
-            MountedVolume {
-                mount,
-                source,
-                filesystem,
-                space,
-                issue,
-            }
+        .extend(mounts.into_iter().map(|(mount, source)| MountedVolume {
+            mount,
+            source,
+            filesystem: None,
+            space: None,
+            issue: None,
         }));
+    // Give GUID-backed local volumes priority over mapped or otherwise unclassified drives.
+    report
+        .mounts
+        .sort_by_key(|volume| volume.mount == volume.source);
+    mount_usage::fill_usage(&mut report.mounts, mount_usage::BUDGET, probe_mount);
 
     let mut targets = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -136,6 +119,27 @@ pub(super) fn discover(report: &mut Report) -> Vec<ImageTarget> {
     }
     wsl_images(&mut targets, &mut report.issues);
     targets
+}
+
+fn probe_mount(path: &Path) -> (io::Result<FilesystemSpace>, Option<String>) {
+    let path = wide(path.as_os_str());
+    let usage = space(&path);
+    let mut fs = [0; 128];
+    // SAFETY: The root is NUL terminated and the filesystem name buffer is writable.
+    let filesystem = (unsafe {
+        GetVolumeInformationW(
+            path.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    } != 0)
+        .then(|| String::from_utf16_lossy(&fs[..nul(&fs)]));
+    (usage, filesystem)
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {

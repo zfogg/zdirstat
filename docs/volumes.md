@@ -27,6 +27,7 @@ Explicit `.qcow2` images use QCOW2 header evidence across platforms. The reader 
 Active means the provider observed an attachment. Unknown activity includes cases where a VM, service, or other process can hold the image outside the observed attachment inventory. Detached is scoped to the reporting provider and describes the observation time. Mounted filesystem records and image records are sampled independently. Reopen the view to refresh.
 
 On macOS a mount refresh that stalls falls back to the cached mount table and labels the usage as cached.
+On Linux and Windows, mount rows remain visible with unknown usage when a capacity query stalls. Usage queries share a one-second deadline, with known local volumes probed first.
 
 ## Action boundary
 
