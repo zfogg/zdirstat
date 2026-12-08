@@ -11,3 +11,4 @@ pub mod tui;
 pub mod utils;
 
 mod accounting;
+pub mod volumes;
