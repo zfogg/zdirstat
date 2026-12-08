@@ -20,8 +20,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable
-      - run: rustup component add --toolchain stable rustfmt clippy
-      - run: cargo +stable fmt --all -- --check
-      - run: RUSTC_WRAPPER= cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-      - run: RUSTC_WRAPPER= cargo +stable test --locked --workspace
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt --component clippy --no-self-update
+      - run: cargo fmt --all -- --check
+      - run: RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: RUSTC_WRAPPER= cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty

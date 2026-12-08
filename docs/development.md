@@ -1,6 +1,6 @@
 # Development
 
-Install GNU Make, Git, rustup, dprint, and sccache. Run `make setup` from the checkout root to install or update stable Rust with rustfmt and Clippy and nightly Rust for the test and benchmark runners. Setup also initializes submodules recursively at depth 1 and installs the pinned dprint hook. [The rustup toolchain file](../rust-toolchain.toml) selects stable Rust for the checkout. The workspace uses edition 2024 and has one package, with the `zdirstat` library and binary.
+Install GNU Make, Git, rustup, dprint, and sccache. Run `make setup` from the checkout root to install or update nightly Rust with rustfmt and Clippy, initialize submodules recursively at depth 1, and install the pinned dprint hook. The workspace uses edition 2024 and has one package, with the `zdirstat` library and binary. [The rustup toolchain file](../rust-toolchain.toml) selects nightly Rust for this checkout.
 
 ```sh
 make setup
@@ -21,7 +21,7 @@ make test
 - `make test-extensive` runs only ignored tests in an `extensive` module. Add `#[ignore = "extensive"]` to each `#[test]` in that suite.
 - `make benchmark` runs native `#[bench]` functions with Cargo's optimized bench profile. Add benchmarks under `benches/` and register each target with `required-features = ["benchmarks"]` in `Cargo.toml` to keep it out of default builds and tests. [Cargo bench](https://doc.rust-lang.org/cargo/commands/cargo-bench.html)
 
-The Make runners use nightly libtest for `--shuffle`, request pretty output, and set the worker count to the larger of 4 and one fewer than the available logical CPUs. Override it with `TEST_THREADS=N`. Regular `cargo test` and CI use stable Rust and skip both opt-in suites. [Rust test options](https://doc.rust-lang.org/rustc/tests/index.html)
+The Make runners use nightly libtest for `--shuffle`, request pretty output, and set the worker count to the larger of 4 and one fewer than the available logical CPUs. Override it with `TEST_THREADS=N`. CI also shuffles the default suite. Regular `cargo test` and CI skip both opt-in suites. [Rust test options](https://doc.rust-lang.org/rustc/tests/index.html)
 
 ## Compiler cache
 

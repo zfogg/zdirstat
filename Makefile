@@ -30,8 +30,7 @@ format-check:
 	dprint check
 
 setup:
-	rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
-	rustup toolchain install nightly --profile minimal --no-self-update
+	rustup toolchain install nightly --profile minimal --component rustfmt --component clippy --no-self-update
 	git submodule update --init --recursive --depth 1
 ifeq ($(OS),Windows_NT)
 	powershell.exe -NoProfile -File deps/dprint-pre-commit/scripts/install.ps1 --variant dprint
@@ -43,10 +42,10 @@ lint:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 test:
-	cargo +nightly test --locked --workspace -- $(TEST_FLAGS)
+	cargo test --locked --workspace -- $(TEST_FLAGS)
 
 test-extensive:
-	cargo +nightly test --locked --workspace --lib --bins --tests -- $(TEST_FLAGS) --ignored extensive::
+	cargo test --locked --workspace --lib --bins --tests -- $(TEST_FLAGS) --ignored extensive::
 
 benchmark:
-	cargo +nightly bench --locked --workspace --features benchmarks --bench "*" -- $(TEST_FLAGS)
+	cargo bench --locked --workspace --features benchmarks --bench "*" -- $(TEST_FLAGS)
