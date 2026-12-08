@@ -33,6 +33,7 @@ fn image_row(digit: char, tags: Value) -> Value {
 }
 
 struct Fake {
+    context: &'static str,
     context_shows: Cell<usize>,
     requests: RefCell<Vec<String>>,
     endpoint: &'static str,
@@ -49,6 +50,7 @@ struct Fake {
 impl Default for Fake {
     fn default() -> Self {
         Self {
+            context: "remote-rootless",
             context_shows: Cell::new(0),
             requests: RefCell::default(),
             endpoint: "ssh://secret@example.test/run/user/1001/docker.sock",
@@ -67,16 +69,16 @@ impl Default for Fake {
 impl Engine for Fake {
     fn context_name(&self) -> Result<String, DockerError> {
         self.context_shows.set(self.context_shows.get() + 1);
-        Ok("remote-rootless".to_owned())
+        Ok(self.context.to_owned())
     }
 
     fn endpoint(&self, context: &str) -> Result<super::super::engine::Endpoint, DockerError> {
-        assert_eq!(context, "remote-rootless");
+        assert_eq!(context, self.context);
         Ok(serde_json::from_value(json!({"Host": self.endpoint, "SkipTLSVerify": false})).unwrap())
     }
 
     fn get(&self, context: &str, _: &'static str, path: &str) -> Result<Vec<u8>, DockerError> {
-        assert_eq!(context, "remote-rootless");
+        assert_eq!(context, self.context);
         self.requests.borrow_mut().push(path.to_owned());
         let value = match path {
             "/version" => self.version.clone(),
@@ -374,6 +376,34 @@ fn revalidation_rejects_changed_scope_dependencies_and_reused_names() {
         DockerRevalidation::ContextChanged
     ));
     assert!(fake.requests.borrow().is_empty());
+}
+
+#[test]
+fn revalidation_rejects_a_changed_effective_default_endpoint_before_contacting_it() {
+    let mut fake = Fake {
+        context: "default",
+        endpoint: "tcp://fixture:old-secret@example.test:2376",
+        containers: json!([container('1', &image('a'), "exited", json!([]), 0)]),
+        ..Fake::default()
+    };
+    let inventory = read(&fake, None, None).unwrap().unwrap();
+    let selected = &inventory.candidates().next().unwrap().object_ref;
+    assert_eq!(selected.context().name(), "default");
+    assert_eq!(selected.context().transport(), Some("tcp"));
+    assert!(!format!("{selected:?}").contains("old-secret"));
+    assert!(matches!(
+        revalidate(&fake, selected).unwrap(),
+        DockerRevalidation::Eligible(_)
+    ));
+
+    // DOCKER_HOST can change the endpoint while Docker still reports "default".
+    fake.endpoint = "tcp://fixture:new-secret@example.test:2377";
+    fake.requests.borrow_mut().clear();
+    let result = revalidate(&fake, selected).unwrap();
+    assert!(matches!(result, DockerRevalidation::ContextChanged));
+    assert!(!format!("{result:?}").contains("new-secret"));
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fake.context_shows.get(), 1);
 }
 
 #[test]
