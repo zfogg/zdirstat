@@ -21,7 +21,10 @@ CREATE TABLE entries (
 CREATE INDEX children ON entries(root, parent, id);
 CREATE INDEX entries_by_root ON entries(root, id);
 CREATE INDEX objects ON entries(root, object) WHERE object IS NOT NULL;
-CREATE TABLE clocks (root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, PRIMARY KEY(root, path));
+CREATE TABLE clocks (
+    root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, incarnation BLOB,
+    PRIMARY KEY(root, path)
+);
 CREATE TABLE commits (revision INTEGER PRIMARY KEY, data BLOB NOT NULL);
 PRAGMA user_version = 1;
 ";

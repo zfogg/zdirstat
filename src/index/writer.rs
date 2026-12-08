@@ -207,10 +207,74 @@ impl<'a> Writer<'a> {
             return Err(Error::Stale(path.decode()?));
         }
         self.db.execute(
-            "INSERT INTO clocks VALUES (?,?,?) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp",
+            "INSERT INTO clocks(root,path,stamp) VALUES (?,?,?) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp",
             params![self.root.0,path.0,bincode::serialize(&at)?],
         )?;
         Ok(())
+    }
+
+    fn incarnation(&self, path: &NativePath) -> Result<Option<Stamp>, Error> {
+        let bytes: Option<Option<Vec<u8>>> = self
+            .db
+            .prepare_cached("SELECT incarnation FROM clocks WHERE root=? AND path=?")?
+            .query_row(params![self.root.0, path.0], |row| row.get(0))
+            .optional()?;
+        bytes
+            .flatten()
+            .map(|bytes| Ok(bincode::deserialize(&bytes)?))
+            .transpose()
+    }
+
+    fn record_incarnation(&self, path: &NativePath, at: Stamp) -> Result<(), Error> {
+        // The caller already stamped the path in this transaction.
+        self.db
+            .prepare_cached("UPDATE clocks SET incarnation=? WHERE root=? AND path=?")?
+            .execute(params![bincode::serialize(&at)?, self.root.0, path.0])?;
+        Ok(())
+    }
+
+    fn check_ancestry(&self, path: &Path, at: Stamp) -> Result<(), Error> {
+        if NativePath::new(path) == self.root {
+            return Ok(());
+        }
+        for ancestor in path.ancestors().skip(1) {
+            let ancestor = NativePath::new(ancestor);
+            if self
+                .incarnation(&ancestor)?
+                .is_some_and(|boundary| at < boundary)
+            {
+                return Err(Error::Stale(path.to_path_buf()));
+            }
+            if ancestor == self.root {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn note_replacement(
+        &self,
+        path: &NativePath,
+        previous: Option<&Record>,
+        metadata: &Metadata,
+        at: Stamp,
+    ) -> Result<bool, Error> {
+        let old = previous.map(|record| &record.data.metadata);
+        let replacement = old.is_some_and(|old| {
+            (old.kind == EntryKind::Directory || metadata.kind == EntryKind::Directory)
+                && (old.kind != metadata.kind
+                    || old
+                        .object
+                        .zip(metadata.object)
+                        .is_some_and(|(old, new)| old != new))
+        });
+        let recreated = old.is_none()
+            && metadata.kind == EntryKind::Directory
+            && self.incarnation(path)?.is_some();
+        if replacement || recreated {
+            self.record_incarnation(path, at)?;
+        }
+        Ok(replacement && old.is_some_and(|old| old.kind == EntryKind::Directory))
     }
 
     fn apply(&mut self, root: &Path, change: &Change) -> Result<(), Error> {
@@ -234,17 +298,11 @@ impl<'a> Writer<'a> {
                 };
                 let at = observation.observed_at.into();
                 let key = NativePath::new(&path);
+                self.check_ancestry(&path, at)?;
                 self.stamp(&key, at)?;
                 let previous = self.get(&path)?;
-                if let Some(record) = &previous
-                    && record.data.metadata.kind == EntryKind::Directory
-                    && (metadata.kind != EntryKind::Directory
-                        || record
-                            .data
-                            .metadata
-                            .object
-                            .zip(metadata.object)
-                            .is_some_and(|(old, new)| old != new))
+                if self.note_replacement(&key, previous.as_ref(), &metadata, at)?
+                    && let Some(record) = &previous
                 {
                     for descendant in subtree(self.db, &self.root, record.id)? {
                         if descendant.id != record.id {
@@ -258,16 +316,20 @@ impl<'a> Writer<'a> {
             }
             Change::Remove { path, at } => {
                 let path = Self::check_path(root, path)?;
+                self.check_ancestry(&path, (*at).into())?;
                 self.remove_tree(&path, (*at).into())?;
             }
             Change::Move { from, to, at } => {
                 let from = Self::check_path(root, from)?;
                 let to = Self::check_path(root, to)?;
+                self.check_ancestry(&from, (*at).into())?;
+                self.check_ancestry(&to, (*at).into())?;
                 self.move_tree(&from, &to, (*at).into())?;
             }
             Change::MarkStale { path, at } => {
                 let path = Self::check_path(root, path)?;
                 let at = (*at).into();
+                self.check_ancestry(&path, at)?;
                 self.stamp(&NativePath::new(&path), at)?;
                 if let Some(root) = self.get(&path)? {
                     for record in subtree(self.db, &self.root, root.id)? {
@@ -284,7 +346,9 @@ impl<'a> Writer<'a> {
     }
 
     fn remove_tree(&mut self, path: &Path, at: Stamp) -> Result<(), Error> {
-        self.stamp(&NativePath::new(path), at)?;
+        let key = NativePath::new(path);
+        self.stamp(&key, at)?;
+        self.record_incarnation(&key, at)?;
         if let Some(record) = self.get(path)? {
             for descendant in subtree(self.db, &self.root, record.id)? {
                 self.stamp(&descendant.path, at)?;
@@ -341,6 +405,8 @@ impl<'a> Writer<'a> {
         };
         let parent = self.parent(to)?;
         self.remove_tree(to, at)?;
+        self.stamp(&source.path, at)?;
+        self.record_incarnation(&source.path, at)?;
         for mut record in subtree(self.db, &self.root, source.id)? {
             let old_path = record.path.decode()?;
             self.stamp(&record.path, at)?;
@@ -411,12 +477,17 @@ impl<'a> Writer<'a> {
                 },
             };
             if !metadata.stale {
-                self.stamp(&path, metadata.observed.unwrap_or(finished))?;
+                let at = metadata.observed.unwrap_or(finished);
+                self.stamp(&path, at)?;
+                self.note_replacement(&path, previous.as_ref(), &metadata, at)?;
             }
             ids.insert(entry.id, self.put(path, parent, metadata, previous)?);
         }
         for record in old.into_values() {
             self.stamp(&record.path, finished)?;
+            if record.data.metadata.kind == EntryKind::Directory {
+                self.record_incarnation(&record.path, finished)?;
+            }
             self.delete(record)?;
         }
         let scan = Scan::new(snapshot.times(), snapshot.issues());

@@ -315,6 +315,70 @@ fn alias_updates_and_reassignment_preserve_counts_and_missing_bytes() {
 }
 
 #[test]
+fn recreated_directories_reject_delayed_unseen_children_across_reopen() {
+    let f = Fixture::new();
+    let directory = |object, at| {
+        put(
+            f.root.join("parent"),
+            EntryKind::Directory,
+            Some(object),
+            0,
+            at,
+            None,
+        )
+    };
+    f.commit(vec![f.directory(""), directory(1, 11)]);
+    f.commit(vec![f.remove("parent", 20)]);
+    f.commit(vec![directory(2, 30)]);
+    f.commit(vec![put(
+        f.root.join("parent/sub"),
+        EntryKind::Directory,
+        None,
+        0,
+        31,
+        None,
+    )]);
+    // An ordinary observation changes the metadata clock but leaves the directory instance in place.
+    f.commit(vec![directory(2, 40)]);
+
+    let reopened = Index::open(&f.database).unwrap();
+    let before = reopened.read().unwrap().watermark();
+    let late_path = f.root.join("parent/sub/delayed");
+    let update = f.update(vec![f.file("parent/sub/delayed", 3, 5, 25, 3)]);
+    assert!(matches!(reopened.commit(&[update]), Err(Error::Stale(path)) if path == late_path));
+    assert_eq!(reopened.read().unwrap().watermark(), before);
+    f.commit(vec![f.file("parent/sub/valid", 4, 5, 35, 3)]);
+    assert!(
+        reopened
+            .read()
+            .unwrap()
+            .by_path(&f.root, &late_path)
+            .unwrap()
+            .is_none()
+    );
+
+    // Replacing the inode without an intervening Remove also retires unseen descendants.
+    let replacement = f.commit(vec![directory(5, 60)]);
+    let rejected_path = f.root.join("parent/replaced");
+    let update = f.update(vec![f.file("parent/replaced", 6, 5, 59, 3)]);
+    assert!(matches!(reopened.commit(&[update]), Err(Error::Stale(path)) if path == rejected_path));
+    let read = reopened.read().unwrap();
+    assert_eq!(read.watermark(), replacement);
+    assert!(
+        read.children(
+            &f.root,
+            read.by_path(&f.root, &f.root.join("parent"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .id
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
 fn scan_refresh_matches_native_and_keeps_completed_coverage_while_scanning() {
     let f = Fixture::new();
     fs::create_dir(f.root.join("sub")).unwrap();
