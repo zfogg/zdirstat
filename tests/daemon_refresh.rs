@@ -18,13 +18,17 @@ use zdirstat::{
 
 fn until(receiver: &Receiver<Progress>, predicate: impl Fn(&Progress) -> bool) -> Progress {
     let until = Instant::now() + Duration::from_secs(12);
+    let mut last = None;
     loop {
         let progress = receiver
             .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .expect("timed out waiting for refresh status");
+            .unwrap_or_else(|error| {
+                panic!("waiting for refresh status: {error}; last status {last:?}")
+            });
         if predicate(&progress) {
             return progress;
         }
+        last = Some(progress);
     }
 }
 
@@ -63,6 +67,8 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     let root = &handle.roots()[0];
     let changed = root.join("changed");
     let fresh = root.join("fresh");
+    let file = changed.join("file");
+    let top_file = root.join("top level");
     assert_eq!(handle.request_refresh(root), RefreshRequest::AlreadyPending);
     assert_eq!(
         handle.request_refresh(temporary.path()),
@@ -262,6 +268,7 @@ fn dirty_branch_commits_while_another_root_is_reconciling() {
     let roots = handle.roots();
     let small = &roots[0];
     let large = &roots[1];
+    let file = small.join("branch/data");
     let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
     let (send, receive) = mpsc::channel();
     let runtime = Runtime::start(
