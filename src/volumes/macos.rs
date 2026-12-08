@@ -6,6 +6,9 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr,
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use plist::Value;
@@ -164,27 +167,14 @@ fn hdiutil(args: &[&OsStr]) -> io::Result<Value> {
 }
 
 fn mounted() -> io::Result<Vec<MountedVolume>> {
-    // SAFETY: A null buffer requests the current number of mount records.
-    let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut records = vec![libc::statfs::default(); count as usize + 16];
-    loop {
-        let length = std::mem::size_of_val(records.as_slice())
-            .try_into()
-            .map_err(|_| io::Error::other("Mount table exceeds native buffer size"))?;
-        // SAFETY: The buffer contains initialized statfs storage of the declared byte length.
-        let count = unsafe { libc::getfsstat(records.as_mut_ptr(), length, libc::MNT_NOWAIT) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (count as usize) < records.len() {
-            records.truncate(count as usize);
-            break;
-        }
-        records.resize(records.len() + 16, libc::statfs::default());
-    }
+    let fresh = refresh_mounts(|| mount_records(libc::MNT_WAIT), Duration::from_secs(1));
+    let (records, cached_warning) = match fresh {
+        Ok(records) => (records, None),
+        Err(error) => (
+            mount_records(libc::MNT_NOWAIT)?,
+            Some(format!("Cached filesystem usage: {error}")),
+        ),
+    };
     let os = |field: &[libc::c_char]| {
         let bytes: Vec<_> = field
             .iter()
@@ -209,8 +199,71 @@ fn mounted() -> io::Result<Vec<MountedVolume>> {
                 space,
                 issue: space
                     .is_none()
-                    .then(|| "Filesystem reported inconsistent or overflowing counters".into()),
+                    .then(|| "Filesystem reported inconsistent or overflowing counters".into())
+                    .or_else(|| cached_warning.clone()),
             }
         })
         .collect())
+}
+
+fn refresh_mounts(
+    sample: impl FnOnce() -> io::Result<Vec<libc::statfs>> + Send + 'static,
+    timeout: Duration,
+) -> io::Result<Vec<libc::statfs>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let _ = send.send(sample());
+    })?;
+    receive.recv_timeout(timeout).map_err(|error| {
+        let kind = match error {
+            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, format!("Mount usage refresh failed: {error}"))
+    })?
+}
+
+fn mount_records(flags: libc::c_int) -> io::Result<Vec<libc::statfs>> {
+    // SAFETY: A null buffer requests the current number of mount records.
+    let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut records = vec![libc::statfs::default(); count as usize + 16];
+    loop {
+        let length = std::mem::size_of_val(records.as_slice())
+            .try_into()
+            .map_err(|_| io::Error::other("Mount table exceeds native buffer size"))?;
+        // SAFETY: The buffer contains initialized statfs storage of the declared byte length.
+        let count = unsafe { libc::getfsstat(records.as_mut_ptr(), length, flags) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (count as usize) < records.len() {
+            records.truncate(count as usize);
+            break;
+        }
+        records.resize(records.len() + 16, libc::statfs::default());
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_mount_refresh_leaves_the_cached_table_available() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let result = refresh_mounts(
+            move || {
+                let _ = blocked.recv();
+                Ok(Vec::new())
+            },
+            Duration::from_millis(25),
+        );
+        drop(release);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(!mount_records(libc::MNT_NOWAIT).unwrap().is_empty());
+    }
 }

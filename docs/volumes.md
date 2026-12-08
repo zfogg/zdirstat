@@ -26,6 +26,8 @@ Explicit `.qcow2` images use QCOW2 header evidence across platforms. The reader 
 
 Active means the provider observed an attachment. Unknown activity includes cases where a VM, service, or other process can hold the image outside the observed attachment inventory. Detached is scoped to the reporting provider and describes the observation time. Mounted filesystem records and image records are sampled independently. Reopen the view to refresh.
 
+On macOS a mount refresh that stalls falls back to the cached mount table and labels the usage as cached.
+
 ## Action boundary
 
 Inspection reads mount tables, file metadata, and provider observations. It holds no cleanup selection or permission to act. A compaction candidate is evidence for review by the owning storage provider. Compaction would require identifying and revalidating the image, its owner, activity, parent and snapshot dependencies, applicable guest filesystem, and supported operation at the time of execution.
