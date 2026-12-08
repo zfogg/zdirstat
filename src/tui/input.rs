@@ -67,7 +67,6 @@ pub enum Action {
     InsertMode,
     AppendMode,
     QuoteNext,
-    #[cfg(windows)]
     PasteClipboard,
     InsertChar(char),
 }
@@ -217,7 +216,7 @@ const EDITOR: &[Binding] = &[
     binding!(Backspace, "Delete before caret", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(DeleteForward, "Delete at caret", "Delete" => [key(KeyCode::Delete)], "x" => [key(Char('x'))]),
     binding!(QuoteNext, "Quote next character (such as ?)", "Ctrl+Q" => [ctrl(Char('q'))]),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     binding!(PasteClipboard, "Paste text from the clipboard", "Ctrl+V / Ctrl+Y" => [ctrl(Char('v')), ctrl(Char('y'))]),
     ACTIVATE,
     FOCUS_NEXT,

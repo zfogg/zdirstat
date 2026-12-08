@@ -102,6 +102,14 @@ impl ConfigView {
     }
 
     pub(super) fn event(&mut self, event: Event) -> Outcome {
+        self.event_with_clipboard(event, read_clipboard)
+    }
+
+    fn event_with_clipboard(
+        &mut self,
+        event: Event,
+        read_clipboard: impl FnOnce() -> Result<String, String>,
+    ) -> Outcome {
         let context = self.context();
         if let Some(outcome) = self.help.event(&mut self.input, &event, context) {
             return outcome;
@@ -111,13 +119,10 @@ impl ConfigView {
                 let Some(action) = self.input.resolve(key, context) else {
                     return Outcome::Wait;
                 };
-                #[cfg(windows)]
                 if action == Action::PasteClipboard {
-                    match clipboard_win::get_clipboard_string() {
+                    match read_clipboard() {
                         Ok(text) => return self.paste(&text),
-                        Err(error) => self.problem(format!(
-                            "Could not paste Windows clipboard text ({error:?})"
-                        )),
+                        Err(error) => self.problem(format!("Could not paste clipboard text ({error}). Use your terminal's paste command.")),
                     }
                     return Outcome::Redraw;
                 }
@@ -545,6 +550,23 @@ impl ConfigView {
                 })
         })
     }
+}
+
+#[cfg(windows)]
+fn read_clipboard() -> Result<String, String> {
+    clipboard_win::get_clipboard_string().map_err(|error| format!("{error:?}"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_clipboard() -> Result<String, String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_clipboard() -> Result<String, String> {
+    Err("desktop clipboard unavailable".into())
 }
 
 impl Form {

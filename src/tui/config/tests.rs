@@ -80,6 +80,56 @@ impl Fixture {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn clipboard_shortcuts_paste_literal_toml_and_stay_in_the_focused_editor() {
+    let mut app = Fixture::new(true);
+    let shortcut = |character| {
+        Event::Key(KeyEvent::new(
+            KeyCode::Char(character),
+            KeyModifiers::CONTROL,
+        ))
+    };
+    assert_eq!(
+        app.view
+            .event_with_clipboard(shortcut('v'), || panic!("Config list read the clipboard")),
+        Outcome::Wait
+    );
+    app.char('c');
+    app.view
+        .event_with_clipboard(shortcut('v'), || Ok("example.value".into()));
+    app.key(KeyCode::Tab);
+    app.char('?');
+    assert!(app.draw(100, 24).contains("Ctrl+V / Ctrl+Y"));
+    app.view
+        .event_with_clipboard(shortcut('y'), || panic!("Help read the clipboard"));
+    app.key(KeyCode::Esc);
+    app.view
+        .event_with_clipboard(shortcut('y'), || Ok("[\n  \"? ♧\",\n  true,\n]".into()));
+    app.view
+        .event_with_clipboard(shortcut('v'), || Err("clipboard unavailable".into()));
+    assert!(
+        app.view
+            .notice
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("clipboard unavailable")
+    );
+    assert!(
+        matches!(&app.view.screen, Screen::Form(form) if form.value.text() == "[\n  \"? ♧\",\n  true,\n]")
+    );
+    assert!(!app.view.help.is_open());
+    app.key(KeyCode::Enter);
+    app.char('s');
+    app.key(KeyCode::Enter);
+    let saved = fs::read_to_string(app.user).unwrap();
+    assert!(
+        saved.contains("\"? ♧\"") && saved.contains("[\n"),
+        "{saved}"
+    );
+}
+
 #[test]
 fn keyboard_create_edit_delete_and_confirmed_save() {
     let mut app = Fixture::new(false);
