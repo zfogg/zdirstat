@@ -316,9 +316,18 @@ fn missing_and_invalid_database_fail_without_creating_or_changing_input() {
 fn native_names_round_trip_and_human_output_escapes_controls() {
     use std::os::unix::ffi::OsStrExt;
     let fixture = Fixture::new();
-    let native = std::ffi::OsStr::from_bytes(b"line\n\x1b[31m-\xff.txt");
+    let raw = std::ffi::OsStr::from_bytes(b"line\n\x1b[31m-\xff.txt");
+    let native = match fs::write(fixture.second.join(raw), b"data") {
+        Ok(()) => raw,
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            let fallback = std::ffi::OsStr::new("line\n\x1b[31m-valid.txt");
+            fs::write(fixture.second.join(fallback), b"data").unwrap();
+            fallback
+        }
+        Err(error) => panic!("could not write the native path fixture: {error}"),
+    };
     let path = fixture.second.join(native);
-    fs::write(&path, b"data").unwrap();
     let index = Index::open(&fixture.db).unwrap();
     let scan = index
         .scan(&fixture.second, |_| ControlFlow::Continue(()))
@@ -337,11 +346,15 @@ fn native_names_round_trip_and_human_output_escapes_controls() {
     assert!(nul.status.success());
     assert_eq!(nul.stdout, [path.as_os_str().as_bytes(), &[0]].concat());
     let json = json(run("json"));
-    assert_eq!(json["hits"][0]["path"]["encoding"], "unix-bytes");
-    assert_eq!(
-        json["hits"][0]["path"]["hex"],
-        hex::encode(path.as_os_str().as_bytes())
-    );
+    if let Some(path) = path.to_str() {
+        assert_eq!(json["hits"][0]["path"]["text"], path);
+    } else {
+        assert_eq!(json["hits"][0]["path"]["encoding"], "unix-bytes");
+        assert_eq!(
+            json["hits"][0]["path"]["hex"],
+            hex::encode(path.as_os_str().as_bytes())
+        );
+    }
     let table = run("table");
     assert!(!table.stdout.contains(&27));
     assert!(String::from_utf8_lossy(&table.stdout).contains("\\n"));
@@ -737,8 +750,7 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
 
     let fixture = Fixture::new();
     let index = Index::open(&fixture.db).unwrap();
-    let first_scan = fixture.first.with_file_name("first-scan");
-    fs::create_dir(&first_scan).unwrap();
+    let first_scan = fixture.first.join("logs");
     let configured = Arc::new(Configured {
         roots: vec![fixture.first.clone(), first_scan.clone()],
         requests: Mutex::default(),
@@ -837,11 +849,28 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
         *configured.requests.lock().unwrap(),
         [fixture.first.clone(), first_scan.clone()]
     );
+    let inherited = command()
+        .args(report)
+        .arg(first_scan.join("other.log"))
+        .output()
+        .unwrap();
+    assert!(!inherited.status.success());
+    assert!(inherited.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&inherited.stderr).contains("first committed scan is pending"));
+    let available_offline = json(
+        fixture
+            .cli()
+            .args(report)
+            .arg(first_scan.join("other.log"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(available_offline["hits"].as_array().unwrap().len(), 1);
     let combined = json(command().args(report).output().unwrap());
     assert_eq!(combined["revision"], remote["revision"]);
     assert_eq!(combined["hits"].as_array().unwrap().len(), 1);
 
-    fs::write(first_scan.join("fresh.log"), b"later").unwrap();
+    fs::write(first_scan.join("000-fresh.log"), b"later").unwrap();
     index
         .commit(&[index
             .scan(&first_scan, |_| ControlFlow::Continue(()))
@@ -852,7 +881,7 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
         reopened["hits"][0]["path"]["text"]
             .as_str()
             .unwrap()
-            .ends_with("fresh.log")
+            .ends_with("000-fresh.log")
     );
 
     let read = fixture.read();

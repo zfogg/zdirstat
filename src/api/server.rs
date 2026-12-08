@@ -419,6 +419,7 @@ async fn search(
             .collect();
     }
     let configured = roots.clone();
+    let scoped = request.query.scope.is_some();
     let catch_up = request.catch_up && request.cursor.is_none();
     let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
     let stop = Arc::clone(&cancelled.0);
@@ -442,6 +443,18 @@ async fn search(
                     read.root_revision(root)
                         .map(|revision| pending && revision == Revision(0))
                 })?;
+            let first_scan = if first_scan
+                && let (Some(scope), Some(owner)) = (&request.query.scope, configured.first())
+            {
+                // An uncommitted configured root owns its scope ahead of a
+                // less-specific committed root.
+                !read.roots()?.into_iter().any(|root| {
+                    root.components().count() >= owner.components().count()
+                        && report::scope_in_root(scope, &root).is_some()
+                })
+            } else {
+                first_scan
+            };
             Ok((page, first_scan))
         })
         .await?;
@@ -450,7 +463,7 @@ async fn search(
             request_refresh(&api, root);
         }
     }
-    if first_scan && matches!(&page, Ok(page) if page.revision == Revision(0)) {
+    if first_scan && matches!(&page, Ok(page) if scoped || page.revision == Revision(0)) {
         return Err(Failure::FirstScan);
     }
     match page {

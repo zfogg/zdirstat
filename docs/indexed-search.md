@@ -3,7 +3,8 @@
 Select the root report with `--view search`, `--view locate`, or `--view list`. Add
 `--tui` to work with the same query interactively. The positional path scopes a report to a
 committed root, directory, or file. Omit it to search every indexed root. A scope beneath
-overlapping roots uses the most specific registered root. Whole-index results keep each
+overlapping roots uses the most specific root known to the selected source. The API also
+knows configured roots awaiting their first commit. Whole-index results keep each
 observation's root and ID, so overlapping roots can yield more than one hit for a path.
 
 ```sh
