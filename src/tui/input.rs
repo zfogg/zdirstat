@@ -27,6 +27,7 @@ pub enum Context {
     Cleanup,
     Volumes,
     Config,
+    ConfigReview,
     FilePicker,
     Editor(Mode),
     Help,
@@ -76,6 +77,7 @@ use KeyCode::{BackTab, Char, End, Enter, Esc, Home, Tab};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Global,
+    Help,
     Navigation,
     Map,
     Config,
@@ -86,6 +88,7 @@ impl Group {
     pub fn label(self) -> &'static str {
         match self {
             Self::Global => "General",
+            Self::Help => "Help controls",
             Self::Navigation => "Navigation",
             Self::Map => "Map",
             Self::Config => "Config",
@@ -149,6 +152,7 @@ macro_rules! binding {
 const TOGGLE_HELP: Binding =
     binding!(ToggleHelp, "Toggle this shortcut help modal", "?" => [key(Char('?'))]);
 const ESCAPE: Binding = binding!(Escape, "Back / close", "Esc" => [key(Esc)]);
+const LEAVE_INSERT: Binding = binding!(Escape, "Return to normal mode", "Esc" => [key(Esc)]);
 const ACTIVATE: Binding = binding!(Activate, "Open / select", "Enter" => [key(Enter)]);
 const FOCUS_NEXT: Binding = binding!(FocusNext, "Next field", "Tab" => [key(Tab)]);
 const FOCUS_PREVIOUS: Binding =
@@ -197,6 +201,10 @@ const CONFIG: &[Binding] = &[
     binding!(Load, "Choose file", "o" => [key(Char('o'))]),
     binding!(Save, "Review / save", "s" => [key(Char('s'))]),
 ];
+const CONFIG_REVIEW: &[Binding] = &[
+    binding!(Load, "Choose file", "o" => [key(Char('o'))]),
+    binding!(Save, "Save changes", "s" => [key(Char('s'))]),
+];
 const EDITOR: &[Binding] = &[
     binding!(Move(Left), "Caret left", "Left" => [key(KeyCode::Left)], "h" => [key(Char('h'))]),
     binding!(Move(Right), "Caret right", "Right" => [key(KeyCode::Right)], "l" => [key(Char('l'))]),
@@ -206,7 +214,7 @@ const EDITOR: &[Binding] = &[
     binding!(WordRight, "Next word", "Ctrl+Right" => [ctrl(KeyCode::Right)], "w" => [key(Char('w'))]),
     binding!(Backspace, "Delete before caret", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(DeleteForward, "Delete at caret", "Delete" => [key(KeyCode::Delete)], "x" => [key(Char('x'))]),
-    binding!(QuoteNext, "Insert next character literally", "Ctrl+Q" => [ctrl(Char('q'))]),
+    binding!(QuoteNext, "Quote next character (such as ?)", "Ctrl+Q" => [ctrl(Char('q'))]),
     ACTIVATE,
     FOCUS_NEXT,
     FOCUS_PREVIOUS,
@@ -249,16 +257,22 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
         ],
-        Search | Cleanup | Context::Config | FilePicker => &[
+        Search | Cleanup | Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),
         ],
         Editor(_) => &[(Group::Editor, EDITOR)],
     };
-    std::iter::once((Group::Global, GLOBAL))
+    let global = if context == Editor(Mode::Insert) {
+        &[TOGGLE_HELP, LEAVE_INSERT][..]
+    } else {
+        GLOBAL
+    };
+    std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
+        .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }

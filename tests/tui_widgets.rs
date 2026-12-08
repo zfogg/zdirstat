@@ -6,7 +6,7 @@ mod snapshot;
 use std::{borrow::Cow, path::Path, time::Duration};
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
     Terminal,
@@ -235,6 +235,75 @@ fn shortcut_help_highlights_keys_in_each_theme() {
         assert!(!label.modifier.contains(Modifier::BOLD));
         assert_eq!(label.fg == accent, theme == Theme::Monochrome);
     }
+}
+
+#[test]
+fn map_help_captures_keys_and_pointer_and_restores_the_view_after_resize() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 120, 40);
+    let narrow = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(wide.width, wide.height)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.set_vim(true);
+    app.set_config_available(true);
+    draw(&mut app, &mut terminal);
+    app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
+    let viewport = app.state().viewport();
+    let root = app.state().root();
+    let selection = app.state().selection();
+    for close in [KeyCode::Char('?'), KeyCode::Esc] {
+        app.event(key(KeyCode::Char('?')), wide, 2.0).unwrap();
+        let events = [
+            key(KeyCode::Char('+')),
+            key(KeyCode::Char('h')),
+            key(KeyCode::Backspace),
+            key(KeyCode::Enter),
+            key(KeyCode::F(2)),
+            key(KeyCode::Char('q')),
+            mouse(MouseEventKind::ScrollUp, 4, 5),
+            mouse(MouseEventKind::Down(MouseButton::Left), 4, 5),
+            mouse(MouseEventKind::Drag(MouseButton::Left), 8, 5),
+            mouse(MouseEventKind::Up(MouseButton::Left), 8, 5),
+            Event::Paste("?+-q".to_owned()),
+        ];
+        for event in events {
+            assert_ne!(app.event(event, wide, 2.0).unwrap(), Outcome::Quit);
+            assert_eq!(app.state().viewport(), viewport);
+            assert_eq!(app.state().root(), root);
+            assert_eq!(app.state().selection(), selection);
+        }
+        let repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.event(repeat, wide, 2.0).unwrap(), Outcome::Wait);
+        terminal.backend_mut().resize(narrow.width, narrow.height);
+        app.event(Event::Resize(narrow.width, narrow.height), narrow, 2.0)
+            .unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 11).contains("? / Esc Close help"));
+        assert_eq!(app.event(key(close), narrow, 2.0).unwrap(), Outcome::Redraw);
+        assert_eq!(app.state().viewport(), viewport);
+        assert_eq!(app.state().root(), root);
+        assert_eq!(app.state().selection(), selection);
+        draw(&mut app, &mut terminal);
+        let footer = line(terminal.backend().buffer(), 11);
+        for hint in ["+/- Zoom", "Shift+Arrows Pan", "? Help"] {
+            assert!(footer.contains(hint), "{footer}");
+        }
+        terminal.backend_mut().resize(wide.width, wide.height);
+        app.event(Event::Resize(wide.width, wide.height), wide, 2.0)
+            .unwrap();
+    }
+    assert_eq!(
+        app.event(key(KeyCode::F(2)), wide, 2.0).unwrap(),
+        Outcome::Config
+    );
+    assert_eq!(
+        app.event(key(KeyCode::Esc), wide, 2.0).unwrap(),
+        Outcome::Quit
+    );
 }
 
 #[test]
