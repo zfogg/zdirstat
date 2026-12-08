@@ -18,7 +18,7 @@ use std::{
 
 use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{MetadataKind, ModifyKind},
+    event::{CreateKind, MetadataKind, ModifyKind},
 };
 
 use crate::{
@@ -425,7 +425,13 @@ impl RootWatch {
                 // Creation and real child changes have their own events.
                 continue;
             }
-            if matches!(event.kind, EventKind::Modify(_)) {
+            // FSEvents can coalesce a file's creation and later writes into
+            // one notification. An exact file hint still checks its indexed
+            // identity before deciding whether to scan the parent.
+            if matches!(
+                event.kind,
+                EventKind::Modify(_) | EventKind::Create(CreateKind::File)
+            ) {
                 self.enqueue(shared, path, now);
                 continue;
             }
