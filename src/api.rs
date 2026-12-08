@@ -199,6 +199,11 @@ pub enum StreamEvent {
     Resnapshot { watermark: Revision, reason: Gap },
 }
 
+#[derive(Serialize, Deserialize)]
+struct StreamAck {
+    ack: Revision,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gap {

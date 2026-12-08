@@ -925,6 +925,17 @@ impl Read {
             })
             .collect()
     }
+
+    pub(crate) fn commit_size(&self, revision: Revision) -> Result<Option<i64>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT length(data) FROM commits WHERE revision=?",
+                [revision.0 as i64],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
 }
 
 #[cfg(test)]

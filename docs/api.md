@@ -95,6 +95,9 @@ Load a snapshot and retain its global watermark. Subscribe with `after` equal to
 `{"type":"ready","watermark":N}` reports the database watermark on connection. Apply each
 `{"type":"commit","commit":{...}}` atomically, and advance the resume watermark only after
 applying it successfully. A commit for other roots still advances the global watermark.
+After receiving and validating a complete commit frame, send `{"ack":N}` with its revision.
+This is a cumulative receipt acknowledgment. Resume from the last **applied** revision.
+The Rust `Subscription` acknowledges receipt automatically.
 Each commit contains changed roots, entry post-images and removals, a reference time, and
 changed scan reports. The whole-root report replaces earlier whole-root and subtree reports.
 Discard branch reports whose entry is removed, moved, or replaced. Overlay the surviving
@@ -104,11 +107,15 @@ branch reports in completion order, starting with the whole-root issues.
 does not change the resume watermark or imply a write committed. A connection starts with the
 current progress view. Reconnect from your last applied revision after disconnection. A
 `resnapshot` event followed by close means the resume point is ahead, a journal revision is
-missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB. Open a fresh
+missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB in the journal
+or on the wire. Open a fresh
 snapshot in those cases. Also resnapshot if the client observes a nonconsecutive revision.
 
-The SQLite journal carries replay without an in-memory queue per client. A peer that blocks
-a write for two seconds is disconnected. Streams use a ping/pong heartbeat and have bounded
+The SQLite journal carries replay without an in-memory payload queue per client. A stream pauses
+delivery at eight unacknowledged revisions or once unacknowledged frame bytes reach 512 KiB.
+A single oversized-but-deliverable frame can exceed the latter threshold. The service closes a
+connection after ten seconds without acknowledging its oldest outstanding frame, or after a
+socket write blocks for two seconds. Streams use a ping/pong heartbeat and have bounded
 connection admission. The index writer's publish callback advances a monotonic gate only for
 successful commits. A commit can be read by HTTP before its scheduled WebSocket publication
 and the snapshot watermark still includes that transaction. Each stream starts delivering as

@@ -71,6 +71,21 @@ async fn next_commit(stream: &mut Subscription) -> Commit {
     .unwrap()
 }
 
+async fn get_status_with_headers(port: u16, headers: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let request = format!("GET /v1/status HTTP/1.1\r\nConnection: close\r\n{headers}\r\n");
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(WAIT, socket.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
 #[tokio::test]
 async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
     use axum::{Json, Router, routing::post};
@@ -197,6 +212,18 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
         Err(Error::Response { status: 403, .. })
     ));
     let port = url::Url::parse(&endpoint).unwrap().port().unwrap();
+    let browser =
+        get_status_with_headers(port, "Host: localhost\r\nOrigin: https://example.test\r\n").await;
+    assert!(browser.starts_with("HTTP/1.1 403"));
+    let rebound = get_status_with_headers(port, "Host: example.test\r\n").await;
+    assert!(rebound.starts_with("HTTP/1.1 403"));
+    let foreign = if cfg!(windows) { "unix" } else { "utf16le" };
+    let mismatched = get_status_with_headers(
+        port,
+        &format!("Host: localhost\r\nx-zdirstat-path-format: {foreign}\r\n"),
+    )
+    .await;
+    assert!(mismatched.starts_with("HTTP/1.1 400") && mismatched.contains("incompatible_paths"));
     if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
         let ipv6 = Client::new(&format!("http://[::1]:{port}"), None, None).unwrap();
         assert_eq!(ipv6.status().await.unwrap().pid, initial.pid);
@@ -435,6 +462,19 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
             break;
         }
     }
+    writer
+        .execute(
+            "UPDATE commits SET data = zeroblob(16777217) WHERE revision = 2",
+            [],
+        )
+        .unwrap();
+    let mut oversized = client.subscribe(Revision(1)).await.unwrap();
+    loop {
+        if let StreamEvent::Resnapshot { watermark, reason } = oversized.recv().await.unwrap() {
+            assert_eq!((watermark, reason), (Revision(2), Gap::OversizedCommit));
+            break;
+        }
+    }
     server.abort();
 }
 
@@ -668,5 +708,85 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
         assert!(!failed.status.success());
         assert!(!String::from_utf8_lossy(&failed.stderr).contains("sensitive-value"));
         assert!(failed.stdout.is_empty());
+    }
+}
+
+mod extensive {
+    use super::*;
+    use futures_util::StreamExt;
+    use zdirstat::utils::batcher::MIN_BATCH_INTERVAL;
+
+    #[tokio::test]
+    #[ignore = "extensive"]
+    async fn stalled_websocket_disconnects_and_replays_without_blocking_other_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("db")).unwrap();
+        let observe = || {
+            index
+                .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+                .unwrap()
+        };
+        index.commit(&[observe()]).unwrap();
+        let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound.addresses()[0];
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut stalled, _) =
+            tokio_tungstenite::client_async(format!("ws://{address}/v1/stream?after=1"), socket)
+                .await
+                .unwrap();
+        let mut commits = Vec::new();
+        for revision in 2..=13 {
+            fs::write(root.join(format!("r{revision}")), b"committed").unwrap();
+            let commit = index.commit(&[observe()]).unwrap().unwrap();
+            assert_eq!(commit.revision, Revision(revision));
+            commits.push(commit);
+        }
+        api.publish(&commits).unwrap();
+
+        let start = tokio::time::Instant::now();
+        let mut healthy = client.subscribe(Revision(1)).await.unwrap();
+        for revision in 2..=13 {
+            assert_eq!(next_commit(&mut healthy).await.revision, Revision(revision));
+        }
+        assert!(start.elapsed() >= 11 * MIN_BATCH_INTERVAL);
+        assert_eq!(client.status().await.unwrap().watermark, Revision(13));
+
+        // The raw peer never acknowledges receipt. It may have data in its OS
+        // socket buffer, but it must close after exactly the bounded window.
+        let deliveries = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut deliveries = Vec::new();
+            while let Some(message) = stalled.next().await.transpose().unwrap() {
+                if message.is_close() {
+                    break;
+                }
+                if let Ok(text) = message.to_text()
+                    && let StreamEvent::Commit { commit } = serde_json::from_str(text).unwrap()
+                {
+                    deliveries.push(commit.revision);
+                }
+            }
+            deliveries
+        })
+        .await
+        .expect("acknowledgment deadline closed the stalled connection");
+        assert_eq!(deliveries, (2..=9).map(Revision).collect::<Vec<_>>());
+
+        let mut resumed = client.subscribe(Revision(1)).await.unwrap();
+        for revision in 2..=13 {
+            assert_eq!(next_commit(&mut resumed).await.revision, Revision(revision));
+        }
+        server.abort();
     }
 }
