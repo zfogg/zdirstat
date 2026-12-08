@@ -282,6 +282,11 @@ impl Index {
         storage::open(database.as_ref())
     }
 
+    /// Open a committed reader without creating, migrating or writing the index.
+    pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
+        storage::read(database.as_ref())
+    }
+
     pub fn read(&self) -> Result<Read, Error> {
         storage::read(&self.database)
     }
