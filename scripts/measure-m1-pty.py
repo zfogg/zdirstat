@@ -3,20 +3,52 @@
 
 import argparse
 import errno
-import fcntl
 import math
 import os
-import pty
 import re
 import select
 import signal
 import struct
-import termios
 import time
 
 
-# Strip ANSI cursor/style commands for marker matching only. Count the raw stream.
-CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+# Match printable bytes and SGR separately. Treat other CSI, OSC, control strings,
+# escape sequences, and bare controls as boundaries between printable runs.
+TOKEN = re.compile(
+    rb"(?P<text>[\x20-\x7e\x80-\xff]+)"
+    rb"|(?P<style>\x1b\[[0-9:;]*m)"
+    rb"|\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    rb"|[PX^_][^\x1b]*\x1b\\|(?![\[\]PX^_])[ -/]*[0-~])"
+    rb"|[\x00-\x1a\x1c-\x1f\x7f]"
+)
+
+
+class Marker:
+    def __init__(self, value):
+        self.value = value
+        self.tail = b""
+        self.pending = b""
+
+    def feed(self, chunk):
+        data = self.pending + chunk
+        pos = 0
+        while pos < len(data):
+            token = TOKEN.match(data, pos)
+            if token is None:
+                break
+            pos = token.end()
+            if text := token.group("text"):
+                text = self.tail + text
+                if self.value in text:
+                    return True
+                self.tail = text[-len(self.value) :]
+            elif token.group("style") is None:
+                self.tail = b""
+        # Escape sequences can span reads. Retain them whole or fail explicitly.
+        self.pending = data[pos:]
+        if len(self.pending) > 65536:
+            raise RuntimeError("unterminated terminal control sequence")
+        return False
 
 
 def read_terminal(fd, deadline):
@@ -36,19 +68,14 @@ def read_terminal(fd, deadline):
 
 def measure_marker(fd, marker, started, timeout):
     deadline = started + timeout
-    seen = b""
     size = 0
-    marker = marker.replace(b" ", b"")
+    matcher = Marker(marker)
     try:
         while chunk := read_terminal(fd, deadline):
             arrived = time.monotonic()
             size += len(chunk)
-            seen += chunk
-            # Muxes may express horizontal whitespace as cursor movement.
-            if marker in CSI.sub(b"", seen).replace(b" ", b""):
+            if matcher.feed(chunk):
                 return round((arrived - started) * 1_000_000), size
-            # Retain a tail for markers and control sequences split across reads.
-            seen = seen[-65536:]
     except TimeoutError as error:
         raise TimeoutError(
             f"timed out waiting for {marker!r} after reading {size} bytes"
@@ -70,6 +97,10 @@ def wait_for_exit(pid, deadline):
 
 
 def measure(args):
+    import fcntl
+    import pty
+    import termios
+
     started = time.monotonic()
     pid, fd = pty.fork()
     if pid == 0:

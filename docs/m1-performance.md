@@ -77,6 +77,8 @@ For a warm control on the same image, keep the filesystem mounted and repeat eac
 
 For the cold CLI measurement, run the PTY driver with the absolute path to the positional CLI and `--tui "$mountpoint/$relative"` inside the private namespace. Take one PTY sample per mount so each scan sees freshly mounted filesystem metadata.
 
+For a controlled slow-storage scan, use the same image and private namespace. Load Linux's `dm-delay` target. After attaching the direct-I/O loop, use `sectors=$(blockdev --getsz "$loop")` and `dmsetup create --readonly "$mapping" --table "0 $sectors delay $loop 0 $delay_ms"` with a unique mapping name. Mount `/dev/mapper/$mapping` read-only and scan `controlled` once per mount. Repeat with `delay_ms=0` as the control and `delay_ms=8` for the delayed runs. After each run unmount the image, remove the mapping with `dmsetup remove "$mapping"`, then detach the loop. Include the mapping in the namespace's cleanup trap. The delay is per block request and applies to the disposable image only.
+
 ## Actual terminal and transport
 
 Use Python 3.9+ on a POSIX terminal client. The driver uses a sized PTY with `TERM=xterm-256color` and no pixel size. With an 80×24 viewport, it measures from just before process launch until the `Arrows Select` map footer arrives. It lets the first draw settle for 100 ms and drains outstanding output, sends `?`, and measures until the `Zoom around selection` help text arrives. It then sends `q` and checks for a clean exit. The byte fields count raw bytes read through the read containing each marker. They include any control or transport output in those reads. A marker can precede part of a draw. Use the counted Crossterm probe for complete per-draw bytes. These times stop at the PTY reader and do not include an emulator's paint time or network packet headers. The client-side launch measurement over SSH includes connection and remote shell startup unless the client reuses a connection.
@@ -96,9 +98,9 @@ python3 scripts/measure-m1-pty.py --samples 7 -- \
     ssh -tt -o BatchMode=yes HOST 'tmux -L zdirstat-m1 -f /absolute/tmux-baseline.conf new-session /absolute/terminal_probe map'
 ```
 
-The last two examples use #22's example binary with the same mixed fixture. To preserve the same inner viewport, use a separate tmux config with `set -g status off`. The driver ignores CSI controls and ASCII spaces for marker matching. A terminal mux can still omit characters already on screen. If the expected marker is absent, use the observed stable text with `--first-marker` or `--help-marker`. Keep the marker choice fixed within a comparison.
+The last two examples use #22's example binary with the same mixed fixture. To preserve the same inner viewport, use a separate tmux config with `set -g status off`. The current driver matches contiguous printable text, allowing style changes and read boundaries inside a marker. Cursor movements, erases, line breaks and other terminal controls end the run. The matcher preserves spaces and skips control strings such as window titles. A terminal mux may redraw only changed cells. If the expected marker is absent, use an identifiable contiguous part of the same screen region with `--first-marker` or `--help-marker`. Keep the marker choice fixed within a comparison.
 
-The PTY driver can be smoke-tested with a child that enters raw mode, emits `Arrows Select`, waits for `?`, emits `Zoom around selection`, then exits on `q`. A child that exits before either marker or stays silent must fail. A child that closes its three terminal descriptors after receiving `q` and continues running must also fail within the configured final deadline.
+Run `python3 scripts/test_measure_m1_pty.py` for marker regression checks. The PTY driver can be smoke-tested with a child that enters raw mode, emits `Arrows Select`, waits for `?`, emits `Zoom around selection`, then exits on `q`. A child that exits before either marker or stays silent must fail. A child that closes its three terminal descriptors after receiving `q` and continues running must also fail within the configured final deadline.
 
 ## Measurements on December 8, 2026
 
@@ -180,6 +182,37 @@ The historical CLI samples below used `zdirstat tui --scan PATH` with the exact 
 Seven additional CLI samples at `54cacc0e` on the filesystem-cold WSL2 loop image reached the map marker in 7.21 ms median (6.52–9.18 ms) for disposable and 559.68 ms median (506.54–1,195.21 ms) for 64×256. Median input latency after the scan was 0.36 and 0.33 ms respectively.
 
 The positional CLI at `59338f53` passed a separate WSL2 smoke on the disposable tree. `zdirstat PATH` and `zdirstat` from the tree both reported complete coverage and 8,392,777 apparent bytes. `zdirstat --tui PATH`, `zdirstat PATH --tui`, and `zdirstat --tui` from the tree each reached the map footer, opened help and exited with `q`. Three warm 64×256 runs of `zdirstat --tui PATH` at 80×24 reached the map marker in 145.05 ms median (141.05–148.87 ms), with 0.27 ms median input-to-help latency. [Positional CLI source](https://github.com/zfogg/zdirstat/commit/59338f5345fc466672d77f620f4b3a479fd1da0e)
+
+The PTY readings above used the original comparison that ignored cursor controls and spaces. The refresh below uses the printable-run matcher. Both sets report bytes through the read containing the marker. Full encoded frame bytes come from the counted writer.
+
+### Current positional CLI on filesystem-cold ext4
+
+The #38 release build at `8a8c3724` used the same disposable and 64×256 trees on the 1 KiB WSL2 ext4 loop image. The counted probe was built against that revision's scanner and renderer. Scan-only, scan-to-counted-draw, and `zdirstat --tui PATH` each had five samples per tree. Every sample started with a fresh read-only mount and verified direct I/O. The counted probe reports the full encoded draw at 80×24. The real CLI runs report process launch to the map footer and the PTY bytes read through that marker. Each command does its own scan. [Measured CLI source](https://github.com/zfogg/zdirstat/commit/8a8c37248520b7b41b5f134f9a50847e1f1a243d)
+
+| Tree       | Scan median (range), ms | Scan to counted map median (range), ms | Full encoded draw bytes | CLI launch to map marker median (range), ms | CLI bytes through marker read, median |
+| ---------- | ----------------------: | -------------------------------------: | ----------------------: | ------------------------------------------: | ------------------------------------: |
+| Disposable |        2.87 (2.58–3.23) |                       3.72 (3.09–4.28) |                   6,019 |                            8.71 (6.14–8.97) |                                 5,054 |
+| 64×256     |  520.80 (502.95–734.53) |                 447.38 (441.63–514.05) |                   9,805 |                      481.38 (465.88–519.61) |                                 7,436 |
+
+Both instrumented paths completed with full coverage and zero issues. Each separately remounted CLI sample reached the footer, opened help and exited with `q`. Independent cold invocations experience variable I/O and scheduling, so the scan-only median can exceed a separate scan-to-map median.
+
+### Foreground scan with delayed storage
+
+On the same image and source revision, `dm-delay` applied 0 ms or 8 ms to each block request. The device-mapped ext4 filesystem was remounted independently for each sample. All six 64×256 scanner runs covered 16,384 files and 128 descendant directories, with complete coverage, zero issues and 11,370 guest loop sectors read per run.
+
+| Added delay per request | Samples | Cold scan median (range), ms |
+| ----------------------- | ------: | ---------------------------: |
+| 0 ms                    |       3 |       441.47 (440.90–455.71) |
+| 8 ms                    |       3 | 4,740.12 (4,703.20–5,735.93) |
+
+### Current positional CLI on Windows
+
+The #38 release build at `8a8c3724` passed `zdirstat PATH` and `zdirstat` from the disposable tree on Windows NTFS, with complete coverage and 8,392,769 apparent bytes. `zdirstat --tui PATH`, `zdirstat PATH --tui` and `zdirstat --tui` from the tree reached the footer, opened help and exited cleanly in 80×24 ConPTY. The warm timings use `pywinpty` 3.1.2 with `Backend.ConPTY`, `Shift+Arrows` in the footer and `selection` in the help overlay. [Measured CLI source](https://github.com/zfogg/zdirstat/commit/8a8c37248520b7b41b5f134f9a50847e1f1a243d)
+
+| Windows NTFS, warm positional CLI | Samples | Launch to map marker median (range), ms | Input to help marker median, ms | Bytes through map / help marker reads, median |
+| --------------------------------- | ------: | --------------------------------------: | ------------------------------: | --------------------------------------------: |
+| Disposable                        |       5 |                     58.19 (56.00–65.41) |                            0.92 |                                 3,162 / 1,024 |
+| 64×256                            |       5 |                  839.50 (759.62–915.32) |                            0.77 |                                 3,675 / 1,024 |
 
 ## Comparators and follow-up
 
