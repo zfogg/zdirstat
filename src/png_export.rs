@@ -6,17 +6,11 @@
 mod path_label;
 mod raster;
 
-use std::{
-    fmt, io,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use std::{fmt, io, path::Path};
 
 use crate::{
     map::{AgeBand, Layout, LayoutRect, StyleRole, TileId},
-    snapshot::{ByteMetric, Bytes, Coverage, Snapshot},
+    snapshot::{ByteMetric, Bytes, Snapshot},
 };
 
 use self::{
@@ -24,13 +18,9 @@ use self::{
     raster::{Canvas, Rect, text_width},
 };
 
-pub type Rgb = [u8; 3];
+pub use crate::palette::PngStyle as PngColors;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PngColors {
-    pub fill: Rgb,
-    pub ink: Rgb,
-}
+pub type Rgb = [u8; 3];
 
 const MIN_WIDTH: u32 = 480;
 const MIN_HEIGHT: u32 = 240;
@@ -186,23 +176,13 @@ pub fn encode_png(
         "{metric}{fallback} / {}",
         byte_label(root.subtree_bytes.get(layout.metric))
     );
-    let coverage = match root.coverage {
-        Coverage::Complete => "Coverage: complete",
-        Coverage::Partial => "Coverage: partial",
-        Coverage::Unobserved => "Coverage: unobserved",
-    };
-    let snapshot_time = timestamp(snapshot.times().reference_at);
-    let missing = snapshot
-        .entries()
-        .filter(|entry| {
-            entry.path.starts_with(&root.path)
-                && entry.subtree_bytes.get(layout.metric) == Bytes::Unknown
-        })
-        .count();
+    let coverage = format!("Coverage: {}", root.coverage.as_str());
+    let snapshot_time = snapshot.times().format_reference_utc();
+    let missing = layout.entries_without_bytes(snapshot).count();
 
     canvas.path_text(margin, 11 * scale, 2 * scale, map.width(), text, &root_path);
     canvas.text(margin, 33 * scale, scale, map.width(), text, &total);
-    canvas.text(margin, 46 * scale, scale, map.width(), muted, coverage);
+    canvas.text(margin, 46 * scale, scale, map.width(), muted, &coverage);
     canvas.text(
         margin,
         58 * scale,
@@ -334,7 +314,7 @@ pub fn encode_png(
     for (key, value) in [
         ("Root", root_path.into_escaped()),
         ("Total", total),
-        ("Coverage", coverage.into()),
+        ("Coverage", coverage),
         ("Snapshot time", snapshot_time),
         ("Summary", summary),
         (
@@ -423,15 +403,4 @@ fn byte_label(bytes: Bytes) -> String {
         Bytes::Partial(bytes) => format!("{bytes} B known"),
         Bytes::Unknown => "Unknown size".into(),
     }
-}
-
-fn timestamp(at: SystemTime) -> String {
-    let nanos = match at.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    };
-    OffsetDateTime::from_unix_timestamp_nanos(nanos)
-        .ok()
-        .and_then(|time| time.format(&Rfc3339).ok())
-        .unwrap_or_else(|| format!("{nanos} ns since Unix epoch"))
 }

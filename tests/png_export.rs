@@ -15,56 +15,14 @@ use std::ffi::OsString;
 
 use font8x8::{BASIC_FONTS, LATIN_FONTS, UnicodeFonts};
 use zdirstat::{
-    map::{AgeBand, Layout, StyleRole},
-    png_export::{PngColors, PngOptions, Rgb, encode_png, write_png_file},
-    snapshot::{ByteMetric, Coverage, Snapshot},
+    map::{
+        AgeBand, CellRect, Glyphs, Layout, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
+        TerminalMetrics, TerminalText, TerminalViewport, TileId, Treemap,
+    },
+    palette::Theme,
+    png_export::{PngOptions, Rgb, encode_png, write_png_file},
+    snapshot::{ByteMetric, Bytes, Coverage, Snapshot},
 };
-
-#[derive(Clone, Copy)]
-enum Theme {
-    Dark,
-    Light,
-}
-
-impl Theme {
-    // Fixture for #15's PNG palette contract while its production adapter lands.
-    fn colors(self, role: StyleRole) -> PngColors {
-        let (canvas, panel, text, muted, rule, groups, group_ink) = match self {
-            Self::Dark => (
-                0x0d1420,
-                0x182335,
-                0xedf3ff,
-                0xa7b9d3,
-                0x415474,
-                [0x63cdc1, 0x84b6f0, 0xbaa0f1, 0xc9df78, 0xeec08a],
-                0x0e1721,
-            ),
-            Self::Light => (
-                0xf7f9fd,
-                0xe7eef8,
-                0x13243d,
-                0x475c79,
-                0x8097b8,
-                [0x1c6d65, 0x365e90, 0x684d91, 0x52661b, 0x80542d],
-                0xffffff,
-            ),
-        };
-        let (fill, ink) = match role {
-            StyleRole::Canvas => (canvas, text),
-            StyleRole::Panel => (panel, text),
-            StyleRole::Text => (canvas, text),
-            StyleRole::Muted => (canvas, muted),
-            StyleRole::Rule => (canvas, rule),
-            StyleRole::SiblingGroup(id) => (groups[(id.0 % 5) as usize], group_ink),
-            _ => unreachable!("role {role:?} is not in the PNG fixture"),
-        };
-        let rgb = |hex: u32| [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8];
-        PngColors {
-            fill: rgb(fill),
-            ink: rgb(ink),
-        }
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Image {
@@ -128,10 +86,79 @@ fn decode(png: &[u8]) -> Image {
 fn render(snapshot: &Snapshot, layout: &Layout, options: PngOptions, theme: Theme) -> Vec<u8> {
     let mut png = Vec::new();
     encode_png(&mut png, snapshot, layout, options, |role| {
-        theme.colors(role)
+        theme.png_style(role)
     })
     .unwrap();
     png
+}
+
+#[test]
+fn production_adapters_agree_on_the_seed_snapshot() {
+    let snapshot = snapshot::snapshot(Path::new("seed"));
+    let options = PngOptions::default();
+    let metrics = TerminalMetrics::default();
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: 120,
+        bottom: 40,
+    };
+    for (metric, name, total) in [
+        (ByteMetric::Allocated, "Allocated", 80),
+        (ByteMetric::Apparent, "Apparent", 156),
+    ] {
+        let pixel_request = LayoutRequest {
+            root: snapshot.root().id,
+            metric,
+            bounds: options.map_bounds(),
+        };
+        let pixels = Treemap::default().layout(&snapshot, pixel_request).unwrap();
+        let terminal = metrics
+            .treemap()
+            .layout(
+                &snapshot,
+                LayoutRequest {
+                    bounds: metrics.bounds(clip.width(), clip.height()),
+                    ..pixel_request
+                },
+            )
+            .unwrap();
+        let frame = TerminalFrame::quantize(&terminal, metrics, TerminalViewport::new(clip));
+        assert_eq!(pixels.metric, metric);
+        assert_eq!(terminal.metric, metric);
+        assert_eq!(pixels.tiles[0].weight, Bytes::Partial(total));
+        assert_eq!(terminal.tiles[0].weight, Bytes::Partial(total));
+        assert_eq!(pixels.tiles[1].id, TileId::Entry(snapshot::DOCS));
+        assert_eq!(terminal.tiles[1].id, pixels.tiles[1].id);
+        for (id, band) in [
+            (snapshot::OLD, AgeBand::Old),
+            (snapshot::RECENT, AgeBand::Recent),
+            (snapshot::ARCHIVE, AgeBand::Middle),
+        ] {
+            let id = TileId::Entry(id);
+            let png_tile = pixels.tiles.iter().find(|tile| tile.id == id).unwrap();
+            let terminal_tile = terminal.tiles.iter().find(|tile| tile.id == id).unwrap();
+            assert_eq!(png_tile.age.band, band);
+            assert_eq!(
+                (png_tile.weight, png_tile.age),
+                (terminal_tile.weight, terminal_tile.age)
+            );
+            assert!(frame.tiles().iter().any(|cell| cell.id == id));
+        }
+
+        let image = decode(&render(&snapshot, &pixels, options, Theme::Dark));
+        assert_eq!(
+            image.text["Total"],
+            format!("{name} bytes / {total} B known")
+        );
+        for glyphs in [Glyphs::Ascii, Glyphs::Utf8] {
+            let stdout = TerminalText { glyphs }.render(&snapshot, &terminal, &frame, clip, metric);
+            assert!(stdout.starts_with(&format!("{}\n", image.text["Root"])));
+            assert!(stdout.contains(&format!("{name}: {total}+ B")));
+            assert!(stdout.contains(&image.text["Coverage"]));
+            assert!(stdout.contains(&format!("Snapshot time: {}", image.text["Snapshot time"])));
+        }
+    }
 }
 
 #[test]
@@ -163,13 +190,13 @@ fn decodes_both_themes_with_shared_geometry_metadata_and_age_patterns() {
             "Unknown sizes: 1  |  Grouped items: 2  |  Groups: 1"
         );
 
-        let docs = theme.colors(StyleRole::SiblingGroup(snapshot::DOCS));
-        let archive = theme.colors(StyleRole::SiblingGroup(snapshot::ARCHIVE));
-        let grouped = theme.colors(StyleRole::SiblingGroup(snapshot::TINY));
-        let rule = theme.colors(StyleRole::Rule).ink;
-        let canvas = theme.colors(StyleRole::Canvas);
-        let panel = theme.colors(StyleRole::Panel);
-        let muted = theme.colors(StyleRole::Muted).ink;
+        let docs = theme.png_style(StyleRole::SiblingGroup(snapshot::DOCS));
+        let archive = theme.png_style(StyleRole::SiblingGroup(snapshot::ARCHIVE));
+        let grouped = theme.png_style(StyleRole::SiblingGroup(snapshot::TINY));
+        let rule = theme.png_style(StyleRole::Rule).ink;
+        let canvas = theme.png_style(StyleRole::Canvas);
+        let panel = theme.png_style(StyleRole::Panel);
+        let muted = theme.png_style(StyleRole::Muted).ink;
         assert_eq!(image.pixel(0, 0), canvas.fill);
         // The 48:24:8 byte split snaps to 922:460:154 pixels. The
         // directory's 40:8 split snaps to 570:114. Both pairs share edges.
@@ -279,8 +306,8 @@ fn clips_edges_and_suppresses_small_labels_without_losing_age_or_groups() {
     layout.tiles[4].rect.left = 79.999;
     for theme in [Theme::Dark, Theme::Light] {
         let image = decode(&render(&snapshot, &layout, options, theme));
-        let archive = theme.colors(StyleRole::SiblingGroup(snapshot::ARCHIVE));
-        let canvas = theme.colors(StyleRole::Canvas);
+        let archive = theme.png_style(StyleRole::SiblingGroup(snapshot::ARCHIVE));
+        let canvas = theme.png_style(StyleRole::Canvas);
         assert_eq!(image.size, (480, 240));
         assert_eq!(image.pixel(464, 100), canvas.fill);
         assert_eq!(image.pixel(420, 110), archive.fill);
@@ -302,7 +329,7 @@ fn clips_edges_and_suppresses_small_labels_without_losing_age_or_groups() {
             214,
             1,
             &image.text["Summary"],
-            theme.colors(StyleRole::Muted).ink,
+            theme.png_style(StyleRole::Muted).ink,
             canvas.fill,
         );
     }
@@ -321,8 +348,8 @@ fn empty_map_keeps_the_apparent_metric_and_readable_legend() {
         PngOptions::new(480, 240).unwrap(),
         Theme::Light,
     ));
-    let panel = Theme::Light.colors(StyleRole::Panel);
-    assert!(image.color_in(32, 86, 160, 8, Theme::Light.colors(StyleRole::Muted).ink));
+    let panel = Theme::Light.png_style(StyleRole::Panel);
+    assert!(image.color_in(32, 86, 160, 8, Theme::Light.png_style(StyleRole::Muted).ink));
     assert_eq!(image.pixel(400, 120), panel.fill);
     assert!(image.color_in(16, 197, 26, 8, panel.ink)); // Old
     assert!(image.color_in(240, 197, 26, 8, panel.ink)); // Unknown
@@ -350,7 +377,7 @@ fn empty_map_keeps_the_apparent_metric_and_readable_legend() {
 fn decodes_readable_unicode_and_control_escapes_without_clipping_an_escape() {
     let options = PngOptions::new(480, 240).unwrap();
     let theme = Theme::Dark;
-    let canvas = theme.colors(StyleRole::Canvas);
+    let canvas = theme.png_style(StyleRole::Canvas);
     let layout = map::layout();
     let prefix = "a".repeat(24);
     let clipped = format!("{prefix}界-rest");
@@ -426,7 +453,7 @@ fn distinguishes_native_encoding_errors_from_each_other_and_from_literal_text() 
         ]
     };
     let options = PngOptions::new(480, 240).unwrap();
-    let canvas = Theme::Light.colors(StyleRole::Canvas);
+    let canvas = Theme::Light.png_style(StyleRole::Canvas);
     for (path, metadata, pixels) in roots {
         let snapshot = snapshot::snapshot(Path::new(&path));
         let image = decode(&render(&snapshot, &map::layout(), options, Theme::Light));
@@ -459,7 +486,7 @@ fn renders_complete_and_unobserved_coverage_on_both_themes() {
         )
         .unwrap();
         for theme in [Theme::Dark, Theme::Light] {
-            let canvas = theme.colors(StyleRole::Canvas);
+            let canvas = theme.png_style(StyleRole::Canvas);
             let image = decode(&render(&snapshot, &layout, options, theme));
             assert_eq!(image.text["Coverage"], legend);
             image.assert_text(
@@ -467,7 +494,7 @@ fn renders_complete_and_unobserved_coverage_on_both_themes() {
                 46,
                 1,
                 legend,
-                theme.colors(StyleRole::Muted).ink,
+                theme.png_style(StyleRole::Muted).ink,
                 canvas.fill,
             );
         }
@@ -484,7 +511,7 @@ fn rejects_invalid_sizes_and_failed_exports_without_replacing_a_good_file() {
     let snapshot = snapshot::snapshot(Path::new("seed"));
     let mut layout = map::layout();
     let options = PngOptions::new(480, 240).unwrap();
-    let color = |role| Theme::Dark.colors(role);
+    let color = |role| Theme::Dark.png_style(role);
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("result.png");
     fs::write(&path, b"previous content").unwrap();

@@ -18,7 +18,7 @@ use zdirstat::{
         TerminalText, TerminalViewport, TileDetails, TileId, Treemap,
     },
     palette::Theme,
-    png_export::{PngColors, PngOptions, encode_png},
+    png_export::{PngOptions, encode_png},
     snapshot::{ByteMetric, Bytes, Coverage},
 };
 
@@ -107,13 +107,7 @@ fn cross_output_mixed_fixture() {
                 &snapshot,
                 &layout,
                 options.with_requested_metric(metric),
-                |role| {
-                    let style = theme.png_style(role);
-                    PngColors {
-                        ink: style.ink,
-                        fill: style.fill,
-                    }
-                },
+                |role| theme.png_style(role),
             )
             .unwrap();
             let mut reader = png::Decoder::new(Cursor::new(encoded)).read_info().unwrap();
