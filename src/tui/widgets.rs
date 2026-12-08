@@ -78,6 +78,11 @@ pub(super) enum Overlay {
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
+    #[cfg(unix)]
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.renderer.set_theme(theme);
+    }
+
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
         let mut children = HashMap::<EntryId, Vec<EntryId>>::new();
         for entry in snapshot.entries() {

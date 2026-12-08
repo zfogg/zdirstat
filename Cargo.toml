@@ -23,9 +23,16 @@ png = "0.18.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 ratatui-core = "0.1"
 tempfile = "3"
+terminal-colorsaurus = "1.0.3"
 time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [dev-dependencies]
 clap_builder = { version = "4.6", default-features = false, features = ["help", "usage"] }
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1", features = ["event"] }
+signal-hook = "0.3"
+termina = "0.4.0"
+xterm-color = "1.0"

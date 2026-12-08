@@ -59,6 +59,10 @@ impl FrameSource for TerminalMapSource {
         })
     }
 
+    fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.palette.theme = theme;
+    }
+
     fn style(&self, role: StyleRole) -> Option<Style> {
         Some(self.palette.ratatui(role))
     }

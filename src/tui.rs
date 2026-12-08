@@ -4,12 +4,14 @@ mod input;
 mod renderer;
 mod state;
 mod terminal;
+#[cfg(unix)]
+mod terminal_input;
 mod widgets;
 
 pub use input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::run;
+pub use terminal::{run, run_map};
 pub use widgets::MapApp;
 
 use std::borrow::Cow;
@@ -113,6 +115,8 @@ pub type FrameError = Box<dyn std::error::Error + Send + Sync>;
 pub trait FrameSource {
     fn frame(&mut self, snapshot: &Snapshot, request: FrameRequest)
     -> Result<MapFrame, FrameError>;
+
+    fn set_theme(&mut self, _theme: crate::palette::Theme) {}
 
     fn style(&self, _role: StyleRole) -> Option<Style> {
         None
