@@ -7,8 +7,9 @@ fn zdirstat() -> Command {
 #[test]
 fn installed_entry_points_advertise_the_staged_syntax() {
     let root_help = zdirstat().arg("--help").output().unwrap();
-    assert!(root_help.status.success());
+    assert_eq!(root_help.status.code(), Some(0));
     let help = String::from_utf8(root_help.stdout).unwrap();
+    assert_eq!(help.lines().next(), Some("Usage: zdirstat <COMMAND>"));
     for name in ["render", "tui"] {
         let syntax = format!("{name} --scan PATH");
         assert!(help.contains(&syntax));

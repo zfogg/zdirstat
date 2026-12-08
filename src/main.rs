@@ -8,7 +8,7 @@ use std::{
 
 use zdirstat::snapshot::{LocalSnapshotProvider, Snapshot};
 
-const HELP: &str = "+Usage: zdirstat <COMMAND>
+const HELP: &str = "Usage: zdirstat <COMMAND>
 
 Commands:
   render --scan PATH   Render a local disk map
