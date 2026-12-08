@@ -2,19 +2,11 @@ use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use super::{
-    Direction, FrameError, FrameSource, MapApp,
+    Direction, FrameError, FrameSource, MapApp, Outcome,
     input::{Action, Context},
     widgets::{EntryList, Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Wait,
-    Redraw,
-    Quit,
-    Config,
-}
 
 pub(super) struct Drag {
     start: Position,
@@ -67,6 +59,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.reset_input();
+        }
+        if matches!(event, Event::Paste(_)) {
+            self.input.clear();
         }
         let context = self.context();
         if let Some(outcome) = self.help.event(&mut self.input, &event, context) {

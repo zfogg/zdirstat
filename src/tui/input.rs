@@ -27,6 +27,7 @@ pub enum Context {
     Cleanup,
     Volumes,
     Config,
+    ConfigReview,
     FilePicker,
     Editor(Mode),
     Help,
@@ -76,6 +77,7 @@ use KeyCode::{BackTab, Char, End, Enter, Esc, Home, Tab};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Global,
+    Help,
     Navigation,
     Map,
     Config,
@@ -86,6 +88,7 @@ impl Group {
     pub fn label(self) -> &'static str {
         match self {
             Self::Global => "General",
+            Self::Help => "Help controls",
             Self::Navigation => "Navigation",
             Self::Map => "Map",
             Self::Config => "Config",
@@ -197,6 +200,10 @@ const CONFIG: &[Binding] = &[
     binding!(Load, "Choose file", "o" => [key(Char('o'))]),
     binding!(Save, "Review / save", "s" => [key(Char('s'))]),
 ];
+const CONFIG_REVIEW: &[Binding] = &[
+    binding!(Load, "Choose file", "o" => [key(Char('o'))]),
+    binding!(Save, "Save changes", "s" => [key(Char('s'))]),
+];
 const EDITOR: &[Binding] = &[
     binding!(Move(Left), "Caret left", "Left" => [key(KeyCode::Left)], "h" => [key(Char('h'))]),
     binding!(Move(Right), "Caret right", "Right" => [key(KeyCode::Right)], "l" => [key(Char('l'))]),
@@ -249,7 +256,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
         ],
-        Search | Cleanup | Context::Config | FilePicker => &[
+        Search | Cleanup | Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),
@@ -259,6 +266,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
     std::iter::once((Group::Global, GLOBAL))
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
+        .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }

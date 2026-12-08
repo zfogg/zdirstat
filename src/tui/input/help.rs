@@ -56,7 +56,7 @@ impl ShortcutHelp {
                 MouseEventKind::ScrollDown => Some(Action::Move(Direction::Down)),
                 _ => None,
             },
-            Event::FocusLost => {
+            Event::FocusLost | Event::Paste(_) => {
                 input.clear();
                 None
             }
@@ -131,19 +131,21 @@ fn help_lines(
     key_style: Style,
 ) -> Vec<Line<'static>> {
     let mut groups: Vec<(Group, Vec<Shortcut>)> = Vec::new();
-    for shortcut in input.shortcuts(context).chain(
-        input
-            .shortcuts(Context::Help)
-            .filter(|row| matches!(row.action, Action::PageUp | Action::PageDown))
-            .map(|mut row| {
-                row.group = Group::Global;
-                row.label = match row.action {
-                    Action::PageUp => "Help page up",
-                    _ => "Help page down",
-                };
-                row
-            }),
-    ) {
+    let modal_controls = input.shortcuts(Context::Help).filter_map(|mut row| {
+        row.label = match row.action {
+            Action::Escape => "Close help",
+            Action::Move(Direction::Up) => "Scroll help up",
+            Action::Move(Direction::Down) => "Scroll help down",
+            Action::PageUp => "Help page up",
+            Action::PageDown => "Help page down",
+            Action::First => "Top of help",
+            Action::Last => "Bottom of help",
+            _ => return None,
+        };
+        row.group = Group::Help;
+        Some(row)
+    });
+    for shortcut in input.shortcuts(context).chain(modal_controls) {
         if let Some((_, actions)) = groups
             .iter_mut()
             .find(|(group, _)| *group == shortcut.group)
@@ -212,7 +214,7 @@ fn table(
     };
     let header = prefix("Key", "Vim");
     let mut lines = vec![
-        Line::raw(group.label()).bold(),
+        Line::from(Span::raw(group.label()).bold()),
         Line::raw(format!("{header}Action")),
     ];
     let label_width = width.saturating_sub(header.len()).max(1);

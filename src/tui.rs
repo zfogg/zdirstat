@@ -7,7 +7,6 @@ mod state;
 mod terminal;
 mod widgets;
 
-pub use map_input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::{run, run_with_vim};
@@ -23,6 +22,14 @@ use crate::{
 };
 
 pub use crate::map::Glyphs;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Wait,
+    Redraw,
+    Quit,
+    Config,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Theme {
