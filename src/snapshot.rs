@@ -4,8 +4,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Identifies a path entry. A producer should retain IDs for unchanged paths across revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,12 +79,36 @@ pub enum Coverage {
     Unobserved,
 }
 
+impl Coverage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unobserved => "unobserved",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotTimes {
     pub started_at: SystemTime,
     pub finished_at: SystemTime,
     /// Fixed reference for age calculations across all consumers.
     pub reference_at: SystemTime,
+}
+
+impl SnapshotTimes {
+    /// The age reference in UTC for terminal legends and image metadata.
+    pub fn format_reference_utc(self) -> String {
+        let nanos = match self.reference_at.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        OffsetDateTime::from_unix_timestamp_nanos(nanos)
+            .ok()
+            .and_then(|time| time.format(&Rfc3339).ok())
+            .unwrap_or_else(|| format!("{nanos} ns since Unix epoch"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
