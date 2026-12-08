@@ -1,349 +1,414 @@
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use ratatui::layout::{Position, Rect};
+//! Shared keyboard bindings, modal help, and single-line editing.
 
-use super::{
-    Direction, FrameError, FrameSource, MapApp,
-    widgets::{EntryList, Overlay, cell_rect},
-};
-use crate::{map::TileId, snapshot::EntryId};
+mod editor;
+mod help;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Wait,
-    Redraw,
+pub use editor::LineEditor;
+pub use help::ShortcutHelp;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::Direction;
+use Direction::{Down, Left, Right, Up};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Modeless,
+    Normal,
+    Insert,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Context {
+    Map,
+    Entries,
+    Details,
+    Search,
+    Cleanup,
+    Volumes,
+    Config,
+    FilePicker,
+    Editor(Mode),
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Move(Direction),
+    First,
+    Last,
+    PageUp,
+    PageDown,
+    FocusNext,
+    FocusPrevious,
+    Activate,
+    Escape,
     Quit,
+    ToggleHelp,
+    ToggleEntries,
+    Details,
+    Parent,
+    Pan(Direction),
+    ZoomIn,
+    ZoomOut,
+    Config,
+    Filter,
+    Create,
+    Edit,
+    Delete,
+    DeleteFile,
+    Load,
+    Save,
+    WordLeft,
+    WordRight,
+    Backspace,
+    DeleteForward,
+    InsertMode,
+    AppendMode,
+    QuoteNext,
+    InsertChar(char),
 }
 
-pub(super) struct Drag {
-    start: Position,
-    last: Position,
-    pane: Rect,
-    moved: bool,
-    hit: Option<Hit>,
+use Action::*;
+use Context::Editor;
+use KeyCode::{BackTab, Char, End, Enter, Esc, Home, Tab};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Global,
+    Navigation,
+    Map,
+    Config,
+    Editor,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hit {
-    Ancestor(EntryId),
-    Open(TileId),
-    Row(EntryId),
-    Tile(TileId),
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Global => "General",
+            Self::Navigation => "Navigation",
+            Self::Map => "Map",
+            Self::Config => "Config",
+            Self::Editor => "Text editor",
+        }
+    }
 }
 
-impl<R: FrameSource> MapApp<'_, R> {
-    pub fn event(
-        &mut self,
-        event: Event,
-        area: Rect,
-        cell_aspect: f64,
-    ) -> Result<Outcome, FrameError> {
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.key(key, area, cell_aspect)
-            }
-            Event::Resize(_, _) => {
-                self.invalidate_pointer_targets();
-                Ok(Outcome::Redraw)
-            }
-            Event::FocusLost => {
-                self.drag = None;
-                Ok(Outcome::Wait)
-            }
-            Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
-                Ok(self.mouse(mouse))
-            }
-            _ => Ok(Outcome::Wait),
+#[derive(Clone, Copy)]
+struct Key(KeyCode, KeyModifiers);
+
+impl Key {
+    fn matches(self, event: KeyEvent) -> bool {
+        self.0 == event.code && self.1 == event.modifiers
+    }
+}
+
+const fn key(code: KeyCode) -> Key {
+    Key(code, KeyModifiers::NONE)
+}
+
+const fn ctrl(code: KeyCode) -> Key {
+    Key(code, KeyModifiers::CONTROL)
+}
+
+const fn shift(code: KeyCode) -> Key {
+    Key(code, KeyModifiers::SHIFT)
+}
+
+struct Keys {
+    label: &'static str,
+    alternatives: &'static [Key],
+}
+
+impl Keys {
+    fn matches(&self, event: KeyEvent) -> bool {
+        self.alternatives.iter().any(|key| key.matches(event))
+    }
+}
+
+struct Binding {
+    action: Action,
+    label: &'static str,
+    regular: Keys,
+    vim: Keys,
+    sequence: Option<[Key; 2]>,
+}
+
+macro_rules! binding {
+    ($action:expr, $label:literal, $regular:literal => [$($key:expr),*] $(, $vim:literal => [$($alias:expr),*])?) => {
+        Binding {
+            action: $action,
+            label: $label,
+            regular: Keys { label: $regular, alternatives: &[$($key),*] },
+            vim: Keys { label: concat!($($vim)?), alternatives: &[$($($alias),*)?] },
+            sequence: None,
+        }
+    };
+}
+
+const TOGGLE_HELP: Binding =
+    binding!(ToggleHelp, "Toggle this shortcut help modal", "?" => [key(Char('?'))]);
+const ESCAPE: Binding = binding!(Escape, "Back / close", "Esc" => [key(Esc)]);
+const ACTIVATE: Binding = binding!(Activate, "Open / select", "Enter" => [key(Enter)]);
+const FOCUS_NEXT: Binding = binding!(FocusNext, "Next field", "Tab" => [key(Tab)]);
+const FOCUS_PREVIOUS: Binding =
+    binding!(FocusPrevious, "Previous field", "Shift+Tab" => [shift(BackTab)]);
+const MOVE_UP: Binding =
+    binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
+const MOVE_DOWN: Binding =
+    binding!(Move(Down), "Move down", "Down" => [key(KeyCode::Down)], "j" => [key(Char('j'))]);
+const MOVE_LEFT: Binding =
+    binding!(Move(Left), "Move left", "Left" => [key(KeyCode::Left)], "h" => [key(Char('h'))]);
+const MOVE_RIGHT: Binding =
+    binding!(Move(Right), "Move right", "Right" => [key(KeyCode::Right)], "l" => [key(Char('l'))]);
+const FIRST: Binding = Binding {
+    sequence: Some([key(Char('g')), key(Char('g'))]),
+    ..binding!(First, "First", "Home" => [key(Home)], "gg" => [])
+};
+const LAST: Binding = binding!(Last, "Last", "End" => [key(End)], "G" => [key(Char('G'))]);
+const PAGE_UP: Binding =
+    binding!(PageUp, "Page up", "PgUp" => [key(KeyCode::PageUp)], "Ctrl+B" => [ctrl(Char('b'))]);
+const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCode::PageDown)], "Ctrl+F" => [ctrl(Char('f'))]);
+const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
+const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "Tab" => [key(Tab)]);
+const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F2" => [key(KeyCode::F(2))]);
+const MAP: &[Binding] = &[
+    binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
+    binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
+    binding!(Pan(Left), "Pan left", "Shift+Left" => [shift(KeyCode::Left)]),
+    binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
+    binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
+    binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
+    binding!(Parent, "Parent directory", "Backspace" => [key(KeyCode::Backspace)]),
+    DETAILS,
+    ENTRIES,
+];
+const NAVIGATION: &[Binding] = &[MOVE_LEFT, MOVE_RIGHT, MOVE_UP, MOVE_DOWN, ACTIVATE];
+const SCROLL: &[Binding] = &[FIRST, LAST, PAGE_UP, PAGE_DOWN];
+const GLOBAL: &[Binding] = &[TOGGLE_HELP, ESCAPE];
+const QUIT: &[Binding] =
+    &[binding!(Quit, "Quit", "q / Ctrl+C" => [key(Char('q')), ctrl(Char('c'))])];
+const CONFIG: &[Binding] = &[
+    binding!(Filter, "Filter settings", "/" => [key(Char('/'))]),
+    binding!(Create, "Create", "c" => [key(Char('c'))]),
+    binding!(Edit, "Edit value", "e" => [key(Char('e'))]),
+    binding!(Delete, "Delete setting", "d" => [key(Char('d')), key(KeyCode::Delete)]),
+    binding!(DeleteFile, "Review file removal", "Ctrl+D" => [ctrl(Char('d'))]),
+    binding!(Load, "Choose file", "o" => [key(Char('o'))]),
+    binding!(Save, "Review / save", "s" => [key(Char('s'))]),
+];
+const EDITOR: &[Binding] = &[
+    binding!(Move(Left), "Caret left", "Left" => [key(KeyCode::Left)], "h" => [key(Char('h'))]),
+    binding!(Move(Right), "Caret right", "Right" => [key(KeyCode::Right)], "l" => [key(Char('l'))]),
+    binding!(First, "Start of line", "Home" => [key(Home)], "0" => [key(Char('0'))]),
+    binding!(Last, "End of line", "End" => [key(End)], "$" => [key(Char('$'))]),
+    binding!(WordLeft, "Previous word", "Ctrl+Left" => [ctrl(KeyCode::Left)], "b" => [key(Char('b'))]),
+    binding!(WordRight, "Next word", "Ctrl+Right" => [ctrl(KeyCode::Right)], "w" => [key(Char('w'))]),
+    binding!(Backspace, "Delete before caret", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(DeleteForward, "Delete at caret", "Delete" => [key(KeyCode::Delete)], "x" => [key(Char('x'))]),
+    binding!(QuoteNext, "Insert next character literally", "Ctrl+Q" => [ctrl(Char('q'))]),
+    ACTIVATE,
+    FOCUS_NEXT,
+    FOCUS_PREVIOUS,
+];
+const CHANGE_MODE: &[Binding] = &[
+    binding!(InsertMode, "Enter insert mode", "" => [], "i" => [key(Char('i'))]),
+    binding!(AppendMode, "Insert after caret", "" => [], "a" => [key(Char('a'))]),
+];
+const CLOSE_LIST: Binding =
+    binding!(Parent, "Close list", "Backspace" => [key(KeyCode::Backspace)]);
+const CLOSE_DETAILS: Binding = binding!(Details, "Close details", "d / Backspace" => [key(Char('d')), key(KeyCode::Backspace)]);
+
+fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'static Binding)> {
+    use Context::*;
+    let groups: &[(Group, &[Binding])] = match context {
+        Map => &[
+            (Group::Global, QUIT),
+            (Group::Global, &[CONFIG_ROUTE]),
+            (Group::Navigation, NAVIGATION),
+            (Group::Map, MAP),
+        ],
+        Entries => &[
+            (Group::Global, QUIT),
+            (Group::Global, &[CONFIG_ROUTE]),
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
+            (Group::Navigation, SCROLL),
+            (Group::Map, &[ENTRIES, DETAILS]),
+            (Group::Map, &[CLOSE_LIST]),
+        ],
+        Details => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
+            (Group::Navigation, SCROLL),
+        ],
+        Help => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
+        ],
+        Volumes => &[
+            (Group::Global, QUIT),
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
+        ],
+        Search | Cleanup | Context::Config | FilePicker => &[
+            (Group::Navigation, NAVIGATION),
+            (Group::Navigation, SCROLL),
+            (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),
+        ],
+        Editor(_) => &[(Group::Editor, EDITOR)],
+    };
+    std::iter::once((Group::Global, GLOBAL))
+        .chain(groups.iter().copied())
+        .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
+        .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
+        .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub group: Group,
+    pub action: Action,
+    pub key: &'static str,
+    pub vim: &'static str,
+    pub label: &'static str,
+}
+
+/// The same registry supplies dispatch, contextual help and footer hints.
+#[derive(Default)]
+pub struct Input {
+    vim: bool,
+    context: Option<Context>,
+    pending: Option<(&'static Binding, Key)>,
+    quote_next: bool,
+    config: bool,
+}
+
+impl Input {
+    pub fn new(vim: bool) -> Self {
+        Self {
+            vim,
+            ..Self::default()
         }
     }
 
-    fn key(&mut self, key: KeyEvent, area: Rect, aspect: f64) -> Result<Outcome, FrameError> {
-        if key.code == KeyCode::Char('q')
-            || (matches!(key.code, KeyCode::Char('c' | 'C'))
-                && key.modifiers.contains(KeyModifiers::CONTROL))
+    pub fn vim(&self) -> bool {
+        self.vim
+    }
+
+    pub fn set_vim(&mut self, enabled: bool) {
+        if self.vim != enabled {
+            self.clear();
+            self.vim = enabled;
+        }
+    }
+
+    pub fn set_config_available(&mut self, available: bool) {
+        self.config = available;
+    }
+
+    /// Clear transient input when a widget loses focus, including switches
+    /// between different widgets with the same binding context.
+    pub fn clear(&mut self) {
+        self.context = None;
+        self.pending = None;
+        self.quote_next = false;
+    }
+
+    pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
+        active_bindings(context, self.vim, self.config).map(|(group, row)| Shortcut {
+            group,
+            action: row.action,
+            key: row.regular.label,
+            vim: if self.vim { row.vim.label } else { "" },
+            label: row.label,
+        })
+    }
+
+    pub fn key_label(&self, context: Context, action: Action) -> &'static str {
+        self.shortcuts(context)
+            .find(|row| row.action == action)
+            .map_or("", |row| row.key)
+    }
+
+    pub fn vim_label(&self, context: Context, action: Action) -> &'static str {
+        self.shortcuts(context)
+            .find(|row| row.action == action)
+            .map_or("", |row| row.vim)
+    }
+
+    pub fn resolve(&mut self, event: KeyEvent, context: Context) -> Option<Action> {
+        if self.context != Some(context) {
+            self.clear();
+            self.context = Some(context);
+        }
+        let event = normalize(event)?;
+        let character = match event.code {
+            Char(c) if event.modifiers.is_empty() && !c.is_control() => Some(c),
+            _ => None,
+        };
+        if std::mem::take(&mut self.quote_next)
+            && let Some(c) = character
         {
-            return Ok(Outcome::Quit);
+            return Some(InsertChar(c));
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        if let Some((binding, last)) = self.pending.take()
+            && event.kind == KeyEventKind::Press
+            && last.matches(event)
         {
-            return Ok(Outcome::Wait);
+            return Some(binding.action);
         }
-        if let Some(overlay) = &mut self.overlay {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('?' | 'd')
-            ) {
-                self.overlay = None;
-                self.invalidate_pointer_targets();
-                return Ok(Outcome::Redraw);
-            }
-            if let Overlay::Details { scroll } = overlay {
-                match key.code {
-                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                    KeyCode::Down => *scroll = scroll.saturating_add(1),
-                    _ => return Ok(Outcome::Wait),
-                }
-                return Ok(Outcome::Redraw);
-            }
-            return Ok(Outcome::Wait);
-        }
-        match key.code {
-            KeyCode::Char('?') => {
-                self.overlay = Some(Overlay::Help);
-                self.invalidate_pointer_targets();
-            }
-            KeyCode::Char('d') => self.inspect(),
-            KeyCode::Tab => {
-                if self.list.is_some() {
-                    self.close_list()
-                } else {
-                    self.show_entries()
-                }
-            }
-            _ if self.list.is_some() => return Ok(self.list_key(key.code)),
-            KeyCode::Esc => return Ok(Outcome::Quit),
-            KeyCode::Backspace => {
-                if !self.state.back(self.snapshot) {
-                    return Ok(Outcome::Wait);
-                }
-                self.invalidate_pointer_targets();
-            }
-            KeyCode::Enter => {
-                return Ok(self
-                    .state
-                    .selection()
-                    .map_or(Outcome::Wait, |id| self.open(id)));
-            }
-            KeyCode::Char('+' | '=' | '-') => {
-                let selection = self.state.selection();
-                let pane = cell_rect(super::widgets::map_pane(area));
-                let anchor = self
-                    .map(area, aspect)?
-                    .and_then(|visible| visible.anchor(selection?, pane))
-                    .unwrap_or((0.5, 0.5));
-                self.state
-                    .viewport_mut()
-                    .zoom(key.code != KeyCode::Char('-'), anchor);
-            }
-            code => {
-                let (direction, dx, dy) = match code {
-                    KeyCode::Left => (Direction::Left, -0.15, 0.0),
-                    KeyCode::Right => (Direction::Right, 0.15, 0.0),
-                    KeyCode::Up => (Direction::Up, 0.0, -0.15),
-                    KeyCode::Down => (Direction::Down, 0.0, 0.15),
-                    _ => return Ok(Outcome::Wait),
-                };
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.state.viewport_mut().pan_screen(dx, dy);
-                } else {
-                    let selection = self.state.selection();
-                    if let Some(next) = self
-                        .map(area, aspect)?
-                        .and_then(|visible| visible.next(selection, direction))
-                    {
-                        self.select(next);
-                    } else if super::widgets::map_pane(area).is_empty() {
-                        self.show_entries();
-                    } else {
-                        return Ok(Outcome::Wait);
-                    }
-                }
-            }
-        }
-        Ok(Outcome::Redraw)
-    }
-
-    fn list_key(&mut self, code: KeyCode) -> Outcome {
-        let list = self.list.as_mut().unwrap();
-        match code {
-            KeyCode::Backspace | KeyCode::Esc => self.close_list(),
-            KeyCode::Up => list.focus = list.focus.saturating_sub(1),
-            KeyCode::Down => {
-                list.focus = (list.focus + 1).min(list.entries.len().saturating_sub(1))
-            }
-            KeyCode::Home => list.focus = 0,
-            KeyCode::End => list.focus = list.entries.len().saturating_sub(1),
-            KeyCode::Enter => {
-                if let Some(id) = list.entries.get(list.focus).copied() {
-                    return self.activate_list_entry(id);
-                }
-                return Outcome::Wait;
-            }
-            _ => return Outcome::Wait,
-        }
-        Outcome::Redraw
-    }
-
-    fn close_list(&mut self) {
-        self.list = None;
-        self.invalidate_pointer_targets();
-    }
-
-    fn inspect(&mut self) {
-        self.overlay = Some(Overlay::Details { scroll: 0 });
-        self.invalidate_pointer_targets();
-    }
-
-    fn activate_list_entry(&mut self, id: EntryId) -> Outcome {
-        let target = TileId::Entry(id);
-        if self.can_open(target) {
-            return self.open(target);
-        }
-        self.select(target);
-        self.inspect();
-        Outcome::Redraw
-    }
-
-    fn open(&mut self, target: TileId) -> Outcome {
-        match target {
-            TileId::Entry(id) if self.state.open_directory(self.snapshot, id) => self.list = None,
-            TileId::Group(_) => {
-                let Some(entries) = self.group_members(target) else {
-                    return Outcome::Wait;
-                };
-                self.list = Some(EntryList {
-                    title: "Other items",
-                    entries,
-                    focus: 0,
-                });
-            }
-            _ => return Outcome::Wait,
-        }
-        self.invalidate_pointer_targets();
-        Outcome::Redraw
-    }
-
-    pub(super) fn invalidate_pointer_targets(&mut self) {
-        self.drag = None;
-        self.painted = Default::default();
-    }
-
-    fn mouse(&mut self, event: MouseEvent) -> Outcome {
-        let position = Position::new(event.column, event.row);
-        let pane = self.painted.pane;
-        if self.painted.root != Some(self.state.root()) {
-            return Outcome::Wait;
-        }
-        let over_map =
-            self.list.is_none() && self.painted.cells.is_some() && pane.contains(position);
-        match event.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = Some(Drag {
-                    start: position,
-                    last: position,
-                    pane: if over_map { pane } else { Rect::default() },
-                    moved: false,
-                    hit: self.hit(position),
-                });
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(drag) = &mut self.drag
-                    && (drag.moved || drag_distance(drag.start, position) >= 2)
+        let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
+        for (_, row) in active_bindings(context, self.vim, self.config) {
+            if row.regular.matches(event) || vim && row.vim.matches(event) {
+                if matches!(row.action, ToggleHelp | Escape | QuoteNext)
+                    && event.kind != KeyEventKind::Press
                 {
-                    drag.moved = true;
-                    if !drag.pane.is_empty() {
-                        self.state.viewport_mut().pan_screen(
-                            (f64::from(drag.last.x) - f64::from(position.x))
-                                / f64::from(drag.pane.width),
-                            (f64::from(drag.last.y) - f64::from(position.y))
-                                / f64::from(drag.pane.height),
-                        );
-                        drag.last = position;
-                        return Outcome::Redraw;
-                    }
+                    return None;
                 }
+                self.quote_next = row.action == QuoteNext;
+                return Some(row.action);
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(drag) = self.drag.take()
-                    && !drag.moved
-                    && drag_distance(drag.start, position) < 2
-                    && let Some(hit) = drag.hit
-                    && self.hit(position) == Some(hit)
-                {
-                    return self.click(hit);
+            if vim
+                && let Some([first, last]) = row.sequence
+                && first.matches(event)
+            {
+                if event.kind == KeyEventKind::Press {
+                    self.pending = Some((row, last));
                 }
+                return None;
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if over_map => {
-                let anchor = (
-                    (f64::from(position.x - pane.x) + 0.5) / f64::from(pane.width),
-                    (f64::from(position.y - pane.y) + 0.5) / f64::from(pane.height),
-                );
-                self.state
-                    .viewport_mut()
-                    .zoom(event.kind == MouseEventKind::ScrollUp, anchor);
-                return Outcome::Redraw;
-            }
-            _ => {}
         }
-        Outcome::Wait
-    }
-
-    fn hit(&self, position: Position) -> Option<Hit> {
-        if let Some((_, id)) = self
-            .painted
-            .ancestors
-            .iter()
-            .find(|(rect, _)| rect.contains(position))
-        {
-            Some(Hit::Ancestor(*id))
-        } else if let Some((_, id)) = self
-            .painted
-            .open
-            .filter(|(rect, _)| rect.contains(position))
-        {
-            Some(Hit::Open(id))
-        } else if let Some((_, id)) = self
-            .painted
-            .rows
-            .iter()
-            .find(|(rect, _)| rect.contains(position))
-        {
-            Some(Hit::Row(*id))
-        } else if self.painted.pane.contains(position)
-            && let Some(id) = self
-                .painted
-                .cells
-                .as_ref()
-                .and_then(|cells| cells.hit_test(position.x, position.y))
-        {
-            Some(Hit::Tile(id))
-        } else {
-            None
+        if matches!(context, Editor(Mode::Insert | Mode::Modeless)) {
+            return character.map(InsertChar);
         }
-    }
-
-    fn click(&mut self, hit: Hit) -> Outcome {
-        match hit {
-            Hit::Ancestor(id) => {
-                if !self.state.go_to_ancestor(self.snapshot, id) {
-                    return Outcome::Wait;
-                }
-                self.overlay = None;
-                self.close_list();
-            }
-            Hit::Open(id) => return self.open(id),
-            Hit::Row(id) => {
-                let Some(list) = &mut self.list else {
-                    return Outcome::Wait;
-                };
-                let Some(focus) = list.entries.iter().position(|entry| *entry == id) else {
-                    return Outcome::Wait;
-                };
-                list.focus = focus;
-                if !self.can_open(TileId::Entry(id)) {
-                    return self.activate_list_entry(id);
-                }
-                self.select(TileId::Entry(id));
-            }
-            Hit::Tile(id) => self.pick(id),
-        }
-        Outcome::Redraw
+        None
     }
 }
 
-fn drag_distance(a: Position, b: Position) -> u16 {
-    a.x.abs_diff(b.x).max(a.y.abs_diff(b.y))
+fn active_bindings(
+    context: Context,
+    vim: bool,
+    config: bool,
+) -> impl Iterator<Item = (Group, &'static Binding)> {
+    bindings(context, vim).filter(move |(_, row)| row.action != Config || config)
+}
+
+fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
+    if event.kind == KeyEventKind::Release {
+        return None;
+    }
+    // Crossterm maps keypad add/subtract to Char('+'/'-') with KEYPAD state.
+    // Shift may accompany a printable character that is already translated.
+    if let Char(c) = &mut event.code {
+        let shifted = event.modifiers.contains(KeyModifiers::SHIFT);
+        event.modifiers.remove(KeyModifiers::SHIFT);
+        if event.modifiers == KeyModifiers::CONTROL {
+            *c = c.to_ascii_lowercase();
+        } else if shifted && c.is_ascii_lowercase() {
+            *c = c.to_ascii_uppercase();
+        }
+    }
+    if event.code == BackTab {
+        event.modifiers.insert(KeyModifiers::SHIFT);
+    }
+    Some(event)
 }

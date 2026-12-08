@@ -58,6 +58,16 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires("tui")
                 .help("Use the interactive map without enabling mouse capture"),
+            Arg::new("vim-bindings")
+                .long("vim-bindings")
+                .alias("vim-keys")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .value_parser(clap_builder::value_parser!(bool))
+                .value_name("true|false")
+                .requires("tui")
+                .help("Enable Vim shortcuts in the interactive map"),
             Arg::new("output-file")
                 .long("output-file")
                 .visible_alias("output")
@@ -468,7 +478,7 @@ fn main() -> ExitCode {
         if let Some(output) = output {
             render(&snapshot, output, metric, glyphs, appearance)
         } else {
-            tui::run(
+            tui::run_with_vim(
                 &snapshot,
                 tui::Options {
                     metric,
@@ -477,6 +487,10 @@ fn main() -> ExitCode {
                     ..tui::Options::default()
                 },
                 TerminalMapSource::new(output_palette),
+                options
+                    .get_one::<bool>("vim-bindings")
+                    .copied()
+                    .unwrap_or(false),
             )
         }
     });

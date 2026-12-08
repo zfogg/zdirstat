@@ -216,21 +216,24 @@ fn shortcut_help_highlights_keys_in_each_theme() {
         app.event(key(KeyCode::Char('?')), area, 2.0).unwrap();
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
-        let row = line(buf, 9);
-        assert!(row.starts_with("Tab  List entries    D  Details"));
-        let second_key = row.find("D  Details").unwrap() as u16;
+        let row_number = (0..24)
+            .find(|y| line(buf, *y).contains("Toggle this shortcut"))
+            .unwrap();
+        let row = line(buf, row_number);
+        let key_column = row.find('?').unwrap() as u16;
+        let label_column = row.find("Toggle").unwrap() as u16;
         let accent = match theme {
             Theme::Dark => Color::Rgb(89, 242, 223),
             Theme::Light => Color::Rgb(0, 105, 93),
             Theme::Monochrome => Color::Reset,
         };
-        for column in [0, second_key] {
-            assert_eq!(buf[(column, 9)].fg, accent);
-            assert!(buf[(column, 9)].modifier.contains(Modifier::BOLD));
-            assert_eq!(buf[(column, 9)].bg, buf[(5, 9)].bg);
-        }
-        assert!(!buf[(5, 9)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(5, 9)].fg == accent, theme == Theme::Monochrome);
+        let key = &buf[(key_column, row_number)];
+        let label = &buf[(label_column, row_number)];
+        assert_eq!(key.fg, accent);
+        assert!(key.modifier.contains(Modifier::BOLD));
+        assert_eq!(key.bg, label.bg);
+        assert!(!label.modifier.contains(Modifier::BOLD));
+        assert_eq!(label.fg == accent, theme == Theme::Monochrome);
     }
 }
 
