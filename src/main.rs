@@ -40,7 +40,7 @@ fn command() -> Command {
             Arg::new("path")
                 .value_name("PATH")
                 .value_parser(PathBufValueParser::new())
-                .help("Path to open (defaults to the working directory)"),
+                .help("Directory or archive to open (defaults to the working directory)"),
             Arg::new("scan")
                 .long("scan")
                 .value_name("PATH")
@@ -213,7 +213,7 @@ fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
             StyleRole::Warning,
             &format!(
                 "scan of {:?} has {} coverage",
-                root.path,
+                snapshot.display_path(root),
                 root.coverage.as_str()
             ),
         );
@@ -438,6 +438,13 @@ fn main() -> ExitCode {
         None
     };
     let result = local_input::open(root).and_then(|snapshot| {
+        if let Some(archive) = snapshot.archive()
+            && let Some(Output::Text(path) | Output::Png(path, _)) = &output
+            && std::fs::canonicalize(path)
+                .is_ok_and(|destination| destination == archive.container())
+        {
+            return Err(format!("output path {path:?} refers to the input archive").into());
+        }
         let appearance = if matches!(output, Some(Output::Stdout)) {
             Appearance {
                 theme: Some(appearance.resolve_cli()),

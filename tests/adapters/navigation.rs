@@ -255,3 +255,53 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
     }
     assert_eq!(app.state().root(), scenarios::ROOT);
 }
+
+#[test]
+fn split_map_keyboard_opens_an_unlabeled_group() {
+    let snapshot = scenarios::crowded_snapshot(Path::new("crowded-fixture"));
+    let painted = Rc::new(RefCell::new(None));
+    let mut app = MapApp::new(
+        &snapshot,
+        Options {
+            mouse: false,
+            ..Options::default()
+        },
+        RecordingSource {
+            source: TerminalMapSource::new(TerminalPalette {
+                theme: Theme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+            painted: painted.clone(),
+        },
+    );
+    let split = screen(&mut app, SMALL_SPLIT);
+    for arrow in [KeyCode::Down, KeyCode::Right, KeyCode::Down, KeyCode::Left] {
+        app.event(key(arrow, KeyModifiers::NONE), split.area, 2.0)
+            .unwrap();
+        if matches!(app.state().selection(), Some(TileId::Group(_))) {
+            break;
+        }
+    }
+    let selected = app.state().selection().expect("keyboard selected a tile");
+    assert!(matches!(selected, TileId::Group(_)), "{selected:?}");
+    let (x, y) = {
+        let painted = painted.borrow();
+        let map = painted.as_ref().unwrap();
+        let pane = map.request.pane;
+        let ((x, y), _) = painted_point(map, &split, |id| id == selected);
+        for row in pane.top..pane.bottom {
+            for column in pane.left..pane.right {
+                if map.cells.hit_test(column, row) == Some(selected) {
+                    assert!(!split[(column, row)].symbol().contains(char::is_alphabetic));
+                }
+            }
+        }
+        (x, y)
+    };
+    let highlighted = screen(&mut app, SMALL_SPLIT);
+    assert!(highlighted[(x, y)].modifier.contains(Modifier::REVERSED));
+    app.event(key(KeyCode::Enter, KeyModifiers::NONE), split.area, 2.0)
+        .unwrap();
+    let list = screen(&mut app, SMALL_SPLIT);
+    assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));
+}

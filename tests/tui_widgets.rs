@@ -561,22 +561,43 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
     )
     .unwrap();
     let reference = times.format_reference_utc();
-    let area = Rect::new(0, 0, 80, 24);
+    let area = Rect::new(0, 0, 120, 40);
     let pane = CellRect {
         left: 0,
         top: 4,
-        right: 46,
-        bottom: 22,
+        right: 86,
+        bottom: 38,
     };
     let leaf = TileId::Entry(snapshot::ARCHIVE);
-    for (depth, theme) in [
-        (ColorDepth::TrueColor, Theme::Dark),
-        (ColorDepth::Monochrome, Theme::Dark),
-        (ColorDepth::TrueColor, Theme::Monochrome),
+    for (palette_theme, depth, theme, glyphs) in [
+        (
+            PaletteTheme::Light,
+            ColorDepth::TrueColor,
+            Theme::Dark,
+            Glyphs::Utf8,
+        ),
+        (
+            PaletteTheme::Dark,
+            ColorDepth::TrueColor,
+            Theme::Dark,
+            Glyphs::Ascii,
+        ),
+        (
+            PaletteTheme::Light,
+            ColorDepth::Monochrome,
+            Theme::Dark,
+            Glyphs::Ascii,
+        ),
+        (
+            PaletteTheme::Light,
+            ColorDepth::TrueColor,
+            Theme::Monochrome,
+            Glyphs::Utf8,
+        ),
     ] {
         let color_off = depth == ColorDepth::Monochrome || theme == Theme::Monochrome;
         let palette = TerminalPalette {
-            theme: PaletteTheme::Light,
+            theme: palette_theme,
             depth,
         };
         let mut source = TerminalMapSource::new(palette);
@@ -584,6 +605,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
             &snapshot,
             Options {
                 theme,
+                glyphs,
                 ..Options::default()
             },
             TerminalMapSource::new(palette),
@@ -597,7 +619,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
                     pane,
                     cell_aspect: 2.0,
                     viewport: app.state().viewport(),
-                    glyphs: Glyphs::Utf8,
+                    glyphs,
                 },
             )
             .unwrap();
@@ -637,6 +659,10 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
             }
         );
         assert!(line(buffer, 3).contains(&format!("Age reference {reference}")));
+        assert!(line(buffer, 38).contains(&zdirstat::map::TerminalText { glyphs }.age_legend()));
+        if glyphs == Glyphs::Ascii {
+            assert!(buffer.content().iter().all(|cell| cell.symbol().is_ascii()));
+        }
 
         for kind in [
             MouseEventKind::Down(MouseButton::Left),

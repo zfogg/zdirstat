@@ -20,9 +20,12 @@ zdirstat . --glyphs ascii --output-file map.txt
 zdirstat . --colorscheme light --output-file map.png
 zdirstat . --metric apparent --format png --width 1200 --height 800 --output-file map
 zdirstat --tui ~/src
+zdirstat --tui backup.tar.gz
 ```
 
 Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. If access is denied anywhere in the scan, zdirstat reports the path and exits before showing or exporting a map.
+
+Open ZIP, TAR, and gzip TAR directly by passing the archive filename. The archive map shows uncompressed member sizes and leaves the container unchanged. [Archive formats and limits](docs/archive-input.md)
 
 The default output is UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly. An extensionless file defaults to text, and a filename with an extension must use `.txt` or `.png` and agree with any explicit format. `--output` is an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
 
