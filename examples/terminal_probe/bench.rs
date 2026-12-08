@@ -121,7 +121,7 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
     let mut largest_batch = 0;
     let mut revision_draws = 0;
     let mut input_during_burst = 0;
-    let mut inputs = Vec::new();
+    let mut inputs: Vec<Instant> = Vec::new();
     let mut draws = Vec::new();
     let mut latencies = Vec::new();
     let mut bytes = Vec::new();
