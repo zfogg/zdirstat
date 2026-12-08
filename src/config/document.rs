@@ -268,10 +268,12 @@ impl Draft {
         }
         let delete = self.deletes_file();
         let file = &mut self.layers[self.selected].1;
+        let removing_destination = delete && file.path == file.destination;
         if delete {
             file.delete()?;
             file.original = None;
             file.document = DocumentMut::new();
+            file.destination.clone_from(&file.path);
         } else {
             file.replace(self.document.clone())?;
         }
@@ -281,7 +283,9 @@ impl Draft {
             if index == self.selected {
                 continue;
             }
-            if layer.path == updated.path || (!delete && layer.destination == updated.destination) {
+            if layer.path == updated.path
+                || ((!delete || removing_destination) && layer.destination == updated.destination)
+            {
                 layer.original.clone_from(&updated.original);
                 layer.document.clone_from(&updated.document);
             }
@@ -379,7 +383,10 @@ impl Draft {
         for (index, (scope, file)) in self.layers.iter().enumerate() {
             let selected = self.file();
             let delete = self.deletes_file();
-            if delete && file.path == selected.path {
+            if delete
+                && (file.path == selected.path
+                    || (selected.path == selected.destination && file.destination == selected.path))
+            {
                 continue;
             }
             // An arbitrary target also participates as the highest-priority layer.

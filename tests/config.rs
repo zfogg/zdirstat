@@ -612,4 +612,9 @@ fn editing_a_symlink_preserves_it_and_confirmed_removal_preserves_its_target() {
     draft.save().unwrap();
     assert!(!alias.exists());
     assert_eq!(fs::read_to_string(&fixture.user).unwrap(), "item = true\n");
+    draft.stage(Change::CreateFile).unwrap();
+    draft.save().unwrap();
+    assert!(!fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "");
+    assert_eq!(fs::read_to_string(&fixture.user).unwrap(), "item = true\n");
 }
