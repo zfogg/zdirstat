@@ -5,3 +5,10 @@ resolver = "3"
 name = "zdirstat"
 version = "0.1.0"
 edition = "2024"
+
+[features]
+benchmarks = []
+
+[[bench]]
+name = "snapshot"
+required-features = ["benchmarks"]
