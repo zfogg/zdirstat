@@ -311,6 +311,23 @@ fn indexed_candidates_and_link_estimates_use_one_pinned_revision() {
         report.estimate([zdirstat::snapshot::EntryId(u64::MAX)]),
         None
     );
+    let Bytes::Known(allocated) = first.observed_bytes.allocated else {
+        panic!("the hard-link fixture must expose allocated bytes");
+    };
+    let local = stdout(cli(
+        &root,
+        &[
+            "--flag-candidate",
+            ".cache",
+            "--flag-candidate",
+            ".cache/first.cache",
+            "--flag-candidate",
+            "second.cache",
+        ],
+    ));
+    assert!(local.contains(&format!(
+        "Flagged 3 path(s) | combined estimated reclaim {allocated} B"
+    )));
 
     index
         .commit(&[Update::changes(

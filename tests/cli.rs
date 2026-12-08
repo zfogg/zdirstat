@@ -626,7 +626,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             assert!(!export.exists());
         }
     }
-    for args in [&[][..], &["--tui"]] {
+    for args in [&[][..], &["--tui"], &["--candidates"]] {
         let result = render(root).args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
