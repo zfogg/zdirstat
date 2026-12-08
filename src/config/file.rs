@@ -10,6 +10,9 @@ use toml_edit::DocumentMut;
 
 use super::Error;
 
+#[cfg(unix)]
+#[path = "file_unix.rs"]
+mod unix;
 #[cfg(windows)]
 #[path = "file_windows.rs"]
 mod windows;
@@ -69,13 +72,18 @@ impl ConfigFile {
         self.check_unchanged()?;
         let mut temp = NamedTempFile::new_in(parent)?;
         if self.original.is_some() {
-            let permissions = fs::metadata(&self.destination)?.permissions();
+            let source = File::open(&self.destination)?;
+            let metadata = source.metadata()?;
+            let permissions = metadata.permissions();
             if permissions.readonly() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "file is read-only",
                 ));
             }
+            #[cfg(unix)]
+            unix::copy_access(&source, &metadata, temp.as_file())?;
+            #[cfg(not(unix))]
             temp.as_file().set_permissions(permissions)?;
             #[cfg(windows)]
             windows::copy_access(&self.destination, temp.path())?;

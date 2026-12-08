@@ -29,6 +29,9 @@ fn atomically_replacing_config_preserves_its_explicit_windows_dacl() {
     assert!(sid.starts_with("S-1-"), "{text}");
     access(&fixture.user, &["/grant:r", &format!("*{sid}:(F)")]);
     access(&fixture.user, &["/inheritance:r"]);
+    // A null SID never authorizes anyone. Its explicit ACE makes the test
+    // distinct even on CI volumes that already disable ACL inheritance.
+    access(&fixture.user, &["/grant", "*S-1-0-0:(R)"]);
     let protected_acl = access(&fixture.user, &[]);
     assert_ne!(
         protected_acl, original_acl,

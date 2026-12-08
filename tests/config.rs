@@ -1,5 +1,8 @@
 #[path = "config/cli.rs"]
 mod cli;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "config/unix_acl.rs"]
+mod unix_acl;
 #[cfg(windows)]
 #[path = "config/windows_acl.rs"]
 mod windows_acl;

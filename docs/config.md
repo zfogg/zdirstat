@@ -67,7 +67,7 @@ Use `--format json` or `--json` for machine-readable output. Each setting contai
 
 ## File writes and recovery
 
-Writes preserve unrelated keys and comments where TOML formatting permits. The application stages the result next to the destination and replaces the destination atomically. It preserves the existing Unix permission mode or Windows discretionary ACL. Saving through a file symlink edits its destination. Confirmed file deletion removes the selected link itself when one is present.
+Writes preserve unrelated keys and comments where TOML formatting permits. The application stages the result next to the destination and replaces the destination atomically. It preserves Unix ownership and mode, Linux POSIX ACLs on filesystems that expose them, macOS extended ACLs, and Windows discretionary ACLs. Linux filesystems that expose other ACL models, such as server-side NFSv4 ACLs, are outside the POSIX ACL guarantee. Saving through a file symlink edits its destination. Confirmed file deletion removes the selected link itself when one is present.
 
 A sibling `.NAME.zdirstat.lock` serializes cooperating writers across atomic replacements. A save compares the current bytes and resolved path with what was loaded, then checks again immediately before replacement. Editors that ignore the lock can change the file in the interval between the final check and replacement. Coordinate simultaneous edits with those editors. A failed save keeps the TUI draft, and choosing the same target in review reloads and reapplies the changes for inspection.
 

@@ -52,23 +52,16 @@ impl Environment {
     }
 
     pub fn process(&self, name: &str) -> Option<&OsStr> {
-        self.process
-            .get(OsStr::new(name))
-            .or_else(|| {
-                #[cfg(windows)]
-                {
-                    self.process.iter().find_map(|(key, value)| {
-                        key.to_str()
-                            .filter(|key| key.eq_ignore_ascii_case(name))
-                            .map(|_| value)
-                    })
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
+        let value = self.process.get(OsStr::new(name));
+        #[cfg(windows)]
+        let value = value.or_else(|| {
+            self.process.iter().find_map(|(key, value)| {
+                key.to_str()
+                    .filter(|key| key.eq_ignore_ascii_case(name))
+                    .map(|_| value)
             })
-            .map(OsString::as_os_str)
+        });
+        value.map(OsString::as_os_str)
     }
 
     pub fn dotenv(&self, name: &str) -> Option<(&str, &Path)> {

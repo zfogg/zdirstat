@@ -42,10 +42,10 @@ The library test checks control-free rendered text. [#27](https://github.com/zfo
 
 ## Config acceptance
 
-| Case                 | Observable checks                                                                                                                                                                                       |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `config-scopes`      | Create, list, get, edit and delete in each target scope. Verify typed output, selected path and origin, quotes and escaped dots, dry-run isolation, and the inherited value after deletion.             |
-| `config-persistence` | Exercise foreign edits, read-only files, comments and atomic replacement. Verify that Windows preserves an explicit protected DACL and Unix keeps the file's permission mode.                           |
-| `config-keyboard`    | Use ordinary and Vim bindings at 80×24 and 40×12. Verify typed create/edit/delete, different-target review, load with a dirty draft, recoverable save failure, and help restoring the editor and caret. |
+| Case                 | Observable checks                                                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config-scopes`      | Create, list, get, edit and delete in each target scope. Verify typed output, selected path and origin, quotes and escaped dots, dry-run isolation, and the inherited value after deletion.                           |
+| `config-persistence` | Exercise foreign edits, read-only files, comments and atomic replacement. Verify Windows protected DACLs, Linux POSIX ACLs, macOS extended ACLs and Unix mode bits on filesystems supporting those permission models. |
+| `config-keyboard`    | Use ordinary and Vim bindings at 80×24 and 40×12. Verify typed create/edit/delete, different-target review, load with a dirty draft, recoverable save failure, and help restoring the editor and caret.               |
 
 Run `cargo test --locked --test config` and `cargo test --locked --lib tui::config`. [Configuration contract](https://github.com/zfogg/zdirstat/issues/20)
