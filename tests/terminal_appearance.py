@@ -118,7 +118,6 @@ def no_query(exe, root, env):
         (["--color", "never"], env),
         ([], {**env, "NO_COLOR": "1"}),
         ([], {**env, "TERM": "dumb"}),
-        ([], {**env, "TERM": "tmux-256color", "TMUX": "fixture"}),
         (["--output-file", str(root / "output.txt")], env),
         (["--output-file", str(root / "output.png")], env),
     ]:
@@ -171,7 +170,7 @@ def interactive(exe, root, env):
         (["--colorscheme", "light"], env),
         (["--color", "never"], env),
         ([], {**env, "NO_COLOR": "1"}),
-        ([], {**env, "TMUX": "fixture"}),
+        ([], {**env, "TERM": "dumb"}),
     ]:
         with Terminal([exe, "--tui", root, *args], settings) as term:
             term.until(b"\x1b[?1049h")
@@ -182,8 +181,15 @@ def interactive(exe, root, env):
 
 def main():
     executable = str(Path(sys.argv[1]).resolve())
-    env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
-    for key in ("NO_COLOR", "TMUX", "WT_SESSION"):
+    env = {**os.environ, "TERM": "custom-project-terminfo", "COLORTERM": "truecolor"}
+    for key in (
+        "NO_COLOR",
+        "TMUX",
+        "WT_SESSION",
+        "STY",
+        "TERM_PROGRAM",
+        "XTERM_VERSION",
+    ):
         env.pop(key, None)
     with tempfile.TemporaryDirectory(prefix="appearance-map-") as directory:
         root = Path(directory)
@@ -191,6 +197,28 @@ def main():
         one_shot(executable, root, env)
         no_query(executable, root, env)
         interactive(executable, root, env)
+        # iTerm2 is prequalified. Drain a late reply before allowing another
+        # ordinary query, and only apply the reply to the new request.
+        iterm = {**env, "TERM_PROGRAM": "iTerm.app"}
+        with Terminal([executable, "--tui", root], iterm) as term:
+            term.until(QUERY)
+            time.sleep(0.18)
+            term.write(WHITE + b"\x1b[I")
+            term.until(QUERY, count=2)
+            assert LIGHT not in term.output
+            term.write(WHITE)
+            term.until(LIGHT)
+            term.write(b"q")
+            assert term.finish().count(QUERY) == 2
+        # The multiplexer may answer on behalf of the outer terminal. Whether
+        # it does so is discovered through the same query as any other TTY.
+        mux = {**env, "TERM": "tmux-256color", "TMUX": "fixture"}
+        with Terminal([executable, "--tui", root], mux) as term:
+            term.until(QUERY)
+            term.write(WHITE)
+            term.until(LIGHT)
+            term.write(b"q")
+            assert term.finish().count(QUERY) == 1
     print("CLI, suppressed paths, and single-reader TUI PTY replay passed")
 
 

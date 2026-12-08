@@ -26,7 +26,10 @@ use super::{FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource
 use crate::{appearance::Appearance, snapshot::Snapshot};
 
 #[cfg(unix)]
-use {super::terminal_input, crate::appearance::QueryCache};
+use {
+    super::terminal_input,
+    crate::appearance::{QueryCache, known_osc_terminal},
+};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -36,6 +39,13 @@ pub fn run_map(
     options: Options,
     appearance: Appearance,
 ) -> Result<(), FrameError> {
+    // On Windows the native console event reader starts after the bounded
+    // query returns. Keep its result for the session without a second reader.
+    #[cfg(windows)]
+    let appearance = Appearance {
+        theme: Some(appearance.resolve_cli()),
+        ..appearance
+    };
     let palette = appearance.palette(&io::stdout());
     run_with_input(
         snapshot,
@@ -99,7 +109,7 @@ impl Inputs {
         {
             Ok(Self {
                 reader: terminal_input::Reader::new()?,
-                cache: _automatic.then(QueryCache::new),
+                cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
             })
         }
         #[cfg(windows)]

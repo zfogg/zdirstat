@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsStr,
     io::{self, IsTerminal},
     time::Duration,
 };
@@ -47,39 +48,99 @@ impl Appearance {
     }
 
     pub(crate) fn eligible(self) -> bool {
+        self.can_probe(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            env::var_os("NO_COLOR").as_deref(),
+            env::var_os("TERM").as_deref(),
+        )
+    }
+
+    fn can_probe(self, interactive: bool, no_color: Option<&OsStr>, term: Option<&OsStr>) -> bool {
         self.theme.is_none()
             && self.color != ColorChoice::Never
-            && io::stdin().is_terminal()
-            && io::stdout().is_terminal()
-            && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
-            && supports_query(
-                cfg!(windows),
-                env::var("TERM").ok().as_deref(),
-                env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty()),
-                env::var_os("TMUX").is_some_and(|value| !value.is_empty()),
-            )
+            && interactive
+            && no_color.is_none_or(OsStr::is_empty)
+            && term != Some(OsStr::new("dumb"))
     }
 }
 
-// Gate before the library opens the controlling terminal or writes OSC/DA1. Only
-// admit known families. In particular tmux and screen aliases can name an xterm.
-fn supports_query(windows: bool, term: Option<&str>, wt: bool, tmux: bool) -> bool {
-    if tmux || term == Some("dumb") {
+// Positive identification can skip discovery. Generic terminfo names such as
+// xterm-256color are aliases, and a multiplexer can change which replies arrive.
+#[cfg(unix)]
+pub(crate) fn known_osc_terminal() -> bool {
+    let multiplexed = ["TMUX", "STY"]
+        .iter()
+        .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty()));
+    known_osc_identity(
+        env::var("TERM_PROGRAM").ok().as_deref(),
+        env::var("TERM").ok().as_deref(),
+        env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty()),
+        env::var_os("XTERM_VERSION").is_some_and(|value| !value.is_empty()),
+        multiplexed,
+    )
+}
+
+#[cfg(unix)]
+fn known_osc_identity(
+    program: Option<&str>,
+    term: Option<&str>,
+    windows_terminal: bool,
+    xterm_version: bool,
+    multiplexed: bool,
+) -> bool {
+    if multiplexed
+        || term.is_some_and(|term| term.starts_with("screen") || term.starts_with("tmux"))
+    {
         return false;
     }
-    if windows {
-        return wt;
-    }
-    term.is_some_and(|term| {
-        ["xterm", "alacritty", "wezterm", "foot", "kitty"]
-            .iter()
-            .any(|family| {
-                term == *family
-                    || term
-                        .strip_prefix(family)
-                        .is_some_and(|s| s.starts_with('-'))
+
+    // Terminal names and protocols verified by terminal-colorsaurus:
+    // https://docs.rs/terminal-colorsaurus/1.0.3/terminal_colorsaurus/terminal_survey/
+    const PROGRAMS: &[&str] = &[
+        "alacritty",
+        "apple_terminal",
+        "contour",
+        "ghostty",
+        "hyper",
+        "iterm.app",
+        "kitty",
+        "konsole",
+        "rio",
+        "vscode",
+        "warpterminal",
+        "wezterm",
+        "zed",
+    ];
+    const TERMS: &[&str] = &[
+        "alacritty",
+        "contour",
+        "foot",
+        "ghostty",
+        "kitty",
+        "konsole",
+        "mintty",
+        "rio",
+        "rxvt-unicode",
+        "wezterm",
+        "xterm-ghostty",
+        "xterm-kitty",
+        "zutty",
+    ];
+    windows_terminal
+        || xterm_version
+        || program.is_some_and(|name| {
+            PROGRAMS
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        })
+        || term.is_some_and(|name| {
+            TERMS.iter().any(|known| {
+                name == *known
+                    || name
+                        .strip_prefix(known)
+                        .is_some_and(|suffix| suffix.starts_with('-'))
             })
-    })
+        })
 }
 
 pub(crate) fn classify(color: &Color) -> Theme {
@@ -100,13 +161,13 @@ mod live {
     use super::{MIN_QUERY_INTERVAL, REPLY_TIMEOUT, classify};
     use crate::palette::Theme;
 
-    #[derive(Debug)]
-    pub(crate) enum Probe {
+    enum Probe {
+        Untested,
         Ready,
-        Pending(Instant),
-        // OSC replies have no request ID. Stop after a timeout so a late reply
-        // cannot be mistaken for a reply to a later query.
-        TimedOut,
+        Pending { deadline: Instant, verified: bool },
+        // Wait for a known terminal's stale reply before sending anything else.
+        // An unverified terminal that misses the trial never gets a second query.
+        TimedOut { verified: bool },
     }
 
     pub(crate) struct QueryCache {
@@ -116,16 +177,16 @@ mod live {
     }
 
     impl QueryCache {
-        pub(crate) fn new() -> Self {
+        pub(crate) fn new(known: bool) -> Self {
             Self {
-                state: Probe::Ready,
+                state: if known { Probe::Ready } else { Probe::Untested },
                 last_start: None,
                 theme: Theme::Dark,
             }
         }
 
         pub(crate) fn due(&self, now: Instant) -> bool {
-            matches!(self.state, Probe::Ready)
+            matches!(self.state, Probe::Ready | Probe::Untested)
                 && self
                     .last_start
                     .is_none_or(|last| now.duration_since(last) >= MIN_QUERY_INTERVAL)
@@ -133,19 +194,24 @@ mod live {
 
         pub(crate) fn started(&mut self, now: Instant) {
             self.last_start = Some(now);
-            self.state = Probe::Pending(now + REPLY_TIMEOUT);
+            self.state = Probe::Pending {
+                deadline: now + REPLY_TIMEOUT,
+                verified: matches!(self.state, Probe::Ready),
+            };
         }
 
         pub(crate) fn pending(&self) -> Option<Instant> {
             match self.state {
-                Probe::Pending(deadline) => Some(deadline),
+                Probe::Pending { deadline, .. } => Some(deadline),
                 _ => None,
             }
         }
 
         pub(crate) fn expire(&mut self, now: Instant) {
-            if self.pending().is_some_and(|deadline| now >= deadline) {
-                self.state = Probe::TimedOut;
+            if let Probe::Pending { deadline, verified } = self.state
+                && now >= deadline
+            {
+                self.state = Probe::TimedOut { verified };
             }
         }
 
@@ -155,8 +221,14 @@ mod live {
             color: &terminal_colorsaurus::Color,
         ) -> Option<Theme> {
             self.expire(now);
-            self.pending()?;
-            self.state = Probe::Ready;
+            match self.state {
+                Probe::Pending { .. } => self.state = Probe::Ready,
+                Probe::TimedOut { verified: true } => {
+                    self.state = Probe::Ready;
+                    return None;
+                }
+                _ => return None,
+            }
             let theme = classify(color);
             (std::mem::replace(&mut self.theme, theme) != theme).then_some(theme)
         }
@@ -191,28 +263,96 @@ mod tests {
     }
 
     #[test]
-    fn known_unsupported_and_multiplexed_terminals_do_not_probe() {
+    fn terminal_names_do_not_predict_osc_support() {
+        let auto = Appearance::default();
         for term in [
             None,
-            Some("dumb"),
-            Some("linux"),
-            Some("screen-256color"),
+            Some("xterm-256color"),
             Some("tmux-256color"),
+            Some("new-project"),
         ] {
-            assert!(!supports_query(false, term, false, false));
+            assert!(auto.can_probe(true, None, term.map(OsStr::new)));
         }
-        assert!(!supports_query(false, Some("xterm-256color"), false, true));
-        assert!(supports_query(false, Some("xterm-256color"), false, false));
-        assert!(supports_query(true, None, true, false));
-        assert!(!supports_query(true, None, false, false));
-        assert!(!supports_query(true, Some("dumb"), true, false));
+        assert!(!auto.can_probe(false, None, None));
+        assert!(!auto.can_probe(true, Some(OsStr::new("1")), None));
+        assert!(!auto.can_probe(true, None, Some(OsStr::new("dumb"))));
+        let plain = Appearance {
+            color: ColorChoice::Never,
+            ..auto
+        };
+        assert!(!plain.can_probe(true, None, None));
+        let explicit = Appearance {
+            theme: Some(Theme::Light),
+            ..auto
+        };
+        assert!(!explicit.can_probe(true, None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whitelist_recognizes_specific_emulators_and_leaves_aliases_to_discovery() {
+        assert!(known_osc_identity(
+            Some("iTerm.app"),
+            Some("xterm-256color"),
+            false,
+            false,
+            false
+        ));
+        assert!(known_osc_identity(None, None, true, false, false));
+        assert!(known_osc_identity(
+            None,
+            Some("foot-extra"),
+            false,
+            false,
+            false
+        ));
+        assert!(!known_osc_identity(
+            None,
+            Some("xterm-256color"),
+            false,
+            false,
+            false
+        ));
+        assert!(!known_osc_identity(
+            Some("iTerm.app"),
+            Some("tmux-256color"),
+            false,
+            false,
+            false
+        ));
+        assert!(!known_osc_identity(
+            Some("WezTerm"),
+            Some("xterm-256color"),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_verified_sessions_can_resume_after_draining_a_late_reply() {
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let after_timeout = start + MIN_QUERY_INTERVAL;
+        let white = Color::rgb(65535, 65535, 65535);
+        for known in [false, true] {
+            let mut cache = QueryCache::new(known);
+            assert!(cache.due(start));
+            cache.started(start);
+            assert!(!cache.due(after_timeout));
+            assert_eq!(cache.reply(after_timeout, &white), None);
+            assert_eq!(cache.theme, Theme::Dark);
+            assert_eq!(cache.due(after_timeout), known);
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn cache_rate_limits_and_keeps_the_last_success_on_timeout() {
         use std::time::Instant;
-        let mut cache = QueryCache::new();
+        let mut cache = QueryCache::new(false);
         let start = Instant::now();
         let white = Color::rgb(65535, 65535, 65535);
         assert!(cache.due(start));
