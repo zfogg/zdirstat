@@ -18,32 +18,67 @@ use zdirstat::{
     },
     palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
     png_export::{PngOptions, write_png_file},
-    scan::NativeSnapshotProvider,
-    snapshot::{ByteMetric, Coverage, EntryKind, LocalSnapshotProvider, Snapshot},
+    snapshot::{ByteMetric, Coverage, Snapshot},
     tui::{self, FrameError, TerminalMapSource},
 };
 
+mod local_input;
+
 fn command() -> Command {
-    let scan = Arg::new("scan")
-        .long("scan")
-        .value_name("PATH")
-        .value_parser(PathBufValueParser::new())
-        .required(true)
-        .help("Scan a local directory");
     let choices = |id, values: [&'static str; 2], default, help| {
         Arg::new(id)
             .long(id)
             .value_parser(PossibleValuesParser::new(values))
             .default_value(default)
-            .global(true)
             .help(help)
     };
 
     Command::new("zdirstat")
         .about("Explore disk usage with a read-only local scan.")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
         .args([
+            Arg::new("path")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .help("Path to open (defaults to the working directory)"),
+            Arg::new("scan")
+                .long("scan")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .conflicts_with("path")
+                .hide(true),
+            Arg::new("tui")
+                .long("tui")
+                .action(ArgAction::SetTrue)
+                .help("Open a keyboard-driven disk map in your terminal"),
+            Arg::new("no-mouse")
+                .long("no-mouse")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .help("Use the interactive map without enabling mouse capture"),
+            Arg::new("output-file")
+                .long("output-file")
+                .visible_alias("output")
+                .value_name("FILE")
+                .value_parser(PathBufValueParser::new())
+                .conflicts_with("tui")
+                .help("Write to a file instead of stdout"),
+            Arg::new("format")
+                .long("format")
+                .value_parser(["text", "png"])
+                .conflicts_with("tui")
+                .help("Output format; must agree with .txt or .png if present"),
+            Arg::new("width")
+                .long("width")
+                .value_name("PX")
+                .value_parser(clap_builder::value_parser!(u32))
+                .conflicts_with("tui")
+                .help("PNG width in pixels [default: 1600]"),
+            Arg::new("height")
+                .long("height")
+                .value_name("PX")
+                .value_parser(clap_builder::value_parser!(u32))
+                .conflicts_with("tui")
+                .help("PNG height in pixels [default: 1000]"),
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
             choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
@@ -51,57 +86,34 @@ fn command() -> Command {
                 .long("color")
                 .value_parser(["auto", "always", "never"])
                 .default_value("auto")
-                .global(true)
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
-        .subcommand(
-            Command::new("render")
-                .about("Write a disk map to stdout, a text file, or a PNG")
-                .arg(scan.clone())
-                .arg(
-                    Arg::new("output-file")
-                        .long("output-file")
-                        .visible_alias("output")
-                        .value_name("PATH")
-                        .value_parser(PathBufValueParser::new())
-                        .help("Write to a file instead of stdout"),
-                )
-                .arg(
-                    Arg::new("format")
-                        .long("format")
-                        .value_parser(["text", "png"])
-                    .help("Output format; must agree with .txt or .png if present"),
-                )
-                .arg(
-                    Arg::new("width")
-                        .long("width")
-                        .value_name("PX")
-                        .value_parser(clap_builder::value_parser!(u32))
-                        .help("PNG width in pixels [default: 1600]"),
-                )
-                .arg(
-                    Arg::new("height")
-                        .long("height")
-                        .value_name("PX")
-                        .value_parser(clap_builder::value_parser!(u32))
-                        .help("PNG height in pixels [default: 1000]"),
-                )
-                .after_help("Example: zdirstat render --scan . --output-file disk-map.png"),
-        )
-        .subcommand(
-            Command::new("tui")
-                .about("Open a keyboard-driven disk map in your terminal")
-                .arg(scan)
-                .arg(
-                    Arg::new("no-mouse")
-                        .long("no-mouse")
-                        .action(ArgAction::SetTrue)
-                        .help("Use the keyboard without enabling mouse capture"),
-                )
-                .after_help("Example: zdirstat tui --scan . --glyphs ascii"),
-        )
-        .after_help("Examples:\n  zdirstat render --scan .\n  zdirstat tui --scan .")
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png")
+}
+
+// Keep the former explicit scan forms. Without --scan, render and tui can
+// be positional paths like any other name.
+fn normalize_compatibility(args: &mut Vec<OsString>) {
+    let Some(mode) = args.get(1).and_then(|arg| arg.to_str()) else {
+        return;
+    };
+    let tui = mode == "tui";
+    if !tui && mode != "render" {
+        return;
+    }
+    let has_scan = args
+        .iter()
+        .skip(2)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--scan" || arg.as_encoded_bytes().starts_with(b"--scan="));
+    if has_scan {
+        if tui {
+            args[1] = "--tui".into();
+        } else {
+            args.remove(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -202,17 +214,6 @@ impl<'a> Output<'a> {
             (_, None) => Ok(Self::Stdout),
         }
     }
-}
-
-fn scan(root: &Path) -> io::Result<Snapshot> {
-    let snapshot = NativeSnapshotProvider.open(root)?;
-    if snapshot.root().kind != EntryKind::Directory {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "expected a directory",
-        ));
-    }
-    Ok(snapshot)
 }
 
 fn report_scan(snapshot: &Snapshot, appearance: Appearance) {
@@ -368,9 +369,7 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
-    if args.len() == 1 {
-        args.push("--help".into());
-    }
+    normalize_compatibility(&mut args);
     let appearance = appearance(&args);
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -421,10 +420,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (name, options) = matches.subcommand().expect("subcommand is required");
+    let options = &matches;
     let root = options
-        .get_one::<PathBuf>("scan")
-        .expect("scan is required");
+        .get_one::<PathBuf>("path")
+        .or_else(|| options.get_one::<PathBuf>("scan"))
+        .map_or_else(|| Path::new("."), PathBuf::as_path);
     let metric = match options.get_one::<String>("metric").map(String::as_str) {
         Some("apparent") => ByteMetric::Apparent,
         _ => ByteMetric::Allocated,
@@ -433,14 +433,14 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
-    let output = if name == "render" {
+    let output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
             Err(error) => {
                 diagnostic(
                     appearance,
                     StyleRole::Error,
-                    &format!("{error}. See zdirstat render --help"),
+                    &format!("{error}. See zdirstat --help"),
                 );
                 return ExitCode::from(2);
             }
@@ -448,25 +448,23 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let result = scan(root)
-        .map_err(|error| -> FrameError { format!("{name} --scan {root:?}: {error}").into() })
-        .and_then(|snapshot| {
-            report_scan(&snapshot, appearance);
-            if let Some(output) = output {
-                render(&snapshot, output, metric, glyphs, appearance)
-            } else {
-                tui::run(
-                    &snapshot,
-                    tui::Options {
-                        metric,
-                        glyphs,
-                        mouse: !options.get_flag("no-mouse"),
-                        ..tui::Options::default()
-                    },
-                    TerminalMapSource::new(output_palette),
-                )
-            }
-        });
+    let result = local_input::open(root).and_then(|snapshot| {
+        report_scan(&snapshot, appearance);
+        if let Some(output) = output {
+            render(&snapshot, output, metric, glyphs, appearance)
+        } else {
+            tui::run(
+                &snapshot,
+                tui::Options {
+                    metric,
+                    glyphs,
+                    mouse: !options.get_flag("no-mouse"),
+                    ..tui::Options::default()
+                },
+                TerminalMapSource::new(output_palette),
+            )
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

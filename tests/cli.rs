@@ -22,7 +22,7 @@ fn zdirstat() -> Command {
 
 fn render(root: &Path) -> Command {
     let mut command = zdirstat();
-    command.args(["render", "--scan"]).arg(root);
+    command.arg(root);
     command
 }
 
@@ -84,21 +84,111 @@ fn check_text(
 }
 
 #[test]
-fn help_lists_working_commands_and_flags() {
+fn help_lists_positional_commands_and_flags() {
     let root_help = zdirstat().arg("--help").output().unwrap();
     assert_success(&root_help);
     let help = String::from_utf8(root_help.stdout).unwrap();
     assert_plain(&help, true);
-    for (name, flag) in [("render", "--output-file"), ("tui", "--no-mouse")] {
-        assert!(help.contains(&format!("zdirstat {name} --scan .")));
-        let command_help = zdirstat().args([name, "--help"]).output().unwrap();
-        assert_success(&command_help);
-        let help = String::from_utf8(command_help.stdout).unwrap();
-        assert!(
-            help.contains("--scan <PATH>") && help.contains(flag),
-            "{help}"
+    for expected in [
+        "[PATH]",
+        "zdirstat .",
+        "zdirstat --tui ~/src",
+        "--output-file",
+        "--no-mouse",
+    ] {
+        assert!(help.contains(expected), "{help}");
+    }
+    assert!(!help.contains("--scan"), "{help}");
+}
+
+#[test]
+fn resolves_working_directory_home_and_native_positional_paths() {
+    use zdirstat::map::{Glyphs, escape_label};
+
+    let temp = tempfile::tempdir().unwrap();
+    let child = temp.path().join("path with spaces");
+    let dash = temp.path().join("-dash");
+    let render_name = temp.path().join("render");
+    for dir in [&child, &dash, &render_name] {
+        fs::create_dir(dir).unwrap();
+    }
+    let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let cases = [
+        (vec![], temp.path()),
+        (vec!["."], temp.path()),
+        (vec!["~"], temp.path()),
+        (vec!["~/path with spaces"], child.as_path()),
+        (vec!["path with spaces"], child.as_path()),
+        (vec![child.to_str().unwrap()], child.as_path()),
+        (vec!["--", "-dash"], dash.as_path()),
+        (vec!["render"], render_name.as_path()),
+        (
+            vec!["render", "--scan", "path with spaces"],
+            child.as_path(),
+        ),
+    ];
+    for (args, expected) in cases {
+        let output = zdirstat()
+            .current_dir(temp.path())
+            .env(home_variable, temp.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_success(&output);
+        let output = String::from_utf8(output.stdout).unwrap();
+        let expected = fs::canonicalize(expected).unwrap();
+        assert_eq!(
+            output.lines().next(),
+            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str()),
+            "{args:?}"
         );
     }
+    #[cfg(windows)]
+    {
+        let output = zdirstat()
+            .current_dir(temp.path())
+            .env(home_variable, temp.path())
+            .arg(r"~\path with spaces")
+            .output()
+            .unwrap();
+        assert_success(&output);
+        let expected = fs::canonicalize(child).unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().next(),
+            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str())
+        );
+    }
+}
+
+#[test]
+fn tui_accepts_either_flag_order_and_the_compatibility_form() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        &["--tui", "."][..],
+        &[".", "--tui"],
+        &["--tui"],
+        &["tui", "--scan", "."],
+    ] {
+        let output = zdirstat()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("requires an interactive terminal"),
+            "{args:?}: {output:?}"
+        );
+    }
+    let output = zdirstat()
+        .current_dir(temp.path())
+        .args(["--tui", "--output-file", "out.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!temp.path().join("out.txt").exists());
 }
 
 #[test]
@@ -106,7 +196,7 @@ fn shared_native_tree_renders_through_stdout_text_and_decoded_png() {
     use zdirstat::map::Glyphs;
 
     let fixture = DisposableTree::new().unwrap();
-    let root = fixture.root();
+    let root = fs::canonicalize(fixture.root()).unwrap();
     let total = fixture.expected_file_bytes();
     let destination = tempfile::tempdir().unwrap();
 
@@ -289,16 +379,24 @@ fn invalid_roots_and_failed_publication_report_stderr_only() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("file");
     fs::write(&file, "not a directory").unwrap();
-    for root in [temp.path().join("missing"), file] {
-        for name in ["render", "tui"] {
-            let output = zdirstat()
-                .args([name, "--scan"])
-                .arg(&root)
-                .output()
-                .unwrap();
+    for (root, expected_error) in [
+        (temp.path().join("missing"), "resolve"),
+        (file, "expected a directory or a supported archive"),
+    ] {
+        for tui in [false, true] {
+            let mut command = zdirstat();
+            if tui {
+                command.arg("--tui");
+            }
+            let output = command.arg(&root).output().unwrap();
             assert_eq!(output.status.code(), Some(1), "{output:?}");
             assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("{name} --scan")));
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains(expected_error)
+                    && error.contains(root.file_name().unwrap().to_str().unwrap()),
+                "{error}"
+            );
         }
     }
     for ext in ["txt", "png"] {
@@ -325,16 +423,6 @@ fn invalid_roots_and_failed_publication_report_stderr_only() {
         assert_eq!(failure.status.code(), Some(1), "{failure:?}");
         assert!(failure.stdout.is_empty() && !missing.exists());
     }
-    let redirected = zdirstat()
-        .args(["tui", "--scan"])
-        .arg(temp.path())
-        .output()
-        .unwrap();
-    assert_eq!(redirected.status.code(), Some(1));
-    assert!(redirected.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&redirected.stderr).contains("requires an interactive terminal")
-    );
 }
 
 #[cfg(unix)]
@@ -404,28 +492,192 @@ fn failed_png_escapes_hostile_destination_in_diagnostics() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_subtree_keeps_partial_data_and_warns_on_stderr() {
+fn non_elevated_process_rejects_resolved_filesystem_root() {
+    use std::os::unix::fs::symlink;
+
+    // SAFETY: geteuid only reads the process credentials.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("non-elevated root check requires a non-root process");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("root alias");
+    symlink("/", &alias).unwrap();
+    for root in [Path::new("/"), alias.as_path()] {
+        let output = render(root).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("scan \"/\"")
+                && error.contains("already elevated")
+                && error.contains("sudo"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn follows_explicit_directory_alias_and_keeps_nested_link_boundary() {
+    let tree = tempfile::tempdir().unwrap();
+    let root = tree.path().join("target");
+    let outside = tree.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("visible"), b"map").unwrap();
+    fs::write(outside.join("outside payload"), b"excluded payload").unwrap();
+    let alias = tree.path().join("root alias");
+    let nested = root.join("nested alias");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        for (alias, target) in [(&alias, &root), (&nested, &outside)] {
+            let create = Command::new("cmd")
+                .current_dir(tree.path())
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(alias)
+                .arg(target)
+                .output()
+                .unwrap();
+            if !create.status.success() {
+                eprintln!("junction creation unavailable: {create:?}");
+                return;
+            }
+        }
+    }
+
+    let start = SystemTime::now();
+    let output = render(&alias)
+        .args(["--metric", "apparent", "--glyphs", "ascii"])
+        .output()
+        .unwrap();
+    assert_success(&output);
+    check_text(
+        std::str::from_utf8(&output.stdout).unwrap(),
+        &fs::canonicalize(root).unwrap(),
+        3,
+        start,
+        zdirstat::map::Glyphs::Ascii,
+    );
+}
+
+fn assert_foreground_denied(root: &Path, denied_path: &Path) {
+    let dest = tempfile::tempdir().unwrap();
+    for file in ["protected.txt", "new.png"] {
+        let export = dest.path().join(file);
+        if file.ends_with(".txt") {
+            fs::write(&export, b"existing result").unwrap();
+        }
+        let result = render(root)
+            .arg("--output-file")
+            .arg(&export)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("permission denied")
+                && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+            "{error}"
+        );
+        if file.ends_with(".txt") {
+            assert_eq!(fs::read(&export).unwrap(), b"existing result");
+        } else {
+            assert!(!export.exists());
+        }
+    }
+    for args in [&[][..], &["--tui"]] {
+        let result = render(root).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("permission denied")
+                && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_and_search_denials_stop_foreground_outputs() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = DisposableTree::new().unwrap();
     let root = fixture.root();
-    let blocked = root.join("mixed");
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied = fs::read_dir(&blocked).is_err();
-    let output = render(&root).args(["--glyphs", "ascii"]).output();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-    if !denied {
-        eprintln!("permission-denial check skipped: this process can read mode-000 directories");
+    let blocked = root.join("blocked directory");
+    fs::create_dir(&blocked).unwrap();
+    for (mode, search_check) in [(0o100, false), (0o400, true)] {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(mode)).unwrap();
+        let result = if search_check {
+            fs::metadata(blocked.join(".")).map(|_| ())
+        } else {
+            fs::read_dir(&blocked).map(|_| ())
+        };
+        let kind = result.map_err(|error| error.kind());
+        let checks = std::panic::catch_unwind(|| match kind {
+            Ok(()) => eprintln!("process bypasses the test directory's access restrictions"),
+            Err(kind) => {
+                assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+                assert_foreground_denied(&root, &blocked);
+                assert_foreground_denied(&blocked, &blocked);
+            }
+        });
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Err(panic) = checks {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn acl_listing_denial_stops_foreground_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocked = temp.path().join("blocked directory");
+    fs::create_dir(&blocked).unwrap();
+    let identity = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    assert_success(&identity);
+    let identity = String::from_utf8_lossy(&identity.stdout);
+    let sid = identity
+        .split('"')
+        .find(|field| field.starts_with("S-1-"))
+        .unwrap();
+    let sid = format!("*{sid}");
+    let output = Command::new("icacls")
+        .arg(&blocked)
+        .args(["/deny", &format!("{sid}:(RD)")])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        eprintln!("fixture filesystem could not set a deny ACL: {output:?}");
         return;
     }
-    let output = output.unwrap();
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert_plain(&text, true);
-    assert!(text.contains("Coverage: partial"), "{text}");
-    let warning = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        warning.contains("partial coverage") && warning.contains("mixed"),
-        "{warning}"
-    );
+    let result = std::panic::catch_unwind(|| {
+        assert_eq!(
+            fs::read_dir(&blocked).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_foreground_denied(temp.path(), &blocked);
+        assert_foreground_denied(&blocked, &blocked);
+    });
+    let output = Command::new("icacls")
+        .arg(&blocked)
+        .args(["/remove:d", &sid])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

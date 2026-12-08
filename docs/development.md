@@ -13,7 +13,7 @@ cargo fmt --all -- --check
 make test
 ```
 
-`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the local commands. Both require `--scan PATH` and use the native snapshot provider. Use `cargo test --locked --test cli` to exercise the executable against the shared disposable tree. The [README](../README.md#see-where-your-space-went) has command examples.
+`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- --help` for the local command. `zdirstat [PATH]` and `zdirstat --tui [PATH]` share the native resolver and default to the working directory. Use `cargo test --locked --test cli` to exercise the executable against the shared disposable tree. The [README](../README.md#see-where-your-space-went) has command examples.
 
 ## Read-only map acceptance
 
@@ -35,8 +35,10 @@ reply bytes as keyboard events. The production map uses a single input reader, e
 and a 1:2 fallback when the terminal omits usable pixel dimensions.
 
 On the disposable tree, ext4 and NTFS totals matched their respective fixtures with sparse allocation and hard-link
-attribution. The Unix permission regression exercised real denied enumeration and checked partial results on stdout
-with a path diagnostic on stderr. The separate [Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
+attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a
+temporary directory. The foreground executable stops on a typed permission denial before publishing data. The native
+provider retains partial results and typed issues for callers such as index refresh. Test privileged eligibility with
+the platform gate and a controlled fixture. The separate [Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
 sparse, linked, and denied entries on both filesystems. It retains Dust v1.2.8 as an external comparator and documents
 the overhead and identity differences behind the totals.
 
@@ -59,7 +61,9 @@ a 120 × 40 local PTY with zero reported pixels, so the map used the 1:2 fallbac
 
 Provider scan ends when the immutable snapshot is ready. First encoded frame includes scan, app setup, layout, paint,
 and the Crossterm writer, using the harness's fixed-size counted writer. The separate executable PTY sample includes
-process startup and stops at the first read containing the map footer. The runs use separate remounts and have
+process startup and stops at the first read containing the map footer. The historical sample ran
+`zdirstat tui --scan PATH --no-mouse` at `cffef9e` with the #18 harness at `b60a7a1`. For a new run use
+`zdirstat --tui PATH --no-mouse`. The runs use separate remounts and have
 run-to-run variance. Neither captures terminal-emulator paint time. Additional hardware and live-update work is
 tracked in [#18](https://github.com/zfogg/zdirstat/issues/18).
 

@@ -15,14 +15,16 @@ Search by name or path and narrow the results by size, age, or cleanup category.
 Build with `cargo build --locked --release` or install from the checkout with `cargo install --locked --path .`. These commands scan the directory directly and need no daemon.
 
 ```sh
-zdirstat render --scan .
-zdirstat render --scan . --glyphs ascii --output-file map.txt
-zdirstat render --scan . --colorscheme light --output-file map.png
-zdirstat render --scan . --metric apparent --format png --width 1200 --height 800 --output-file map
-zdirstat tui --scan .
+zdirstat
+zdirstat . --glyphs ascii --output-file map.txt
+zdirstat . --colorscheme light --output-file map.png
+zdirstat . --metric apparent --format png --width 1200 --height 800 --output-file map
+zdirstat --tui ~/src
 ```
 
-`render` defaults to UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly. An extensionless file defaults to text, and a filename with an extension must use `.txt` or `.png` and agree with any explicit format. `--output` is an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
+Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. If access is denied anywhere in the scan, zdirstat reports the path and exits before showing or exporting a map.
+
+The default output is UTF-8 on stdout. A `.txt` export uses the selected glyphs and emits plain text. A `.png` export defaults to 1600 × 1000 pixels. Use `--format text|png` to select a format explicitly. An extensionless file defaults to text, and a filename with an extension must use `.txt` or `.png` and agree with any explicit format. `--output` is an alias for `--output-file`. Auto color respects `NO_COLOR` and leaves redirects plain. Choose `--color never` for monochrome or `--colorscheme light|dark` for an explicit palette.
 
 Area defaults to allocated bytes, with a labeled switch to apparent bytes if allocation is unavailable across the root. Scan coverage and observation time appear with the map. In the TUI, arrows select, Enter opens, Backspace returns, `+`/`-` zoom, Shift+Arrow pans, and `q` exits. Use `--no-mouse` for a keyboard-only session. [Map controls](docs/map-tui.md)
 
@@ -36,7 +38,7 @@ Some space problems belong in a different list. A volume or disk image can have 
 
 ## Open it while the disk is busy
 
-Once the managed service and index land, opening the TUI or requesting a report without `--scan` will use the committed snapshot and ask the service to catch up. You'll be able to see when the data was refreshed and whether a scan is still in progress.
+Once the managed service and index land, selecting an indexed source will open its committed snapshot and ask the service to catch up. The local path command will continue to scan on demand.
 
 Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
 

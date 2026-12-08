@@ -33,6 +33,6 @@ Set `ZDIRSTAT_FIXTURE_NO_MOUSE=1` for the keyboard-only path or `ZDIRSTAT_FIXTUR
 
 The map header and details use the snapshot's UTC age reference. Details also show the scan finish time under its own label.
 
-`zdirstat tui --scan PATH` opens a local snapshot without a daemon. Add `--no-mouse` for keyboard-only input. Invalid roots fail before the terminal session opens. [Integration #27](https://github.com/zfogg/zdirstat/issues/27)
+`zdirstat --tui [PATH]` opens a local snapshot without a daemon. Omit the path to open the working directory. Add `--no-mouse` for keyboard-only input. Invalid roots and foreground permission denials fail before the terminal session opens. [Integration #27](https://github.com/zfogg/zdirstat/issues/27)
 
 The backend spike tracks the supported terminal matrix and terminal reply handling. Live revisions have a separate implementation lane. [Terminal spike #22](https://github.com/zfogg/zdirstat/issues/22) [Live sessions #14](https://github.com/zfogg/zdirstat/issues/14)
