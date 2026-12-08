@@ -339,6 +339,38 @@ fn invalid_roots_and_failed_publication_report_stderr_only() {
 
 #[cfg(unix)]
 #[test]
+fn scan_and_text_destination_keep_native_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"root with spaces-\xff"));
+    let destination = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"result-\xfe.txt"));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"contents").unwrap();
+    let output = render(&root)
+        .args(["--glyphs", "ascii", "--output-file"])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert!(output.stdout.is_empty());
+    let text = fs::read_to_string(destination).unwrap();
+    assert_plain(&text, true);
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .ends_with(r"root with spaces-\xff")
+    );
+    assert!(text.contains("Apparent: 8 B"));
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_png_escapes_hostile_destination_in_diagnostics() {
     use std::os::unix::ffi::OsStrExt;
 
