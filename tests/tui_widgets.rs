@@ -5,15 +5,15 @@ mod snapshot;
 
 use std::{borrow::Cow, path::Path, time::Duration};
 
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
 use ratatui::{
     Terminal,
     backend::TestBackend,
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier},
+};
+use termina::event::{
+    Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use zdirstat::{
     map::{AgeBand, CellRect, CellTile, TerminalFrame, TileId},
@@ -125,7 +125,7 @@ fn line(buf: &Buffer, row: u16) -> String {
 }
 
 fn key(code: KeyCode) -> Event {
-    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    Event::Key(KeyEvent::new(code, Modifiers::NONE))
 }
 
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
@@ -133,7 +133,7 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
         kind,
         column,
         row,
-        modifiers: KeyModifiers::NONE,
+        modifiers: Modifiers::NONE,
     })
 }
 
@@ -292,7 +292,7 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
     );
     app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
     app.event(
-        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)),
+        Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::SHIFT)),
         area,
         2.0,
     )
@@ -308,12 +308,21 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
     assert_eq!(app.state().viewport(), parent);
-    app.event(Event::Resize(40, 12), Rect::new(0, 0, 40, 12), 1.0)
-        .unwrap();
+    app.event(
+        Event::WindowResized(termina::WindowSize {
+            cols: 40,
+            rows: 12,
+            pixel_width: None,
+            pixel_height: None,
+        }),
+        Rect::new(0, 0, 40, 12),
+        1.0,
+    )
+    .unwrap();
     assert_eq!(app.state().viewport(), parent);
     assert_eq!(
         app.event(
-            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), Modifiers::CONTROL)),
             area,
             2.0
         )
@@ -450,7 +459,17 @@ fn queued_wheel_drag_and_resize_pick_only_painted_targets() {
     assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
     app.event(mouse(down, 40, 5), wide, 2.0).unwrap();
     app.event(mouse(drag, 30, 5), wide, 2.0).unwrap();
-    app.event(Event::Resize(40, 12), split, 2.0).unwrap();
+    app.event(
+        Event::WindowResized(termina::WindowSize {
+            cols: 40,
+            rows: 12,
+            pixel_width: None,
+            pixel_height: None,
+        }),
+        split,
+        2.0,
+    )
+    .unwrap();
     for event in [
         mouse(up, 30, 5),
         mouse(down, 38, 5),
@@ -482,9 +501,19 @@ fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
     draw(&mut app, &mut terminal);
     for _ in 0..16 {
         app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
-        let pan = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        let pan = Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::SHIFT));
         app.event(pan, wide, 2.0).unwrap();
-        app.event(Event::Resize(40, 12), split, 1.0).unwrap();
+        app.event(
+            Event::WindowResized(termina::WindowSize {
+                cols: 40,
+                rows: 12,
+                pixel_width: None,
+                pixel_height: None,
+            }),
+            split,
+            1.0,
+        )
+        .unwrap();
         app.event(
             mouse(MouseEventKind::Down(MouseButton::Left), 38, 5),
             split,
@@ -498,7 +527,17 @@ fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
         )
         .unwrap();
         app.event(key(KeyCode::Char('-')), split, 1.0).unwrap();
-        app.event(Event::Resize(80, 24), wide, 2.0).unwrap();
+        app.event(
+            Event::WindowResized(termina::WindowSize {
+                cols: 80,
+                rows: 24,
+                pixel_width: None,
+                pixel_height: None,
+            }),
+            wide,
+            2.0,
+        )
+        .unwrap();
     }
     draw(&mut app, &mut terminal);
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
@@ -679,13 +718,23 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
 
         app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
         app.event(
-            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
+            Event::Key(KeyEvent::new(KeyCode::Left, Modifiers::SHIFT)),
             area,
             2.0,
         )
         .unwrap();
         let split = Rect::new(0, 0, 40, 12);
-        app.event(Event::Resize(40, 12), split, 2.0).unwrap();
+        app.event(
+            Event::WindowResized(termina::WindowSize {
+                cols: 40,
+                rows: 12,
+                pixel_width: None,
+                pixel_height: None,
+            }),
+            split,
+            2.0,
+        )
+        .unwrap();
         terminal.backend_mut().resize(40, 12);
         draw(&mut app, &mut terminal);
         let buffer = terminal.backend().buffer();
@@ -703,7 +752,17 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         }
 
         let tall = Rect::new(0, 0, 80, 24);
-        app.event(Event::Resize(80, 24), tall, 2.0).unwrap();
+        app.event(
+            Event::WindowResized(termina::WindowSize {
+                cols: 80,
+                rows: 24,
+                pixel_width: None,
+                pixel_height: None,
+            }),
+            tall,
+            2.0,
+        )
+        .unwrap();
         terminal.backend_mut().resize(80, 24);
         app.event(key(KeyCode::Char('d')), tall, 2.0).unwrap();
         draw(&mut app, &mut terminal);

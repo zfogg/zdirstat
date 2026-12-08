@@ -32,6 +32,7 @@ ratatui-core = "0.1"
 rawzip = "0.5.3"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
+termina = "0.4.0"
 terminal-colorsaurus = "1.0.3"
 time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
@@ -41,10 +42,10 @@ unicode-width = "0.2"
 libc = "0.2"
 rustix = { version = "1", features = ["event"] }
 signal-hook = "0.3"
-termina = "0.4.0"
 xterm-color = "1.0"
 
 [target.'cfg(windows)'.dependencies]
+termina = { version = "0.4.0", features = ["windows-legacy"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",

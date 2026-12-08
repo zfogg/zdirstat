@@ -12,11 +12,15 @@ use crossterm::event::{
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    event::{DisableMouseCapture, EnableMouseCapture},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+use termina::Event;
+
+#[cfg(windows)]
+use termina::Terminal as _;
 
 use super::{FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource};
 use crate::{appearance::Appearance, snapshot::Snapshot};
@@ -37,7 +41,7 @@ pub fn run_map(
         snapshot,
         options,
         TerminalMapSource::new(palette),
-        Inputs::new(appearance.eligible()),
+        appearance.eligible(),
     )
 }
 
@@ -47,18 +51,19 @@ pub fn run(
     options: Options,
     renderer: impl FrameSource,
 ) -> Result<(), FrameError> {
-    run_with_input(snapshot, options, renderer, Inputs::Crossterm)
+    run_with_input(snapshot, options, renderer, false)
 }
 
 fn run_with_input(
     snapshot: &Snapshot,
     options: Options,
     renderer: impl FrameSource,
-    mut input: Inputs,
+    automatic: bool,
 ) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("the disk map requires an interactive terminal").into());
     }
+    let mut input = Inputs::new(automatic)?;
     let mut session = Session::default();
     session.enter(options.mouse, input.reports_focus())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -76,48 +81,61 @@ fn run_with_input(
         .and(restored.map_err(Into::into))
 }
 
-enum Inputs {
-    Crossterm,
+struct Inputs {
     #[cfg(unix)]
-    Osc(Box<LiveInput>),
-}
-
-#[cfg(unix)]
-struct LiveInput {
     reader: terminal_input::Reader,
-    cache: QueryCache,
+    #[cfg(unix)]
+    cache: Option<QueryCache>,
+    #[cfg(windows)]
+    reader: termina::EventReader,
+    // The platform handle owns the original console modes and restores them on drop.
+    #[cfg(windows)]
+    _console: termina::PlatformTerminal,
 }
 
 impl Inputs {
-    fn new(_automatic: bool) -> Self {
+    fn new(_automatic: bool) -> io::Result<Self> {
         #[cfg(unix)]
-        if _automatic && let Ok(reader) = terminal_input::Reader::new() {
-            return Self::Osc(Box::new(LiveInput {
-                reader,
-                cache: QueryCache::new(),
-            }));
+        {
+            Ok(Self {
+                reader: terminal_input::Reader::new()?,
+                cache: _automatic.then(QueryCache::new),
+            })
         }
-        Self::Crossterm
+        #[cfg(windows)]
+        {
+            // Use native console records for mouse and resize input.
+            let mut console =
+                termina::PlatformTerminal::with_mode(termina::windows::InputReaderMode::Legacy)?;
+            console.enter_raw_mode()?;
+            Ok(Self {
+                reader: console.event_reader(),
+                _console: console,
+            })
+        }
     }
 
     fn reports_focus(&self) -> bool {
-        match self {
-            Self::Crossterm => false,
-            #[cfg(unix)]
-            Self::Osc(_) => true,
+        #[cfg(unix)]
+        {
+            self.cache.is_some()
+        }
+        #[cfg(windows)]
+        {
+            false
         }
     }
 
     fn request(&mut self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Self::Osc(live) = self {
+        if let Some(cache) = &mut self.cache {
             let now = Instant::now();
-            live.cache.expire(now);
-            if live.cache.due(now) {
+            cache.expire(now);
+            if cache.due(now) {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(b"\x1b]11;?\x07")?;
                 stdout.flush()?;
-                live.cache.started(Instant::now());
+                cache.started(Instant::now());
             }
         }
         Ok(())
@@ -128,43 +146,44 @@ impl Inputs {
         draw_at: Option<Instant>,
         _app: &mut MapApp<'_, impl FrameSource>,
     ) -> io::Result<(Option<Event>, bool)> {
-        match self {
-            Self::Crossterm => {
-                if let Some(draw_at) = draw_at
-                    && !event::poll(draw_at.saturating_duration_since(Instant::now()))?
-                {
-                    return Ok((None, false));
-                }
-                Ok((Some(event::read()?), false))
+        #[cfg(unix)]
+        {
+            if let Some(cache) = &mut self.cache {
+                cache.expire(Instant::now());
             }
-            #[cfg(unix)]
-            Self::Osc(live) => {
-                let now = Instant::now();
-                live.cache.expire(now);
-                let deadline = [draw_at, live.cache.pending()].into_iter().flatten().min();
-                match live.reader.read(deadline)? {
-                    Some(terminal_input::Input::User(event)) => Ok((Some(event), false)),
-                    Some(terminal_input::Input::Background(color)) => {
-                        let theme = live.cache.reply(Instant::now(), &color);
-                        if let Some(theme) = theme {
-                            _app.set_theme(theme);
-                        }
-                        Ok((None, theme.is_some()))
+            let pending = self.cache.as_ref().and_then(QueryCache::pending);
+            let deadline = [draw_at, pending].into_iter().flatten().min();
+            match self.reader.read(deadline)? {
+                Some(terminal_input::Input::User(event)) => Ok((Some(event), false)),
+                Some(terminal_input::Input::Background(color)) => {
+                    let theme = self
+                        .cache
+                        .as_mut()
+                        .and_then(|cache| cache.reply(Instant::now(), &color));
+                    if let Some(theme) = theme {
+                        _app.set_theme(theme);
                     }
-                    None => Ok((None, false)),
+                    Ok((None, theme.is_some()))
                 }
+                None => Ok((None, false)),
             }
+        }
+        #[cfg(windows)]
+        {
+            let timeout = draw_at.map(|when| when.saturating_duration_since(Instant::now()));
+            if self.reader.poll(timeout, |_| true)? {
+                return Ok((Some(self.reader.read(|_| true)?), false));
+            }
+            Ok((None, false))
         }
     }
 
     fn finish(&mut self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Self::Osc(live) = self
-            && let Some(deadline) = live.cache.pending()
-        {
+        if let Some(deadline) = self.cache.as_ref().and_then(QueryCache::pending) {
             while Instant::now() < deadline {
                 if matches!(
-                    live.reader.read(Some(deadline))?,
+                    self.reader.read(Some(deadline))?,
                     Some(terminal_input::Input::Background(_)) | None
                 ) {
                     break;
@@ -206,11 +225,12 @@ fn event_loop(
         let (event, theme_changed) = input.read(dirty.then_some(next_draw), &mut app)?;
         dirty |= theme_changed;
         let Some(event) = event else { continue };
-        if let Event::Resize(width, height) = event {
+        if let Event::WindowResized(size) = event {
+            let (width, height) = (size.cols, size.rows);
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
         }
-        if event == Event::FocusGained {
+        if event == Event::FocusIn {
             input.request()?;
         }
         match app.event(event, area, aspect)? {
@@ -245,6 +265,7 @@ fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    #[cfg(unix)]
     raw: bool,
     screen: bool,
     mouse: bool,
@@ -256,8 +277,11 @@ struct Session {
 
 impl Session {
     fn enter(&mut self, mouse: bool, _report_focus: bool) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        self.raw = true;
+        #[cfg(unix)]
+        {
+            terminal::enable_raw_mode()?;
+            self.raw = true;
+        }
         self.screen = true;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
         #[cfg(unix)]
@@ -293,6 +317,7 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
+        #[cfg(unix)]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
         }

@@ -1,4 +1,4 @@
-//! Sole input reader for Unix sessions that enable OSC appearance queries.
+//! Sole input reader for Unix terminal sessions.
 
 use std::{
     collections::VecDeque,
@@ -7,11 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use termina::event as vt;
+use termina::{Event, WindowSize};
 use terminal_colorsaurus::Color;
 
 const ESC: u8 = 0x1b;
@@ -74,7 +71,12 @@ impl Reader {
                 let (width, height) = crossterm::terminal::size()?;
                 self.parser
                     .events
-                    .push_back(Input::User(Event::Resize(width, height)));
+                    .push_back(Input::User(Event::WindowResized(WindowSize {
+                        cols: width,
+                        rows: height,
+                        pixel_width: None,
+                        pixel_height: None,
+                    })));
             }
             if fds[0].revents().contains(PollFlags::IN) {
                 let mut bytes = [0; 1024];
@@ -223,86 +225,15 @@ impl Router {
 
     fn collect_keys(&mut self) {
         while let Some(event) = self.keys.pop() {
-            if let Some(event) = map_event(event) {
-                self.events.push_back(Input::User(event));
-            }
+            self.events.push_back(Input::User(event));
         }
     }
-}
-
-fn map_event(event: termina::Event) -> Option<Event> {
-    let modifiers = |mods: vt::Modifiers| {
-        let mut mapped = KeyModifiers::empty();
-        for (from, to) in [
-            (vt::Modifiers::SHIFT, KeyModifiers::SHIFT),
-            (vt::Modifiers::ALT, KeyModifiers::ALT),
-            (vt::Modifiers::CONTROL, KeyModifiers::CONTROL),
-            (vt::Modifiers::SUPER, KeyModifiers::SUPER),
-        ] {
-            mapped.set(to, mods.contains(from));
-        }
-        mapped
-    };
-    let button = |button| match button {
-        vt::MouseButton::Left => MouseButton::Left,
-        vt::MouseButton::Right => MouseButton::Right,
-        vt::MouseButton::Middle => MouseButton::Middle,
-    };
-    Some(match event {
-        termina::Event::Key(key) => {
-            let code = match key.code {
-                vt::KeyCode::Char(ch) => KeyCode::Char(ch),
-                vt::KeyCode::Up => KeyCode::Up,
-                vt::KeyCode::Down => KeyCode::Down,
-                vt::KeyCode::Left => KeyCode::Left,
-                vt::KeyCode::Right => KeyCode::Right,
-                vt::KeyCode::Home => KeyCode::Home,
-                vt::KeyCode::End => KeyCode::End,
-                vt::KeyCode::Enter => KeyCode::Enter,
-                vt::KeyCode::Backspace => KeyCode::Backspace,
-                vt::KeyCode::Tab => KeyCode::Tab,
-                vt::KeyCode::Escape => KeyCode::Esc,
-                _ => return None,
-            };
-            let kind = match key.kind {
-                vt::KeyEventKind::Press => KeyEventKind::Press,
-                vt::KeyEventKind::Repeat => KeyEventKind::Repeat,
-                vt::KeyEventKind::Release => KeyEventKind::Release,
-            };
-            Event::Key(KeyEvent::new_with_kind(
-                code,
-                modifiers(key.modifiers),
-                kind,
-            ))
-        }
-        termina::Event::Mouse(mouse) => {
-            let kind = match mouse.kind {
-                vt::MouseEventKind::Down(btn) => MouseEventKind::Down(button(btn)),
-                vt::MouseEventKind::Up(btn) => MouseEventKind::Up(button(btn)),
-                vt::MouseEventKind::Drag(btn) => MouseEventKind::Drag(button(btn)),
-                vt::MouseEventKind::Moved => MouseEventKind::Moved,
-                vt::MouseEventKind::ScrollUp => MouseEventKind::ScrollUp,
-                vt::MouseEventKind::ScrollDown => MouseEventKind::ScrollDown,
-                vt::MouseEventKind::ScrollLeft => MouseEventKind::ScrollLeft,
-                vt::MouseEventKind::ScrollRight => MouseEventKind::ScrollRight,
-            };
-            Event::Mouse(MouseEvent {
-                kind,
-                row: mouse.row,
-                column: mouse.column,
-                modifiers: modifiers(mouse.modifiers),
-            })
-        }
-        termina::Event::FocusIn => Event::FocusGained,
-        termina::Event::FocusOut => Event::FocusLost,
-        termina::Event::Paste(text) => Event::Paste(text),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termina::event::{KeyCode, Modifiers, MouseEventKind};
 
     #[test]
     fn fragmented_reply_preserves_keys_mouse_and_exact_bracketed_paste() {
@@ -327,7 +258,7 @@ mod tests {
             matches!(router.events.pop_front(), Some(Input::Background(color)) if color.r == 65535 && color.g == 65535 && color.b == 65535)
         );
         assert!(
-            matches!(router.events.pop_front(), Some(Input::User(Event::Key(key))) if key.code == KeyCode::Right && key.modifiers == KeyModifiers::SHIFT)
+            matches!(router.events.pop_front(), Some(Input::User(Event::Key(key))) if key.code == KeyCode::Right && key.modifiers == Modifiers::SHIFT)
         );
         assert!(
             matches!(router.events.pop_front(), Some(Input::User(Event::Mouse(mouse))) if mouse.kind == MouseEventKind::ScrollUp && (mouse.column, mouse.row) == (1, 2))
@@ -354,7 +285,7 @@ mod tests {
             matches!(router.events.pop_front(), Some(Input::Background(color)) if color.r == 0)
         );
         assert!(
-            matches!(router.events.pop_front(), Some(Input::User(Event::Key(key))) if key.code == KeyCode::Esc)
+            matches!(router.events.pop_front(), Some(Input::User(Event::Key(key))) if key.code == KeyCode::Escape)
         );
         assert!(router.events.is_empty());
     }

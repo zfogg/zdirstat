@@ -6,7 +6,7 @@ use std::{
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -130,7 +130,7 @@ fn measure(
                 // This workload only zooms around the center of the fixture's root.
                 for _ in 0..zoom_steps {
                     app.event(
-                        Event::Key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)),
+                        termina::Event::Key(termina::event::KeyCode::Char('+').into()),
                         area,
                         aspect,
                     )?;
@@ -188,8 +188,18 @@ fn measure(
                     }
                     _ => continue,
                 };
+                if key.kind == KeyEventKind::Release
+                    || key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    continue;
+                }
                 let scale = app.state().viewport().scale();
-                if app.event(Event::Key(key), area, aspect)? == Outcome::Redraw
+                // This historical probe takes its timing from Crossterm
+                // and only submits the two zoom commands to the map.
+                let zoom_key = termina::event::KeyCode::Char(if zoom_in { '+' } else { '-' });
+                if app.event(termina::Event::Key(zoom_key.into()), area, aspect)? == Outcome::Redraw
                     && app.state().viewport().scale() != scale
                 {
                     zoom_steps = if zoom_in {

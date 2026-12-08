@@ -1,7 +1,7 @@
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
 use ratatui::layout::{Position, Rect};
+use termina::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use super::{
     Direction, FrameError, FrameSource, MapApp,
@@ -43,11 +43,11 @@ impl<R: FrameSource> MapApp<'_, R> {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.key(key, area, cell_aspect)
             }
-            Event::Resize(_, _) => {
+            Event::WindowResized(_) => {
                 self.invalidate_pointer_targets();
                 Ok(Outcome::Redraw)
             }
-            Event::FocusLost => {
+            Event::FocusOut => {
                 self.drag = None;
                 Ok(Outcome::Wait)
             }
@@ -61,20 +61,20 @@ impl<R: FrameSource> MapApp<'_, R> {
     fn key(&mut self, key: KeyEvent, area: Rect, aspect: f64) -> Result<Outcome, FrameError> {
         if key.code == KeyCode::Char('q')
             || (matches!(key.code, KeyCode::Char('c' | 'C'))
-                && key.modifiers.contains(KeyModifiers::CONTROL))
+                && key.modifiers.contains(Modifiers::CONTROL))
         {
             return Ok(Outcome::Quit);
         }
         if key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            .intersects(Modifiers::CONTROL | Modifiers::ALT)
         {
             return Ok(Outcome::Wait);
         }
         if let Some(overlay) = &mut self.overlay {
             if matches!(
                 key.code,
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('?' | 'd')
+                KeyCode::Escape | KeyCode::Backspace | KeyCode::Char('?' | 'd')
             ) {
                 self.overlay = None;
                 self.invalidate_pointer_targets();
@@ -104,7 +104,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
             }
             _ if self.list.is_some() => return Ok(self.list_key(key.code)),
-            KeyCode::Esc => return Ok(Outcome::Quit),
+            KeyCode::Escape => return Ok(Outcome::Quit),
             KeyCode::Backspace => {
                 if !self.state.back(self.snapshot) {
                     return Ok(Outcome::Wait);
@@ -136,7 +136,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                     KeyCode::Down => (Direction::Down, 0.0, 0.15),
                     _ => return Ok(Outcome::Wait),
                 };
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                if key.modifiers.contains(Modifiers::SHIFT) {
                     self.state.viewport_mut().pan_screen(dx, dy);
                 } else {
                     let selection = self.state.selection();
@@ -159,7 +159,7 @@ impl<R: FrameSource> MapApp<'_, R> {
     fn list_key(&mut self, code: KeyCode) -> Outcome {
         let list = self.list.as_mut().unwrap();
         match code {
-            KeyCode::Backspace | KeyCode::Esc => self.close_list(),
+            KeyCode::Backspace | KeyCode::Escape => self.close_list(),
             KeyCode::Up => list.focus = list.focus.saturating_sub(1),
             KeyCode::Down => {
                 list.focus = (list.focus + 1).min(list.entries.len().saturating_sub(1))
