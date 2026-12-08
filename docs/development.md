@@ -1,15 +1,19 @@
 # Development
 
-Use stable Rust with the `rustfmt` and `clippy` components. The workspace uses edition 2024 and has one package, with the `zdirstat` library and binary.
+Install GNU Make, Git, rustup, dprint, and sccache. Run `make setup` from the checkout root to install or update stable Rust with rustfmt and Clippy, initialize submodules recursively at depth 1, and install the pinned dprint hook. [The rustup toolchain file](../rust-toolchain.toml) selects stable Rust for the checkout. The workspace uses edition 2024 and has one package, with the `zdirstat` library and binary.
 
 ```sh
-rustup component add rustfmt clippy
+make setup
+make build             # Debug, equivalent to make build DEBUG=1
+make build DEBUG=0     # Release
+make format
+make format-check
+make lint
 cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-GitHub Actions runs these checks on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the staged local commands. Both require `--scan PATH` and share a snapshot provider. The binary reports an error until [#27](https://github.com/zfogg/zdirstat/issues/27) wires production scanning and output.
+`make lint` runs Clippy on all workspace targets and treats warnings as errors. GitHub Actions runs Cargo fmt, Clippy, and tests on Linux, macOS, and Windows. Run `cargo run -- render --help` or `cargo run -- tui --help` for the staged local commands. Both require `--scan PATH` and share a snapshot provider. The binary reports an error until [#27](https://github.com/zfogg/zdirstat/issues/27) wires production scanning and output.
 
 ## Compiler cache
 
@@ -19,21 +23,9 @@ To verify caching, run `cargo build --locked --workspace --target-dir PATH` twic
 
 ## Staged formatting
 
-Install dprint and make sure `dprint` and `rustfmt` are on PATH. Initialize the pinned hook and run its installer from the checkout root.
+`make setup` calls the pinned submodule's `scripts/install.ps1` on Windows and `scripts/install.sh` on POSIX. The installer uses the checkout's effective Git hooks directory. If it reports a conflict, retain the existing hook and follow the installer diagnostic for chaining. The shared hook formats the staged snapshot and keeps unstaged edits separate. Stage your files, then run `git commit` without path arguments.
 
-```powershell
-git submodule update --init -- deps/dprint-pre-commit
-& .\deps\dprint-pre-commit\scripts\install.ps1 --variant dprint
-```
-
-```sh
-git submodule update --init -- deps/dprint-pre-commit
-sh deps/dprint-pre-commit/scripts/install.sh --variant=dprint
-```
-
-The installer uses the checkout's effective Git hooks directory. If it reports a conflict, retain the existing hook and follow the installer diagnostic for chaining. The shared hook formats the staged snapshot and keeps unstaged edits separate. Stage your files, then run `git commit` without path arguments.
-
-Run `dprint fmt` for repository-wide formatting, `dprint file-paths` to see its coverage, and `dprint check` to verify it. Pinned plugins cover Rust via `rustfmt --edition 2024`, TOML, YAML, Markdown, Python, JSON, and `.gitmodules`. Cargo fmt independently checks Rust. The hook submodule, lockfile, generated images, and build output are excluded. [dprint configuration](https://dprint.dev/config/), [Exec rustfmt setup](https://github.com/dprint/dprint-plugin-exec#example---rustfmt)
+Run `make format` for repository-wide formatting, `dprint file-paths` to see its coverage, and `make format-check` to verify it. Pinned plugins cover Rust via `rustfmt --edition 2024`, TOML, YAML, Markdown, Python, JSON, and `.gitmodules`. Cargo fmt independently checks Rust. The hook submodule, lockfile, generated images, and build output are excluded. [dprint configuration](https://dprint.dev/config/), [Exec rustfmt setup](https://github.com/dprint/dprint-plugin-exec#example---rustfmt)
 
 ## M1 contracts and lane handoff
 
