@@ -148,8 +148,8 @@ policy. The script leaves sudo settings to the user.
 
 A coordinator collects native watcher hints into bounded queues and
 coalesces them for 200 ms. A changed branch on one root can refresh while
-a full reconciliation is in progress on another. Each root has one active
-scan at a time. An existing file with the same filesystem object can refresh
+a full reconciliation is in progress on another. Events on the same root
+wait for its active traversal to finish. An existing file with the same filesystem object can refresh
 without scanning its siblings. Move notifications reconcile both affected
 branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
