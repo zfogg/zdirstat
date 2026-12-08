@@ -16,7 +16,13 @@ required-features = ["benchmarks"]
 [dependencies]
 anstream = "1"
 anstyle = "1"
-clap_builder = { version = "4.6", default-features = false, features = ["color", "std"] }
+clap_builder = { version = "4.6", default-features = false, features = [
+  "color",
+  "error-context",
+  "help",
+  "std",
+  "usage",
+] }
 crossterm = "0.29"
 font8x8 = "0.3.1"
 png = "0.18.1"
@@ -28,11 +34,16 @@ time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
-[dev-dependencies]
-clap_builder = { version = "4.6", default-features = false, features = ["help", "usage"] }
-
-[target."cfg(unix)".dependencies]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["event"] }
 signal-hook = "0.3"
 termina = "0.4.0"
 xterm-color = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }

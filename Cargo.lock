@@ -1104,6 +1104,7 @@ dependencies = [
  "clap_builder",
  "crossterm",
  "font8x8",
+ "libc",
  "png",
  "ratatui",
  "ratatui-core",
@@ -1115,6 +1116,7 @@ dependencies = [
  "time",
  "unicode-segmentation",
  "unicode-width",
+ "windows-sys 0.61.2",
  "xterm-color",
 ]
 
