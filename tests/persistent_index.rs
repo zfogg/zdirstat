@@ -838,3 +838,325 @@ fn interrupted_sqlite_writer_recovers_the_previous_revision() {
             .is_some()
     );
 }
+
+#[test]
+fn subtree_refresh_updates_ancestors_and_cross_branch_aliases_without_reobserving_neighbors() {
+    let f = Fixture::new();
+    for dir in ["a-outside", "middle", "z-scan"] {
+        fs::create_dir(f.root.join(dir)).unwrap();
+    }
+    let outside = f.root.join("a-outside/alias.log");
+    let source = f.root.join("z-scan/source.txt");
+    let untouched = f.root.join("middle/unchanged");
+    fs::write(&source, b"old").unwrap();
+    fs::hard_link(&source, &outside).unwrap();
+    fs::write(&untouched, b"unchanged").unwrap();
+    fs::write(f.root.join("z-scan/removed"), b"old").unwrap();
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap().unwrap();
+    let before = f.index.read().unwrap();
+    let branch = before
+        .by_path(&f.root, &f.root.join("z-scan"))
+        .unwrap()
+        .unwrap();
+    let alias = before.by_path(&f.root, &outside).unwrap().unwrap();
+    let unchanged = before.by_path(&f.root, &untouched).unwrap().unwrap();
+    let original = before.by_path(&f.root, &source).unwrap().unwrap();
+    fs::write(&source, b"new contents written through the other name").unwrap();
+    fs::remove_file(f.root.join("z-scan/removed")).unwrap();
+    fs::write(f.root.join("z-scan/added"), b"added").unwrap();
+    let mut observed = Vec::new();
+    let update = f
+        .index
+        .scan_subtree(&f.root, branch.entry.id, |event| {
+            if let ScanEvent::Observed(observation) = event {
+                observed.push(observation.path.clone());
+                assert_eq!(f.index.read().unwrap().watermark(), before.watermark());
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    let commit = f.index.commit(&[update]).unwrap().unwrap();
+    let root_delta = &commit.roots[0];
+    assert_eq!(observed.len(), 3);
+    assert!(
+        observed
+            .iter()
+            .all(|path| path.starts_with(&branch.entry.path))
+    );
+    assert_eq!(root_delta.subtree_scans[0].entry, branch.entry.id);
+    assert!(root_delta.completed_scan.is_none());
+    assert!(root_delta.entries.iter().all(
+        |delta| !matches!(delta, EntryDelta::Upsert(entry) if entry.entry.id == unchanged.entry.id)
+    ));
+    let reopened = Index::open(&f.database).unwrap();
+    let read = reopened.read().unwrap();
+    assert_eq!(read.roots().unwrap(), std::slice::from_ref(&f.root));
+    assert_eq!(
+        read.by_path(&f.root, &source).unwrap().unwrap().entry.id,
+        original.entry.id
+    );
+    let after_alias = read.by_path(&f.root, &outside).unwrap().unwrap();
+    assert_eq!(alias.entry.observed_at, after_alias.entry.observed_at);
+    assert_ne!(alias.entry.subtree_bytes, after_alias.entry.subtree_bytes);
+    assert_eq!(
+        read.by_path(&f.root, &untouched).unwrap().unwrap(),
+        unchanged
+    );
+    assert_eq!(
+        read.completed_scan(&f.root).unwrap(),
+        before.completed_scan(&f.root).unwrap()
+    );
+    assert_eq!(
+        read.completed_subtree_scan(&f.root, branch.entry.id)
+            .unwrap()
+            .unwrap(),
+        root_delta.subtree_scans[0]
+    );
+    assert_eq!(
+        read.commits_after(before.watermark(), 10).unwrap(),
+        [commit]
+    );
+    let native = NativeSnapshotProvider.open(&f.root).unwrap();
+    let indexed = read.snapshot(&f.root).unwrap().unwrap();
+    for entry in native.entries() {
+        let actual = read.by_path(&f.root, &entry.path).unwrap().unwrap();
+        assert_eq!(
+            actual.entry.subtree_bytes, entry.subtree_bytes,
+            "{:?}",
+            entry.path
+        );
+        assert_eq!(actual.entry.descendants, entry.descendants);
+    }
+    assert_eq!(indexed.entries().len(), native.entries().len());
+}
+
+#[test]
+fn subtree_refresh_skips_unrelated_rows_and_merges_disjoint_scans_in_one_revision() {
+    let f = Fixture::new();
+    for dir in ["left", "right", "untouched"] {
+        fs::create_dir(f.root.join(dir)).unwrap();
+    }
+    for number in 0..256 {
+        fs::write(
+            f.root.join("untouched").join(number.to_string()),
+            b"outside",
+        )
+        .unwrap();
+        fs::write(f.root.join(format!("sibling-{number}")), b"wide parent").unwrap();
+    }
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let id = |path: &str| {
+        read.by_path(&f.root, &f.root.join(path))
+            .unwrap()
+            .unwrap()
+            .entry
+            .id
+    };
+    assert_eq!(read.children(&f.root, id("")).unwrap().len(), 259);
+    let (left, right, unreachable) = (id("left"), id("right"), id("untouched/127"));
+    drop(read);
+    // A damaged row in the sibling subtree detects any unexpected full-root decode.
+    let sql = rusqlite::Connection::open(&f.database).unwrap();
+    sql.execute(
+        "UPDATE entries SET data=x'00' WHERE id=?",
+        [unreachable.0 as i64],
+    )
+    .unwrap();
+    sql.execute_batch(
+        "CREATE TABLE watched_writes (entry INTEGER);
+        CREATE TRIGGER track_update AFTER UPDATE OF data ON entries BEGIN
+            INSERT INTO watched_writes VALUES (NEW.id);
+        END;
+        CREATE TRIGGER track_insert AFTER INSERT ON entries BEGIN
+            INSERT INTO watched_writes VALUES (NEW.id);
+        END;",
+    )
+    .unwrap();
+    for dir in ["left", "right"] {
+        fs::write(f.root.join(dir).join("new"), dir).unwrap();
+    }
+    let scan = |id| {
+        f.index
+            .scan_subtree(&f.root, id, |_| ControlFlow::Continue(()))
+            .unwrap()
+    };
+    let commit = f.index.commit(&[scan(left), scan(right)]).unwrap().unwrap();
+    assert_eq!(commit.roots[0].subtree_scans.len(), 2);
+    // Two changed branch roots, two new files and their shared ancestor.
+    assert_eq!(commit.roots[0].entries.len(), 5);
+    let written: i64 = sql
+        .query_row(
+            "SELECT COUNT(DISTINCT entry) FROM watched_writes",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(written, 5);
+    let stale = scan(left);
+    f.commit(vec![f.directory("new-sibling")]);
+    assert!(matches!(
+        f.index.commit(&[stale]),
+        Err(Error::Conflict { .. })
+    ));
+}
+
+#[test]
+fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_directories() {
+    let f = Fixture::new();
+    let outer = f.root.join("outer");
+    let branch = outer.join("branch");
+    fs::create_dir_all(&branch).unwrap();
+    let child = branch.join("present");
+    fs::write(&child, b"data").unwrap();
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let branch_id = read.by_path(&f.root, &branch).unwrap().unwrap().entry.id;
+    let child_id = read.by_path(&f.root, &child).unwrap().unwrap().entry.id;
+    fs::rename(&branch, outer.join("offline")).unwrap();
+    let scan = || {
+        f.index
+            .scan_subtree(&f.root, branch_id, |_| ControlFlow::Continue(()))
+    };
+    f.index.commit(&[scan().unwrap()]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let retained = read.entry(&f.root, child_id).unwrap().unwrap();
+    assert!(retained.entry.stale);
+    assert_eq!(retained.entry.coverage, Coverage::Unobserved);
+    assert_eq!(
+        read.snapshot(&f.root).unwrap().unwrap().issues()[0].kind,
+        io::ErrorKind::NotFound
+    );
+    fs::rename(outer.join("offline"), &branch).unwrap();
+    f.index.commit(&[scan().unwrap()]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    assert!(!read.entry(&f.root, child_id).unwrap().unwrap().entry.stale);
+    assert!(read.snapshot(&f.root).unwrap().unwrap().issues().is_empty());
+    fs::rename(&outer, f.root.join("prior-outer")).unwrap();
+    fs::create_dir_all(&branch).unwrap();
+    fs::write(&child, b"replacement").unwrap();
+    assert!(matches!(scan(), Err(Error::Scan(_))));
+    assert_eq!(f.index.read().unwrap().watermark(), read.watermark());
+}
+
+#[test]
+fn extension_index_tracks_native_names_paging_and_mutations() {
+    use std::ffi::OsStr;
+    let f = Fixture::new();
+    let cases = [
+        (".profile", None),
+        (".env", None),
+        ("Makefile", None),
+        ("README", None),
+        ("foo.", None),
+        ("report.v1.2", None),
+        (".config.toml", Some("toml")),
+        ("report.final.PDF", Some("pdf")),
+        ("backup.TAR.GZ", Some("tar.gz")),
+        ("archive.notar.gz", Some("gz")),
+        (".tar.gz", Some("gz")),
+        ("template.c.j2", Some("c.j2")),
+        ("index.d.ts", Some("d.ts")),
+        ("notes.v2.j2", Some("j2")),
+        ("data.custom", Some("custom")),
+    ];
+    let mut changes = vec![f.directory(""), f.directory("directory.pdf")];
+    for (i, (name, _)) in cases.iter().enumerate() {
+        changes.push(f.file(name, i as u128, i as u64, 11, 1));
+    }
+    #[cfg(unix)]
+    let native = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff, b'A'])
+    };
+    #[cfg(windows)]
+    let native = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800, b'A' as u16])
+    };
+    let mut native_name = std::ffi::OsString::from("native.");
+    native_name.push(&native);
+    changes.push(put(
+        f.root.join(&native_name),
+        EntryKind::File,
+        Some(100),
+        1,
+        11,
+        None,
+    ));
+    f.commit(changes);
+    let read = Index::open(&f.database).unwrap().read().unwrap();
+    for (name, group) in cases {
+        let members = read
+            .entries_by_extension(&f.root, group.map(OsStr::new), None, 100)
+            .unwrap();
+        assert!(
+            members
+                .iter()
+                .any(|entry| entry.entry.path == f.root.join(name)),
+            "{name}"
+        );
+        assert!(
+            members
+                .iter()
+                .all(|entry| entry.entry.kind == EntryKind::File)
+        );
+    }
+    let query = |read: &zdirstat::index::Read, key| {
+        read.entries_by_extension(&f.root, key, None, 100).unwrap()
+    };
+    let no_extension = query(&read, None);
+    assert_eq!(no_extension.len(), 6);
+    assert_eq!(query(&read, Some(OsStr::new("PROFILE"))).len(), 0);
+    assert_eq!(
+        query(&read, Some(&native))[0].entry.path,
+        f.root.join(&native_name)
+    );
+    let pdf = query(&read, Some(OsStr::new("PDF")));
+    assert_eq!(pdf.len(), 1);
+    let first = read.entries_by_extension(&f.root, None, None, 1).unwrap();
+    assert_eq!(
+        read.entries_by_extension(&f.root, None, Some(first[0].entry.id), 100)
+            .unwrap(),
+        no_extension[1..]
+    );
+    f.commit(vec![
+        Change::Move {
+            from: f.root.join("report.final.PDF"),
+            to: f.root.join("report.txt"),
+            at: stamp(20),
+        },
+        f.remove("backup.TAR.GZ", 20),
+    ]);
+    let latest = f.index.read().unwrap();
+    assert!(query(&latest, Some(OsStr::new("pdf"))).is_empty());
+    assert!(query(&latest, Some(OsStr::new("tar.gz"))).is_empty());
+    assert_eq!(
+        query(&latest, Some(OsStr::new("txt")))[0].entry.id,
+        pdf[0].entry.id
+    );
+    assert_eq!(query(&read, Some(OsStr::new("pdf"))), pdf);
+
+    let sql = rusqlite::Connection::open(&f.database).unwrap();
+    let plan: String = sql
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id,path,parent,data FROM entries
+         WHERE root=? AND extension=? AND id>? ORDER BY id LIMIT ?",
+            rusqlite::params![b"root", b"pdf", 0, 100],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("files_by_extension"), "{plan}");
+}

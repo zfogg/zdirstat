@@ -167,6 +167,14 @@ pub struct RootDelta {
     pub entries: Vec<EntryDelta>,
     pub reference_at: SystemTime,
     pub completed_scan: Option<CompletedScan>,
+    pub subtree_scans: Vec<CompletedSubtreeScan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedSubtreeScan {
+    pub entry: EntryId,
+    pub path: PathBuf,
+    pub scan: CompletedScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,30 +291,83 @@ impl Index {
     pub fn scan(
         &self,
         root: &Path,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan(root, None, progress)
+    }
+
+    /// Scan an indexed directory within an existing root and prepare a scoped
+    /// update. The revision captured before scanning protects the scoped merge.
+    pub fn scan_subtree(
+        &self,
+        root: &Path,
+        entry: EntryId,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan(root, Some(entry), progress)
+    }
+
+    fn prepare_scan(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
         mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
         let read = self.read()?;
         let expected = read.root_revision(&root)?;
-        let previous = read.snapshot(&root)?;
+        let key = storage::NativePath::new(&root);
+        let (path, parent, ancestors, records) = if let Some(id) = subtree {
+            let mut ancestry = read.ancestry(&root, id)?.into_iter();
+            let entry = ancestry
+                .next()
+                .ok_or(Error::Invalid("subtree is not indexed for this root"))?
+                .entry;
+            if entry.parent.is_none() || entry.kind != crate::snapshot::EntryKind::Directory {
+                return Err(Error::Invalid(
+                    "subtree refresh requires an indexed directory below the root",
+                ));
+            }
+            let ancestors = ancestry.rev().map(|entry| entry.entry).collect::<Vec<_>>();
+            (
+                entry.path,
+                entry.parent,
+                ancestors,
+                storage::subtree(&read.connection, &key, id)?,
+            )
+        } else {
+            (
+                root.clone(),
+                None,
+                Vec::new(),
+                storage::root_records(&read.connection, &key)?,
+            )
+        };
         drop(read);
+
+        let previous = storage::previous_snapshot(&path, &records)?;
         let mut direct = std::collections::HashMap::new();
         let mut links = std::collections::HashMap::new();
         let mut cancelled = false;
-        let next = NativeSnapshotProvider.scan(&root, previous.as_ref(), |event| {
-            match &event {
-                ScanEvent::Observed(observation) => {
-                    links.insert(observation.path.clone(), observation.links);
+        let next = NativeSnapshotProvider.scan_with_ancestors(
+            &path,
+            previous.as_ref(),
+            &ancestors,
+            |event| {
+                match &event {
+                    ScanEvent::Observed(observation) => {
+                        links.insert(observation.path.clone(), observation.links);
+                    }
+                    ScanEvent::DirectoryFinished { path, coverage } => {
+                        direct.insert(path.to_path_buf(), *coverage);
+                    }
+                    _ => {}
                 }
-                ScanEvent::DirectoryFinished { path, coverage } => {
-                    direct.insert(path.to_path_buf(), *coverage);
-                }
-                _ => {}
-            }
-            let result = progress(event);
-            cancelled |= result.is_break();
-            result
-        })?;
+                let result = progress(event);
+                cancelled |= result.is_break();
+                result
+            },
+        )?;
         if cancelled {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into(),
@@ -315,11 +376,9 @@ impl Index {
         Ok(Update {
             root,
             expected,
-            changes: writer::Changes::Refresh(Box::new(writer::Refresh {
-                snapshot: next,
-                direct,
-                links,
-            })),
+            changes: writer::Changes::Refresh(Box::new(writer::Refresh::prepare(
+                records, &next, &direct, &links, subtree, parent,
+            ))),
         })
     }
 

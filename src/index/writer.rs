@@ -14,9 +14,90 @@ pub(super) enum Changes {
 
 #[derive(Debug)]
 pub(super) struct Refresh {
-    pub snapshot: Snapshot,
-    pub direct: HashMap<PathBuf, Coverage>,
-    pub links: HashMap<PathBuf, Option<u64>>,
+    path: PathBuf,
+    subtree: Option<EntryId>,
+    parent: Option<EntryId>,
+    scan: Scan,
+    entries: Vec<RefreshedEntry>,
+    removed: Vec<Record>,
+}
+
+#[derive(Debug)]
+struct RefreshedEntry {
+    id: EntryId,
+    parent: Option<EntryId>,
+    path: NativePath,
+    metadata: Metadata,
+    previous: Option<Record>,
+}
+
+impl Refresh {
+    pub fn prepare(
+        old: Vec<Record>,
+        snapshot: &Snapshot,
+        direct: &HashMap<PathBuf, Coverage>,
+        links: &HashMap<PathBuf, Option<u64>>,
+        subtree: Option<EntryId>,
+        parent: Option<EntryId>,
+    ) -> Self {
+        let mut old: HashMap<_, _> = old
+            .into_iter()
+            .map(|record| (record.path.clone(), record))
+            .collect();
+        let mut children: HashMap<EntryId, Vec<&Entry>> = HashMap::new();
+        for entry in snapshot.entries() {
+            if let Some(parent) = entry.parent {
+                children.entry(parent).or_default().push(entry);
+            }
+        }
+        let mut entries = Vec::with_capacity(snapshot.entries().len());
+        let mut pending = vec![snapshot.root()];
+        while let Some(entry) = pending.pop() {
+            if let Some(children) = children.remove(&entry.id) {
+                pending.extend(children.into_iter().rev());
+            }
+            let path = NativePath::new(&entry.path);
+            let previous = old.remove(&path);
+            let links = if entry.stale {
+                previous
+                    .as_ref()
+                    .and_then(|record| record.data.metadata.links)
+            } else {
+                links.get(&entry.path).copied().flatten()
+            };
+            let metadata = Metadata {
+                kind: entry.kind,
+                object: entry.object,
+                links,
+                bytes: entry.observed_bytes,
+                observed: entry.observed_at.map(Stamp::from),
+                object_observed: entry.observed_at.map(Stamp::from),
+                modified: entry.modified_at.map(Stamp::from),
+                created: entry.created_at.map(Stamp::from),
+                stale: entry.stale,
+                direct: if entry.stale {
+                    Coverage::Unobserved
+                } else {
+                    direct.get(&entry.path).copied().unwrap_or(entry.coverage)
+                },
+            };
+            entries.push(RefreshedEntry {
+                id: entry.id,
+                parent: entry.parent,
+                path,
+                metadata,
+                previous,
+            });
+        }
+        Self {
+            path: snapshot.root().path.clone(),
+            subtree,
+            parent,
+            scan: Scan::new(snapshot.times(), snapshot.issues()),
+            entries,
+            removed: old.into_values().collect(),
+        }
+    }
 }
 
 pub(super) fn commit<'a>(
@@ -85,7 +166,7 @@ pub(super) fn commit<'a>(
         )?;
     }
     tx.execute(
-        "INSERT INTO commits VALUES (?,?)",
+        "INSERT INTO commits(revision,data,format) VALUES (?,?,2)",
         params![next, bincode::serialize(&journal)?],
     )?;
     let result = commit_record(revision, journal)?;
@@ -117,14 +198,20 @@ fn prepare_update<'a>(
             for change in changes {
                 writer.apply(&path, change)?;
             }
+            writer.incremental = !changes.is_empty();
         }
-        Changes::Refresh(refresh) if !writers.contains_key(&writer.root) => {
-            writer.refresh(refresh)?
-        }
-        Changes::Refresh(_) => {
-            return Err(Error::Invalid(
-                "refresh must precede incremental updates of the same root",
-            ));
+        Changes::Refresh(refresh) => {
+            if writers.get(&writer.root).is_some_and(|prior| {
+                prior.incremental
+                    || prior.refresh_paths.iter().any(|path| {
+                        path.starts_with(&refresh.path) || refresh.path.starts_with(path)
+                    })
+            }) {
+                return Err(Error::Invalid(
+                    "overlapping refreshes and earlier incremental updates require a new root revision",
+                ));
+            }
+            writer.refresh(refresh)?;
         }
     }
     Ok(writer)
@@ -136,7 +223,11 @@ struct Writer<'a> {
     before: BTreeMap<EntryId, Option<Record>>,
     dirty: HashSet<EntryId>,
     objects: HashSet<ObjectId>,
+    refresh_objects: HashSet<ObjectId>,
     scan: Option<Scan>,
+    subtree_scans: Vec<StoredSubtreeScan>,
+    refresh_paths: Vec<PathBuf>,
+    incremental: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -147,7 +238,11 @@ impl<'a> Writer<'a> {
             before: BTreeMap::new(),
             dirty: HashSet::new(),
             objects: HashSet::new(),
+            refresh_objects: HashSet::new(),
             scan: None,
+            subtree_scans: Vec::new(),
+            refresh_paths: Vec::new(),
+            incremental: false,
         }
     }
 
@@ -157,6 +252,10 @@ impl<'a> Writer<'a> {
         }
         self.dirty.extend(next.dirty);
         self.objects.extend(next.objects);
+        self.refresh_objects.extend(next.refresh_objects);
+        self.subtree_scans.extend(next.subtree_scans);
+        self.refresh_paths.extend(next.refresh_paths);
+        self.incremental |= next.incremental;
     }
 
     fn check_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -273,6 +372,9 @@ impl<'a> Writer<'a> {
             && self.incarnation(path)?.is_some();
         if replacement || recreated {
             self.record_incarnation(path, at)?;
+        }
+        if replacement && let Some(previous) = previous {
+            self.forget_subtree_scan(previous.id)?;
         }
         Ok(replacement && old.is_some_and(|old| old.kind == EntryKind::Directory))
     }
@@ -411,6 +513,9 @@ impl<'a> Writer<'a> {
             let old_path = record.path.decode()?;
             self.stamp(&record.path, at)?;
             self.remember(&record);
+            if record.data.metadata.kind == EntryKind::Directory {
+                self.forget_subtree_scan(record.id)?;
+            }
             let id = record.id;
             let new_path = if id == source.id {
                 record.parent = parent;
@@ -430,72 +535,68 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn forget_subtree_scan(&self, entry: EntryId) -> Result<(), Error> {
+        self.db
+            .prepare_cached("DELETE FROM subtree_scans WHERE root=? AND entry=?")?
+            .execute(params![self.root.0, entry.0 as i64])?;
+        Ok(())
+    }
+
     fn refresh(&mut self, refresh: &Refresh) -> Result<(), Error> {
-        let snapshot = &refresh.snapshot;
-        let old = many(
-            self.db,
-            "SELECT id,path,parent,data FROM entries WHERE root=?",
-            [&self.root.0],
-        )?;
-        let mut old: HashMap<_, _> = old
-            .into_iter()
-            .map(|record| (record.path.clone(), record))
-            .collect();
-        let mut entries: Vec<_> = snapshot.entries().collect();
-        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let mut ids = HashMap::new();
-        let finished = snapshot.times().finished_at.into();
-        for entry in entries {
-            let path = NativePath::new(&entry.path);
-            let previous = old.remove(&path);
-            let parent = entry.parent.map(|id| ids[&id]);
-            let links = if entry.stale {
-                previous
-                    .as_ref()
-                    .and_then(|record| record.data.metadata.links)
-            } else {
-                refresh.links.get(&entry.path).copied().flatten()
-            };
-            let metadata = Metadata {
-                kind: entry.kind,
-                object: entry.object,
-                links,
-                bytes: entry.observed_bytes,
-                observed: entry.observed_at.map(Stamp::from),
-                object_observed: entry.observed_at.map(Stamp::from),
-                modified: entry.modified_at.map(Stamp::from),
-                created: entry.created_at.map(Stamp::from),
-                stale: entry.stale,
-                direct: if entry.stale {
-                    Coverage::Unobserved
-                } else {
-                    refresh
-                        .direct
-                        .get(&entry.path)
-                        .copied()
-                        .unwrap_or(entry.coverage)
-                },
-            };
-            if !metadata.stale {
-                let at = metadata.observed.unwrap_or(finished);
-                self.stamp(&path, at)?;
-                self.note_replacement(&path, previous.as_ref(), &metadata, at)?;
+        let mut ids = HashMap::with_capacity(refresh.entries.len());
+        let finished = refresh.scan.reference();
+        for entry in &refresh.entries {
+            let parent = entry.parent.map_or(refresh.parent, |id| Some(ids[&id]));
+            if !entry.metadata.stale {
+                let at = entry.metadata.observed.unwrap_or(finished);
+                self.stamp(&entry.path, at)?;
+                self.note_replacement(&entry.path, entry.previous.as_ref(), &entry.metadata, at)?;
+                if refresh.subtree.is_some() {
+                    self.refresh_objects.extend(file_object(&entry.metadata));
+                }
             }
-            ids.insert(entry.id, self.put(path, parent, metadata, previous)?);
+            let id = self.put(
+                entry.path.clone(),
+                parent,
+                entry.metadata.clone(),
+                entry.previous.clone(),
+            )?;
+            ids.insert(entry.id, id);
         }
-        for record in old.into_values() {
+        for record in &refresh.removed {
             self.stamp(&record.path, finished)?;
             if record.data.metadata.kind == EntryKind::Directory {
                 self.record_incarnation(&record.path, finished)?;
             }
-            self.delete(record)?;
+            self.delete(record.clone())?;
         }
-        let scan = Scan::new(snapshot.times(), snapshot.issues());
-        self.db.execute(
-            "UPDATE roots SET scan=? WHERE path=?",
-            params![bincode::serialize(&scan)?, self.root.0],
-        )?;
-        self.scan = Some(scan);
+        self.refresh_paths.push(refresh.path.clone());
+        if let Some(entry) = refresh.subtree {
+            let path = NativePath::new(&refresh.path);
+            self.db.execute(
+                "INSERT INTO subtree_scans(root,entry,path,scan) VALUES (?,?,?,?)
+                 ON CONFLICT(root,entry) DO UPDATE SET path=excluded.path,scan=excluded.scan",
+                params![
+                    self.root.0,
+                    entry.0 as i64,
+                    path.0,
+                    bincode::serialize(&refresh.scan)?
+                ],
+            )?;
+            self.subtree_scans.push(StoredSubtreeScan {
+                entry,
+                path,
+                scan: refresh.scan.clone(),
+            });
+        } else {
+            self.db
+                .execute("DELETE FROM subtree_scans WHERE root=?", [&self.root.0])?;
+            self.db.execute(
+                "UPDATE roots SET scan=? WHERE path=?",
+                params![bincode::serialize(&refresh.scan)?, self.root.0],
+            )?;
+            self.scan = Some(refresh.scan.clone());
+        }
         Ok(())
     }
 
@@ -526,13 +627,14 @@ impl<'a> Writer<'a> {
             rollup: Rollup::default(),
         };
         self.db.execute(
-            "INSERT INTO entries(root,path,parent,object,data) VALUES (?,?,?,?,?)",
+            "INSERT INTO entries(root,path,parent,object,data,extension) VALUES (?,?,?,?,?,?)",
             params![
                 self.root.0,
                 path.0,
                 parent.map(|id| id.0 as i64),
                 object,
-                bincode::serialize(&data)?
+                bincode::serialize(&data)?,
+                extension_for(&path, data.metadata.kind)?
             ],
         )?;
         let id = EntryId(self.db.last_insert_rowid() as u64);
@@ -565,12 +667,13 @@ impl<'a> Writer<'a> {
             .map(|object| bincode::serialize(&object))
             .transpose()?;
         self.db.execute(
-            "UPDATE entries SET path=?,parent=?,object=?,data=? WHERE id=?",
+            "UPDATE entries SET path=?,parent=?,object=?,data=?,extension=? WHERE id=?",
             params![
                 record.path.0,
                 record.parent.map(|id| id.0 as i64),
                 object,
                 bincode::serialize(&record.data)?,
+                extension_for(&record.path, record.data.metadata.kind)?,
                 record.id.0 as i64
             ],
         )?;
@@ -579,8 +682,11 @@ impl<'a> Writer<'a> {
 
     fn roll_up(&mut self) -> Result<(), Error> {
         let mut owners = HashMap::new();
-        for object in self.objects.drain() {
-            let aliases = aliases(self.db, &self.root, object)?;
+        for object in std::mem::take(&mut self.objects) {
+            let mut aliases = aliases(self.db, &self.root, object)?;
+            if self.refresh_objects.contains(&object) {
+                self.refresh_aliases(&mut aliases)?;
+            }
             let mut owner = None;
             for alias in aliases {
                 self.dirty.insert(alias.id);
@@ -622,6 +728,41 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn refresh_aliases(&mut self, aliases: &mut [Record]) -> Result<(), Error> {
+        let Some(latest) = aliases
+            .iter()
+            .map(|alias| &alias.data.metadata)
+            .max_by_key(|metadata| metadata.object_observed)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        for alias in aliases {
+            let mut metadata = alias.data.metadata.clone();
+            copy_object_metadata(&latest, &mut metadata);
+            // Keep an otherwise unchanged alias out of the journal. The source
+            // alias already records the newer observation of this object.
+            if (
+                metadata.bytes,
+                metadata.modified,
+                metadata.created,
+                metadata.links,
+            ) != (
+                alias.data.metadata.bytes,
+                alias.data.metadata.modified,
+                alias.data.metadata.created,
+                alias.data.metadata.links,
+            ) {
+                self.before
+                    .entry(alias.id)
+                    .or_insert_with(|| Some(alias.clone()));
+                alias.data.metadata = metadata;
+                self.save(alias)?;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<Option<JournalRoot>, Error> {
         let mut upsert = Vec::new();
         let mut removed = Vec::new();
@@ -634,7 +775,22 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        if upsert.is_empty() && removed.is_empty() && self.scan.is_none() {
+        let mut subtree_scans = Vec::new();
+        for scan in std::mem::take(&mut self.subtree_scans) {
+            let current: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM subtree_scans WHERE root=? AND entry=? AND path=?)",
+                params![self.root.0, scan.entry.0 as i64, scan.path.0],
+                |row| row.get(0),
+            )?;
+            if current {
+                subtree_scans.push(scan);
+            }
+        }
+        if upsert.is_empty()
+            && removed.is_empty()
+            && self.scan.is_none()
+            && subtree_scans.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(JournalRoot {
@@ -644,8 +800,11 @@ impl<'a> Writer<'a> {
             reference: self
                 .scan
                 .as_ref()
-                .map_or_else(|| Stamp::from(SystemTime::now()), Scan::reference),
+                .map(Scan::reference)
+                .or_else(|| subtree_scans.iter().map(|scan| scan.scan.reference()).max())
+                .unwrap_or_else(|| Stamp::from(SystemTime::now())),
             scan: self.scan.take(),
+            subtree_scans,
         }))
     }
 }

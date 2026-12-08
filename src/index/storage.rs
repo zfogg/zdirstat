@@ -2,9 +2,20 @@ use super::*;
 use crate::snapshot::{ByteAttribution, ByteSizes, Counts, EntryKind, ObjectId, SnapshotTimes};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    ffi::OsStr,
+    time::{Duration, UNIX_EPOCH},
+};
 
 const APPLICATION_ID: i64 = 0x5a44_5354;
+const VERSION: i64 = 2;
+const SUBTREE_SCANS: &str = "
+CREATE TABLE subtree_scans (
+    root BLOB NOT NULL REFERENCES roots(path),
+    entry INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    path BLOB NOT NULL, scan BLOB NOT NULL, PRIMARY KEY(root, entry)
+);
+";
 const SCHEMA: &str = "
 CREATE TABLE state (revision INTEGER NOT NULL);
 INSERT INTO state VALUES (0);
@@ -16,6 +27,7 @@ CREATE TABLE entries (
     parent INTEGER REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED,
     object BLOB,
     data BLOB NOT NULL,
+    extension BLOB,
     UNIQUE (root, path)
 );
 CREATE INDEX children ON entries(root, parent, id);
@@ -25,14 +37,17 @@ CREATE TABLE clocks (
     root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, incarnation BLOB,
     PRIMARY KEY(root, path)
 );
-CREATE TABLE commits (revision INTEGER PRIMARY KEY, data BLOB NOT NULL);
-PRAGMA user_version = 1;
+CREATE TABLE commits (revision INTEGER PRIMARY KEY, data BLOB NOT NULL, format INTEGER NOT NULL);
 ";
+const EXTENSION_INDEX: &str =
+    "CREATE INDEX files_by_extension ON entries(root, extension, id) WHERE extension IS NOT NULL";
 
 pub(super) fn open(path: &Path) -> Result<Index, Error> {
     let database = std::path::absolute(path)?;
     let mut connection = connect(&database, true, true)?;
-    schema_version(&connection)?;
+    if schema_version(&connection)? > VERSION {
+        return Err(Error::Invalid("unsupported index schema version"));
+    }
     let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Error::Invalid("index requires SQLite WAL support"));
@@ -41,13 +56,69 @@ pub(super) fn open(path: &Path) -> Result<Index, Error> {
     match schema_version(&tx)? {
         0 => {
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(SUBTREE_SCANS)?;
+            tx.execute_batch(EXTENSION_INDEX)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
         }
-        1 => {}
+        1 => migrate_v1(&tx)?,
+        VERSION => {}
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
     tx.commit()?;
     Ok(Index { database })
+}
+
+fn migrate_v1(connection: &Connection) -> Result<(), Error> {
+    connection.execute_batch(
+        "ALTER TABLE entries ADD COLUMN extension BLOB;
+         ALTER TABLE commits ADD COLUMN format INTEGER NOT NULL DEFAULT 1;",
+    )?;
+    let has_incarnation: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clocks') WHERE name='incarnation')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_incarnation {
+        connection.execute_batch("ALTER TABLE clocks ADD COLUMN incarnation BLOB")?;
+    }
+    connection.execute_batch(SUBTREE_SCANS)?;
+    // Bound the migration's memory even for a large existing index.
+    let mut after = 0;
+    loop {
+        let page = many(
+            connection,
+            "SELECT id,path,parent,data FROM entries WHERE id>? ORDER BY id LIMIT 1024",
+            [after],
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        let mut update = connection.prepare_cached("UPDATE entries SET extension=? WHERE id=?")?;
+        for entry in page {
+            after = entry.id.0 as i64;
+            if let Some(key) = extension_for(&entry.path, entry.data.metadata.kind)? {
+                update.execute(params![key, after])?;
+            }
+        }
+    }
+    connection.execute_batch(EXTENSION_INDEX)?;
+    connection.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+pub(super) fn extension_for(path: &NativePath, kind: EntryKind) -> Result<Option<Vec<u8>>, Error> {
+    if kind != EntryKind::File {
+        return Ok(None);
+    }
+    let extension = crate::file_type::extension(&path.decode()?).unwrap_or_default();
+    Ok(Some(NativePath::new(Path::new(&extension)).0))
+}
+
+fn extension_key(extension: Option<&OsStr>) -> Vec<u8> {
+    let mut key = extension.unwrap_or_default().to_os_string();
+    key.make_ascii_lowercase();
+    NativePath::new(Path::new(&key)).0
 }
 
 fn schema_version(connection: &Connection) -> Result<i64, Error> {
@@ -374,6 +445,53 @@ pub(super) fn subtree(
     )
 }
 
+pub(super) fn root_records(
+    connection: &Connection,
+    root: &NativePath,
+) -> Result<Vec<Record>, Error> {
+    many(
+        connection,
+        "SELECT id,path,parent,data FROM entries WHERE root=? ORDER BY id",
+        [&root.0],
+    )
+}
+
+pub(super) fn previous_snapshot(
+    path: &Path,
+    records: &[Record],
+) -> Result<Option<Snapshot>, Error> {
+    let key = NativePath::new(path);
+    let Some(root) = records.iter().find(|record| record.path == key) else {
+        return Ok(None);
+    };
+    let entries = records
+        .iter()
+        .map(|record| {
+            let mut entry = record.clone().indexed()?.entry;
+            if entry.id == root.id {
+                entry.parent = None;
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    // Only the prior entries and their root are used by the scanner.
+    let time = UNIX_EPOCH;
+    let times = SnapshotTimes {
+        started_at: time,
+        finished_at: time,
+        reference_at: time,
+    };
+    Snapshot::new(
+        root.id,
+        entries,
+        times,
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .map(Some)
+    .map_err(Error::Snapshot)
+}
+
 pub(super) fn root_revision(connection: &Connection, root: &NativePath) -> Result<Revision, Error> {
     Ok(Revision(
         connection
@@ -455,6 +573,51 @@ pub(super) struct JournalRoot {
     pub removed: Vec<EntryId>,
     pub reference: Stamp,
     pub scan: Option<Scan>,
+    pub subtree_scans: Vec<StoredSubtreeScan>,
+}
+
+#[derive(Deserialize)]
+struct JournalRootV1 {
+    root: NativePath,
+    upsert: Vec<Record>,
+    removed: Vec<EntryId>,
+    reference: Stamp,
+    scan: Option<Scan>,
+}
+
+fn journal(format: i64, bytes: &[u8]) -> Result<Vec<JournalRoot>, Error> {
+    match format {
+        1 => Ok(bincode::deserialize::<Vec<JournalRootV1>>(bytes)?
+            .into_iter()
+            .map(|old| JournalRoot {
+                root: old.root,
+                upsert: old.upsert,
+                removed: old.removed,
+                reference: old.reference,
+                scan: old.scan,
+                subtree_scans: Vec::new(),
+            })
+            .collect()),
+        2 => Ok(bincode::deserialize(bytes)?),
+        _ => Err(Error::Invalid("unsupported index journal format")),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct StoredSubtreeScan {
+    pub entry: EntryId,
+    pub path: NativePath,
+    pub scan: Scan,
+}
+
+impl StoredSubtreeScan {
+    fn decode(self) -> Result<CompletedSubtreeScan, Error> {
+        Ok(CompletedSubtreeScan {
+            entry: self.entry,
+            path: self.path.decode()?,
+            scan: self.scan.decode()?,
+        })
+    }
 }
 
 pub(super) fn commit_record(
@@ -473,6 +636,11 @@ pub(super) fn commit_record(
                 entries,
                 reference_at: root.reference.decode()?,
                 completed_scan: root.scan.map(Scan::decode).transpose()?,
+                subtree_scans: root
+                    .subtree_scans
+                    .into_iter()
+                    .map(StoredSubtreeScan::decode)
+                    .collect::<Result<_, Error>>()?,
             })
         })
         .collect::<Result<_, Error>>()?;
@@ -545,6 +713,29 @@ impl Read {
         .collect()
     }
 
+    /// Page regular files by their classified suffix, without the leading dot.
+    /// Pass None for the No extension group. Continue with the last entry ID on
+    /// the same pinned read to keep pagination consistent.
+    pub fn entries_by_extension(
+        &self,
+        root: &Path,
+        extension: Option<&OsStr>,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> Result<Vec<IndexedEntry>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let cursor = after.map_or(0, |id| i64::try_from(id.0).unwrap_or(i64::MAX));
+        many(
+            &self.connection,
+            "SELECT id,path,parent,data FROM entries
+            WHERE root=? AND extension=? AND id>? ORDER BY id LIMIT ?",
+            params![root.0, extension_key(extension), cursor, limit],
+        )?
+        .into_iter()
+        .map(Record::indexed)
+        .collect()
+    }
+
     /// The requested entry followed by its parents, nearest first.
     pub fn ancestry(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
         let root = NativePath::new(&normalized(root)?);
@@ -573,6 +764,33 @@ impl Read {
             .transpose()
     }
 
+    /// Last committed scan of this directory while it occupied its indexed path.
+    pub fn completed_subtree_scan(
+        &self,
+        root: &Path,
+        entry: EntryId,
+    ) -> Result<Option<CompletedSubtreeScan>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .connection
+            .query_row(
+                "SELECT s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
+             WHERE s.root=? AND s.entry=? AND s.path=e.path",
+                params![root.0, entry.0 as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(path, bytes)| {
+            StoredSubtreeScan {
+                entry,
+                path: NativePath(path),
+                scan: bincode::deserialize(&bytes)?,
+            }
+            .decode()
+        })
+        .transpose()
+    }
+
     pub fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {
         let root = NativePath::new(&normalized(root)?);
         let Some(entry) = by_path(&self.connection, &root, &root)? else {
@@ -585,7 +803,7 @@ impl Read {
             |row| row.get(0),
         )?;
         let reference_at = bincode::deserialize::<Stamp>(&reference)?.decode()?;
-        let (times, issues) = scan.map_or_else(
+        let (times, mut issues) = scan.map_or_else(
             || {
                 (
                     SnapshotTimes {
@@ -606,14 +824,37 @@ impl Read {
                 )
             },
         );
-        let entries = many(
-            &self.connection,
-            "SELECT id,path,parent,data FROM entries WHERE root=? ORDER BY id",
-            [&root.0],
-        )?
-        .into_iter()
-        .map(|record| Ok(record.indexed()?.entry))
-        .collect::<Result<Vec<_>, Error>>()?;
+        let mut scoped = self.connection.prepare(
+            "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
+             WHERE s.root=? AND s.path=e.path ORDER BY s.entry",
+        )?;
+        let mut scans = scoped
+            .query_map([&root.0], |row| {
+                Ok((
+                    EntryId(row.get::<_, i64>(0)? as u64),
+                    NativePath(row.get(1)?),
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .map(|row| {
+                let (entry, path, bytes) = row?;
+                StoredSubtreeScan {
+                    entry,
+                    path,
+                    scan: bincode::deserialize(&bytes)?,
+                }
+                .decode()
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        scans.sort_by_key(|scan| scan.scan.times.finished_at);
+        for scan in scans {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        let entries = root_records(&self.connection, &root)?
+            .into_iter()
+            .map(|record| Ok(record.indexed()?.entry))
+            .collect::<Result<Vec<_>, Error>>()?;
         Snapshot::new(
             entry.id,
             entries,
@@ -631,19 +872,104 @@ impl Read {
             return Err(Error::Invalid("consumer watermark is ahead of the index"));
         }
         let mut query = self.connection.prepare(
-            "SELECT revision,data FROM commits WHERE revision>? ORDER BY revision LIMIT ?",
+            "SELECT revision,data,format FROM commits WHERE revision>? ORDER BY revision LIMIT ?",
         )?;
         query
             .query_map(params![after.0 as i64, limit], |row| {
                 Ok((
                     Revision(row.get::<_, i64>(0)? as u64),
                     row.get::<_, Vec<u8>>(1)?,
+                    row.get(2)?,
                 ))
             })?
             .map(|row| {
-                let (revision, bytes) = row?;
-                commit_record(revision, bincode::deserialize(&bytes)?)
+                let (revision, bytes, format) = row?;
+                commit_record(revision, journal(format, &bytes)?)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v1_extensions_and_replays_existing_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("book.PDF"), b"pdf").unwrap();
+        std::fs::write(root.join(".profile"), b"profile").unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let original = index.commit(&[scan]).unwrap().unwrap();
+        let connection = connect(&database, true, false).unwrap();
+        let bytes: Vec<u8> = connection
+            .query_row("SELECT data FROM commits", [], |row| row.get(0))
+            .unwrap();
+        // Recreate the previous layout and journal serialization from these rows.
+        let old: Vec<_> = journal(2, &bytes)
+            .unwrap()
+            .into_iter()
+            .map(|root| {
+                (
+                    root.root,
+                    root.upsert,
+                    root.removed,
+                    root.reference,
+                    root.scan,
+                )
+            })
+            .collect();
+        connection
+            .execute(
+                "UPDATE commits SET data=?",
+                [bincode::serialize(&old).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "DROP INDEX files_by_extension;
+             ALTER TABLE entries DROP COLUMN extension;
+             ALTER TABLE commits DROP COLUMN format;
+             ALTER TABLE clocks DROP COLUMN incarnation;
+             DROP TABLE subtree_scans;
+             PRAGMA user_version=1;",
+            )
+            .unwrap();
+        drop(connection);
+        let migrated = Index::open(&database).unwrap();
+        let read = migrated.read().unwrap();
+        assert_eq!(read.watermark(), original.revision);
+        assert_eq!(read.commits_after(Revision(0), 10).unwrap(), [original]);
+        assert_eq!(
+            read.entries_by_extension(&root, Some(OsStr::new("pdf")), None, 10)
+                .unwrap()[0]
+                .entry
+                .path,
+            root.join("book.PDF")
+        );
+        assert_eq!(
+            read.entries_by_extension(&root, None, None, 10).unwrap()[0]
+                .entry
+                .path,
+            root.join(".profile")
+        );
+        let followup = migrated.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(
+            migrated.commit(&[followup]).unwrap().unwrap().revision,
+            Revision(2)
+        );
+        assert_eq!(
+            migrated
+                .read()
+                .unwrap()
+                .commits_after(Revision(0), 10)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod file_type;
 pub mod index;
 pub mod map;
 pub mod palette;
