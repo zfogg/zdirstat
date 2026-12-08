@@ -22,9 +22,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal --component rustfmt --component clippy --no-self-update
       - run: cargo fmt --all -- --check
-      - run: RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings
+      - id: lint
+        run: RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: RUSTC_WRAPPER= cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty
       - name: Exercise system service on the disposable runner
+        if: ${{ !cancelled() && steps.lint.outcome == 'success' }}
         env:
           RUSTC_WRAPPER: ""
           ZDIRSTAT_TEST_SYSTEM_SERVICE: "1"

@@ -50,7 +50,9 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     fs::create_dir_all(&changed).unwrap();
     fs::create_dir_all(&fresh).unwrap();
     let file = changed.join("file");
+    let top_file = root.join("top level");
     fs::write(&file, b"123").unwrap();
+    fs::write(&top_file, b"").unwrap();
     fs::write(fresh.join("unchanged"), b"4567").unwrap();
 
     let settings = Settings {
@@ -80,6 +82,14 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     )
     .unwrap();
     until(&receive, complete);
+    let quiet = Instant::now() + Duration::from_secs(4);
+    while handle.request_refresh(root) != RefreshRequest::Fresh {
+        assert!(
+            Instant::now() < quiet,
+            "watcher did not settle after the first scan"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let before = index.read().unwrap();
     let last_fresh = before
         .by_path(root, &fresh)
@@ -88,11 +98,10 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
         .entry
         .observed_at;
     assert_eq!(apparent(&index, root), Some(Bytes::Known(7)));
-    assert_eq!(handle.request_refresh(root), RefreshRequest::Fresh);
 
     fs::write(&file, b"12345678").unwrap();
     until(&receive, |progress| {
-        complete(progress) && progress.path == changed
+        complete(progress) && (progress.path == changed || progress.path == file)
     });
     assert_eq!(apparent(&index, root), Some(Bytes::Known(12)));
     assert_eq!(
@@ -116,6 +125,22 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
             .apparent,
         Bytes::Known(7)
     );
+    fs::write(&top_file, b"12").unwrap();
+    until(&receive, |progress| {
+        complete(progress) && progress.path == top_file
+    });
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(14)));
+    assert_eq!(
+        index
+            .read()
+            .unwrap()
+            .by_path(root, &fresh)
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_at,
+        last_fresh
+    );
     drop(before);
     drop(runtime);
     assert_eq!(handle.request_refresh(root), RefreshRequest::Stopping);
@@ -123,7 +148,7 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     fs::remove_file(file).unwrap();
     let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
     let (send, receive) = mpsc::channel();
-    assert_eq!(apparent(&index, root), Some(Bytes::Known(12)));
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(14)));
     let _runtime = Runtime::start(
         index.clone(),
         settings,
@@ -135,7 +160,7 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     )
     .unwrap();
     until(&receive, complete);
-    assert_eq!(apparent(&index, root), Some(Bytes::Known(4)));
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(6)));
 }
 
 #[test]
@@ -214,4 +239,57 @@ fn publication_failure_retries_the_committed_revision() {
     .unwrap();
     until(&receive, complete);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn dirty_branch_commits_while_another_root_is_reconciling() {
+    let temporary = tempfile::tempdir().unwrap();
+    let small = temporary.path().join("a hot root");
+    let large = temporary.path().join("z cold root");
+    fs::create_dir_all(small.join("branch")).unwrap();
+    fs::create_dir(&large).unwrap();
+    let file = small.join("branch/data");
+    fs::write(&file, b"old").unwrap();
+    for number in 0..64 {
+        fs::write(large.join(number.to_string()), b"x").unwrap();
+    }
+    let settings = Settings {
+        roots: vec![small, large],
+        observations_per_second: NonZeroU32::new(8).unwrap(),
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let roots = handle.roots();
+    let small = &roots[0];
+    let large = &roots[1];
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, |progress| {
+        complete(progress) && progress.root == *small
+    });
+    until(&receive, |progress| {
+        progress.active && progress.root == *large && progress.observed > 0
+    });
+    fs::write(&file, b"dirty branch").unwrap();
+    let start = Instant::now();
+    until(&receive, |progress| {
+        complete(progress)
+            && progress.root == *small
+            && (progress.path == small.join("branch") || progress.path == file)
+    });
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(apparent(&index, small), Some(Bytes::Known(12)));
+    assert_eq!(apparent(&index, large), None);
+    drop(runtime);
+    assert_eq!(apparent(&index, large), None);
 }

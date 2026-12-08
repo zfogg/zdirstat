@@ -478,7 +478,7 @@ fn compatible_object(old: Option<ObjectId>, new: Option<ObjectId>) -> bool {
     old.zip(new).is_none_or(|(old, new)| old == new)
 }
 
-fn check_directory(entry: &Entry) -> io::Result<()> {
+pub(crate) fn check_directory(entry: &Entry) -> io::Result<()> {
     let (current, issues) = native::observe(&entry.path)?;
     if let Some(denied) = issues
         .into_iter()

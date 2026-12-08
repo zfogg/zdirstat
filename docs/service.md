@@ -146,8 +146,12 @@ policy. The script leaves sudo settings to the user.
 
 ## Resource and freshness behavior
 
-A single refresh worker collects native watcher hints into bounded queues,
-coalesces them for 200 ms, and applies branch scans to the existing root.
+A coordinator collects native watcher hints into bounded queues and
+coalesces them for 200 ms. A changed branch on one root can refresh while
+a full reconciliation is in progress on another. Each root has one active
+scan at a time. An existing file with the same filesystem object can refresh
+without scanning its siblings. Move notifications reconcile both affected
+branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
 reconciliation. A full pass after startup catches offline changes. A
 periodic full pass catches silent losses and changes the native backend
@@ -159,10 +163,10 @@ directory is still visible. It reconciles when the expected volume returns.
 Use a separate instance or data directory to index a replacement volume at
 the same path.
 
-The native scan uses one metadata worker and spaces its batches using the
-observation budget. Individual filesystem operations can block and the
-scanner can issue a burst of up to 32 metadata reads before pacing. The
-budget governs traversal work. OS service settings additionally lower CPU
+Each native scan uses one metadata worker. The full and changed traversal
+slots share the observation budget. Individual filesystem operations can
+block and each scanner can issue a burst of up to 32 metadata reads before
+pacing. OS service settings additionally lower CPU
 and I/O priority where supported. The Linux system unit also sets a 50%
 CPU quota and reduced I/O weight. The index writer commits through the
 shared batcher (maximum 60 commit and publication batches per second).
