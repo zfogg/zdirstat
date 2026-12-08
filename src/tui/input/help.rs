@@ -2,7 +2,8 @@ use crossterm::event::{Event, KeyEventKind, MouseEventKind};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Style,
+    style::{Modifier, Style, Stylize},
+    text::{Line, Span},
     widgets::{Clear, Paragraph, Widget},
 };
 
@@ -17,11 +18,16 @@ pub struct ShortcutHelp {
     scroll: usize,
     page: usize,
     limit: usize,
+    key_style: Style,
 }
 
 impl ShortcutHelp {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn set_key_style(&mut self, style: Style) {
+        self.key_style = style;
     }
 
     /// Return Some when the modal consumes this event. Route data revisions
@@ -94,7 +100,8 @@ impl ShortcutHelp {
         let footer = Rect::new(area.x, body.bottom(), area.width, 1);
         let close = input.key_label(Context::Help, Action::Escape);
         let toggle = input.key_label(Context::Help, Action::ToggleHelp);
-        let rows = help_lines(input, context, usize::from(area.width));
+        let key_style = self.key_style.add_modifier(Modifier::BOLD);
+        let rows = help_lines(input, context, usize::from(area.width), key_style);
         self.page = usize::from(body.height);
         self.limit = rows.len().saturating_sub(self.page);
         self.scroll = self.scroll.min(self.limit);
@@ -104,8 +111,7 @@ impl ShortcutHelp {
                 .skip(self.scroll)
                 .take(self.page)
                 .cloned()
-                .collect::<Vec<_>>()
-                .join("\n"),
+                .collect::<Vec<_>>(),
         )
         .style(panel)
         .render(body, buf);
@@ -118,7 +124,12 @@ impl ShortcutHelp {
     }
 }
 
-fn help_lines(input: &Input, context: Context, width: usize) -> Vec<String> {
+fn help_lines(
+    input: &Input,
+    context: Context,
+    width: usize,
+    key_style: Style,
+) -> Vec<Line<'static>> {
     let mut groups: Vec<(Group, Vec<Shortcut>)> = Vec::new();
     for shortcut in input.shortcuts(context).chain(
         input
@@ -142,39 +153,44 @@ fn help_lines(input: &Input, context: Context, width: usize) -> Vec<String> {
             groups.push((shortcut.group, vec![shortcut]));
         }
     }
-    let columns = if width >= 92 {
+    let columns = if width >= 76 {
         groups.len().div_ceil(2)
     } else {
         1
     };
-    let mut lines = vec!["Keyboard shortcuts".to_owned()];
+    let mut lines = vec![Line::raw("Keyboard shortcuts").bold()];
     for band in groups.chunks(columns) {
         let column_width = (width - 2 * (band.len() - 1)) / band.len();
         let tables: Vec<_> = band
             .iter()
-            .map(|(group, rows)| table(*group, rows, column_width, input.vim()))
+            .map(|(group, rows)| table(*group, rows, column_width, input.vim(), key_style))
             .collect();
         let height = tables.iter().map(Vec::len).max().unwrap_or(0);
-        lines.push(String::new());
+        lines.push(Line::default());
         for row in 0..height {
-            lines.push(
-                tables
-                    .iter()
-                    .map(|table| {
-                        format!(
-                            "{:<column_width$}",
-                            table.get(row).map_or("", String::as_str)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  "),
-            );
+            let mut spans = Vec::new();
+            for (index, table) in tables.iter().enumerate() {
+                let mut line = table.get(row).cloned().unwrap_or_default();
+                if index + 1 < tables.len() {
+                    line.spans.push(Span::raw(
+                        " ".repeat(column_width.saturating_sub(line.width()) + 2),
+                    ));
+                }
+                spans.extend(line.spans);
+            }
+            lines.push(Line::from(spans));
         }
     }
     lines
 }
 
-fn table(group: Group, rows: &[Shortcut], width: usize, vim: bool) -> Vec<String> {
+fn table(
+    group: Group,
+    rows: &[Shortcut],
+    width: usize,
+    vim: bool,
+    key_style: Style,
+) -> Vec<Line<'static>> {
     let key_width = rows
         .iter()
         .map(|row| row.key.len())
@@ -195,23 +211,28 @@ fn table(group: Group, rows: &[Shortcut], width: usize, vim: bool) -> Vec<String
         }
     };
     let header = prefix("Key", "Vim");
-    let mut lines = vec![group.label().to_owned(), format!("{header}Action")];
+    let mut lines = vec![
+        Line::raw(group.label()).bold(),
+        Line::raw(format!("{header}Action")),
+    ];
     let label_width = width.saturating_sub(header.len()).max(1);
     for row in rows {
-        let mut start = prefix(row.key, row.vim);
+        let mut start = Span::styled(prefix(row.key, row.vim), key_style);
         let mut label = String::new();
         for word in row.label.split_whitespace() {
             if !label.is_empty() && label.len() + 1 + word.len() > label_width {
-                lines.push(format!("{start}{label}"));
-                label.clear();
-                start = " ".repeat(header.len());
+                lines.push(Line::from(vec![
+                    start,
+                    Span::raw(std::mem::take(&mut label)),
+                ]));
+                start = Span::raw(" ".repeat(header.len()));
             }
             if !label.is_empty() {
                 label.push(' ');
             }
             label.push_str(word);
         }
-        lines.push(format!("{start}{label}"));
+        lines.push(Line::from(vec![start, Span::raw(label)]));
     }
     lines
 }

@@ -56,6 +56,7 @@ pub enum Action {
     Create,
     Edit,
     Delete,
+    DeleteFile,
     Load,
     Save,
     WordLeft,
@@ -192,6 +193,7 @@ const CONFIG: &[Binding] = &[
     binding!(Create, "Create", "c" => [key(Char('c'))]),
     binding!(Edit, "Edit value", "e" => [key(Char('e'))]),
     binding!(Delete, "Delete setting", "d" => [key(Char('d')), key(KeyCode::Delete)]),
+    binding!(DeleteFile, "Review file removal", "Ctrl+D" => [ctrl(Char('d'))]),
     binding!(Load, "Choose file", "o" => [key(Char('o'))]),
     binding!(Save, "Review / save", "s" => [key(Char('s'))]),
 ];
@@ -325,6 +327,12 @@ impl Input {
         self.shortcuts(context)
             .find(|row| row.action == action)
             .map_or("", |row| row.key)
+    }
+
+    pub fn vim_label(&self, context: Context, action: Action) -> &'static str {
+        self.shortcuts(context)
+            .find(|row| row.action == action)
+            .map_or("", |row| row.vim)
     }
 
     pub fn resolve(&mut self, event: KeyEvent, context: Context) -> Option<Action> {

@@ -1,10 +1,9 @@
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use super::{
     Direction, FrameError, FrameSource, MapApp,
+    input::{Action, Context},
     widgets::{EntryList, Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
@@ -14,6 +13,7 @@ pub enum Outcome {
     Wait,
     Redraw,
     Quit,
+    Config,
 }
 
 pub(super) struct Drag {
@@ -33,24 +33,52 @@ enum Hit {
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
+    pub fn set_vim(&mut self, enabled: bool) {
+        self.input.set_vim(enabled);
+    }
+
+    pub fn set_config_available(&mut self, available: bool) {
+        self.input.set_config_available(available);
+    }
+
+    pub fn reset_input(&mut self) {
+        self.input.clear();
+        self.invalidate_pointer_targets();
+    }
+
+    pub(super) fn context(&self) -> Context {
+        if self.overlay.is_some() {
+            Context::Details
+        } else if self.list.is_some() {
+            Context::Entries
+        } else {
+            Context::Map
+        }
+    }
+
     pub fn event(
         &mut self,
         event: Event,
         area: Rect,
         cell_aspect: f64,
     ) -> Result<Outcome, FrameError> {
+        if matches!(event, Event::Mouse(_)) && !self.options.mouse {
+            return Ok(Outcome::Wait);
+        }
+        if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+            self.reset_input();
+        }
+        let context = self.context();
+        if let Some(outcome) = self.help.event(&mut self.input, &event, context) {
+            self.drag = None;
+            return Ok(outcome);
+        }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.key(key, area, cell_aspect)
-            }
-            Event::Resize(_, _) => {
-                self.invalidate_pointer_targets();
-                Ok(Outcome::Redraw)
-            }
-            Event::FocusLost => {
-                self.drag = None;
-                Ok(Outcome::Wait)
-            }
+            Event::Key(key) => match self.input.resolve(key, context) {
+                Some(action) => self.key_action(action, area, cell_aspect),
+                None => Ok(Outcome::Wait),
+            },
+            Event::Resize(_, _) => Ok(Outcome::Redraw),
             Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
                 Ok(self.mouse(mouse))
             }
@@ -58,115 +86,107 @@ impl<R: FrameSource> MapApp<'_, R> {
         }
     }
 
-    fn key(&mut self, key: KeyEvent, area: Rect, aspect: f64) -> Result<Outcome, FrameError> {
-        if key.code == KeyCode::Char('q')
-            || (matches!(key.code, KeyCode::Char('c' | 'C'))
-                && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            return Ok(Outcome::Quit);
-        }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return Ok(Outcome::Wait);
-        }
-        if let Some(overlay) = &mut self.overlay {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('?' | 'd')
-            ) {
-                self.overlay = None;
-                self.invalidate_pointer_targets();
-                return Ok(Outcome::Redraw);
-            }
-            if let Overlay::Details { scroll } = overlay {
-                match key.code {
-                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                    KeyCode::Down => *scroll = scroll.saturating_add(1),
-                    _ => return Ok(Outcome::Wait),
+    fn key_action(
+        &mut self,
+        action: Action,
+        area: Rect,
+        aspect: f64,
+    ) -> Result<Outcome, FrameError> {
+        if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
+            let page = super::widgets::body_height(area).max(1);
+            match action {
+                Action::Escape | Action::Details => {
+                    self.overlay = None;
+                    self.reset_input();
                 }
-                return Ok(Outcome::Redraw);
+                Action::Move(Direction::Up) => *scroll = scroll.saturating_sub(1),
+                Action::Move(Direction::Down) => *scroll = scroll.saturating_add(1).min(*limit),
+                Action::PageUp => *scroll = scroll.saturating_sub(page),
+                Action::PageDown => *scroll = scroll.saturating_add(page).min(*limit),
+                Action::First => *scroll = 0,
+                Action::Last => *scroll = *limit,
+                _ => return Ok(Outcome::Wait),
             }
-            return Ok(Outcome::Wait);
+            return Ok(Outcome::Redraw);
         }
-        match key.code {
-            KeyCode::Char('?') => {
-                self.overlay = Some(Overlay::Help);
-                self.invalidate_pointer_targets();
+        match action {
+            Action::Quit => return Ok(Outcome::Quit),
+            Action::Config => {
+                self.reset_input();
+                return Ok(Outcome::Config);
             }
-            KeyCode::Char('d') => self.inspect(),
-            KeyCode::Tab => {
+            Action::Details => self.inspect(),
+            Action::ToggleEntries => {
                 if self.list.is_some() {
                     self.close_list()
                 } else {
                     self.show_entries()
                 }
+                self.input.clear();
             }
-            _ if self.list.is_some() => return Ok(self.list_key(key.code)),
-            KeyCode::Esc => return Ok(Outcome::Quit),
-            KeyCode::Backspace => {
+            _ if self.list.is_some() => return Ok(self.list_action(action, area)),
+            Action::Escape => return Ok(Outcome::Quit),
+            Action::Parent => {
                 if !self.state.back(self.snapshot) {
                     return Ok(Outcome::Wait);
                 }
-                self.invalidate_pointer_targets();
+                self.reset_input();
             }
-            KeyCode::Enter => {
+            Action::Activate => {
                 return Ok(self
                     .state
                     .selection()
                     .map_or(Outcome::Wait, |id| self.open(id)));
             }
-            KeyCode::Char('+' | '=' | '-') => {
+            Action::ZoomIn | Action::ZoomOut => {
                 let selection = self.state.selection();
                 let pane = cell_rect(super::widgets::map_pane(area));
                 let anchor = self
                     .map(area, aspect)?
                     .and_then(|visible| visible.anchor(selection?, pane))
                     .unwrap_or((0.5, 0.5));
-                self.state
-                    .viewport_mut()
-                    .zoom(key.code != KeyCode::Char('-'), anchor);
+                self.zoom(action == Action::ZoomIn, anchor);
             }
-            code => {
-                let (direction, dx, dy) = match code {
-                    KeyCode::Left => (Direction::Left, -0.15, 0.0),
-                    KeyCode::Right => (Direction::Right, 0.15, 0.0),
-                    KeyCode::Up => (Direction::Up, 0.0, -0.15),
-                    KeyCode::Down => (Direction::Down, 0.0, 0.15),
-                    _ => return Ok(Outcome::Wait),
+            Action::Pan(direction) => {
+                let (dx, dy) = match direction {
+                    Direction::Left => (-0.15, 0.0),
+                    Direction::Right => (0.15, 0.0),
+                    Direction::Up => (0.0, -0.15),
+                    Direction::Down => (0.0, 0.15),
                 };
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.state.viewport_mut().pan_screen(dx, dy);
+                self.pan(dx, dy);
+            }
+            Action::Move(direction) => {
+                let selection = self.state.selection();
+                if let Some(next) = self
+                    .map(area, aspect)?
+                    .and_then(|visible| visible.next(selection, direction))
+                {
+                    self.select(next);
+                } else if super::widgets::map_pane(area).is_empty() {
+                    self.show_entries();
                 } else {
-                    let selection = self.state.selection();
-                    if let Some(next) = self
-                        .map(area, aspect)?
-                        .and_then(|visible| visible.next(selection, direction))
-                    {
-                        self.select(next);
-                    } else if super::widgets::map_pane(area).is_empty() {
-                        self.show_entries();
-                    } else {
-                        return Ok(Outcome::Wait);
-                    }
+                    return Ok(Outcome::Wait);
                 }
             }
+            _ => return Ok(Outcome::Wait),
         }
         Ok(Outcome::Redraw)
     }
 
-    fn list_key(&mut self, code: KeyCode) -> Outcome {
+    fn list_action(&mut self, action: Action, area: Rect) -> Outcome {
         let list = self.list.as_mut().unwrap();
-        match code {
-            KeyCode::Backspace | KeyCode::Esc => self.close_list(),
-            KeyCode::Up => list.focus = list.focus.saturating_sub(1),
-            KeyCode::Down => {
-                list.focus = (list.focus + 1).min(list.entries.len().saturating_sub(1))
-            }
-            KeyCode::Home => list.focus = 0,
-            KeyCode::End => list.focus = list.entries.len().saturating_sub(1),
-            KeyCode::Enter => {
+        let last = list.entries.len().saturating_sub(1);
+        let page = usize::from(super::widgets::body_height(area).saturating_sub(1)).max(1);
+        match action {
+            Action::Parent | Action::Escape => self.close_list(),
+            Action::Move(Direction::Up) => list.focus = list.focus.saturating_sub(1),
+            Action::Move(Direction::Down) => list.focus = (list.focus + 1).min(last),
+            Action::PageUp => list.focus = list.focus.saturating_sub(page),
+            Action::PageDown => list.focus = (list.focus + page).min(last),
+            Action::First => list.focus = 0,
+            Action::Last => list.focus = last,
+            Action::Activate => {
                 if let Some(id) = list.entries.get(list.focus).copied() {
                     return self.activate_list_entry(id);
                 }
@@ -177,14 +197,24 @@ impl<R: FrameSource> MapApp<'_, R> {
         Outcome::Redraw
     }
 
+    fn zoom(&mut self, inwards: bool, anchor: (f64, f64)) {
+        self.state.viewport_mut().zoom(inwards, anchor);
+    }
+
+    fn pan(&mut self, dx: f64, dy: f64) {
+        self.state.viewport_mut().pan_screen(dx, dy);
+    }
     fn close_list(&mut self) {
         self.list = None;
-        self.invalidate_pointer_targets();
+        self.reset_input();
     }
 
     fn inspect(&mut self) {
-        self.overlay = Some(Overlay::Details { scroll: 0 });
-        self.invalidate_pointer_targets();
+        self.overlay = Some(Overlay::Details {
+            scroll: 0,
+            limit: 0,
+        });
+        self.reset_input();
     }
 
     fn activate_list_entry(&mut self, id: EntryId) -> Outcome {
@@ -212,7 +242,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             }
             _ => return Outcome::Wait,
         }
-        self.invalidate_pointer_targets();
+        self.reset_input();
         Outcome::Redraw
     }
 
@@ -245,13 +275,14 @@ impl<R: FrameSource> MapApp<'_, R> {
                 {
                     drag.moved = true;
                     if !drag.pane.is_empty() {
-                        self.state.viewport_mut().pan_screen(
+                        let delta = (
                             (f64::from(drag.last.x) - f64::from(position.x))
                                 / f64::from(drag.pane.width),
                             (f64::from(drag.last.y) - f64::from(position.y))
                                 / f64::from(drag.pane.height),
                         );
                         drag.last = position;
+                        self.pan(delta.0, delta.1);
                         return Outcome::Redraw;
                     }
                 }
@@ -271,9 +302,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                     (f64::from(position.x - pane.x) + 0.5) / f64::from(pane.width),
                     (f64::from(position.y - pane.y) + 0.5) / f64::from(pane.height),
                 );
-                self.state
-                    .viewport_mut()
-                    .zoom(event.kind == MouseEventKind::ScrollUp, anchor);
+                self.zoom(event.kind == MouseEventKind::ScrollUp, anchor);
                 return Outcome::Redraw;
             }
             _ => {}

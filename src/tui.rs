@@ -10,7 +10,7 @@ mod widgets;
 pub use map_input::Outcome;
 pub use renderer::TerminalMapSource;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::run;
+pub use terminal::{run, run_with_vim};
 pub use widgets::MapApp;
 
 use std::borrow::Cow;

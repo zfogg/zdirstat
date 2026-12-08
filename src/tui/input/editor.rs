@@ -55,6 +55,16 @@ impl LineEditor {
         self.insert(&text);
     }
 
+    /// Preserve line endings and tabs for multiline values. The caller must
+    /// escape those characters when presenting the draft in a single field.
+    pub fn paste_literal(&mut self, text: &str) {
+        let text: String = text
+            .chars()
+            .filter(|c| matches!(c, '\r' | '\n' | '\t') || !c.is_control())
+            .collect();
+        self.insert(&text);
+    }
+
     /// Return true for commands handled by the editor. The parent handles
     /// submission, focus movement, help and Escape outside Insert mode.
     pub fn apply(&mut self, action: Action) -> bool {
@@ -66,19 +76,21 @@ impl LineEditor {
             First => self.caret = 0,
             Last => self.caret = self.text.len(),
             WordLeft => {
-                self.caret = self
+                let position = self
                     .text
                     .unicode_word_indices()
                     .rev()
                     .find(|(start, _)| *start < self.caret)
                     .map_or(0, |(start, _)| start);
+                self.caret = self.boundary_at_or_after(position);
             }
             WordRight => {
-                self.caret = self
+                let position = self
                     .text
                     .unicode_word_indices()
                     .find(|(start, _)| *start > self.caret)
                     .map_or(self.text.len(), |(start, _)| start);
+                self.caret = self.boundary_at_or_after(position);
             }
             Backspace => self.remove(self.previous(), self.caret),
             DeleteForward => self.remove(self.caret, self.next()),

@@ -24,13 +24,25 @@ pub fn run(
     options: Options,
     renderer: impl FrameSource,
 ) -> Result<(), FrameError> {
+    run_with_vim(snapshot, options, renderer, false)
+}
+
+/// Open an interactive terminal with the effective Vim preference.
+pub fn run_with_vim(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    vim: bool,
+) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("the disk map requires an interactive terminal").into());
     }
     let mut session = Session::default();
     session.enter(options.mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = event_loop(&mut terminal, MapApp::new(snapshot, options, renderer));
+    let mut app = MapApp::new(snapshot, options, renderer);
+    app.set_vim(vim);
+    let result = event_loop(&mut terminal, app);
     let restored = session.restore();
     result.and(restored.map_err(Into::into))
 }
@@ -67,7 +79,7 @@ fn event_loop(
             aspect = cell_aspect(width, height);
         }
         match app.event(event, area, aspect)? {
-            Outcome::Wait => {}
+            Outcome::Wait | Outcome::Config => {}
             Outcome::Redraw => dirty = true,
             Outcome::Quit => return Ok(()),
         }

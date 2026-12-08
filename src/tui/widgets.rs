@@ -13,7 +13,10 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use super::{FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme};
+use super::{
+    Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
+    input::{Action, Context, Input, ShortcutHelp},
+};
 use crate::{
     map::{
         AgeEvidence, CellRect, StyleRole, TerminalFrame, Tile, TileDetails, TileId, escape_label,
@@ -23,17 +26,6 @@ use crate::{
     },
     tui::{MapState, VisibleTiles},
 };
-
-const HELP: &[&[(&str, &str)]] = &[
-    &[("Arrows", "Select visible tile")],
-    &[("+ / -", "Zoom around selection")],
-    &[("Shift+Arrows", "Pan")],
-    &[("Enter", "Open or inspect selection")],
-    &[("Backspace", "Parent / close list")],
-    &[("Tab", "List entries"), ("D", "Details")],
-    &[("Mouse", "Click, wheel zoom, drag")],
-    &[("? / Esc", "Close help"), ("Q", "Quit")],
-];
 
 pub struct MapApp<'a, R> {
     pub(super) snapshot: &'a Snapshot,
@@ -47,6 +39,8 @@ pub struct MapApp<'a, R> {
     pub(super) painted: Painted,
     pub(super) list: Option<EntryList>,
     pub(super) overlay: Option<Overlay>,
+    pub(super) input: Input,
+    pub(super) help: ShortcutHelp,
     pub(super) drag: Option<super::map_input::Drag>,
 }
 
@@ -75,8 +69,7 @@ pub(super) struct EntryList {
 }
 
 pub(super) enum Overlay {
-    Help,
-    Details { scroll: u16 },
+    Details { scroll: u16, limit: u16 },
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
@@ -108,6 +101,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             painted: Painted::default(),
             list: None,
             overlay: None,
+            input: Input::default(),
+            help: ShortcutHelp::default(),
             drag: None,
         }
     }
@@ -209,6 +204,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         colors.focus = self
             .style(StyleRole::Focus, colors.focus)
             .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let context = self.context();
         let buf = frame.buffer_mut();
         buf.set_style(area, colors.base);
         if area.is_empty() {
@@ -288,39 +284,31 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             text(buf, row(area, 3), status, colors.base);
         }
         if area.height > 2 {
-            let footer = if area.width >= 76 {
-                "Arrows Select | +/- Zoom | Shift+Arrows Pan | Enter Open | Backspace Up | ?"
-            } else if area.width >= 36 {
-                "Arrows +/- Shift | Enter Back | ?"
-            } else {
-                "? Help | Q Quit"
-            };
+            let footer = self.footer(context, area.width);
             text(buf, row(area, area.height - 1), footer, colors.base);
         }
-        if let Some(overlay) = &self.overlay {
-            match overlay {
-                Overlay::Help => {
-                    painted.ancestors.clear();
-                    self.shortcut_help(colors.panel).render(regions.body, buf);
-                }
-                Overlay::Details { scroll } => {
-                    let current = self.snapshot.entry(self.state.root()).unwrap();
-                    let mut details = info;
-                    if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
-                        details.push(path);
-                    }
-                    details.push(format!("Directory coverage {}", current.coverage.as_str()));
-                    let times = self.snapshot.times();
-                    details.push(format!("Age reference {}", times.format_reference_utc()));
-                    details.push(format!("Scan finished {}", time(Some(times.finished_at))));
-                    details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
-                    Paragraph::new(details.join("\n"))
-                        .style(colors.panel)
-                        .wrap(Wrap { trim: false })
-                        .scroll((*scroll, 0))
-                        .render(regions.body, buf)
-                }
+        if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
+            let current = self.snapshot.entry(self.state.root()).unwrap();
+            let mut details = info;
+            if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
+                details.push(path);
             }
+            details.push(format!("Directory coverage {}", current.coverage.as_str()));
+            let times = self.snapshot.times();
+            details.push(format!("Age reference {}", times.format_reference_utc()));
+            details.push(format!("Scan finished {}", time(Some(times.finished_at))));
+            details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
+            let paragraph = Paragraph::new(details.join("\n"))
+                .style(colors.panel)
+                .wrap(Wrap { trim: false });
+            *limit = u16::try_from(
+                paragraph
+                    .line_count(regions.body.width)
+                    .saturating_sub(usize::from(regions.body.height)),
+            )
+            .unwrap_or(u16::MAX);
+            *scroll = (*scroll).min(*limit);
+            paragraph.scroll((*scroll, 0)).render(regions.body, buf);
         } else if let Some(list) = &self.list {
             draw_list(
                 buf,
@@ -351,6 +339,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     .render(body, buf);
             }
         }
+        let accent = match self.options.theme {
+            Theme::Dark => Color::Rgb(89, 242, 223),
+            Theme::Light => Color::Rgb(0, 105, 93),
+            Theme::Monochrome => Color::Reset,
+        };
+        self.help
+            .set_key_style(self.style(StyleRole::Focus, Style::new().fg(accent)));
+        let help_area = Rect::new(
+            area.x,
+            regions.body.y,
+            area.width,
+            area.bottom() - regions.body.y,
+        );
+        self.help
+            .draw(help_area, buf, colors.panel, &self.input, context);
         self.painted = painted;
         Ok(())
     }
@@ -474,37 +477,56 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    fn shortcut_help(&self, panel: Style) -> Paragraph<'static> {
-        let accent = match self.options.theme {
-            Theme::Dark => Color::Rgb(89, 242, 223),
-            Theme::Light => Color::Rgb(0, 105, 93),
-            Theme::Monochrome => Color::Reset,
+    fn footer(&self, context: Context, width: u16) -> String {
+        let key = |action| self.input.key_label(context, action);
+        let help = format!("{} Help", key(Action::ToggleHelp));
+        let close = format!("{} Back", key(Action::Escape));
+        if context == Context::Details {
+            return format!("{close} | {help}");
+        }
+        if context == Context::Entries {
+            return format!("{} Open | {close} | {help}", key(Action::Activate));
+        }
+        let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
+        let pan =
+            key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
+        if width < 36 {
+            let toggle = key(Action::ToggleHelp);
+            return format!("{toggle} | {zoom} | {pan}");
+        }
+        if width < 76 {
+            return format!("{zoom} | {pan} Pan | {help}");
+        }
+        let aliases: String = [
+            Direction::Left,
+            Direction::Down,
+            Direction::Up,
+            Direction::Right,
+        ]
+        .into_iter()
+        .map(|direction| self.input.vim_label(context, Action::Move(direction)))
+        .collect();
+        let select = if aliases.is_empty() {
+            "Arrows".to_owned()
+        } else {
+            format!("Arrows/{aliases}")
         };
-        let accent = self.style(StyleRole::Focus, Style::new().fg(accent)).fg;
-        let key_style = Style {
-            fg: accent,
-            ..Style::new().add_modifier(Modifier::BOLD)
-        };
-        let lines: Vec<_> = HELP
-            .iter()
-            .map(|row| {
-                let mut spans = Vec::new();
-                for &(keys, description) in *row {
-                    if !spans.is_empty() {
-                        spans.push(Span::raw("    "));
-                    }
-                    spans.extend([
-                        Span::styled(keys, key_style),
-                        Span::raw("  "),
-                        Span::raw(description),
-                    ]);
-                }
-                Line::from(spans)
-            })
-            .collect();
-        Paragraph::new(lines)
-            .style(panel)
-            .wrap(Wrap { trim: false })
+        let mut caption = format!(
+            "{zoom} | {pan} Pan | {help} | {select} Select | {} Open",
+            key(Action::Activate)
+        );
+        let parent = format!(" | {} Up", key(Action::Parent));
+        if caption.len() + parent.len() <= usize::from(width) {
+            caption.push_str(&parent);
+        }
+        let config = key(Action::Config);
+        if !config.is_empty() {
+            caption = format!(
+                "{help} | {config} Config | {zoom} | {pan} Pan | {select} Select | {} Open",
+                key(Action::Activate)
+            );
+        }
+        caption
     }
 
     fn label(&self, name: &OsStr) -> String {
@@ -858,6 +880,10 @@ fn rect(area: CellRect) -> Rect {
         area.right - area.left,
         area.bottom - area.top,
     )
+}
+
+pub(super) fn body_height(area: Rect) -> u16 {
+    Regions::new(area).body.height
 }
 
 pub(super) fn map_pane(area: Rect) -> Rect {
