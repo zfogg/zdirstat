@@ -5,3 +5,7 @@ resolver = "3"
 name = "zdirstat"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+unicode-segmentation = "1"
+unicode-width = "0.2"

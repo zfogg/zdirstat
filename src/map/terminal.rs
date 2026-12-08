@@ -1,0 +1,427 @@
+use std::{borrow::Cow, collections::HashMap, ffi::OsStr, fmt::Write};
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use super::{AgeBand, CellRect, CellTile, Layout, LayoutRect, TerminalFrame, TileId, Treemap};
+use crate::snapshot::{ByteMetric, Bytes, Snapshot};
+
+/// Physical geometry normalized to a cell width of one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalMetrics {
+    cell_height: f64,
+}
+
+impl Default for TerminalMetrics {
+    fn default() -> Self {
+        Self { cell_height: 2.0 }
+    }
+}
+
+impl TerminalMetrics {
+    /// Omit pixel dimensions when the terminal adapter cannot trust the report.
+    pub fn from_viewport(columns: u16, rows: u16, pixels: Option<(u16, u16)>) -> Self {
+        if let Some((width, height)) = pixels
+            && columns > 0
+            && rows > 0
+            && width >= columns
+            && height >= rows
+        {
+            let cell_width = f64::from(width) / f64::from(columns);
+            let cell_height = f64::from(height) / f64::from(rows);
+            let ratio = cell_height / cell_width;
+            if (0.25..=4.0).contains(&ratio) {
+                return Self { cell_height: ratio };
+            }
+        }
+        Self::default()
+    }
+
+    pub fn bounds(self, columns: u16, rows: u16) -> LayoutRect {
+        LayoutRect {
+            left: 0.0,
+            top: 0.0,
+            right: f64::from(columns),
+            bottom: f64::from(rows) * self.cell_height,
+        }
+    }
+
+    pub fn treemap(self) -> Treemap {
+        Treemap::with_physical_footprint(4.0, 2.0 * self.cell_height)
+    }
+}
+
+/// Position of the layout's top-left edge in cells, before viewport clipping.
+/// A zoom changes the layout bounds. A pan changes only the position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalViewport {
+    pub clip: CellRect,
+    pub origin_column: f64,
+    pub origin_row: f64,
+}
+
+impl TerminalViewport {
+    pub fn new(clip: CellRect) -> Self {
+        Self {
+            clip,
+            origin_column: f64::from(clip.left),
+            origin_row: f64::from(clip.top),
+        }
+    }
+}
+
+impl CellRect {
+    pub fn width(self) -> u16 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub fn height(self) -> u16 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+impl TerminalFrame {
+    pub fn quantize(layout: &Layout, metrics: TerminalMetrics, viewport: TerminalViewport) -> Self {
+        let clip = viewport.clip;
+        if clip.width() == 0
+            || clip.height() == 0
+            || !viewport.origin_column.is_finite()
+            || !viewport.origin_row.is_finite()
+        {
+            return Self::new(Vec::new());
+        }
+        let snap =
+            |value: f64, start, end| value.round().clamp(f64::from(start), f64::from(end)) as u16;
+        let column = |edge| {
+            snap(
+                (edge - layout.bounds.left) + viewport.origin_column,
+                clip.left,
+                clip.right,
+            )
+        };
+        let row = |edge| {
+            snap(
+                (edge - layout.bounds.top) / metrics.cell_height + viewport.origin_row,
+                clip.top,
+                clip.bottom,
+            )
+        };
+        let tiles = layout
+            .tiles
+            .iter()
+            .filter_map(|tile| {
+                let rect = CellRect {
+                    left: column(tile.rect.left),
+                    right: column(tile.rect.right),
+                    top: row(tile.rect.top),
+                    bottom: row(tile.rect.bottom),
+                };
+                (rect.width() > 0 && rect.height() > 0).then_some(CellTile { id: tile.id, rect })
+            })
+            .collect();
+        Self::new(tiles)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyphs {
+    Ascii,
+    Utf8,
+}
+
+const AGE_LABELS: [(AgeBand, &str); 4] = [
+    (AgeBand::Recent, "<1d"),
+    (AgeBand::Middle, "1d-30d"),
+    (AgeBand::Old, ">30d"),
+    (AgeBand::Unknown, "unknown"),
+];
+
+impl Glyphs {
+    pub fn age(self, band: AgeBand) -> &'static str {
+        let index = match band {
+            AgeBand::Recent => 0,
+            AgeBand::Middle => 1,
+            AgeBand::Old => 2,
+            AgeBand::Unknown => 3,
+        };
+        let glyphs = match self {
+            Self::Ascii => ["#", ":", ".", "?"],
+            Self::Utf8 => ["▓", "▒", "░", "·"],
+        };
+        glyphs[index]
+    }
+
+    fn boundary(self, x: u16, y: u16, width: u16, height: u16) -> Option<&'static str> {
+        if width < 2 || height < 2 {
+            return None;
+        }
+        let first_x = x == 0;
+        let last_x = x + 1 == width;
+        let first_y = y == 0;
+        let last_y = y + 1 == height;
+        Some(match (self, first_x, last_x, first_y, last_y) {
+            (Self::Ascii, true, _, true, _)
+            | (Self::Ascii, true, _, _, true)
+            | (Self::Ascii, _, true, true, _)
+            | (Self::Ascii, _, true, _, true) => "+",
+            (Self::Utf8, true, _, true, _) => "┌",
+            (Self::Utf8, _, true, true, _) => "┐",
+            (Self::Utf8, true, _, _, true) => "└",
+            (Self::Utf8, _, true, _, true) => "┘",
+            (Self::Ascii, _, _, true, _) | (Self::Ascii, _, _, _, true) => "-",
+            (Self::Ascii, true, _, _, _) | (Self::Ascii, _, true, _, _) => "|",
+            (Self::Utf8, _, _, true, _) | (Self::Utf8, _, _, _, true) => "─",
+            (Self::Utf8, true, _, _, _) | (Self::Utf8, _, true, _, _) => "│",
+            _ => return None,
+        })
+    }
+}
+
+fn write_escape(output: &mut String, character: char) {
+    if character.is_ascii() {
+        write!(output, "\\x{:02x}", u32::from(character)).unwrap();
+    } else {
+        write!(output, "\\u{{{:x}}}", u32::from(character)).unwrap();
+    }
+}
+
+/// Lossless display spelling of a native label. File identity remains the native path.
+pub fn escape_label(name: &OsStr, glyphs: Glyphs) -> String {
+    let mut output = String::new();
+    for chunk in name.as_encoded_bytes().utf8_chunks() {
+        for grapheme in chunk.valid().graphemes(true) {
+            let orphan = grapheme.width() == 0;
+            for character in grapheme.chars() {
+                match character {
+                    '\\' => output.push_str("\\\\"),
+                    '\n' => output.push_str("\\n"),
+                    '\r' => output.push_str("\\r"),
+                    '\t' => output.push_str("\\t"),
+                    '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' => write_escape(&mut output, character),
+                    _ if orphan
+                        || character.is_control()
+                        || (glyphs == Glyphs::Ascii && !character.is_ascii()) =>
+                    {
+                        write_escape(&mut output, character);
+                    }
+                    _ => output.push(character),
+                }
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(output, "\\x{byte:02x}").unwrap();
+        }
+    }
+    output
+}
+
+fn shorten(label: &str, columns: usize) -> String {
+    let width: usize = label.graphemes(true).map(UnicodeWidthStr::width).sum();
+    if width <= columns {
+        return label.to_owned();
+    }
+    if columns < 2 {
+        return String::new();
+    }
+    let mut output = String::new();
+    let mut remaining = columns - 1;
+    for grapheme in label.graphemes(true) {
+        let width = grapheme.width();
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        output.push_str(grapheme);
+    }
+    if !output.is_empty() {
+        output.push('~');
+    }
+    output
+}
+
+fn bytes_label(bytes: Bytes) -> String {
+    match bytes {
+        Bytes::Known(value) => format!("{value} B"),
+        Bytes::Partial(value) => format!("{value}+ B"),
+        Bytes::Unknown => String::from("unknown"),
+    }
+}
+
+fn metric_name(metric: ByteMetric) -> &'static str {
+    match metric {
+        ByteMetric::Allocated => "allocated",
+        ByteMetric::Apparent => "apparent",
+    }
+}
+
+/// One painted cell. A wide grapheme occupies a cell followed by one or more
+/// empty symbols. An adapter can find the semantic style through the tile ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCell {
+    pub tile: Option<TileId>,
+    pub symbol: Cow<'static, str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalText {
+    pub glyphs: Glyphs,
+}
+
+impl TerminalText {
+    pub fn legend(self, requested: ByteMetric, effective: ByteMetric) -> String {
+        let area = metric_name(effective);
+        let fallback = if requested != effective {
+            " (allocated unavailable)"
+        } else {
+            ""
+        };
+        let key = AGE_LABELS
+            .map(|(band, label)| format!("{} {label}", self.glyphs.age(band)))
+            .join("  ");
+        format!("Area: {area} bytes{fallback}\nMtime: {key}")
+    }
+
+    /// Paint the same clipped rectangles used for picking. Rows and columns
+    /// are relative to the clip, while frame rectangles use absolute cells.
+    pub fn paint(
+        self,
+        snapshot: &Snapshot,
+        layout: &Layout,
+        frame: &TerminalFrame,
+        clip: CellRect,
+    ) -> Vec<Vec<TerminalCell>> {
+        let blank = TerminalCell {
+            tile: None,
+            symbol: Cow::Borrowed(" "),
+        };
+        let mut rows = vec![vec![blank; usize::from(clip.width())]; usize::from(clip.height())];
+        let tiles: HashMap<_, _> = layout.tiles.iter().map(|tile| (tile.id, tile)).collect();
+        let visible = frame
+            .tiles()
+            .iter()
+            .filter_map(|cell| {
+                let rect = CellRect {
+                    left: cell.rect.left.max(clip.left),
+                    right: cell.rect.right.min(clip.right),
+                    top: cell.rect.top.max(clip.top),
+                    bottom: cell.rect.bottom.min(clip.bottom),
+                };
+                let tile = tiles.get(&cell.id)?;
+                (rect.width() > 0 && rect.height() > 0).then_some((tile, rect))
+            })
+            .collect::<Vec<_>>();
+        for (tile, rect) in &visible {
+            for row in rect.top..rect.bottom {
+                for column in rect.left..rect.right {
+                    let symbol = self
+                        .glyphs
+                        .boundary(
+                            column - rect.left,
+                            row - rect.top,
+                            rect.width(),
+                            rect.height(),
+                        )
+                        .unwrap_or_else(|| self.glyphs.age(tile.age.band));
+                    rows[usize::from(row - clip.top)][usize::from(column - clip.left)] =
+                        TerminalCell {
+                            tile: Some(tile.id),
+                            symbol: Cow::Borrowed(symbol),
+                        };
+                }
+            }
+        }
+        for (tile, rect) in visible {
+            let width = usize::from(rect.width().saturating_sub(2));
+            if width == 0 || rect.height() < 3 {
+                continue;
+            }
+            let name = match tile.id {
+                TileId::Entry(id) => snapshot.entry(id).map_or_else(String::new, |entry| {
+                    let name = entry.path.file_name().unwrap_or(entry.path.as_os_str());
+                    escape_label(name, self.glyphs)
+                }),
+                TileId::Group(_) => "Other items".to_owned(),
+            };
+            let size = bytes_label(tile.weight);
+            let full = format!("{name} {size} {}", self.glyphs.age(tile.age.band));
+            let with_size = format!("{name} {size}");
+            let label = [full, with_size]
+                .into_iter()
+                .find(|candidate| {
+                    candidate
+                        .graphemes(true)
+                        .map(UnicodeWidthStr::width)
+                        .sum::<usize>()
+                        <= width
+                })
+                .unwrap_or_else(|| shorten(&name, width));
+            let start = usize::from(rect.left - clip.left + 1);
+            let row = &mut rows[usize::from(rect.top - clip.top + 1)][start..start + width];
+            if label.is_empty() || row.iter().any(|cell| cell.tile != Some(tile.id)) {
+                continue;
+            }
+            for cell in &mut *row {
+                cell.symbol = Cow::Borrowed(" ");
+            }
+            let mut column = 0;
+            for grapheme in label.graphemes(true) {
+                let width = grapheme.width();
+                if width > 0 {
+                    row[column].symbol = Cow::Owned(grapheme.to_owned());
+                    for cell in &mut row[column + 1..column + width] {
+                        cell.symbol = Cow::Borrowed("");
+                    }
+                    column += width;
+                }
+            }
+        }
+        rows
+    }
+
+    /// Plain terminal text, with the exact root path and both byte totals.
+    pub fn render(
+        self,
+        snapshot: &Snapshot,
+        layout: &Layout,
+        frame: &TerminalFrame,
+        clip: CellRect,
+        requested: ByteMetric,
+    ) -> String {
+        let mut output = String::new();
+        if let Some(root) = snapshot.entry(layout.root) {
+            writeln!(
+                output,
+                "{}",
+                escape_label(root.path.as_os_str(), self.glyphs)
+            )
+            .unwrap();
+            let sizes = root.subtree_bytes;
+            writeln!(output, "Allocated: {}", bytes_label(sizes.allocated)).unwrap();
+            writeln!(output, "Apparent: {}", bytes_label(sizes.apparent)).unwrap();
+            let unknown = layout.entries_without_bytes(snapshot).count();
+            if unknown > 0 {
+                writeln!(
+                    output,
+                    "Unknown {} bytes: {unknown} {}",
+                    metric_name(layout.metric),
+                    if unknown == 1 { "entry" } else { "entries" }
+                )
+                .unwrap();
+            }
+        }
+        if clip.width() >= 4 && clip.height() >= 2 && !frame.tiles().is_empty() {
+            for row in self.paint(snapshot, layout, frame, clip) {
+                for cell in row {
+                    output.push_str(&cell.symbol);
+                }
+                output.push('\n');
+            }
+        }
+        writeln!(output, "{}", self.legend(requested, layout.metric)).unwrap();
+        output
+    }
+}
