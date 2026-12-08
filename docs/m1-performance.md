@@ -4,12 +4,13 @@
 
 ## Workloads and commands
 
-Run these from a checkout that has the probe. Choose an existing scratch directory on the filesystem you want to measure. Build before collecting samples and write results outside the checkout.
+Run these from a checkout that has the probe. Set `volume` to an existing directory on the filesystem you want to measure. The default temporary directory may be on a different filesystem. Build before collecting samples and write results outside the checkout.
 
 ```sh
 cargo build --locked --release --example m1_baseline
 probe="$PWD/target/release/examples/m1_baseline"
-scratch=$(mktemp -d)
+volume=$HOME
+scratch=$(mktemp -d "$volume/zdirstat-m1.XXXXXXXX")
 "$probe" prepare-disposable "$scratch/disposable"
 "$probe" prepare-controlled "$scratch/controlled" 64 256
 
@@ -74,6 +75,8 @@ SH
 
 For a warm control on the same image, keep the filesystem mounted and repeat each command after one untimed scan of that tree. Do not enumerate or stat the tree between a cold mount and the timed invocation. Compare allocation after regenerating or copying the disposable tree since the block size can change its measured allocation.
 
+For the cold CLI measurement, run the PTY driver with the absolute path to the #27 binary and `tui --scan "$mountpoint/$relative"` inside the private namespace. Take one PTY sample per mount so each scan sees freshly mounted filesystem metadata.
+
 ## Actual terminal and transport
 
 Use Python 3.9+ on a POSIX terminal client. The driver uses a sized PTY with `TERM=xterm-256color` and no pixel size. With an 80×24 viewport, it measures from just before process launch until the `Arrows Select` map footer arrives. It lets the first draw settle for 100 ms and drains outstanding output, sends `?`, and measures until the `Zoom around selection` help text arrives. It then sends `q` and checks for a clean exit. The byte fields count raw bytes read through the read containing each marker. They include any control or transport output in those reads. A marker can precede part of a draw. Use the counted Crossterm probe for complete per-draw bytes. These times stop at the PTY reader and do not include an emulator's paint time or network packet headers. The client-side launch measurement over SSH includes connection and remote shell startup unless the client reuses a connection.
@@ -87,7 +90,7 @@ python3 scripts/measure-m1-pty.py --samples 7 -- zdirstat tui --scan "$scratch/c
 python3 scripts/measure-m1-pty.py --samples 7 -- \
     ssh -tt -o BatchMode=yes HOST '/absolute/terminal_probe map'
 python3 scripts/measure-m1-pty.py --samples 7 -- \
-    ssh -tt -o BatchMode=yes HOST 'tmux -L zdirstat-m1 -f /dev/null new-session /absolute/terminal_probe map'
+    ssh -tt -o BatchMode=yes HOST 'tmux -L zdirstat-m1 -f /absolute/tmux-baseline.conf new-session /absolute/terminal_probe map'
 ```
 
 The last two examples use #22's example binary with the same mixed fixture. To preserve the same inner viewport, use a separate tmux config with `set -g status off`. The driver ignores CSI controls and ASCII spaces for marker matching. A terminal mux can still omit characters already on screen. If the expected marker is absent, use the observed stable text with `--first-marker` or `--help-marker`. Keep the marker choice fixed within a comparison.
