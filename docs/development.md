@@ -38,7 +38,11 @@ On the disposable tree, ext4 and NTFS totals matched their respective fixtures w
 attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a
 temporary directory. A controlled ext4 mount opened via a symlink rejected an ordinary process and scanned successfully
 under an already elevated one. Native Windows verification covers the drive-root gate and a resolved directory junction.
-UNC root parsing has unit coverage. The foreground executable stops on a typed permission denial before publishing data.
+UNC root parsing has unit coverage. The Windows validation host had a standard token, no NTFS directory mount, and no
+accessible UNC share. `mountvol` showed only the C: drive mounted, and the local administrative share could not be opened.
+Native verification therefore exercised effective-token handling on the drive root and a directory junction, without a
+live mounted-directory or UNC root. The foreground executable stops on a typed permission denial before publishing data.
+The deterministic scanner test asserts that a typed metadata denial stops scanning and retains the reported path.
 The native provider retains partial results and typed issues for callers such as index refresh. The separate
 [Dust comparison](https://github.com/zfogg/zdirstat/pull/39) verified
 sparse, linked, and denied entries on both filesystems. It retains Dust v1.2.8 as an external comparator and documents

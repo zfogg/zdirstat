@@ -77,8 +77,17 @@ fn check_root_access(
 }
 
 fn scan_directory(path: &Path) -> Result<Snapshot, FrameError> {
+    strict_directory_scan(path, |on_event| {
+        NativeSnapshotProvider.scan(path, None, on_event)
+    })
+}
+
+fn strict_directory_scan(
+    path: &Path,
+    scan: impl FnOnce(&mut dyn FnMut(ScanEvent<'_>) -> ControlFlow<()>) -> io::Result<Snapshot>,
+) -> Result<Snapshot, FrameError> {
     let mut denied = None;
-    let result = NativeSnapshotProvider.scan(path, None, |event| {
+    let result = scan(&mut |event| {
         if let ScanEvent::Issue(issue) = event
             && issue.kind == io::ErrorKind::PermissionDenied
         {
@@ -161,6 +170,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(corrupt, "archive metadata is corrupt");
+    }
+
+    #[test]
+    fn strict_scan_preserves_the_first_permission_issue_when_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let inaccessible = path.join("denied metadata");
+        let other = ScanIssue {
+            kind: io::ErrorKind::Other,
+            path: path.join("different filesystem"),
+            message: "filesystem boundary".into(),
+        };
+        let denied = ScanIssue {
+            kind: io::ErrorKind::PermissionDenied,
+            path: inaccessible,
+            message: "native metadata was denied".into(),
+        };
+        let error = strict_directory_scan(path, |observe| {
+            assert_eq!(observe(ScanEvent::Issue(&other)), ControlFlow::Continue(()));
+            assert_eq!(observe(ScanEvent::Issue(&denied)), ControlFlow::Break(()));
+            Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("denied metadata") && error.contains(&denied.message),
+            "{error}"
+        );
     }
 
     #[cfg(windows)]
