@@ -10,7 +10,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, style::Style};
 use zdirstat::{
     map::TerminalMetrics,
     snapshot::Snapshot,
@@ -143,13 +143,13 @@ fn measure(mut app: MapApp<'_, TerminalMapSource>) -> Result<Vec<String>, FrameE
         }
         if dirty && now >= next_draw {
             let before = count.get();
-            terminal.try_draw(|frame| {
+            terminal.try_draw(|frame| -> io::Result<()> {
                 app.draw(frame, aspect).map_err(io::Error::other)?;
                 let mark = format!("rev {}", revisions.latest());
                 let row = frame.area().bottom().saturating_sub(1);
                 frame
                     .buffer_mut()
-                    .set_string(0, row, mark, Default::default());
+                    .set_string(0, row, mark, Style::default());
                 Ok(())
             })?;
             let done = Instant::now();
