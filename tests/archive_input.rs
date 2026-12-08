@@ -89,22 +89,19 @@ fn entry<'a>(snapshot: &'a Snapshot, name: &str) -> &'a Entry {
 #[test]
 fn reads_zip_tar_and_gzip_tar_without_creating_paths_or_reading_nested_archives() {
     let temp = tempfile::tempdir().unwrap();
-    let payload = [b'a'; 1024];
-    let zipped = zip(
-        &[
-            (b"dir/deep/payload", &payload, 0o100644),
-            (b"dir/nested.zip", b"opaque", 0o100644),
-        ],
-        false,
-    );
-    let tar = tar_files(&[
-        (b"dir/deep/payload", &payload),
-        (b"dir/nested.zip", b"opaque"),
-    ]);
-    let paths = [
-        ("ZIP from signature", zipped),
-        ("uncompressed tar.data", tar.clone()),
-        ("backup.tar.gz", gzip(&tar)),
+    let paths: [(&str, &[u8]); 3] = [
+        (
+            "ZIP from signature",
+            include_bytes!("fixtures/archives/nested.zip"),
+        ),
+        (
+            "uncompressed tar.data",
+            include_bytes!("fixtures/archives/nested.tar"),
+        ),
+        (
+            "backup.tar.gz",
+            include_bytes!("fixtures/archives/nested.tar.gz"),
+        ),
     ];
     for (name, bytes) in &paths {
         let path = input(&temp, name, bytes);
@@ -291,16 +288,34 @@ fn classifies_error_categories_before_returning_any_snapshot() {
         open_archive(&temp.path().join("missing.zip")),
         Err(ArchiveError::Io(_))
     ));
-    for (name, contents) in [
-        ("opaque-gzip", gzip(b"not a TAR archive")),
-        ("bzip2", b"BZh9".to_vec()),
-        ("xz", b"\xfd7zXZ\x00".to_vec()),
-        ("zstandard", b"\x28\xb5\x2f\xfd".to_vec()),
-    ] {
+    let standalone = gzip(b"not a TAR archive");
+    let unsupported: [(&str, &[u8], &str); 4] = [
+        (
+            "opaque-gzip",
+            &standalone,
+            "gzip stream does not contain a TAR archive",
+        ),
+        (
+            "bzip2",
+            include_bytes!("fixtures/archives/nested.tar.bz2"),
+            "bzip2 wrapper",
+        ),
+        (
+            "xz",
+            include_bytes!("fixtures/archives/nested.tar.xz"),
+            "xz wrapper",
+        ),
+        (
+            "zstandard",
+            include_bytes!("fixtures/archives/nested.tar.zst"),
+            "Zstandard wrapper",
+        ),
+    ];
+    for (name, contents, expected) in unsupported {
         assert!(
             matches!(
-                open_archive(&input(&temp, name, &contents)),
-                Err(ArchiveError::Unsupported(_))
+                open_archive(&input(&temp, name, contents)),
+                Err(ArchiveError::Unsupported(feature)) if feature == expected
             ),
             "{name}"
         );
