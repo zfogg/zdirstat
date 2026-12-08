@@ -54,3 +54,11 @@ The [nested seed](../tests/support/snapshot.rs) has eight entries, a charged har
 | [Integration #27](https://github.com/zfogg/zdirstat/issues/27)              | Wire both commands in `src/main.rs` and run the scan-to-output acceptance cases. Use `cargo test --locked --bin zdirstat` and `cargo test --locked --test cli` for the dispatch and executable boundaries. |
 
 The accounting experiment [#2](https://github.com/zfogg/zdirstat/issues/2) and terminal probe [#22](https://github.com/zfogg/zdirstat/issues/22) can proceed independently. The full command and settings rollout is tracked in [#1](https://github.com/zfogg/zdirstat/issues/1).
+
+## PNG export
+
+Use `PngOptions::default()` for a 1600 × 1000 image or `PngOptions::new(width, height)` for an override. The minimum is 480 × 240 so the header and age key have space. Each side can be up to 8192 pixels, with a total budget of 16,777,216 pixels. Pass `options.map_bounds()` to `LayoutRequest` so the layout runs in the plot's physical pixel space. Use `with_requested_metric` to show an allocated-to-apparent fallback. Use `write_png_file` with a style callback that supplies the shared palette's ink and fill. Output format selection and CLI dimensions are wired in [#27](https://github.com/zfogg/zdirstat/issues/27).
+
+The 8 × 8 bitmap font is fixed by the lockfile and uses integer scaling. Labels fit whole graphemes. Wide clusters reserve two cells and use a fallback box when the font cannot draw them. A narrow combining cluster uses its base glyph when available. Embedded controls are escaped and invalid native text uses the Unicode replacement character. The full display root, metric and exact byte total, coverage, reference time, and legend are also stored in PNG international text chunks.
+
+The [dark](mockups/treemap-dark.png) and [light](mockups/treemap-light.png) references use the same fixed snapshot as the map contract tests. To refresh them after a deliberate rendering change, set `UPDATE_PNG_REFERENCES=1` and run `cargo test --locked --test png_export`. Review both images and rerun the test with the variable unset to compare decoded pixels and metadata with the checked-in references.
