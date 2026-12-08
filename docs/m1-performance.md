@@ -75,16 +75,19 @@ SH
 
 For a warm control on the same image, keep the filesystem mounted and repeat each command after one untimed scan of that tree. Do not enumerate or stat the tree between a cold mount and the timed invocation. Compare allocation after regenerating or copying the disposable tree since the block size can change its measured allocation.
 
-For the cold CLI measurement, run the PTY driver with the absolute path to the #27 binary and `tui --scan "$mountpoint/$relative"` inside the private namespace. Take one PTY sample per mount so each scan sees freshly mounted filesystem metadata.
+For the cold CLI measurement, run the PTY driver with the absolute path to the positional CLI and `--tui "$mountpoint/$relative"` inside the private namespace. Take one PTY sample per mount so each scan sees freshly mounted filesystem metadata.
 
 ## Actual terminal and transport
 
 Use Python 3.9+ on a POSIX terminal client. The driver uses a sized PTY with `TERM=xterm-256color` and no pixel size. With an 80×24 viewport, it measures from just before process launch until the `Arrows Select` map footer arrives. It lets the first draw settle for 100 ms and drains outstanding output, sends `?`, and measures until the `Zoom around selection` help text arrives. It then sends `q` and checks for a clean exit. The byte fields count raw bytes read through the read containing each marker. They include any control or transport output in those reads. A marker can precede part of a draw. Use the counted Crossterm probe for complete per-draw bytes. These times stop at the PTY reader and do not include an emulator's paint time or network packet headers. The client-side launch measurement over SSH includes connection and remote shell startup unless the client reuses a connection.
 
+For executable measurements, put a release build of the positional CLI on `PATH`. `zdirstat PATH` writes the map to stdout and `zdirstat --tui PATH` opens the interactive map. Both use the launch working directory when you omit `PATH`. [CLI integration #27](https://github.com/zfogg/zdirstat/issues/27)
+
 ```sh
 python3 scripts/measure-m1-pty.py --samples 7 -- "$probe" fixture-interactive
 python3 scripts/measure-m1-pty.py --samples 7 -- "$probe" interactive "$scratch/controlled"
-python3 scripts/measure-m1-pty.py --samples 7 -- zdirstat tui --scan "$scratch/controlled"
+zdirstat "$scratch/controlled"
+python3 scripts/measure-m1-pty.py --samples 7 -- zdirstat --tui "$scratch/controlled"
 
 # Use the same remote binary and fixture over both paths. Reserve a new tmux socket name.
 python3 scripts/measure-m1-pty.py --samples 7 -- \
@@ -165,7 +168,7 @@ The following seven-sample rows use the same mixed fixture at 80×24. The SSH cl
 | WSL2 → Pi 5 over SSH           |               230.46 (209.92–352.38) |                    4.85 (3.28–40.58) |                           6,277 / 2,248 |
 | WSL2 → Pi 5 over SSH plus tmux |             540.91 (338.04–1,114.70) |                   16.51 (9.01–66.06) |                           6,755 / 1,921 |
 
-The real [#27 CLI](https://github.com/zfogg/zdirstat/pull/38) was built separately and invoked as `zdirstat tui --scan PATH`. All samples reached the map, opened help and exited through `q`. The Windows observations used `pywinpty` 3.1.2, `Backend.ConPTY`, and an 80×24 headless console. They end when the markers reach the ConPTY reader. The Windows Terminal GUI and macOS Terminal GUI were outside the measurement endpoint. A separate WSL2 `render --scan PATH --glyphs ascii` succeeded on the disposable tree.
+The historical CLI samples below used `zdirstat tui --scan PATH` with the exact source revisions shown. All samples reached the map, opened help and exited through `q`. The Windows observations used `pywinpty` 3.1.2, `Backend.ConPTY`, and an 80×24 headless console. They end when the markers reach the ConPTY reader. The Windows Terminal GUI and macOS Terminal GUI were outside the measurement endpoint. A separate WSL2 run of `zdirstat render --scan PATH --glyphs ascii` at `84ea2faa` succeeded on the disposable tree. [CLI integration PR](https://github.com/zfogg/zdirstat/pull/38)
 
 | Actual CLI, warm   | Release source | Launch to map marker P50 (range), ms | Input to help marker P50, ms |
 | ------------------ | -------------- | -----------------------------------: | ---------------------------: |
