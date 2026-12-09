@@ -164,8 +164,12 @@ async fn remote_candidates_retry_after_same_revision_failure() {
     .await
     .unwrap();
     let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
-    assert!(pane.retry_if_unavailable());
     let mut selection = crate::cleanup::CleanupSelection::default();
+    assert_eq!(
+        pane.event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut selection)
+            .unwrap(),
+        crate::tui::Outcome::Redraw
+    );
     time::timeout(WAIT, async {
         loop {
             pane.update(snapshot.root(), snapshot.root(), Revision(1))

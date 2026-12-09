@@ -2292,11 +2292,7 @@ fn event_loop_inner<R: FrameSource>(
                         }
                         let help_open = workspace.remote_candidates.as_ref().is_some_and(RemoteCandidates::help_open)
                             || workspace.candidates.as_ref().is_some_and(Candidates::help_open);
-                        if let Some(message) = &workspace.file_message && body.height > 2 && !help_open {
-                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
-                            frame.render_widget(ratatui::widgets::Clear, row);
-                            frame.render_widget(Paragraph::new(crate::map::escape_label(message.as_ref(), options.glyphs)), row);
-                        }
+                        draw_candidate_message(frame, body, options.glyphs, workspace.file_message.as_deref(), help_open);
                         Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
                         if let (Some(search), Some(palette)) = (&mut workspace.search, palette) {
@@ -2820,6 +2816,26 @@ fn event_loop_inner<R: FrameSource>(
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
             retry_blocked_refresh(workspace, map);
         }
+    }
+}
+
+fn draw_candidate_message(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    glyphs: super::Glyphs,
+    message: Option<&str>,
+    help_open: bool,
+) {
+    if let Some(message) = message
+        && area.height > 2
+        && !help_open
+    {
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        frame.render_widget(ratatui::widgets::Clear, row);
+        frame.render_widget(
+            Paragraph::new(crate::map::escape_label(message.as_ref(), glyphs)),
+            row,
+        );
     }
 }
 

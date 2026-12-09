@@ -513,6 +513,46 @@ fn tree_worker_distinguishes_changed_watermark_from_other_failures() {
 }
 
 #[test]
+fn candidate_review_status_is_visible_without_covering_help() {
+    let mut terminal = Terminal::new(TestBackend::new(70, 6)).unwrap();
+    let message = "Indexed review requires complete selection evidence";
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            draw_candidate_message(frame, area, Glyphs::Ascii, Some(message), false);
+        })
+        .unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains(message));
+    terminal.clear().unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            frame.render_widget(
+                Paragraph::new("Help remains visible"),
+                Rect::new(0, 5, 70, 1),
+            );
+            draw_candidate_message(frame, area, Glyphs::Ascii, Some(message), true);
+        })
+        .unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Help remains visible"));
+    assert!(!text.contains(message));
+}
+
+#[test]
 fn ranked_session_recovery_retries_once_per_scope_and_revision() {
     use crate::file_type::RemoteTypeError;
 
