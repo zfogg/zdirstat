@@ -6,7 +6,10 @@ use std::{
     time::SystemTime,
 };
 
-use super::{SuffixRules, TypeKey};
+use super::{
+    SuffixRules, TypeKey,
+    metrics::{Dimensions, Source},
+};
 use crate::{
     accounting,
     index::Revision,
@@ -14,6 +17,7 @@ use crate::{
     snapshot::{
         ByteMetric, ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot,
     },
+    telemetry::Outcome,
 };
 
 impl TypeKey {
@@ -132,6 +136,7 @@ pub struct FileTypeRow {
 pub struct FileTypeIndex {
     scope: TypeScope,
     coverage: Coverage,
+    pub(crate) telemetry: Dimensions,
     groups: BTreeMap<TypeKey, FileTypeRow>,
     entries: HashMap<EntryId, TypeKey>,
 }
@@ -148,7 +153,14 @@ impl FileTypeIndex {
         revision: Option<Revision>,
         rules: SuffixRules,
     ) -> Option<Self> {
-        Self::build(snapshot, root, revision, |entry| {
+        let source = if snapshot.archive().is_some() {
+            Source::Archive
+        } else if revision.is_some() {
+            Source::CommittedSnapshot
+        } else {
+            Source::Local
+        };
+        Self::build(snapshot, root, revision, source, |entry| {
             Some(rules.classify(&entry.path))
         })
     }
@@ -157,6 +169,32 @@ impl FileTypeIndex {
         snapshot: &Snapshot,
         root: EntryId,
         revision: Option<Revision>,
+        source: Source,
+        classify: impl FnMut(&Entry) -> Option<TypeKey>,
+    ) -> Option<Self> {
+        let telemetry = Dimensions {
+            source,
+            subtree: root != snapshot.root().id,
+        };
+        let operation = telemetry.operation("file_types.build");
+        let index = Self::group(snapshot, root, revision, telemetry, classify);
+        if let Some(operation) = operation {
+            let outcome = if let Some(index) = &index {
+                telemetry.built(index.groups.len(), index.entries.len());
+                Outcome::Success
+            } else {
+                Outcome::Error
+            };
+            operation.finish(outcome);
+        }
+        index
+    }
+
+    fn group(
+        snapshot: &Snapshot,
+        root: EntryId,
+        revision: Option<Revision>,
+        telemetry: Dimensions,
         mut classify: impl FnMut(&Entry) -> Option<TypeKey>,
     ) -> Option<Self> {
         let directory = snapshot
@@ -177,6 +215,7 @@ impl FileTypeIndex {
                 read_only: snapshot.archive().is_some(),
             },
             coverage: directory.coverage,
+            telemetry,
             groups: BTreeMap::new(),
             entries: HashMap::new(),
         };

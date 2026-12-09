@@ -22,6 +22,9 @@ use opentelemetry_proto::tonic::{
 };
 use prost::Message;
 
+#[path = "telemetry/file_types.rs"]
+mod file_types;
+
 type Requests = BTreeMap<String, Vec<Vec<u8>>>;
 
 struct Collector {
@@ -123,6 +126,11 @@ fn accept_export(stream: TcpStream) -> (String, Vec<u8>) {
 
 fn zdirstat() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    isolate_otlp(&mut command);
+    command
+}
+
+fn isolate_otlp(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -133,7 +141,6 @@ fn zdirstat() -> Command {
         }
     }
     command.env("NO_PROXY", "*");
-    command
 }
 
 fn cli(root: &Path) -> Command {
