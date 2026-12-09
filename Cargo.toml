@@ -34,11 +34,19 @@ dunce = "1.0.5"
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
 futures-util = { version = "0.3", features = ["sink"] }
+gotel = { git = "https://github.com/zfogg/gotel", rev = "a6753714247c8f9ca63f3ec1e9568ed06142587b", version = "0.14.4", default-features = false, features = [
+  "db-rusqlite",
+  "http-axum",
+  "otlp-grpc",
+  "process",
+] }
 hex = "0.4.3"
 http-body-util = "0.1"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
 notify = "8.2"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 png = "0.18.1"
@@ -96,6 +104,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_Vhd",
   "Win32_System_Console",
   "Win32_System_LibraryLoader",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
@@ -107,6 +116,13 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 windows-sys = { version = "0.61", features = ["Win32_System_IO"] }
 
 [dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = [
+  "gen-tonic-messages",
+  "trace",
+  "metrics",
+  "logs",
+] }
 pkcs8 = { version = "0.11", features = ["getrandom"] }
+prost = "0.14"
 rand = "0.10"
 rcgen = "0.14"

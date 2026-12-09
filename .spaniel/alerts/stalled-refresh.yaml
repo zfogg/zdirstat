@@ -1,0 +1,43 @@
+version: 1
+id: zdirstat-stalled-refresh
+name: zdirstat stalled refresh with queued work
+query: |
+  WITH recent AS (
+    SELECT
+      name,
+      value
+    FROM metrics
+    WHERE
+      service_name = 'zdirstat-server'
+      AND name IN ('zdirstat.daemon.queue.depth', 'zdirstat.index.freshness')
+      AND timestamp_ns >= epoch_ns(current_timestamp) - 120000000000
+    QUALIFY
+      row_number() OVER (
+        PARTITION BY
+          name,
+          series_key,
+          attributes
+        ORDER BY timestamp_ns DESC
+      ) = 1
+  )
+  SELECT
+    count(*) FILTER (WHERE name = 'zdirstat.index.freshness' AND value > 300) AS value
+  FROM recent
+  WHERE
+    EXISTS (
+      SELECT
+        1
+      FROM recent
+      WHERE
+        name = 'zdirstat.daemon.queue.depth'
+        AND value > 0
+    )
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 0
+pending_for: 2m
+cooldown: 5m
+severity: warning
+annotations:
+  description: The daemon reports pending refresh work and its oldest observed root has gone more than five minutes without a successful refresh.

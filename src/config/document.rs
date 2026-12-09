@@ -240,7 +240,7 @@ impl Draft {
     }
 
     pub fn stage(&mut self, change: Change) -> Result<(), Error> {
-        self.apply(change.canonical(), false)
+        crate::operation_metrics::measured("config.stage", || self.apply(change.canonical(), false))
     }
 
     /// Review pending changes against a fresh snapshot of the chosen destination.
@@ -263,6 +263,10 @@ impl Draft {
     }
 
     pub fn save(&mut self) -> Result<(), Error> {
+        crate::operation_metrics::measured("config.save", || self.save_impl())
+    }
+
+    fn save_impl(&mut self) -> Result<(), Error> {
         if !self.dirty() {
             return Ok(());
         }

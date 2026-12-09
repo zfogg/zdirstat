@@ -181,10 +181,31 @@ pub enum DockerRevalidation {
 impl DockerEngine {
     /// Inventory the selected context, or Docker's effective context with `None`.
     pub fn inventory(&self, context: Option<&str>) -> Result<DockerInventory, DockerError> {
-        self.run(|engine| {
-            inventory::read(engine, context, None).map(|inventory| {
-                inventory.expect("context cannot mismatch without an expected identity")
-            })
+        crate::operation_metrics::measured("docker.inventory", || {
+            let inventory = self
+                .run(|engine| inventory::read(engine, context, None))?
+                .expect("context cannot mismatch without an expected identity");
+            if crate::telemetry::enabled() {
+                use crate::operation_metrics::Size;
+                use crate::telemetry::KeyValue;
+
+                static OBJECTS: Size = Size::new("zdirstat.docker.objects", "{object}");
+                static WARNINGS: Size = Size::new("zdirstat.docker.inventory.issues", "{issue}");
+                OBJECTS.record(
+                    inventory.objects.len() as u64,
+                    &[KeyValue::new("inventory.kind", "all")],
+                );
+                OBJECTS.record(
+                    inventory.candidates().count() as u64,
+                    &[KeyValue::new("inventory.kind", "candidate")],
+                );
+                WARNINGS.record(
+                    u64::from(inventory.disk_usage_error.is_some())
+                        + u64::from(inventory.volume_warnings),
+                    &[],
+                );
+            }
+            Ok(inventory)
         })
     }
 
@@ -194,7 +215,9 @@ impl DockerEngine {
         &self,
         selected: &DockerObjectRef,
     ) -> Result<DockerRevalidation, DockerError> {
-        self.run(|engine| revalidate(engine, selected))
+        crate::operation_metrics::measured("docker.revalidate", || {
+            self.run(|engine| revalidate(engine, selected))
+        })
     }
 }
 
