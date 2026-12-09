@@ -1004,6 +1004,138 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
 }
 
 #[tokio::test]
+async fn acknowledged_invalid_paged_batch_reloads_without_changing_visible_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    drop(read);
+    let selected = branch.entry.id;
+    let observed_revision = Arc::new(AtomicU64::new(1));
+    let mut malformed = commit(&root, 2, Vec::new());
+    malformed.roots.push(malformed.roots[0].clone());
+    let invalid = serde_json::to_string(&StreamEvent::Commit { commit: malformed }).unwrap();
+    let (observe, mut seen) = mpsc::unbounded_channel();
+    let (release, gate) = watch::channel(false);
+    let routes = Router::new()
+        .route("/v1/directory", post({
+            let observed_revision = Arc::clone(&observed_revision);
+            let root_entry = root_entry.clone();
+            let reference_at = snapshot.times().reference_at;
+            move || { let observed_revision = Arc::clone(&observed_revision); let root_entry = root_entry.clone(); let branch = branch.clone(); async move {
+                Json(crate::api::DirectoryPage {
+                    watermark: Revision(observed_revision.load(Ordering::Relaxed)),
+                    reference_at,
+                    directory: root_entry,
+                    children: vec![branch],
+                    next: None,
+                    previous: None,
+                })
+            }}
+        }))
+        .route("/v1/query", post({
+            let observed_revision = Arc::clone(&observed_revision);
+            move || { let observed_revision = Arc::clone(&observed_revision); let root_entry = root_entry.clone(); async move {
+                Json(crate::api::QueryResult {
+                    watermark: Revision(observed_revision.load(Ordering::Relaxed)),
+                    entries: vec![root_entry],
+                    next: None,
+                })
+            }}
+        }))
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let after = params["after"];
+                observe.send(format!("after={after}")).unwrap();
+                socket.send(Message::Text(serde_json::to_string(&StreamEvent::Ready { watermark: Revision(after) }).unwrap().into())).await.unwrap();
+                if after == 1 {
+                    let mut gate = gate;
+                    gate.wait_for(|value| *value).await.unwrap();
+                    observed_revision.store(2, Ordering::Relaxed);
+                    socket.send(Message::Text(invalid.into())).await.unwrap();
+                    if let Some(Ok(Message::Text(ack))) = socket.recv().await { observe.send(ack.to_string()).unwrap(); }
+                } else { std::future::pending::<()>().await; }
+            })
+        }));
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        crate::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let first = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(1))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    app.select(TileId::Entry(selected));
+    let area = Rect::new(0, 0, 80, 24);
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    let viewport = app.state().viewport();
+    release.send(true).unwrap();
+    let fresh = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(2))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    app.replace_snapshot(Arc::new(fresh.snapshot.clone()));
+    assert!(app.help.is_open());
+    assert_eq!(app.state().selection(), Some(TileId::Entry(selected)));
+    assert_eq!(app.state().viewport(), viewport);
+    let trace = time::timeout(WAIT, async {
+        let mut messages = Vec::new();
+        while messages.len() < 3 {
+            messages.push(seen.recv().await.unwrap());
+        }
+        messages
+    })
+    .await
+    .unwrap();
+    assert_eq!(trace, ["after=1", "{\"ack\":2}", "after=2"]);
+    server.abort();
+}
+
+#[tokio::test]
 async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
