@@ -1712,7 +1712,10 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image("gap-fixture")]),
             expected_docker: 1,
             engine: DockerEngine::default(),
