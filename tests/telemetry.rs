@@ -318,11 +318,12 @@ fn disabled_signals_and_unavailable_collector_preserve_cli_output() {
 }
 
 #[test]
-fn reject_a_signal_that_cannot_use_the_default_transport_endpoint() {
+fn disabled_signal_ignores_its_transport_override() {
     let root = tempfile::tempdir().unwrap();
     let collector = Collector::start();
     let output = run(cli(root.path())
         .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
+        .env("OTEL_TRACES_EXPORTER", "none")
         .env("OTEL_METRICS_EXPORTER", "none")
         .env(
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
@@ -342,10 +343,7 @@ fn reject_a_signal_that_cannot_use_the_default_transport_endpoint() {
             })
             .flat_map(|batch| batch.scope_logs)
             .flat_map(|scope| scope.log_records)
-            .any(|log| {
-                log.event_name == "telemetry.signal.endpoint_required"
-                    && attribute(&log.attributes, "telemetry.signal") == Some("traces")
-            })
+            .any(|log| log.event_name == "command.completed")
     );
 }
 

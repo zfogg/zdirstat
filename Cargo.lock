@@ -1515,7 +1515,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gotel"
 version = "0.14.4"
-source = "git+https://github.com/zfogg/gotel?rev=b3ea2f6d29b410a340071cda077dcda3468516e4#b3ea2f6d29b410a340071cda077dcda3468516e4"
+source = "git+https://github.com/zfogg/gotel?rev=058ca7d7ed8602306ce20a5dff833a3375006136#058ca7d7ed8602306ce20a5dff833a3375006136"
 dependencies = [
  "async-trait",
  "axum",

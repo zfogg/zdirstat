@@ -171,22 +171,23 @@ propagation on its native Hyper and WebSocket client. OpenTelemetry API and SDK
 dependencies are aligned with gotel. The rusqlite adapter and the index share
 the same bundled SQLite linkage. The fixed watermark query omits SQL text.
 
-OTLP uses HTTP/protobuf on loopback port 29462 by default. Set
-`OTEL_EXPORTER_OTLP_PROTOCOL=grpc` to use loopback port 29463. Standard
-`OTEL_EXPORTER_OTLP_*_ENDPOINT` and `OTEL_EXPORTER_OTLP_*_PROTOCOL` settings
-can override individual signals. When you rely on the loopback defaults, set
-an explicit endpoint for any signal whose protocol uses a different transport.
-For example, use `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc` with
-`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:29463` to send only
-traces over gRPC. A signal with a mismatched transport and a missing endpoint
-is disabled. If log export is available, the process emits
-`telemetry.signal.endpoint_required` with the affected signal.
+OTLP uses HTTP/protobuf on loopback port 29462 by default. For each signal,
+gotel resolves the signal-specific protocol setting, then the general
+`OTEL_EXPORTER_OTLP_PROTOCOL` setting, then HTTP/protobuf. A signal-specific
+endpoint takes precedence over the general `OTEL_EXPORTER_OTLP_ENDPOINT`.
+With neither endpoint configured, each signal uses the loopback listener
+for its resolved protocol. For example, set only
+`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc` to send traces to port 29463
+while logs and metrics continue to use port 29462.
 Use `OTEL_SDK_DISABLED=true` to disable the SDK, or set the appropriate
 `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, or `OTEL_LOGS_EXPORTER`
 to `none`. Transport configuration comes from the process environment.
 The default exporter request timeout is 2.5 seconds. Normal shutdown gives the
 exporters up to four seconds to drain after output, terminal restoration, or
 service shutdown.
+Short CLI commands that rely on the local defaults skip provider setup if
+neither loopback listener is reachable at launch. Long-lived processes can
+export when the collector comes back.
 
 The application emits bounded operation names, categories, status codes, and
 numeric measurements. Keep raw filenames, paths, user queries, request data,

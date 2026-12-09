@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Borrow,
+    net::{SocketAddr, TcpStream},
     sync::OnceLock,
     time::{Duration, SystemTime},
 };
@@ -80,8 +81,7 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
     };
-    let mut config = ApplicationConfig::new(mode.service());
-    config.bypass_proxy = [
+    let use_loopback_defaults = [
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
@@ -89,6 +89,12 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
     ]
     .iter()
     .all(|&key| value(key).is_none());
+    if value("OTEL_SDK_DISABLED").is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || (matches!(mode, Mode::Cli) && use_loopback_defaults && !local_collector_available())
+    {
+        return None;
+    }
+    let mut config = ApplicationConfig::new(mode.service());
     config.resources = vec![
         KeyValue::new("service.name", mode.service()),
         KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
@@ -106,51 +112,8 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
         request_timeout: (!timeout_overridden).then_some(DEFAULT_REQUEST_TIMEOUT),
         ..DeliveryConfig::default()
     };
-    let fallback_grpc = value("OTEL_EXPORTER_OTLP_PROTOCOL") == Some("grpc");
-    let fallback = if fallback_grpc {
-        GRPC_LOCAL
-    } else {
-        HTTP_LOCAL
-    };
-    let mut missing_endpoint = Vec::new();
-    if value("OTEL_EXPORTER_OTLP_ENDPOINT").is_none() {
-        for (name, enabled, protocol, endpoint, exporter) in [
-            (
-                "traces",
-                &mut config.signals.traces,
-                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                "OTEL_TRACES_EXPORTER",
-            ),
-            (
-                "metrics",
-                &mut config.signals.metrics,
-                "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-                "OTEL_METRICS_EXPORTER",
-            ),
-            (
-                "logs",
-                &mut config.signals.logs,
-                "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
-                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-                "OTEL_LOGS_EXPORTER",
-            ),
-        ] {
-            let matches_fallback = match value(protocol) {
-                Some("grpc") => fallback_grpc,
-                Some("http/protobuf" | "http/json") => !fallback_grpc,
-                _ => true,
-            };
-            if !matches_fallback && value(endpoint).is_none() {
-                *enabled = false;
-                if !value(exporter).is_some_and(|value| value.eq_ignore_ascii_case("none")) {
-                    missing_endpoint.push(name);
-                }
-            }
-        }
-    }
-    let runtime = Runtime::start_with_delivery(config, delivery, Some(fallback)).ok()??;
+    let runtime =
+        Runtime::start_with_transport_defaults(config, delivery, HTTP_LOCAL, GRPC_LOCAL).ok()??;
     let app = process::application()?;
     STATE.get_or_init(|| {
         let meter = app.meter_provider().meter("zdirstat");
@@ -169,14 +132,19 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
             operations,
         }
     });
-    for signal in missing_endpoint {
-        event(
-            Severity::Warn,
-            "telemetry.signal.endpoint_required",
-            &[KeyValue::new("telemetry.signal", signal)],
-        );
-    }
     Some(runtime)
+}
+
+fn local_collector_available() -> bool {
+    // A short command cannot benefit from exporter setup and retry when the
+    // optional local collector is down. Long-lived modes can recover later.
+    [HTTP_LOCAL, GRPC_LOCAL].into_iter().any(|endpoint| {
+        let address: SocketAddr = endpoint
+            .trim_start_matches("http://")
+            .parse()
+            .expect("static OTLP loopback address");
+        TcpStream::connect_timeout(&address, Duration::from_millis(25)).is_ok()
+    })
 }
 
 fn state() -> Option<&'static State> {
