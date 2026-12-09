@@ -2279,6 +2279,18 @@ mod paged_host_races {
                 .unwrap()
                 .contains("unresolved history")
         );
+        let selected = map
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == old_path)
+            .unwrap()
+            .id;
+        map.as_mut()
+            .unwrap()
+            .state
+            .select(crate::map::TileId::Entry(selected));
         start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
             while workspace.source_jump.is_some() {
@@ -2295,6 +2307,57 @@ mod paged_host_races {
         })
         .await
         .expect("return to second source did not complete");
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("quarantined source return did not complete");
+        assert_eq!(
+            map.as_ref()
+                .unwrap()
+                .active_entry()
+                .map(|entry| &entry.path),
+            Some(&old_path)
+        );
+        assert!(workspace.quarantined_marks.contains(&old_path));
+        workspace
+            .open_review(map.as_mut(), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        assert!(workspace.indexed_capture.is_none());
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .unwrap()
+                .contains("unresolved history")
+        );
+        start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second return to second source did not complete");
         let replacement = temp.path().join("replacement");
         fs::write(&replacement, b"new object").unwrap();
         fs::rename(&old_path, a.join("moved")).unwrap();

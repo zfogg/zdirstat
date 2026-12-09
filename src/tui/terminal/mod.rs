@@ -2733,6 +2733,32 @@ fn poll_source_jump<R: FrameSource>(
             return Ok(());
         }
     };
+    // View/history interests can include a quarantined marked path. They do
+    // not prove that the mark itself was part of the replayed baseline.
+    let proven_marks: HashSet<PathBuf> = if fallback.is_some() && !workspace.quarantine_all_marks {
+        workspace
+            .selection
+            .filesystem()
+            .iter()
+            .filter(|mark| mark.source_root() == saved.frame.snapshot.root().path)
+            .filter(|mark| !workspace.quarantined_marks.contains(mark.path()))
+            .filter(|mark| {
+                workspace
+                    .mark_evidence
+                    .get(mark.path())
+                    .is_some_and(|(revision, old)| {
+                        *revision == saved.frame.page.watermark
+                            && mark.matches_in(&saved.frame.snapshot, old)
+                            && proven.iter().any(|entry| {
+                                entry.id == old.id && mark.matches_in(&frame.snapshot, entry)
+                            })
+                    })
+            })
+            .map(|mark| mark.path().to_path_buf())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     if let Some(previous) = workspace.displayed_page.clone() {
         let root = &previous.snapshot.root().path;
         let marked: Vec<_> = workspace
@@ -2829,11 +2855,15 @@ fn poll_source_jump<R: FrameSource>(
             .iter()
             .filter(|mark| mark.source_root() == snapshot.root().path)
         {
-            if let Some(entry) = fallback.as_ref().and_then(|_| {
-                proven
-                    .iter()
-                    .find(|entry| mark.matches_in(&snapshot, entry))
-            }) {
+            if let Some(entry) = proven_marks
+                .contains(mark.path())
+                .then_some(())
+                .and_then(|_| {
+                    proven
+                        .iter()
+                        .find(|entry| mark.matches_in(&snapshot, entry))
+                })
+            {
                 workspace.mark_evidence.insert(
                     mark.path().to_path_buf(),
                     (frame.page.watermark, entry.clone()),
