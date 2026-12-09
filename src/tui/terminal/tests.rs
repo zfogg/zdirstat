@@ -550,12 +550,20 @@ mod paged_host_races {
                 modifiers: KeyModifiers::NONE,
             }))
             .unwrap();
-        let state = wait(&|state| state.processed_inputs >= 6);
+        events
+            .send(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: tree_click.0,
+                row: tree_click.1,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        let state = wait(&|state| state.processed_inputs >= 7);
         assert!(state.active.is_none());
         assert_eq!(state.marks, 0);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        let state = wait(&|state| state.processed_inputs >= 8 && state.marks == 1);
+        let state = wait(&|state| state.processed_inputs >= 9 && state.marks == 1);
         assert_eq!(state.active.as_ref(), Some(&file));
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
