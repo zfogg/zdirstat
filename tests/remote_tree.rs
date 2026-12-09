@@ -266,7 +266,7 @@ fn same_revision_sort_restores_entries_without_object_ids() {
     page(&mut tree, &request, &root, vec![directory.clone()], None);
     tree.action(TreeAction::Reveal(directory.id), 4);
     tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
-    tree.action(TreeAction::SetSort(TreeSort::Size), 4);
+    tree.action(TreeAction::SetSort(TreeSort::Name), 4);
     let request = tree.pending_requests().pop().unwrap();
     page(&mut tree, &request, &root, vec![directory.clone()], None);
     assert_eq!(tree.cursor(), directory.id);
@@ -275,12 +275,37 @@ fn same_revision_sort_restores_entries_without_object_ids() {
             .iter()
             .any(|request| request.directory == directory.id)
     );
+    tree.action(TreeAction::SetSort(TreeSort::Size), 4);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), directory.id);
     tree.set_metric(ByteMetric::Apparent);
     let request = tree.pending_requests().pop().unwrap();
     page(&mut tree, &request, &root, vec![directory.clone()], None);
     assert_eq!(tree.cursor(), directory.id);
     assert!(
         tree.pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id)
+    );
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    tree.accept_page(
+        &request,
+        DirectoryResult {
+            revision: Revision(8),
+            directory: root.clone(),
+            children: vec![directory.clone()],
+            total: 1,
+            next: None,
+            previous: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        !tree
+            .pending_requests()
             .iter()
             .any(|request| request.directory == directory.id)
     );
