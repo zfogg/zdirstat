@@ -798,7 +798,7 @@ impl<'a> Writer<'a> {
             .collect::<Result<Vec<_>, Error>>()?;
         order.sort_unstable_by_key(|(depth, _)| std::cmp::Reverse(*depth));
         for (_, mut record) in order {
-            let rollup = fold(&record, &owners, children(self.db, &self.root, record.id)?);
+            let rollup = fold(self.db, &self.root, &record, &owners)?;
             if record.data.rollup != rollup {
                 self.before
                     .entry(record.id)
@@ -910,7 +910,12 @@ fn copy_object_metadata(from: &Metadata, to: &mut Metadata) {
     to.links = from.links;
 }
 
-fn fold(record: &Record, owners: &HashMap<ObjectId, EntryId>, children: Vec<Record>) -> Rollup {
+fn fold(
+    connection: &Connection,
+    root: &NativePath,
+    record: &Record,
+    owners: &HashMap<ObjectId, EntryId>,
+) -> Result<Rollup, Error> {
     let metadata = &record.data.metadata;
     let mut rollup = Rollup {
         coverage: metadata.direct,
@@ -925,37 +930,42 @@ fn fold(record: &Record, owners: &HashMap<ObjectId, EntryId>, children: Vec<Reco
             None => Some(incomplete(metadata.bytes)),
         };
     }
-    for child in children {
-        let child_rollup = child.data.rollup;
-        if child_rollup.coverage != Coverage::Complete && rollup.coverage == Coverage::Complete {
-            rollup.coverage = Coverage::Partial;
-        }
-        rollup.counts.files +=
-            child_rollup.counts.files + u64::from(child.data.metadata.kind == EntryKind::File);
-        rollup.counts.directories += child_rollup.counts.directories
-            + u64::from(child.data.metadata.kind == EntryKind::Directory);
-        rollup.newest = rollup.newest.max(child_rollup.newest);
-        if let Some(earliest) = child_rollup.earliest {
-            rollup.earliest = Some(
-                rollup
-                    .earliest
-                    .map_or(earliest, |current| current.min(earliest)),
-            );
-        }
-        if let Some(bytes) = child_rollup.contribution {
-            rollup.contribution =
-                Some(
+    VisitChildRollups::builder()
+        .root(&root.0)
+        .directory(Some(record.id.0 as i64))
+        .build()
+        .visit(connection, |row| -> Result<ControlFlow<()>, Error> {
+            let child: Data = bincode::deserialize(&row.data)?;
+            let child_rollup = child.rollup;
+            if child_rollup.coverage != Coverage::Complete && rollup.coverage == Coverage::Complete
+            {
+                rollup.coverage = Coverage::Partial;
+            }
+            rollup.counts.files +=
+                child_rollup.counts.files + u64::from(child.metadata.kind == EntryKind::File);
+            rollup.counts.directories += child_rollup.counts.directories
+                + u64::from(child.metadata.kind == EntryKind::Directory);
+            rollup.newest = rollup.newest.max(child_rollup.newest);
+            if let Some(earliest) = child_rollup.earliest {
+                rollup.earliest = Some(
                     rollup
-                        .contribution
-                        .map_or(bytes, |prior: ByteSizes| ByteSizes {
-                            apparent: sum(prior.apparent, bytes.apparent),
-                            allocated: sum(prior.allocated, bytes.allocated),
-                        }),
+                        .earliest
+                        .map_or(earliest, |current| current.min(earliest)),
                 );
-        }
-    }
+            }
+            if let Some(bytes) = child_rollup.contribution {
+                rollup.contribution = Some(rollup.contribution.map_or(
+                    bytes,
+                    |prior: ByteSizes| ByteSizes {
+                        apparent: sum(prior.apparent, bytes.apparent),
+                        allocated: sum(prior.allocated, bytes.allocated),
+                    },
+                ));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
     if rollup.coverage != Coverage::Complete {
         rollup.contribution = rollup.contribution.map(incomplete);
     }
-    rollup
+    Ok(rollup)
 }

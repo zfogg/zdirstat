@@ -1100,6 +1100,30 @@ impl Read {
             })
     }
 
+    pub(crate) fn commit_chunk(
+        &self,
+        revision: Revision,
+        ordinal: u32,
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+            return Ok(None);
+        }
+        let Some(size) = ReadChunkedCommitSize::builder()
+            .revision(revision.0 as i64)
+            .build()
+            .optional(&self.connection)?
+            .and_then(|row| row.payload_size)
+        else {
+            return Ok(None);
+        };
+        Ok(ReadCommitChunk::builder()
+            .revision(revision.0 as i64)
+            .ordinal(ordinal.into())
+            .build()
+            .optional(&self.connection)?
+            .map(|row| (size as u64, row.data)))
+    }
+
     pub(crate) fn commit_size(&self, revision: Revision) -> Result<Option<i64>, Error> {
         if schema_version(&self.connection)? < VERSION {
             return Ok(ReadLegacyCommitSize::builder()
@@ -1191,6 +1215,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn managed_scan_crosses_staging_batches_and_replays_multiple_chunks() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for directory in 0..5 {
+            let branch = root.join(directory.to_string());
+            fs::create_dir(&branch).unwrap();
+            for file in 0..260 {
+                let name = format!("tiny-{file:04}-{}.txt", "a".repeat(72));
+                fs::write(branch.join(name), b"x").unwrap();
+            }
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("zdirstat-scan-")
+        }));
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+        assert_eq!(root_entry.entry.descendants.files, 1300);
+        assert_eq!(root_entry.entry.descendants.directories, 5);
+        let first = read.commit_chunk(commit.revision, 0).unwrap().unwrap();
+        let last = read.commit_chunk(commit.revision, 1).unwrap().unwrap();
+        assert_eq!(first.0, last.0);
+        assert_eq!(first.1.len(), 256 * 1024);
+        assert_eq!(read.commits_after(Revision(0), 1).unwrap(), [commit]);
     }
 
     #[test]

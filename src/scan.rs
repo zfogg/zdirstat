@@ -102,7 +102,7 @@ impl NativeSnapshotProvider {
                 previous,
                 ancestors,
                 worker_limit,
-                keep_partial_on_cancel,
+                staging_directory,
                 on_event,
             );
         }
@@ -122,7 +122,7 @@ impl NativeSnapshotProvider {
             previous,
             ancestors,
             worker_limit,
-            keep_partial_on_cancel,
+            staging_directory,
             |event| {
                 match &event {
                     ScanEvent::Observed(observation) => {
@@ -200,7 +200,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         ancestors: &[Entry],
         worker_limit: usize,
-        keep_partial_on_cancel: bool,
+        staging_directory: Option<&Path>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();

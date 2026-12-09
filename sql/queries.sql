@@ -16,6 +16,9 @@ SELECT id,path,parent,data FROM entries WHERE root=:root AND id=:id;
 -- name: ListChildren :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND parent=:parent ORDER BY id LIMIT :limit;
 
+-- name: VisitChildRollups :many
+SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id;
+
 -- name: PageChildren :many
 SELECT id,path,parent,data FROM entries
 WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit;
@@ -109,6 +112,9 @@ INSERT INTO commit_chunks(revision,ordinal,data) VALUES (:revision,:ordinal,:dat
 
 -- name: ReadCommitChunk :one
 SELECT data FROM commit_chunks WHERE revision=:revision AND ordinal=:ordinal;
+
+-- name: ReadChunkedCommitSize :one
+SELECT payload_size FROM commits WHERE revision=:revision AND format=3;
 
 -- name: EnsureRoot :exec
 INSERT OR IGNORE INTO roots(path,revision) VALUES (:path,0);

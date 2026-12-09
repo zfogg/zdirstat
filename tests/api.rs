@@ -385,6 +385,42 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
         .unwrap();
     assert_eq!(last_page.entries[0].entry.path, file);
     assert_eq!(last_page.next, None);
+    let directory = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: Some(first_page.entries[0].entry.id),
+            after: None,
+            limit: 1,
+            watermark: Some(first_page.watermark),
+        })
+        .await
+        .unwrap();
+    assert_eq!(directory.watermark, first_page.watermark);
+    assert_eq!(directory.directory.entry.path, root);
+    assert_eq!(directory.directory.entry.descendants.files, 1);
+    assert_eq!(directory.children, last_page.entries);
+    assert_eq!(directory.next, None);
+    let chunk = client
+        .commit_chunk(zdirstat::api::CommitChunkRequest {
+            revision: Revision(1),
+            ordinal: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chunk.revision, Revision(1));
+    assert_eq!(chunk.ordinal, 0);
+    assert!(!chunk.data.is_empty());
+    assert_eq!(chunk.encoded_bytes, chunk.data.len() as u64);
+    assert!(matches!(
+        client
+            .commit_chunk(zdirstat::api::CommitChunkRequest {
+                revision: Revision(1),
+                ordinal: 1,
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+
     let filtered = client
         .query(&page(
             None,

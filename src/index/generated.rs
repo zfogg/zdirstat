@@ -391,6 +391,76 @@ impl<'a> ListChildrenBuilder<'a, (&'a [u8], Option<i64>, i64)> {
         }
     }
 }
+pub struct VisitChildRollupsRow {
+    pub data: Vec<u8>,
+}
+impl VisitChildRollupsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct VisitChildRollups<'a> {
+    root: &'a [u8],
+    directory: Option<i64>,
+}
+impl TypedQuery for VisitChildRollups<'_> {
+    const NAME: &'static str = "VisitChildRollups";
+    const SQL: &'static str =
+        r#"SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":directory", &self.directory)];
+        params
+    }
+}
+impl ReadQuery for VisitChildRollups<'_> {
+    type Row = VisitChildRollupsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        VisitChildRollupsRow::from_row;
+}
+impl<'a> VisitChildRollups<'a> {
+    pub const fn builder() -> VisitChildRollupsBuilder<'a, ((), ())> {
+        VisitChildRollupsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct VisitChildRollupsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Directory> VisitChildRollupsBuilder<'a, ((), Directory)> {
+    pub fn root(self, root: &'a [u8]) -> VisitChildRollupsBuilder<'a, (&'a [u8], Directory)> {
+        let ((), directory) = self.fields;
+        let _phantom = self._phantom;
+        VisitChildRollupsBuilder {
+            fields: (root, directory),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> VisitChildRollupsBuilder<'a, (Root, ())> {
+    pub fn directory(
+        self,
+        directory: Option<i64>,
+    ) -> VisitChildRollupsBuilder<'a, (Root, Option<i64>)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        VisitChildRollupsBuilder {
+            fields: (root, directory),
+            _phantom,
+        }
+    }
+}
+impl<'a> VisitChildRollupsBuilder<'a, (&'a [u8], Option<i64>)> {
+    pub fn build(self) -> VisitChildRollups<'a> {
+        let (root, directory) = self.fields;
+        VisitChildRollups { root, directory }
+    }
+}
 pub struct PageChildrenRow {
     pub id: i64,
     pub path: Vec<u8>,
@@ -2265,6 +2335,63 @@ impl<'a> ReadCommitChunkBuilder<'a, (i64, i64)> {
     pub fn build(self) -> ReadCommitChunk {
         let (revision, ordinal) = self.fields;
         ReadCommitChunk { revision, ordinal }
+    }
+}
+pub struct ReadChunkedCommitSizeRow {
+    pub payload_size: Option<i64>,
+}
+impl ReadChunkedCommitSizeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            payload_size: row.get(0)?,
+        })
+    }
+}
+pub struct ReadChunkedCommitSize {
+    revision: i64,
+}
+impl TypedQuery for ReadChunkedCommitSize {
+    const NAME: &'static str = "ReadChunkedCommitSize";
+    const SQL: &'static str =
+        r#"SELECT payload_size FROM commits WHERE revision=:revision AND format=3"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
+        params
+    }
+}
+impl ReadQuery for ReadChunkedCommitSize {
+    type Row = ReadChunkedCommitSizeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadChunkedCommitSizeRow::from_row;
+}
+impl ReadChunkedCommitSize {
+    pub const fn builder() -> ReadChunkedCommitSizeBuilder<'static, ((),)> {
+        ReadChunkedCommitSizeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadChunkedCommitSizeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadChunkedCommitSizeBuilder<'a, ((),)> {
+    pub fn revision(self, revision: i64) -> ReadChunkedCommitSizeBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadChunkedCommitSizeBuilder {
+            fields: (revision,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadChunkedCommitSizeBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadChunkedCommitSize {
+        let (revision,) = self.fields;
+        ReadChunkedCommitSize { revision }
     }
 }
 pub struct EnsureRoot<'a> {
