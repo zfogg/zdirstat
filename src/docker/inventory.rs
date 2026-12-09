@@ -267,6 +267,7 @@ pub(super) fn read(
         volume_warnings,
     )?;
     Ok(Some(DockerInventory {
+        api_minor,
         context,
         observed_at: SystemTime::now(),
         objects: rows,

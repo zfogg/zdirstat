@@ -1,6 +1,8 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
 mod native;
+#[cfg(windows)]
+pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
 
 use std::{
