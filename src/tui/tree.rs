@@ -3,6 +3,7 @@
 mod actions;
 mod draw;
 mod metrics;
+pub mod remote;
 
 use std::{
     collections::{BTreeSet, HashMap},
