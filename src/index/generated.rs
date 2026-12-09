@@ -391,6 +391,76 @@ impl<'a> ListChildrenBuilder<'a, (&'a [u8], Option<i64>, i64)> {
         }
     }
 }
+pub struct VisitChildRollupsRow {
+    pub data: Vec<u8>,
+}
+impl VisitChildRollupsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct VisitChildRollups<'a> {
+    root: &'a [u8],
+    directory: Option<i64>,
+}
+impl TypedQuery for VisitChildRollups<'_> {
+    const NAME: &'static str = "VisitChildRollups";
+    const SQL: &'static str =
+        r#"SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":directory", &self.directory)];
+        params
+    }
+}
+impl ReadQuery for VisitChildRollups<'_> {
+    type Row = VisitChildRollupsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        VisitChildRollupsRow::from_row;
+}
+impl<'a> VisitChildRollups<'a> {
+    pub const fn builder() -> VisitChildRollupsBuilder<'a, ((), ())> {
+        VisitChildRollupsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct VisitChildRollupsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Directory> VisitChildRollupsBuilder<'a, ((), Directory)> {
+    pub fn root(self, root: &'a [u8]) -> VisitChildRollupsBuilder<'a, (&'a [u8], Directory)> {
+        let ((), directory) = self.fields;
+        let _phantom = self._phantom;
+        VisitChildRollupsBuilder {
+            fields: (root, directory),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> VisitChildRollupsBuilder<'a, (Root, ())> {
+    pub fn directory(
+        self,
+        directory: Option<i64>,
+    ) -> VisitChildRollupsBuilder<'a, (Root, Option<i64>)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        VisitChildRollupsBuilder {
+            fields: (root, directory),
+            _phantom,
+        }
+    }
+}
+impl<'a> VisitChildRollupsBuilder<'a, (&'a [u8], Option<i64>)> {
+    pub fn build(self) -> VisitChildRollups<'a> {
+        let (root, directory) = self.fields;
+        VisitChildRollups { root, directory }
+    }
+}
 pub struct PageChildrenRow {
     pub id: i64,
     pub path: Vec<u8>,
@@ -498,6 +568,124 @@ impl<'a> PageChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
             root,
             directory,
             after,
+            limit,
+        }
+    }
+}
+pub struct PagePreviousChildrenRow {
+    pub id: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+    pub data: Vec<u8>,
+}
+impl PagePreviousChildrenRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            parent: row.get(2)?,
+            data: row.get(3)?,
+        })
+    }
+}
+pub struct PagePreviousChildren<'a> {
+    root: &'a [u8],
+    directory: Option<i64>,
+    before: i64,
+    limit: i64,
+}
+impl TypedQuery for PagePreviousChildren<'_> {
+    const NAME: &'static str = "PagePreviousChildren";
+    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":directory", &self.directory),
+            (":before", &self.before),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PagePreviousChildren<'_> {
+    type Row = PagePreviousChildrenRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PagePreviousChildrenRow::from_row;
+}
+impl<'a> PagePreviousChildren<'a> {
+    pub const fn builder() -> PagePreviousChildrenBuilder<'a, ((), (), (), ())> {
+        PagePreviousChildrenBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PagePreviousChildrenBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Directory, Before, Limit> PagePreviousChildrenBuilder<'a, ((), Directory, Before, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PagePreviousChildrenBuilder<'a, (&'a [u8], Directory, Before, Limit)> {
+        let ((), directory, before, limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Before, Limit> PagePreviousChildrenBuilder<'a, (Root, (), Before, Limit)> {
+    pub fn directory(
+        self,
+        directory: Option<i64>,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Option<i64>, Before, Limit)> {
+        let (root, (), before, limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, Limit> PagePreviousChildrenBuilder<'a, (Root, Directory, (), Limit)> {
+    pub fn before(
+        self,
+        before: i64,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Directory, i64, Limit)> {
+        let (root, directory, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, Before> PagePreviousChildrenBuilder<'a, (Root, Directory, Before, ())> {
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Directory, Before, i64)> {
+        let (root, directory, before, ()) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PagePreviousChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
+    pub fn build(self) -> PagePreviousChildren<'a> {
+        let (root, directory, before, limit) = self.fields;
+        PagePreviousChildren {
+            root,
+            directory,
+            before,
             limit,
         }
     }
@@ -1765,7 +1953,7 @@ pub struct PageCommits {
 impl TypedQuery for PageCommits {
     const NAME: &'static str = "PageCommits";
     const SQL: &'static str = r#"SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data, format,
-       CAST(length(data) AS INTEGER) AS size
+       CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size
 FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
@@ -1846,6 +2034,180 @@ impl<'a> PageCommitsBuilder<'a, (i64, i64, i64, i64)> {
         }
     }
 }
+pub struct PageLegacyCommitsRow {
+    pub revision: i64,
+    pub data: Vec<u8>,
+    pub format: i64,
+    pub size: i64,
+}
+impl PageLegacyCommitsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            revision: row.get(0)?,
+            data: row.get(1)?,
+            format: row.get(2)?,
+            size: row.get(3)?,
+        })
+    }
+}
+pub struct PageLegacyCommits {
+    max_bytes: i64,
+    after: i64,
+    through: i64,
+    limit: i64,
+}
+impl TypedQuery for PageLegacyCommits {
+    const NAME: &'static str = "PageLegacyCommits";
+    const SQL: &'static str = r#"SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data,
+       format, CAST(length(data) AS INTEGER) AS size
+FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":max_bytes", &self.max_bytes),
+            (":after", &self.after),
+            (":through", &self.through),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageLegacyCommits {
+    type Row = PageLegacyCommitsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageLegacyCommitsRow::from_row;
+}
+impl PageLegacyCommits {
+    pub const fn builder() -> PageLegacyCommitsBuilder<'static, ((), (), (), ())> {
+        PageLegacyCommitsBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageLegacyCommitsBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Through, Limit> PageLegacyCommitsBuilder<'a, ((), After, Through, Limit)> {
+    pub fn max_bytes(
+        self,
+        max_bytes: i64,
+    ) -> PageLegacyCommitsBuilder<'a, (i64, After, Through, Limit)> {
+        let ((), after, through, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageLegacyCommitsBuilder {
+            fields: (max_bytes, after, through, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, MaxBytes, Through, Limit> PageLegacyCommitsBuilder<'a, (MaxBytes, (), Through, Limit)> {
+    pub fn after(
+        self,
+        after: i64,
+    ) -> PageLegacyCommitsBuilder<'a, (MaxBytes, i64, Through, Limit)> {
+        let (max_bytes, (), through, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageLegacyCommitsBuilder {
+            fields: (max_bytes, after, through, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, MaxBytes, After, Limit> PageLegacyCommitsBuilder<'a, (MaxBytes, After, (), Limit)> {
+    pub fn through(
+        self,
+        through: i64,
+    ) -> PageLegacyCommitsBuilder<'a, (MaxBytes, After, i64, Limit)> {
+        let (max_bytes, after, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageLegacyCommitsBuilder {
+            fields: (max_bytes, after, through, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, MaxBytes, After, Through> PageLegacyCommitsBuilder<'a, (MaxBytes, After, Through, ())> {
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> PageLegacyCommitsBuilder<'a, (MaxBytes, After, Through, i64)> {
+        let (max_bytes, after, through, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageLegacyCommitsBuilder {
+            fields: (max_bytes, after, through, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageLegacyCommitsBuilder<'a, (i64, i64, i64, i64)> {
+    pub fn build(self) -> PageLegacyCommits {
+        let (max_bytes, after, through, limit) = self.fields;
+        PageLegacyCommits {
+            max_bytes,
+            after,
+            through,
+            limit,
+        }
+    }
+}
+pub struct ReadLegacyCommitSizeRow {
+    pub size: i64,
+}
+impl ReadLegacyCommitSizeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { size: row.get(0)? })
+    }
+}
+pub struct ReadLegacyCommitSize {
+    revision: i64,
+}
+impl TypedQuery for ReadLegacyCommitSize {
+    const NAME: &'static str = "ReadLegacyCommitSize";
+    const SQL: &'static str =
+        r#"SELECT CAST(length(data) AS INTEGER) AS size FROM commits WHERE revision=:revision"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
+        params
+    }
+}
+impl ReadQuery for ReadLegacyCommitSize {
+    type Row = ReadLegacyCommitSizeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadLegacyCommitSizeRow::from_row;
+}
+impl ReadLegacyCommitSize {
+    pub const fn builder() -> ReadLegacyCommitSizeBuilder<'static, ((),)> {
+        ReadLegacyCommitSizeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadLegacyCommitSizeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadLegacyCommitSizeBuilder<'a, ((),)> {
+    pub fn revision(self, revision: i64) -> ReadLegacyCommitSizeBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadLegacyCommitSizeBuilder {
+            fields: (revision,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadLegacyCommitSizeBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadLegacyCommitSize {
+        let (revision,) = self.fields;
+        ReadLegacyCommitSize { revision }
+    }
+}
 pub struct ReadCommitSizeRow {
     pub size: i64,
 }
@@ -1859,8 +2221,7 @@ pub struct ReadCommitSize {
 }
 impl TypedQuery for ReadCommitSize {
     const NAME: &'static str = "ReadCommitSize";
-    const SQL: &'static str =
-        r#"SELECT CAST(length(data) AS INTEGER) AS size FROM commits WHERE revision=:revision"#;
+    const SQL: &'static str = r#"SELECT CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size FROM commits WHERE revision=:revision"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
@@ -2073,24 +2434,25 @@ impl<'a> UpdateRootRevisionBuilder<'a, (i64, Option<&'a [u8]>, &'a [u8])> {
         }
     }
 }
-pub struct InsertCommit<'a> {
+pub struct InsertCommit {
     revision: i64,
-    data: &'a [u8],
+    payload_size: Option<i64>,
 }
-impl TypedQuery for InsertCommit<'_> {
+impl TypedQuery for InsertCommit {
     const NAME: &'static str = "InsertCommit";
-    const SQL: &'static str =
-        r#"INSERT INTO commits(revision,data,format) VALUES (:revision,:data,2)"#;
+    const SQL: &'static str = r#"INSERT INTO commits(revision,data,format,payload_size) VALUES (:revision,x'',3,:payload_size)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 2] =
-            [(":revision", &self.revision), (":data", &self.data)];
+        let params: [(&str, &dyn rusqlite::ToSql); 2] = [
+            (":revision", &self.revision),
+            (":payload_size", &self.payload_size),
+        ];
         params
     }
 }
-impl WriteQuery for InsertCommit<'_> {}
-impl<'a> InsertCommit<'a> {
-    pub const fn builder() -> InsertCommitBuilder<'a, ((), ())> {
+impl WriteQuery for InsertCommit {}
+impl InsertCommit {
+    pub const fn builder() -> InsertCommitBuilder<'static, ((), ())> {
         InsertCommitBuilder {
             fields: ((), ()),
             _phantom: std::marker::PhantomData,
@@ -2101,30 +2463,235 @@ pub struct InsertCommitBuilder<'a, Fields = ((), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
-impl<'a, Data> InsertCommitBuilder<'a, ((), Data)> {
-    pub fn revision(self, revision: i64) -> InsertCommitBuilder<'a, (i64, Data)> {
-        let ((), data) = self.fields;
+impl<'a, PayloadSize> InsertCommitBuilder<'a, ((), PayloadSize)> {
+    pub fn revision(self, revision: i64) -> InsertCommitBuilder<'a, (i64, PayloadSize)> {
+        let ((), payload_size) = self.fields;
         let _phantom = self._phantom;
         InsertCommitBuilder {
-            fields: (revision, data),
+            fields: (revision, payload_size),
             _phantom,
         }
     }
 }
 impl<'a, Revision> InsertCommitBuilder<'a, (Revision, ())> {
-    pub fn data(self, data: &'a [u8]) -> InsertCommitBuilder<'a, (Revision, &'a [u8])> {
+    pub fn payload_size(
+        self,
+        payload_size: Option<i64>,
+    ) -> InsertCommitBuilder<'a, (Revision, Option<i64>)> {
         let (revision, ()) = self.fields;
         let _phantom = self._phantom;
         InsertCommitBuilder {
-            fields: (revision, data),
+            fields: (revision, payload_size),
             _phantom,
         }
     }
 }
-impl<'a> InsertCommitBuilder<'a, (i64, &'a [u8])> {
-    pub fn build(self) -> InsertCommit<'a> {
-        let (revision, data) = self.fields;
-        InsertCommit { revision, data }
+impl<'a> InsertCommitBuilder<'a, (i64, Option<i64>)> {
+    pub fn build(self) -> InsertCommit {
+        let (revision, payload_size) = self.fields;
+        InsertCommit {
+            revision,
+            payload_size,
+        }
+    }
+}
+pub struct InsertCommitChunk<'a> {
+    revision: i64,
+    ordinal: i64,
+    data: &'a [u8],
+}
+impl TypedQuery for InsertCommitChunk<'_> {
+    const NAME: &'static str = "InsertCommitChunk";
+    const SQL: &'static str =
+        r#"INSERT INTO commit_chunks(revision,ordinal,data) VALUES (:revision,:ordinal,:data)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":revision", &self.revision),
+            (":ordinal", &self.ordinal),
+            (":data", &self.data),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertCommitChunk<'_> {}
+impl<'a> InsertCommitChunk<'a> {
+    pub const fn builder() -> InsertCommitChunkBuilder<'a, ((), (), ())> {
+        InsertCommitChunkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCommitChunkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Ordinal, Data> InsertCommitChunkBuilder<'a, ((), Ordinal, Data)> {
+    pub fn revision(self, revision: i64) -> InsertCommitChunkBuilder<'a, (i64, Ordinal, Data)> {
+        let ((), ordinal, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitChunkBuilder {
+            fields: (revision, ordinal, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Revision, Data> InsertCommitChunkBuilder<'a, (Revision, (), Data)> {
+    pub fn ordinal(self, ordinal: i64) -> InsertCommitChunkBuilder<'a, (Revision, i64, Data)> {
+        let (revision, (), data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitChunkBuilder {
+            fields: (revision, ordinal, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Revision, Ordinal> InsertCommitChunkBuilder<'a, (Revision, Ordinal, ())> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> InsertCommitChunkBuilder<'a, (Revision, Ordinal, &'a [u8])> {
+        let (revision, ordinal, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitChunkBuilder {
+            fields: (revision, ordinal, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCommitChunkBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> InsertCommitChunk<'a> {
+        let (revision, ordinal, data) = self.fields;
+        InsertCommitChunk {
+            revision,
+            ordinal,
+            data,
+        }
+    }
+}
+pub struct ReadCommitChunkRow {
+    pub data: Vec<u8>,
+}
+impl ReadCommitChunkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct ReadCommitChunk {
+    revision: i64,
+    ordinal: i64,
+}
+impl TypedQuery for ReadCommitChunk {
+    const NAME: &'static str = "ReadCommitChunk";
+    const SQL: &'static str =
+        r#"SELECT data FROM commit_chunks WHERE revision=:revision AND ordinal=:ordinal"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":revision", &self.revision), (":ordinal", &self.ordinal)];
+        params
+    }
+}
+impl ReadQuery for ReadCommitChunk {
+    type Row = ReadCommitChunkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCommitChunkRow::from_row;
+}
+impl ReadCommitChunk {
+    pub const fn builder() -> ReadCommitChunkBuilder<'static, ((), ())> {
+        ReadCommitChunkBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCommitChunkBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Ordinal> ReadCommitChunkBuilder<'a, ((), Ordinal)> {
+    pub fn revision(self, revision: i64) -> ReadCommitChunkBuilder<'a, (i64, Ordinal)> {
+        let ((), ordinal) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitChunkBuilder {
+            fields: (revision, ordinal),
+            _phantom,
+        }
+    }
+}
+impl<'a, Revision> ReadCommitChunkBuilder<'a, (Revision, ())> {
+    pub fn ordinal(self, ordinal: i64) -> ReadCommitChunkBuilder<'a, (Revision, i64)> {
+        let (revision, ()) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitChunkBuilder {
+            fields: (revision, ordinal),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCommitChunkBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> ReadCommitChunk {
+        let (revision, ordinal) = self.fields;
+        ReadCommitChunk { revision, ordinal }
+    }
+}
+pub struct ReadChunkedCommitSizeRow {
+    pub payload_size: Option<i64>,
+}
+impl ReadChunkedCommitSizeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            payload_size: row.get(0)?,
+        })
+    }
+}
+pub struct ReadChunkedCommitSize {
+    revision: i64,
+}
+impl TypedQuery for ReadChunkedCommitSize {
+    const NAME: &'static str = "ReadChunkedCommitSize";
+    const SQL: &'static str =
+        r#"SELECT payload_size FROM commits WHERE revision=:revision AND format=3"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
+        params
+    }
+}
+impl ReadQuery for ReadChunkedCommitSize {
+    type Row = ReadChunkedCommitSizeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadChunkedCommitSizeRow::from_row;
+}
+impl ReadChunkedCommitSize {
+    pub const fn builder() -> ReadChunkedCommitSizeBuilder<'static, ((),)> {
+        ReadChunkedCommitSizeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadChunkedCommitSizeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadChunkedCommitSizeBuilder<'a, ((),)> {
+    pub fn revision(self, revision: i64) -> ReadChunkedCommitSizeBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadChunkedCommitSizeBuilder {
+            fields: (revision,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadChunkedCommitSizeBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadChunkedCommitSize {
+        let (revision,) = self.fields;
+        ReadChunkedCommitSize { revision }
     }
 }
 pub struct EnsureRoot<'a> {
@@ -3118,5 +3685,324 @@ impl<'a> HasSubtreeScanBuilder<'a, (&'a [u8], i64, &'a [u8])> {
     pub fn build(self) -> HasSubtreeScan<'a> {
         let (root, entry, path) = self.fields;
         HasSubtreeScan { root, entry, path }
+    }
+}
+pub struct AppendScanNode<'a> {
+    position: i64,
+    pending: i64,
+    node: &'a [u8],
+}
+impl TypedQuery for AppendScanNode<'_> {
+    const NAME: &'static str = "AppendScanNode";
+    const SQL: &'static str =
+        r#"INSERT INTO scan_nodes(position,pending,node) VALUES (:position,:pending,:node)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":pending", &self.pending),
+            (":node", &self.node),
+        ];
+        params
+    }
+}
+impl WriteQuery for AppendScanNode<'_> {}
+impl<'a> AppendScanNode<'a> {
+    pub const fn builder() -> AppendScanNodeBuilder<'a, ((), (), ())> {
+        AppendScanNodeBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AppendScanNodeBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Pending, Node> AppendScanNodeBuilder<'a, ((), Pending, Node)> {
+    pub fn position(self, position: i64) -> AppendScanNodeBuilder<'a, (i64, Pending, Node)> {
+        let ((), pending, node) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, node),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Node> AppendScanNodeBuilder<'a, (Position, (), Node)> {
+    pub fn pending(self, pending: i64) -> AppendScanNodeBuilder<'a, (Position, i64, Node)> {
+        let (position, (), node) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, node),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Pending> AppendScanNodeBuilder<'a, (Position, Pending, ())> {
+    pub fn node(self, node: &'a [u8]) -> AppendScanNodeBuilder<'a, (Position, Pending, &'a [u8])> {
+        let (position, pending, ()) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, node),
+            _phantom,
+        }
+    }
+}
+impl<'a> AppendScanNodeBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> AppendScanNode<'a> {
+        let (position, pending, node) = self.fields;
+        AppendScanNode {
+            position,
+            pending,
+            node,
+        }
+    }
+}
+pub struct ReadScanNodeRow {
+    pub node: Vec<u8>,
+}
+impl ReadScanNodeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { node: row.get(0)? })
+    }
+}
+pub struct ReadScanNode {
+    position: i64,
+}
+impl TypedQuery for ReadScanNode {
+    const NAME: &'static str = "ReadScanNode";
+    const SQL: &'static str = r#"SELECT node FROM scan_nodes WHERE position=:position"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":position", &self.position)];
+        params
+    }
+}
+impl ReadQuery for ReadScanNode {
+    type Row = ReadScanNodeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = ReadScanNodeRow::from_row;
+}
+impl ReadScanNode {
+    pub const fn builder() -> ReadScanNodeBuilder<'static, ((),)> {
+        ReadScanNodeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadScanNodeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadScanNodeBuilder<'a, ((),)> {
+    pub fn position(self, position: i64) -> ReadScanNodeBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadScanNodeBuilder {
+            fields: (position,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadScanNodeBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadScanNode {
+        let (position,) = self.fields;
+        ReadScanNode { position }
+    }
+}
+pub struct NextScanDirectoryRow {
+    pub position: i64,
+    pub node: Vec<u8>,
+}
+impl NextScanDirectoryRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            node: row.get(1)?,
+        })
+    }
+}
+pub struct NextScanDirectory;
+impl TypedQuery for NextScanDirectory {
+    const NAME: &'static str = "NextScanDirectory";
+    const SQL: &'static str =
+        r#"SELECT position,node FROM scan_nodes WHERE pending=1 ORDER BY position LIMIT 1"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
+        params
+    }
+}
+impl ReadQuery for NextScanDirectory {
+    type Row = NextScanDirectoryRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        NextScanDirectoryRow::from_row;
+}
+pub struct StoreScannedDirectory<'a> {
+    node: &'a [u8],
+    position: i64,
+}
+impl TypedQuery for StoreScannedDirectory<'_> {
+    const NAME: &'static str = "StoreScannedDirectory";
+    const SQL: &'static str =
+        r#"UPDATE scan_nodes SET pending=0,node=:node WHERE position=:position"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":node", &self.node), (":position", &self.position)];
+        params
+    }
+}
+impl WriteQuery for StoreScannedDirectory<'_> {}
+impl<'a> StoreScannedDirectory<'a> {
+    pub const fn builder() -> StoreScannedDirectoryBuilder<'a, ((), ())> {
+        StoreScannedDirectoryBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct StoreScannedDirectoryBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Position> StoreScannedDirectoryBuilder<'a, ((), Position)> {
+    pub fn node(self, node: &'a [u8]) -> StoreScannedDirectoryBuilder<'a, (&'a [u8], Position)> {
+        let ((), position) = self.fields;
+        let _phantom = self._phantom;
+        StoreScannedDirectoryBuilder {
+            fields: (node, position),
+            _phantom,
+        }
+    }
+}
+impl<'a, Node> StoreScannedDirectoryBuilder<'a, (Node, ())> {
+    pub fn position(self, position: i64) -> StoreScannedDirectoryBuilder<'a, (Node, i64)> {
+        let (node, ()) = self.fields;
+        let _phantom = self._phantom;
+        StoreScannedDirectoryBuilder {
+            fields: (node, position),
+            _phantom,
+        }
+    }
+}
+impl<'a> StoreScannedDirectoryBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> StoreScannedDirectory<'a> {
+        let (node, position) = self.fields;
+        StoreScannedDirectory { node, position }
+    }
+}
+pub struct RewindScanNodes {
+    first: i64,
+}
+impl TypedQuery for RewindScanNodes {
+    const NAME: &'static str = "RewindScanNodes";
+    const SQL: &'static str = r#"DELETE FROM scan_nodes WHERE position>=:first"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":first", &self.first)];
+        params
+    }
+}
+impl WriteQuery for RewindScanNodes {}
+impl RewindScanNodes {
+    pub const fn builder() -> RewindScanNodesBuilder<'static, ((),)> {
+        RewindScanNodesBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct RewindScanNodesBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> RewindScanNodesBuilder<'a, ((),)> {
+    pub fn first(self, first: i64) -> RewindScanNodesBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        RewindScanNodesBuilder {
+            fields: (first,),
+            _phantom,
+        }
+    }
+}
+impl<'a> RewindScanNodesBuilder<'a, (i64,)> {
+    pub fn build(self) -> RewindScanNodes {
+        let (first,) = self.fields;
+        RewindScanNodes { first }
+    }
+}
+pub struct PageScanNodesRow {
+    pub position: i64,
+    pub node: Vec<u8>,
+}
+impl PageScanNodesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            node: row.get(1)?,
+        })
+    }
+}
+pub struct PageScanNodes {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageScanNodes {
+    const NAME: &'static str = "PageScanNodes";
+    const SQL: &'static str = r#"SELECT position,node FROM scan_nodes WHERE position>:after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageScanNodes {
+    type Row = PageScanNodesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageScanNodesRow::from_row;
+}
+impl PageScanNodes {
+    pub const fn builder() -> PageScanNodesBuilder<'static, ((), ())> {
+        PageScanNodesBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageScanNodesBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageScanNodesBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> PageScanNodesBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageScanNodesBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageScanNodesBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageScanNodesBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> PageScanNodes {
+        let (after, limit) = self.fields;
+        PageScanNodes { after, limit }
     }
 }

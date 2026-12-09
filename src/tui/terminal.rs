@@ -1,3 +1,10 @@
+mod input;
+mod paged;
+
+pub use paged::{INDEXED_MAP_PAGE_SIZE, run_indexed_directory, run_indexed_directory_appearance};
+
+use self::input::MapInput;
+
 use std::{
     collections::HashMap,
     io::{self, IsTerminal},
@@ -9,12 +16,12 @@ use std::{
 
 #[cfg(unix)]
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    event::{DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -37,6 +44,7 @@ use super::{
 };
 use crate::{
     api::Client,
+    appearance::Appearance,
     cleanup::{CleanupMode, CleanupSelection, FilesystemMark},
     config::{Config, Scope},
     index::Revision,
@@ -46,6 +54,10 @@ use crate::{
     snapshot::Snapshot,
     telemetry::{self, KeyValue},
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error("the indexed root exceeds the full snapshot limit")]
+pub struct IndexedMapLimit;
 
 const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
@@ -405,6 +417,7 @@ pub fn run_configured_at(
         palette,
         fps,
         None,
+        false,
     )
 }
 
@@ -452,7 +465,63 @@ pub fn run_roots_configured_at(
         palette,
         fps,
         Some(LocalCleanup { index }),
+        false,
     )
+}
+
+/// Open native roots with the production terminal appearance policy.
+pub fn run_map_configured(
+    snapshots: &[Snapshot],
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    run_map_configured_at(
+        snapshots,
+        options,
+        config,
+        scope,
+        appearance,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+pub fn run_map_configured_at(
+    snapshots: &[Snapshot],
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    let (palette, automatic) = appearance_settings(appearance);
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
+    };
+    configured_map(
+        snapshots,
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
+        automatic,
+    )
+}
+
+fn appearance_settings(appearance: Appearance) -> (TerminalPalette, bool) {
+    #[cfg(windows)]
+    let appearance = Appearance {
+        theme: Some(appearance.resolve_cli()),
+        ..appearance
+    };
+    (appearance.palette(&io::stdout()), appearance.eligible())
 }
 
 struct LocalCleanup {
@@ -482,6 +551,7 @@ pub fn run_local_configured(
         palette,
         fps,
         Some(LocalCleanup { index }),
+        false,
     )
 }
 
@@ -498,31 +568,38 @@ fn configured_map(
     palette: TerminalPalette,
     fps: NonZeroU16,
     local: Option<LocalCleanup>,
+    automatic: bool,
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    with_terminal("the disk map", "map", options.mouse, |terminal, session| {
-        let mut app = MapApp::from_roots(snapshots, options, renderer)
-            .ok_or("the disk map needs at least one root")?;
-        app.set_vim(vim);
-        app.set_config_available(true);
-        app.input.set_types_available(true);
-        app.input.set_workspace_available(true, false);
-        let workspace = Workspace {
-            local: local.is_some(),
-            reconcile: local.and_then(|local| local.index),
-            ..Workspace::default()
-        };
-        event_loop(
-            terminal,
-            session,
-            Some(app),
-            options,
-            Some((config, scope, palette)),
-            Some((workspace, None, palette)),
-            vim,
-            fps,
-        )
-    })
+    with_appearance(
+        "the disk map",
+        "map",
+        options.mouse,
+        automatic,
+        |terminal, session| {
+            let mut app = MapApp::from_roots(snapshots, options, renderer)
+                .ok_or("the disk map needs at least one root")?;
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(true, false);
+            let workspace = Workspace {
+                local: local.is_some(),
+                reconcile: local.and_then(|local| local.index),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 #[expect(
@@ -561,6 +638,70 @@ pub fn run_indexed_with_local_files(
     palette: TerminalPalette,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    indexed_map(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed map launch plus terminal appearance and native scope"
+)]
+pub fn run_indexed_with_local_files_appearance(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    let (palette, automatic) = appearance_settings(appearance);
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
+    };
+    indexed_map(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        automatic,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Indexed map launch settings")]
+fn indexed_map(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    automatic: bool,
+) -> Result<(), FrameError> {
     if local_file_root.is_some() && !client.local_endpoint() {
         return Err("local file actions require a loopback indexed endpoint".into());
     }
@@ -569,31 +710,50 @@ pub fn run_indexed_with_local_files(
         "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
         client.endpoint()
     );
-    with_terminal(&name, "indexed_map", options.mouse, |terminal, session| {
-        let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
-        let workspace = Workspace {
-            client: Some(client),
-            feed: Some(feed),
-            local_file_root,
-            ..Workspace::default()
-        };
-        event_loop(
-            terminal,
-            session,
-            None,
-            options,
-            Some((config, scope, palette)),
-            Some((workspace, Some(renderer), palette)),
-            vim,
-            fps,
-        )
-    })
+    with_appearance(
+        &name,
+        "indexed_map",
+        options.mouse,
+        automatic,
+        |terminal, session| {
+            let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
+            let workspace = Workspace {
+                client: Some(client),
+                feed: Some(feed),
+                local_file_root,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, Some(renderer), palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 fn with_terminal(
     view: &str,
     pane: &'static str,
     mouse: bool,
+    run: impl FnOnce(
+        &mut Terminal<CrosstermBackend<io::Stdout>>,
+        &mut Session,
+    ) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
+    with_appearance(view, pane, mouse, false, run)
+}
+
+fn with_appearance(
+    view: &str,
+    pane: &'static str,
+    mouse: bool,
+    automatic: bool,
     run: impl FnOnce(
         &mut Terminal<CrosstermBackend<io::Stdout>>,
         &mut Session,
@@ -610,6 +770,7 @@ fn with_terminal(
                 )));
             }
             let mut session = Session::default();
+            session.automatic = automatic;
             #[cfg(windows)]
             {
                 session.console = Some(super::console_modes::ConsoleModes::capture()?);
@@ -669,13 +830,14 @@ fn event_loop<R: FrameSource>(
     session: &mut Session,
     mut app: Option<MapApp<'_, R>>,
     options: Options,
-    configuration: Option<(Config, Scope, TerminalPalette)>,
+    mut configuration: Option<(Config, Scope, TerminalPalette)>,
     workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
     mut vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     let interval = frame_interval(fps);
-    let (mut workspace, mut live_renderer, palette) = match workspace {
+    let mut reader = MapInput::new(session.automatic)?;
+    let (mut workspace, mut live_renderer, mut palette) = match workspace {
         Some((workspace, renderer, palette)) => (Some(workspace), renderer, Some(palette)),
         None => (None, None, None),
     };
@@ -704,6 +866,10 @@ fn event_loop<R: FrameSource>(
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             live_state = feed.view.borrow_and_update().clone();
+            if live_state.snapshot_limit {
+                reader.finish()?;
+                return Err(IndexedMapLimit.into());
+            }
             metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace {
@@ -972,6 +1138,7 @@ fn event_loop<R: FrameSource>(
             }
             dirty = false;
             next_draw = now + interval;
+            reader.request()?;
         }
         let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
         let delay = if endpoint.is_some()
@@ -991,12 +1158,29 @@ fn event_loop<R: FrameSource>(
         } else {
             delay
         };
-        if let Some(delay) = delay
-            && !event::poll(delay)?
-        {
-            continue;
+        let (event, theme) = reader.read(delay.map(|delay| Instant::now() + delay))?;
+        if let Some(theme) = theme {
+            if let Some(app) = &mut app {
+                app.set_theme(theme);
+            }
+            if let Some(renderer) = &mut live_renderer {
+                renderer.set_theme(theme);
+            }
+            if let Some(palette) = &mut palette {
+                palette.theme = theme;
+            }
+            if let Some((_, _, palette)) = &mut configuration {
+                palette.theme = theme;
+            }
+            if let Some(view) = &mut config_view {
+                view.set_theme(theme);
+            }
+            dirty = true;
         }
-        let event = event::read()?;
+        let Some(event) = event else { continue };
+        if event == Event::FocusGained {
+            reader.request()?;
+        }
         let kind = metrics::event_kind(&event);
         if let Event::Resize(width, height) = event {
             metrics::viewport(width, height);
@@ -1190,6 +1374,7 @@ fn event_loop<R: FrameSource>(
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    reader.before_handoff()?;
                     workspace.edit(map, session, options.mouse)?;
                     terminal.clear()?;
                     map.reset_input();
@@ -1260,7 +1445,7 @@ fn event_loop<R: FrameSource>(
                     dirty = true;
                 }
             }
-            Outcome::Quit => return Ok(()),
+            Outcome::Quit => return reader.finish().map_err(Into::into),
             _ => {}
         }
     }
@@ -1301,6 +1486,9 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    automatic: bool,
+    #[cfg(unix)]
+    focus: bool,
     #[cfg(not(windows))]
     raw: bool,
     #[cfg(windows)]
@@ -1309,8 +1497,6 @@ struct Session {
     mouse: bool,
     #[cfg(unix)]
     paste: bool,
-    #[cfg(unix)]
-    keyboard_supported: Option<bool>,
     #[cfg(unix)]
     keyboard_active: bool,
 }
@@ -1332,10 +1518,12 @@ impl Session {
         {
             self.paste = true;
             execute!(io::stdout(), EnableBracketedPaste)?;
-            let supported = *self
-                .keyboard_supported
-                .get_or_insert_with(|| terminal::supports_keyboard_enhancement().unwrap_or(false));
-            if supported {
+            if self.automatic {
+                self.focus = true;
+                execute!(io::stdout(), EnableFocusChange)?;
+            }
+            // Push and pop the Kitty mode without a second terminal reader.
+            if std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")) {
                 self.keyboard_active = true;
                 execute!(
                     io::stdout(),
@@ -1360,6 +1548,10 @@ impl Session {
         #[cfg(unix)]
         if std::mem::take(&mut self.keyboard_active) {
             result = result.and(execute!(io::stdout(), PopKeyboardEnhancementFlags));
+        }
+        #[cfg(unix)]
+        if std::mem::take(&mut self.focus) {
+            result = result.and(execute!(io::stdout(), DisableFocusChange));
         }
         #[cfg(unix)]
         if std::mem::take(&mut self.paste) {

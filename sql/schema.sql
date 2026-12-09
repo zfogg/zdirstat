@@ -18,4 +18,9 @@ CREATE TABLE clocks (
     root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, incarnation BLOB,
     PRIMARY KEY(root, path)
 );
-CREATE TABLE commits (revision INTEGER PRIMARY KEY, data BLOB NOT NULL, format INTEGER NOT NULL);
+CREATE TABLE commits (
+    revision INTEGER PRIMARY KEY,
+    data BLOB NOT NULL,
+    format INTEGER NOT NULL,
+    payload_size INTEGER
+);
