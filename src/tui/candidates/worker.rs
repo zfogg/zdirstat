@@ -38,7 +38,7 @@ impl CandidateOutcome {
 }
 
 enum Work {
-    Window(CandidateWindowRequest, Option<CandidateFocus>),
+    Window(CandidateWindowRequest, Option<Box<CandidateFocus>>),
     Search(CandidateSearchRequest),
     Review(CandidateReviewRequest),
 }
@@ -104,7 +104,7 @@ impl CandidateWorker {
     }
 
     pub fn request_refresh(&mut self, request: CandidateRefreshRequest) -> u64 {
-        self.submit(Work::Window(request.window, Some(request.focus)))
+        self.submit(Work::Window(request.window, Some(Box::new(request.focus))))
     }
 
     pub fn request_search(&mut self, request: CandidateSearchRequest) -> u64 {
@@ -234,7 +234,7 @@ async fn execute(
         match work {
             Work::Window(request, focus) => CandidateOutcome::Window(
                 ready
-                    .window(client, scope, request.rank.clone(), focus.as_ref())
+                    .window(client, scope, request.rank.clone(), focus.as_deref())
                     .await
                     .map(Box::new),
             ),

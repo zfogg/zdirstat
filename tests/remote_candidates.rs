@@ -58,6 +58,185 @@ async fn event(worker: &CandidateWorker, generation: u64) -> CandidateEvent {
 }
 
 #[tokio::test]
+async fn group_back_restores_both_parent_windows_and_recenters_after_a_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    let project = root.join("m-project");
+    let outer = project.join("target");
+    let inner = outer.join("m-nested/.pytest_cache");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(project.join("Cargo.toml"), b"[package]").unwrap();
+    fs::write(inner.join("member.pyc"), b"member").unwrap();
+    for directory in [&root, &outer] {
+        for i in 0..258 {
+            fs::write(directory.join(format!("a-{i:04}.pyc")), b"x").unwrap();
+        }
+        fs::write(directory.join("z-tail.pyc"), b"tail").unwrap();
+    }
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let rescan = || {
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let source = read.by_path(&root, &root).unwrap().unwrap().entry;
+        CandidateScope::new(&source, &source, read.watermark()).unwrap()
+    };
+    let scope = rescan();
+    let api = Api::new(index.clone(), Arc::new(FixtureRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut worker = CandidateWorker::start(client).unwrap();
+    let mut pane = CandidatePane::default();
+    let rules = CandidateRules::default();
+    let request = |rank| CandidateWindowRequest {
+        scope: scope.clone(),
+        rules: rules.clone(),
+        rank,
+    };
+    let ids = |pane: &CandidatePane| {
+        let CandidatePaneState::Ready(window) = pane.state() else {
+            panic!("expected a ranked window")
+        };
+        window
+            .page
+            .candidates
+            .iter()
+            .map(|row| row.indexed.entry.id)
+            .collect::<Vec<_>>()
+    };
+    let generation = worker.request_window(request(CandidatePane::first_window()));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    let generation =
+        worker.request_window(request(pane.navigate(CandidateNavigation::Next).unwrap()));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    let root_page = ids(&pane);
+    for _ in 0..2 {
+        assert!(pane.navigate(CandidateNavigation::Down).is_none());
+    }
+    assert_eq!(pane.selected().unwrap().indexed.entry.path, outer);
+    let outer_group = pane.selected().unwrap().indexed.entry.id;
+
+    let generation = worker.request_window(request(
+        pane.navigate(CandidateNavigation::OpenGroup).unwrap(),
+    ));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    let generation =
+        worker.request_window(request(pane.navigate(CandidateNavigation::Next).unwrap()));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    let outer_page = ids(&pane);
+    for _ in 0..2 {
+        assert!(pane.navigate(CandidateNavigation::Down).is_none());
+    }
+    assert_eq!(pane.selected().unwrap().indexed.entry.path, inner);
+    let inner_group = pane.selected().unwrap().indexed.entry.id;
+
+    let generation = worker.request_window(request(
+        pane.navigate(CandidateNavigation::OpenGroup).unwrap(),
+    ));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert!(
+        pane.selected()
+            .unwrap()
+            .indexed
+            .entry
+            .path
+            .ends_with("member.pyc")
+    );
+    let back = pane
+        .group_back_request(scope.clone(), rules.clone())
+        .unwrap();
+    let generation = worker.request_refresh(back);
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert!(pane.in_group());
+    assert_eq!(ids(&pane), outer_page);
+    assert_eq!(pane.selected().unwrap().indexed.entry.id, inner_group);
+
+    let generation = worker.request_window(request(
+        pane.navigate(CandidateNavigation::OpenGroup).unwrap(),
+    ));
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    fs::write(outer.join("a-000a.pyc"), b"new before the inner group").unwrap();
+    let updated = rescan();
+    let back = pane
+        .group_back_request(updated.clone(), rules.clone())
+        .unwrap();
+    let generation = worker.request_refresh(back);
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    let CandidatePaneState::Ready(window) = pane.state() else {
+        panic!("expected re-centered group")
+    };
+    assert_eq!(window.rank.group, Some(outer_group));
+    assert_eq!(window.page.previous, Some(inner_group));
+    assert_eq!(pane.selected().unwrap().indexed.entry.id, inner_group);
+
+    let back = pane
+        .group_back_request(updated.clone(), rules.clone())
+        .unwrap();
+    let generation = worker.request_refresh(back);
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert_eq!(pane.selected().unwrap().indexed.entry.id, outer_group);
+    assert!(!pane.in_group());
+
+    let rank = CandidatePane::first_window();
+    let generation = worker.request_window(CandidateWindowRequest {
+        scope: updated.clone(),
+        rules: rules.clone(),
+        rank,
+    });
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    let rank = pane.navigate(CandidateNavigation::Next).unwrap();
+    let generation = worker.request_window(CandidateWindowRequest {
+        scope: updated.clone(),
+        rules: rules.clone(),
+        rank,
+    });
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert_eq!(ids(&pane), root_page);
+    for _ in 0..2 {
+        assert!(pane.navigate(CandidateNavigation::Down).is_none());
+    }
+    let rank = pane.navigate(CandidateNavigation::OpenGroup).unwrap();
+    let generation = worker.request_window(CandidateWindowRequest {
+        scope: updated.clone(),
+        rules: rules.clone(),
+        rank,
+    });
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    let back = pane.group_back_request(updated.clone(), rules).unwrap();
+    let generation = worker.request_refresh(back);
+    pane.begin(generation, &updated);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert_eq!(ids(&pane), root_page);
+    assert_eq!(pane.selected().unwrap().indexed.entry.id, outer_group);
+    assert!(!pane.in_group());
+    let generation = worker.close();
+    assert!(matches!(
+        event(&worker, generation).await.outcome,
+        CandidateOutcome::Closed(Ok(()))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
 async fn candidate_worker_pages_groups_and_keeps_review_evidence_separate_from_attributed_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("tree");

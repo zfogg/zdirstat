@@ -179,13 +179,13 @@ impl Session {
         rank.scope = Some(scope.browse.path.clone());
         let restored_groups = if let Some(focus) = focus {
             let groups = self.active_groups(client, scope, &focus.groups).await?;
-            rank.group = groups.last().map(|entry| entry.id);
+            rank.group = groups.last().map(|frame| frame.entry.id);
             Some(groups)
         } else {
             None
         };
         let group_entry = if let Some(groups) = &restored_groups {
-            groups.last().cloned()
+            groups.last().map(|frame| frame.entry.clone())
         } else if let Some(id) = rank.group {
             let mut rows = self.lookup(client, scope, vec![id]).await?;
             let group = rows
@@ -198,62 +198,127 @@ impl Session {
             None
         };
         let group_path = group_entry.as_ref().map(|entry| entry.path.as_path());
-        let mut preferred = None;
-        if let Some(focus) = focus
-            && rank.group == focus.groups.last().map(|entry| entry.id)
+        let (rank, page, selected_index) = if let Some(focus) = focus
+            && rank.group == focus.groups.last().map(|frame| frame.entry.id)
             && let Some(entry) = &focus.selected
             && self
                 .contains_selection(client, scope, entry, group_path)
                 .await?
         {
-            let predecessor = self
-                .rank(
-                    client,
-                    scope,
-                    &CandidateRankSpec {
-                        before: Some(entry.id),
-                        limit: 1,
-                        ..rank.clone()
-                    },
-                    group_path,
-                )
-                .await?;
-            rank.after = predecessor.next;
-            preferred = Some(entry.id);
-        }
-        let page = self.rank(client, scope, &rank, group_path).await?;
-        if preferred.is_some()
-            && page.candidates.first().map(|row| row.indexed.entry.id) != preferred
-        {
-            return Err(CandidateError::Inconsistent);
-        }
+            self.position_window(
+                client,
+                scope,
+                rank,
+                group_path,
+                entry,
+                focus.original.as_ref(),
+            )
+            .await?
+        } else {
+            let page = self.rank(client, scope, &rank, group_path).await?;
+            (rank, page, None)
+        };
         Ok(CandidateWindow {
             summary: self.summary.clone(),
             rank,
             page,
             group_entry,
             restored_groups,
+            selected_index,
         })
+    }
+
+    async fn position_window(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        mut rank: CandidateRankSpec,
+        group: Option<&std::path::Path>,
+        preferred: &Entry,
+        original: Option<&CandidateOrigin>,
+    ) -> Result<(CandidateRankSpec, CandidateRanked, Option<usize>), CandidateError> {
+        if let Some(origin) = original
+            && origin.watermark == scope.watermark
+            && origin.rank.group == rank.group
+            && self
+                .replay_cursor_valid(client, scope, &origin.rank, group)
+                .await?
+        {
+            let page = self.rank(client, scope, &origin.rank, group).await?;
+            if let Some(index) = page
+                .candidates
+                .iter()
+                .position(|row| same_entry(&row.indexed.entry, preferred))
+            {
+                return Ok((origin.rank.clone(), page, Some(index)));
+            }
+        }
+        let predecessor = self
+            .rank(
+                client,
+                scope,
+                &CandidateRankSpec {
+                    before: Some(preferred.id),
+                    limit: 1,
+                    ..rank.clone()
+                },
+                group,
+            )
+            .await?;
+        rank.after = predecessor.next;
+        let page = self.rank(client, scope, &rank, group).await?;
+        if !page
+            .candidates
+            .first()
+            .is_some_and(|row| same_entry(&row.indexed.entry, preferred))
+        {
+            return Err(CandidateError::Inconsistent);
+        }
+        Ok((rank, page, Some(0)))
+    }
+
+    async fn replay_cursor_valid(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        rank: &CandidateRankSpec,
+        group: Option<&std::path::Path>,
+    ) -> Result<bool, CandidateError> {
+        let Some(anchor) = rank.after.or(rank.before) else {
+            return Ok(true);
+        };
+        let mut rows = self.lookup(client, scope, vec![anchor]).await?;
+        let Some(row) = rows.pop().flatten() else {
+            return Ok(false);
+        };
+        self.listed(client, scope, &row, group).await
     }
 
     async fn active_groups(
         &self,
         client: &Client,
         scope: &CandidateScope,
-        previous: &[Entry],
-    ) -> Result<Vec<Entry>, CandidateError> {
+        previous: &[CandidateGroup],
+    ) -> Result<Vec<CandidateGroup>, CandidateError> {
         let mut active = Vec::new();
         for chunk in previous.chunks(BATCH) {
             let rows = self
-                .lookup(client, scope, chunk.iter().map(|entry| entry.id).collect())
+                .lookup(
+                    client,
+                    scope,
+                    chunk.iter().map(|frame| frame.entry.id).collect(),
+                )
                 .await?;
             for (before, now) in chunk.iter().zip(rows) {
                 if let Some(group) = now
                     .filter(is_group)
                     .map(|row| row.indexed.entry)
-                    .filter(|entry| entry.object.is_some() && same_entry(entry, before))
+                    .filter(|entry| entry.object.is_some() && same_entry(entry, &before.entry))
                 {
-                    active.push(group);
+                    active.push(CandidateGroup {
+                        entry: group,
+                        origin: before.origin.clone(),
+                    });
                 }
             }
         }
@@ -275,6 +340,16 @@ impl Session {
         else {
             return Ok(false);
         };
+        self.listed(client, scope, &row, group_path).await
+    }
+
+    async fn listed(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        row: &CandidateEvidence,
+        group_path: Option<&std::path::Path>,
+    ) -> Result<bool, CandidateError> {
         if let Some(group) = group_path {
             let path = &row.indexed.entry.path;
             return Ok(path != group && path.starts_with(group));

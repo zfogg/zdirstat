@@ -169,7 +169,20 @@ pub struct CandidateRefreshRequest {
 
 struct CandidateFocus {
     selected: Option<Entry>,
-    groups: Vec<Entry>,
+    groups: Vec<CandidateGroup>,
+    original: Option<CandidateOrigin>,
+}
+
+#[derive(Clone)]
+struct CandidateGroup {
+    entry: Entry,
+    origin: Option<CandidateOrigin>,
+}
+
+#[derive(Clone)]
+struct CandidateOrigin {
+    watermark: Revision,
+    rank: CandidateRankSpec,
 }
 
 #[non_exhaustive]
@@ -178,7 +191,8 @@ pub struct CandidateWindow {
     pub rank: CandidateRankSpec,
     pub page: CandidateRanked,
     group_entry: Option<Entry>,
-    restored_groups: Option<Vec<Entry>>,
+    restored_groups: Option<Vec<CandidateGroup>>,
+    selected_index: Option<usize>,
 }
 
 pub struct CandidateSearchRequest {
