@@ -1449,6 +1449,30 @@ fn poll_page_seek<R: FrameSource>(
     Ok(())
 }
 
+fn page_input_blocked<R: FrameSource>(
+    workspace: Option<&Workspace>,
+    app: Option<&MapApp<'_, R>>,
+    event: &Event,
+) -> bool {
+    workspace.is_some_and(|workspace| workspace.page_loading)
+        && app.is_some_and(|map| !map.help.is_open())
+        && (matches!(event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
+            || matches!(event, Event::Mouse(_)))
+}
+
+fn retry_blocked_refresh<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<'_, R>) {
+    if workspace
+        .refresh_blocked
+        .as_ref()
+        .is_some_and(|plan| !plan.still_matches(&map.state, &map.snapshot))
+    {
+        workspace.refresh_blocked = None;
+        if let Some(feed) = &workspace.paged {
+            feed.refresh();
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The session and single reader are shared by every route"
@@ -2499,13 +2523,7 @@ fn event_loop_inner<R: FrameSource>(
                 continue;
             }
         }
-        if workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.page_loading)
-            && app.as_ref().is_some_and(|map| !map.help.is_open())
-            && (matches!(&event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
-                || matches!(&event, Event::Mouse(_)))
-        {
+        if page_input_blocked(workspace.as_ref(), app.as_ref(), &event) {
             continue;
         }
         let previous_state = if workspace
@@ -2707,16 +2725,8 @@ fn event_loop_inner<R: FrameSource>(
             _ => {}
         }
         requested |= dirty;
-        if let (Some(workspace), Some(map)) = (&mut workspace, &app)
-            && workspace
-                .refresh_blocked
-                .as_ref()
-                .is_some_and(|plan| !plan.still_matches(&map.state, &map.snapshot))
-        {
-            workspace.refresh_blocked = None;
-            if let Some(feed) = &workspace.paged {
-                feed.refresh();
-            }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+            retry_blocked_refresh(workspace, map);
         }
     }
 }
