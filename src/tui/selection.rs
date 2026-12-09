@@ -197,9 +197,18 @@ mod tests {
                 allocated: Bytes::Partial(1024 * 1024),
             },
         };
-        assert_eq!(summary.size(ByteMetric::Apparent, false), "Apparent 1.5 KiB");
-        assert_eq!(summary.compact(ByteMetric::Allocated), "Selection 1f 0d | Alloc 1.0 MiB+");
-        assert_eq!(summary.size(ByteMetric::Allocated, false), "Allocated 1.0 MiB (partial)");
+        assert_eq!(
+            summary.size(ByteMetric::Apparent, false),
+            "Apparent 1.5 KiB"
+        );
+        assert_eq!(
+            summary.compact(ByteMetric::Allocated),
+            "Selection 1f 0d | Alloc 1.0 MiB+"
+        );
+        assert_eq!(
+            summary.size(ByteMetric::Allocated, false),
+            "Allocated 1.0 MiB (partial)"
+        );
     }
 
     #[test]
