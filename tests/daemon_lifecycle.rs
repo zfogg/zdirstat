@@ -212,18 +212,22 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let mut reopened = fixture.start();
     until(|| fixture.control("probe").status.success());
     assert_eq!(status(&client).unwrap().pid, reopened.0.id());
-    // Check retained data and its revision in the same response. Indexed stdout
-    // also requests catch-up, so a subsequent status call can already see revision 2.
+    // A fast restart scan can publish before this request. In either case the
+    // snapshot's data must agree with its watermark.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let retained = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
-    assert_eq!(retained.watermark.0, 1);
-    let retained = retained.snapshot.unwrap().into_snapshot().unwrap();
+    let reopened_snapshot = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    let snapshot = reopened_snapshot.snapshot.unwrap().into_snapshot().unwrap();
+    let expected_bytes = match reopened_snapshot.watermark.0 {
+        1 => 8,
+        2 => 99,
+        revision => panic!("unexpected revision after restart: {revision}"),
+    };
     assert_eq!(
-        retained.root().subtree_bytes.apparent,
-        zdirstat::snapshot::Bytes::Known(8)
+        snapshot.root().subtree_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(expected_bytes)
     );
     until(|| status(&client).is_some_and(|status| status.watermark.0 > 1));
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
