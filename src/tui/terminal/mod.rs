@@ -4130,9 +4130,9 @@ where
             && workspace.paged.is_some()
             && workspace.gap_barrier.is_none()
             && !workspace.page_loading
-            && map.context() == Context::Map
+            && matches!(map.context(), Context::Map | Context::Entries)
             && !map.help.is_open()
-            && let Some(action) = map.input.map_root_action(*key)
+            && let Some(action) = map.input.root_action(map.context(), *key)
             && workspace.source_roots.len() > 1
             && let Some(index) = workspace
                 .source_roots
