@@ -66,8 +66,10 @@ pub(super) async fn tree_search(
     client: &Client,
     request: &SearchFetch,
 ) -> Result<Vec<Vec<crate::snapshot::Entry>>, FrameError> {
-    let mut filters = crate::query::Filters::default();
-    filters.pattern = request.query.pattern;
+    let filters = crate::query::Filters {
+        pattern: request.query.pattern,
+        ..Default::default()
+    };
     let mut query = ScopedSearchRequest {
         root: request.root.clone(),
         browse_id: request.browse,
