@@ -268,6 +268,65 @@ mod paged_host_races {
     }
 
     #[test]
+    fn indexed_review_shortcuts_keep_docker_out_and_general_review_keeps_both() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let marked_path = root.join("marked");
+        let focused_path = root.join("focused");
+        fs::write(&marked_path, b"marked").unwrap();
+        fs::write(&focused_path, b"focused").unwrap();
+        let snapshot = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let marked = snapshot
+            .entries()
+            .find(|entry| entry.path == marked_path)
+            .unwrap();
+        let focused = snapshot
+            .entries()
+            .find(|entry| entry.path == focused_path)
+            .unwrap();
+        let mut selection = CleanupSelection::default();
+        selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
+            "sha256:test",
+        ));
+        for mode in [CleanupMode::Trash, CleanupMode::Permanent] {
+            let (files, docker) = indexed_capture_targets(
+                &selection,
+                Some(mode),
+                false,
+                snapshot.root(),
+                Some(focused),
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path(), focused_path);
+            assert!(docker.is_empty());
+        }
+        selection.flag_filesystem(
+            FilesystemMark::from_indexed(snapshot.root(), marked, vec!["Marked".into()]).unwrap(),
+        );
+        for mode in [CleanupMode::Trash, CleanupMode::Permanent] {
+            let (files, docker) = indexed_capture_targets(
+                &selection,
+                Some(mode),
+                false,
+                snapshot.root(),
+                Some(focused),
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path(), marked_path);
+            assert!(docker.is_empty());
+        }
+        let (files, docker) =
+            indexed_capture_targets(&selection, None, false, snapshot.root(), Some(focused));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), marked_path);
+        assert_eq!(docker.len(), 1);
+        assert_eq!(selection.filesystem().len(), 1);
+        assert_eq!(selection.docker().len(), 1);
+    }
+
+    #[test]
     fn explicit_navigation_refetches_a_frame_received_during_refresh_probe() {
         let old = snapshot(true);
         let next = snapshot(false);

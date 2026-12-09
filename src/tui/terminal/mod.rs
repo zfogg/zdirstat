@@ -170,6 +170,30 @@ struct IndexedModal {
     help: ShortcutHelp,
 }
 
+fn indexed_capture_targets(
+    selection: &CleanupSelection,
+    mode: Option<CleanupMode>,
+    has_types: bool,
+    source: &crate::snapshot::Entry,
+    focused: Option<&crate::snapshot::Entry>,
+) -> (Vec<FilesystemMark>, Vec<crate::docker::DockerObject>) {
+    let mut filesystem = selection.filesystem().to_vec();
+    if mode.is_some()
+        && filesystem.is_empty()
+        && !has_types
+        && let Some(entry) = focused
+        && let Some(mark) = FilesystemMark::from_indexed(source, entry, vec!["Focused path".into()])
+    {
+        filesystem.push(mark);
+    }
+    let docker = if mode.is_some() {
+        Vec::new()
+    } else {
+        selection.docker().to_vec()
+    };
+    (filesystem, docker)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TypeLoadKey {
     source: PathBuf,
@@ -561,21 +585,13 @@ impl Workspace {
         } else {
             None
         };
-        let mut filesystem = self.selection.filesystem().to_vec();
-        if mode.is_some()
-            && filesystem.is_empty()
-            && types.is_none()
-            && let Some(entry) = map.active_entry()
-            && let Some(mark) =
-                FilesystemMark::from_indexed(&source, entry, vec!["Focused path".into()])
-        {
-            filesystem.push(mark);
-        }
-        let docker = if mode.is_some() {
-            Vec::new()
-        } else {
-            self.selection.docker().to_vec()
-        };
+        let (filesystem, docker) = indexed_capture_targets(
+            &self.selection,
+            mode,
+            types.is_some(),
+            &source,
+            map.active_entry(),
+        );
         if filesystem.is_empty() && types.is_none() && docker.is_empty() {
             self.file_message = Some("No eligible selection to review".into());
             return Ok(());
