@@ -99,6 +99,31 @@ impl IndexedMarks {
         self.count == 0
     }
 
+    /// Add a page returned by the pinned type-members endpoint.
+    pub fn append_type_members(
+        &mut self,
+        root: &Path,
+        page: &crate::api::TypeMembers,
+    ) -> io::Result<()> {
+        if page.entries.len() > PAGE_LIMIT {
+            return Err(error("mark page exceeds the limit"));
+        }
+        let marks: Vec<_> = page
+            .entries
+            .iter()
+            .map(|member| {
+                let entry = &member.indexed.entry;
+                SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }
+            })
+            .collect();
+        self.append(root, page.watermark, &marks)
+    }
+
     /// Add one bounded source page atomically.
     pub fn append(
         &mut self,
