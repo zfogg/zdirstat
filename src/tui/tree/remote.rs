@@ -301,7 +301,20 @@ impl RemoteTree {
             // Saved identities do not include IDs; an evicted stale item may
             // otherwise be restored after the barrier is cleared.
             self.saved_cursor.clear();
+            self.saved_expanded.clear();
+            self.saved_revision = None;
             self.before_search_restoration = None;
+            self.before_search_revision = None;
+            let unknown_path = self.invalidated.values().any(Option::is_none);
+            let stale: Vec<_> = self
+                .expanded
+                .iter()
+                .copied()
+                .filter(|id| *id != self.root && (unknown_path || self.invalid_entry(*id)))
+                .collect();
+            for id in stale {
+                self.expanded.remove(&id);
+            }
         }
         if self.invalid_entry(self.root) {
             return false;
@@ -312,13 +325,6 @@ impl RemoteTree {
                 .get(&self.selected)
                 .and_then(|entry| entry.parent)
                 .unwrap_or(self.root);
-        }
-        if self
-            .before_search
-            .as_ref()
-            .is_some_and(|(id, _)| self.invalid_entry(*id))
-        {
-            self.before_search = None;
         }
         true
     }
@@ -379,6 +385,7 @@ impl RemoteTree {
         self.saved_expanded = if same_root {
             self.expanded
                 .iter()
+                .filter(|id| !self.invalid_entry(**id))
                 .filter_map(|id| self.entries.get(id))
                 .map(Identity::of)
                 .collect()

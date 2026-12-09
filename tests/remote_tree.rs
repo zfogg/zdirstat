@@ -1294,6 +1294,48 @@ fn invalidated_tree_cursor_cannot_be_reselected_until_new_revision() {
 }
 
 #[test]
+fn invalidated_expansion_is_not_restored_after_search_or_revision() {
+    use zdirstat::tui::{
+        paged_projection::IdentityChange,
+        tree::{Expansion, TreeQuery},
+    };
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 10);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 10);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "file".into(),
+            pattern: false,
+        }),
+        10,
+    );
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: directory.id,
+        disappeared: false,
+        replaced: true,
+        moved: false,
+        unresolved: false,
+    }]));
+    tree.action(TreeAction::SetQuery(Default::default()), 10);
+    assert_eq!(tree.cursor(), root.id);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        !tree
+            .pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id)
+    );
+}
+
+#[test]
 fn invalidated_browse_root_remains_blocked_until_explicit_rebuild() {
     use zdirstat::tui::paged_projection::IdentityChange;
     let snapshot = fixture::snapshot(Path::new("root"));
