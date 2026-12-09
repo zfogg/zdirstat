@@ -748,6 +748,9 @@ fn event_loop<R: FrameSource>(
                 dirty = true;
             }
             workspace.tree_requests.extend(tree.pending_requests());
+            workspace
+                .tree_requests
+                .retain(|request| tree.request_is_current(request));
             if workspace.tree_page.is_none()
                 && let Some(request) = workspace.tree_requests.pop_front()
                 && let Some(client) = workspace.client.clone()
