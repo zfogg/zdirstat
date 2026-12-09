@@ -890,8 +890,17 @@ fn with_terminal_appearance(
                     "{view} requires an interactive terminal"
                 )));
             }
+            #[cfg(unix)]
+            let mut session = Session {
+                automatic,
+                ..Session::default()
+            };
+            #[cfg(not(unix))]
             let mut session = Session::default();
-            session.automatic = automatic;
+            #[cfg(not(unix))]
+            {
+                session.automatic = automatic;
+            }
             #[cfg(windows)]
             {
                 session.console = Some(super::console_modes::ConsoleModes::capture()?);
