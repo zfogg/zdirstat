@@ -126,6 +126,7 @@ impl Member {
 
 #[derive(Debug)]
 pub(super) struct CheckedTarget {
+    resolved_root: PathBuf,
     ancestors: Vec<Member>,
     // Directories sort before their descendants. The first entry is the target.
     members: Vec<Member>,
@@ -186,23 +187,39 @@ impl CheckedTarget {
         if entry.coverage != Coverage::Complete {
             return Err(INVALID);
         }
-        Ok(Self { ancestors, members })
+        let resolved_root =
+            fs::canonicalize(&root.path).map_err(|_| "could not resolve the local scan root")?;
+        Ok(Self {
+            resolved_root,
+            ancestors,
+            members,
+        })
     }
 
     pub(super) fn root(&self) -> &Path {
         &self.ancestors[0].path
     }
 
-    fn validate_ancestors(&self) -> Result<Mount, CleanupOutcome> {
+    pub(super) fn refresh_scope_matches(&self) -> bool {
+        self.validate_root().is_ok()
+    }
+
+    fn validate_root(&self) -> Result<Mount, CleanupOutcome> {
         let root = self.root();
         let canonical = fs::canonicalize(root).map_err(|error| io_outcome(root, error))?;
-        if dunce::simplified(&canonical) != dunce::simplified(root) {
+        if dunce::simplified(&canonical) != dunce::simplified(&self.resolved_root) {
             return Err(CleanupOutcome::Changed(format!(
                 "scan root redirected at {root:?}"
             )));
         }
         let mount = mount_id(root).map_err(|error| io_outcome(root, error))?;
-        for ancestor in &self.ancestors {
+        self.ancestors[0].check(mount, false)?;
+        Ok(mount)
+    }
+
+    fn validate_ancestors(&self) -> Result<Mount, CleanupOutcome> {
+        let mount = self.validate_root()?;
+        for ancestor in &self.ancestors[1..] {
             ancestor.check(mount, false)?;
         }
         Ok(mount)
