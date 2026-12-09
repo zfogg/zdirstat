@@ -55,6 +55,67 @@ pub(super) fn validate_paged_commit(
 /// Apply a complete semantic revision atomically. Empty progress pages do not
 /// complete a revision; only the explicit end event paired with a final cursor
 /// may commit the private reducer transaction.
+struct IssueFragment {
+    length: u64,
+    offset: u64,
+    utf8_tail: Vec<u8>,
+}
+
+impl IssueFragment {
+    fn chunk(&mut self, offset: u64, data_hex: &str) -> Result<(), &'static str> {
+        if offset != self.offset || data_hex.is_empty() || data_hex.len() > 128 * 1024 {
+            return Err("Invalid scan issue fragment");
+        }
+        let bytes = hex::decode(data_hex).map_err(|_| "Invalid scan issue fragment encoding")?;
+        self.offset = self
+            .offset
+            .checked_add(bytes.len() as u64)
+            .ok_or("Scan issue length overflow")?;
+        if self.offset > self.length {
+            return Err("Scan issue exceeds declared length");
+        }
+        self.utf8_tail.extend_from_slice(&bytes);
+        match std::str::from_utf8(&self.utf8_tail) {
+            Ok(_) => self.utf8_tail.clear(),
+            Err(error)
+                if error.error_len().is_none()
+                    && self.utf8_tail.len() - error.valid_up_to() <= 3 =>
+            {
+                self.utf8_tail.drain(..error.valid_up_to());
+            }
+            Err(_) => return Err("Invalid scan issue UTF-8"),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod semantic_fragment_tests {
+    use super::IssueFragment;
+
+    #[test]
+    fn validates_fragment_offsets_limits_and_split_utf8() {
+        let mut issue = IssueFragment {
+            length: 4,
+            offset: 0,
+            utf8_tail: Vec::new(),
+        };
+        issue.chunk(0, "61e282").unwrap();
+        assert_eq!(issue.utf8_tail, [0xe2, 0x82]);
+        issue.chunk(3, "ac").unwrap();
+        assert_eq!(issue.offset, issue.length);
+        assert!(issue.utf8_tail.is_empty());
+        assert!(issue.chunk(3, "61").is_err());
+        let mut invalid = IssueFragment {
+            length: 2,
+            offset: 0,
+            utf8_tail: Vec::new(),
+        };
+        assert!(invalid.chunk(0, "ff61").is_err());
+        assert!(invalid.chunk(0, &"00".repeat(65537)).is_err());
+    }
+}
+
 async fn apply_semantic_revision(
     client: &Client,
     stream: &mut Subscription,
@@ -86,11 +147,12 @@ async fn apply_semantic_revision(
     let mut reference = false;
     let mut root_scan = false;
     let mut subtree_scan = false;
+    let mut issue = None::<IssueFragment>;
     loop {
         let previous_cursor = cursor.clone();
         let continuation = cursor.is_some();
         let page = client
-            .semantic_replay(&SemanticReplayRequest {
+            .semantic_replay_v2(&SemanticReplayRequest {
                 revision,
                 ordinal,
                 cursor,
@@ -137,8 +199,32 @@ async fn apply_semantic_revision(
                     }
                     in_scan = true;
                 }
-                SemanticEvent::ScanIssue(_) if in_root && in_scan => {}
-                SemanticEvent::ScanEnd if in_root && in_scan => in_scan = false,
+                SemanticEvent::ScanIssue(_) if in_root && in_scan && issue.is_none() => {}
+                SemanticEvent::ScanIssueBegin { message_bytes, .. }
+                    if in_root && in_scan && issue.is_none() && message_bytes > 64 * 1024 =>
+                {
+                    issue = Some(IssueFragment {
+                        length: message_bytes,
+                        offset: 0,
+                        utf8_tail: Vec::new(),
+                    });
+                }
+                SemanticEvent::ScanIssueChunk { offset, data_hex }
+                    if in_root && in_scan && issue.is_some() =>
+                {
+                    issue
+                        .as_mut()
+                        .unwrap()
+                        .chunk(offset, &data_hex)
+                        .map_err(invalid)?;
+                }
+                SemanticEvent::ScanIssueEnd if in_root && in_scan && issue.is_some() => {
+                    let finished = issue.take().unwrap();
+                    if finished.offset != finished.length || !finished.utf8_tail.is_empty() {
+                        return Err(invalid("Incomplete scan issue fragment"));
+                    }
+                }
+                SemanticEvent::ScanEnd if in_root && in_scan && issue.is_none() => in_scan = false,
                 SemanticEvent::RootEnd if in_root && reference && !in_scan => {
                     transaction
                         .end_root()
