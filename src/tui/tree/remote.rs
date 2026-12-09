@@ -18,6 +18,8 @@ pub struct DirectoryFetch {
     pub root: PathBuf,
     pub directory: EntryId,
     pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub last: bool,
     pub sort: TreeSort,
     pub metric: ByteMetric,
     pub limit: u32,
@@ -29,6 +31,8 @@ pub struct DirectoryResult {
     pub directory: Entry,
     pub children: Vec<Entry>,
     pub next: Option<EntryId>,
+    pub previous: Option<EntryId>,
+    pub total: u64,
 }
 
 /// The host resolves all search pages and ancestor chains at this revision.
@@ -70,12 +74,26 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WindowDirection {
+    #[default]
+    First,
+    After(EntryId),
+    Before(EntryId),
+    Last,
+}
+
 #[derive(Default)]
 struct Children {
-    entries: Vec<Entry>,
+    members: Vec<EntryId>,
     next: Option<EntryId>,
+    previous: Option<EntryId>,
+    total: Option<u64>,
     requested: Option<DirectoryFetch>,
-    complete: bool,
+    loaded: bool,
+    fetch: Option<WindowDirection>,
+    select_on_arrival: bool,
+    navigation_origin: Option<EntryId>,
 }
 
 /// A row is either an actual entry or an explicit indication that the
@@ -91,6 +109,11 @@ pub enum RemoteRow<'a> {
         parent: EntryId,
         depth: usize,
     },
+    Gap {
+        parent: EntryId,
+        depth: usize,
+        before: bool,
+    },
 }
 
 pub struct RemoteTree {
@@ -104,6 +127,10 @@ pub struct RemoteTree {
     expanded: BTreeSet<EntryId>,
     selected: EntryId,
     first_row: usize,
+    viewport_height: usize,
+    end_pending: bool,
+    page_pending: Option<(bool, usize)>,
+    continuing_page: bool,
     metric: ByteMetric,
     sort: TreeSort,
     query: TreeQuery,
@@ -146,6 +173,10 @@ impl RemoteTree {
             expanded: BTreeSet::from([root_id]),
             selected: root_id,
             first_row: 0,
+            viewport_height: 1,
+            end_pending: false,
+            page_pending: None,
+            continuing_page: false,
             metric,
             sort: TreeSort::Size,
             query: TreeQuery::default(),
@@ -242,6 +273,8 @@ impl RemoteTree {
         self.expanded.clear();
         self.expanded.insert(self.root);
         self.first_row = 0;
+        self.end_pending = false;
+        self.page_pending = None;
         self.search_matches.clear();
         self.search_context.clear();
         self.before_search = None;
@@ -342,13 +375,25 @@ impl RemoteTree {
         }
         for &directory in &self.expanded {
             let state = self.children.entry(directory).or_default();
-            if !state.complete && state.requested.is_none() {
+            if state.requested.is_none() && (!state.loaded || state.fetch.is_some()) {
+                let direction = state.fetch.take().unwrap_or_default();
+                if state.loaded && state.navigation_origin.is_none() {
+                    state.navigation_origin = Some(self.selected);
+                }
                 let request = DirectoryFetch {
                     generation: self.generation,
                     revision: self.revision,
                     root: self.source_root.clone(),
                     directory,
-                    after: state.next,
+                    after: match direction {
+                        WindowDirection::After(id) => Some(id),
+                        _ => None,
+                    },
+                    before: match direction {
+                        WindowDirection::Before(id) => Some(id),
+                        _ => None,
+                    },
+                    last: direction == WindowDirection::Last,
                     sort: self.sort,
                     metric: self.metric,
                     limit: 256,
@@ -366,6 +411,15 @@ impl RemoteTree {
             && state.requested.as_ref() == Some(request)
         {
             state.requested = None;
+            state.fetch = Some(if request.last {
+                WindowDirection::Last
+            } else if let Some(before) = request.before {
+                WindowDirection::Before(before)
+            } else if let Some(after) = request.after {
+                WindowDirection::After(after)
+            } else {
+                WindowDirection::First
+            });
         }
     }
 
@@ -388,6 +442,16 @@ impl RemoteTree {
         if state.requested.as_ref() != Some(request) {
             return Err(FetchError::Stale);
         }
+        if state
+            .navigation_origin
+            .is_some_and(|id| id != self.selected)
+        {
+            let state = self.children.get_mut(&request.directory).unwrap();
+            state.requested = None;
+            state.navigation_origin = None;
+            state.select_on_arrival = false;
+            return Err(FetchError::Stale);
+        }
         let parent = self
             .entries
             .get(&request.directory)
@@ -406,14 +470,18 @@ impl RemoteTree {
                         .entries
                         .get(&entry.id)
                         .is_some_and(|existing| existing != entry)
-                    || state
-                        .entries
-                        .iter()
-                        .any(|prior| prior.id == entry.id || prior.path == entry.path)
             })
             || page
                 .next
                 .is_some_and(|next| page.children.last().is_none_or(|entry| entry.id != next))
+            || page.previous.is_some_and(|previous| {
+                page.children
+                    .first()
+                    .is_none_or(|entry| entry.id != previous)
+            })
+            || page.children.len() as u64 > page.total
+            || state.total.is_some_and(|total| total != page.total)
+            || (page.children.is_empty() && (page.next.is_some() || page.previous.is_some()))
         {
             return Err(FetchError::InvalidPage);
         }
@@ -426,51 +494,124 @@ impl RemoteTree {
         {
             return Err(FetchError::InvalidPage);
         }
-        let state = self.children.get_mut(&request.directory).unwrap();
-        state.entries.extend(page.children);
-        state.next = page.next;
-        state.requested = None;
-        if state.next.is_none() {
-            state.complete = true;
-            let entries = std::mem::take(&mut state.entries);
-            for entry in entries {
-                if entry.kind == EntryKind::Directory
-                    && self
-                        .recursive
-                        .iter()
-                        .any(|path| entry.path.starts_with(path))
-                {
-                    self.expanded.insert(entry.id);
+        let old_members = self.children[&request.directory].members.clone();
+        let new_members: BTreeSet<_> = page.children.iter().map(|entry| entry.id).collect();
+        let evicted_paths: Vec<_> = old_members
+            .iter()
+            .filter(|id| !new_members.contains(id))
+            .filter_map(|id| self.entries.get(id).map(|entry| entry.path.clone()))
+            .collect();
+        let evicted: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| {
+                evicted_paths
+                    .iter()
+                    .any(|path| entry.path.starts_with(path))
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for id in evicted {
+            if self.expanded.remove(&id)
+                && let Some(entry) = self.entries.get(&id)
+            {
+                let identity = Identity::of(entry);
+                if !self.saved_expanded.contains(&identity) {
+                    self.saved_expanded.push(identity);
                 }
-                if self.saved_expanded.iter().any(|old| old.matches(&entry)) {
-                    self.expanded.insert(entry.id);
-                }
-                if let Some(rank) = self.saved_cursor.iter().position(|old| old.matches(&entry)) {
-                    let current_rank = self
-                        .entries
-                        .get(&self.selected)
-                        .and_then(|current| {
-                            self.saved_cursor
-                                .iter()
-                                .position(|old| old.matches(current))
-                        })
-                        .unwrap_or(usize::MAX);
-                    if rank < current_rank {
-                        self.selected = entry.id;
-                    }
-                }
-                self.entries.insert(entry.id, entry);
             }
+            self.entries.remove(&id);
+            self.children.remove(&id);
+        }
+        let state = self.children.get_mut(&request.directory).unwrap();
+        let select_on_arrival = state.select_on_arrival;
+        state.members = page.children.iter().map(|entry| entry.id).collect();
+        state.next = page.next;
+        state.previous = page.previous;
+        state.total = Some(page.total);
+        state.requested = None;
+        state.loaded = true;
+        state.select_on_arrival = false;
+        state.navigation_origin = None;
+        let target = if request.before.is_some() || request.last {
+            page.children.last().map(|entry| entry.id)
+        } else {
+            page.children.first().map(|entry| entry.id)
+        };
+        for entry in page.children {
+            if entry.kind == EntryKind::Directory
+                && self
+                    .recursive
+                    .iter()
+                    .any(|path| entry.path.starts_with(path))
+            {
+                self.expanded.insert(entry.id);
+            }
+            if self.saved_expanded.iter().any(|old| old.matches(&entry)) {
+                self.expanded.insert(entry.id);
+            }
+            if let Some(rank) = self.saved_cursor.iter().position(|old| old.matches(&entry)) {
+                let current_rank = self
+                    .entries
+                    .get(&self.selected)
+                    .and_then(|current| {
+                        self.saved_cursor
+                            .iter()
+                            .position(|old| old.matches(current))
+                    })
+                    .unwrap_or(usize::MAX);
+                if rank < current_rank {
+                    self.selected = entry.id;
+                }
+            }
+            self.entries.insert(entry.id, entry);
+        }
+        if select_on_arrival {
+            self.selected = target.unwrap_or(request.directory);
+        } else {
+            let parent_path = &self.entries[&request.directory].path;
+            let desired = self
+                .saved_cursor
+                .iter()
+                .find(|identity| identity.path.parent() == Some(parent_path.as_path()));
+            if let Some(desired) = desired
+                && !self.children[&request.directory]
+                    .members
+                    .iter()
+                    .any(|id| desired.matches(&self.entries[id]))
+                && let Some(next) = self.children[&request.directory].next
+            {
+                self.children.get_mut(&request.directory).unwrap().fetch =
+                    Some(WindowDirection::After(next));
+            }
+        }
+        self.fit_viewport(self.viewport_height);
+        if self.end_pending {
+            self.action(TreeAction::Move(TreeMotion::Last), self.viewport_height);
+        }
+        if let Some((backwards, remaining)) = self.page_pending.take()
+            && remaining > 1
+        {
+            let viewport = self.viewport_height;
+            self.continuing_page = true;
+            self.action(
+                TreeAction::Move(if backwards {
+                    TreeMotion::PageUp
+                } else {
+                    TreeMotion::PageDown
+                }),
+                remaining - 1,
+            );
+            self.continuing_page = false;
+            self.viewport_height = viewport;
+            self.fit_viewport(viewport);
         }
         Ok(())
     }
 
     fn ordered_children(&self, parent: EntryId) -> Vec<&Entry> {
         if self.query.text.is_empty()
-            && !self
-                .children
-                .get(&parent)
-                .is_some_and(|state| state.complete)
+            && !self.children.get(&parent).is_some_and(|state| state.loaded)
         {
             return Vec::new();
         }
@@ -479,7 +620,13 @@ impl RemoteTree {
             .values()
             .filter(|entry| {
                 entry.parent == Some(parent)
-                    && (self.query.text.is_empty() || self.search_context.contains(&entry.id))
+                    && if self.query.text.is_empty() {
+                        self.children
+                            .get(&parent)
+                            .is_some_and(|state| state.members.contains(&entry.id))
+                    } else {
+                        self.search_context.contains(&entry.id)
+                    }
             })
             .collect();
         children.sort_unstable_by(|left, right| {
@@ -498,9 +645,24 @@ impl RemoteTree {
     }
 
     pub fn visible(&self) -> Vec<RemoteRow<'_>> {
+        enum Item {
+            Entry(EntryId, usize),
+            Gap(EntryId, usize, bool),
+        }
         let mut rows = Vec::new();
-        let mut stack = vec![(self.root, 0)];
-        while let Some((id, depth)) = stack.pop() {
+        let mut stack = vec![Item::Entry(self.root, 0)];
+        while let Some(item) = stack.pop() {
+            let (id, depth) = match item {
+                Item::Gap(parent, depth, before) => {
+                    rows.push(RemoteRow::Gap {
+                        parent,
+                        depth,
+                        before,
+                    });
+                    continue;
+                }
+                Item::Entry(id, depth) => (id, depth),
+            };
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
@@ -510,23 +672,40 @@ impl RemoteTree {
                 depth,
                 expanded,
             });
-            if expanded {
-                if (!self.query.text.is_empty() && !self.search_ready)
-                    || (self.query.text.is_empty()
-                        && !self.children.get(&id).is_some_and(|state| state.complete))
-                {
-                    rows.push(RemoteRow::Loading {
-                        parent: id,
-                        depth: depth + 1,
-                    });
-                } else {
-                    stack.extend(
-                        self.ordered_children(id)
-                            .into_iter()
-                            .rev()
-                            .map(|entry| (entry.id, depth + 1)),
-                    );
-                }
+            if !expanded {
+                continue;
+            }
+            if (!self.query.text.is_empty() && !self.search_ready)
+                || (self.query.text.is_empty()
+                    && !self.children.get(&id).is_some_and(|state| state.loaded))
+            {
+                rows.push(RemoteRow::Loading {
+                    parent: id,
+                    depth: depth + 1,
+                });
+                continue;
+            }
+            if self.query.text.is_empty()
+                && self
+                    .children
+                    .get(&id)
+                    .is_some_and(|state| state.next.is_some())
+            {
+                stack.push(Item::Gap(id, depth + 1, false));
+            }
+            stack.extend(
+                self.ordered_children(id)
+                    .into_iter()
+                    .rev()
+                    .map(|entry| Item::Entry(entry.id, depth + 1)),
+            );
+            if self.query.text.is_empty()
+                && self
+                    .children
+                    .get(&id)
+                    .is_some_and(|state| state.previous.is_some())
+            {
+                stack.push(Item::Gap(id, depth + 1, true));
             }
         }
         rows
@@ -554,8 +733,35 @@ impl RemoteTree {
         }
     }
 
+    fn request_gap(&mut self, parent: EntryId, before: bool, last: bool) {
+        let Some(state) = self.children.get_mut(&parent) else {
+            return;
+        };
+        if state.requested.is_some() || state.fetch.is_some() {
+            return;
+        }
+        state.fetch = if last {
+            Some(WindowDirection::Last)
+        } else if before {
+            state.previous.map(WindowDirection::Before)
+        } else {
+            state.next.map(WindowDirection::After)
+        };
+        state.select_on_arrival = state.fetch.is_some();
+        state.navigation_origin = state.fetch.map(|_| self.selected);
+    }
+
     pub fn action(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
         let prior = self.selected;
+        self.viewport_height = height.max(1);
+        if !self.continuing_page {
+            self.page_pending = None;
+        }
+        if matches!(&action, TreeAction::Move(motion) if *motion != TreeMotion::Last)
+            || matches!(&action, TreeAction::Reveal(_) | TreeAction::SetQuery(_))
+        {
+            self.end_pending = false;
+        }
         let user_navigation = matches!(&action, TreeAction::Move(_) | TreeAction::Reveal(_));
         match action {
             TreeAction::Move(motion) => {
@@ -566,6 +772,63 @@ impl RemoteTree {
                         |row| matches!(row, RemoteRow::Entry { entry, .. } if entry.id == prior),
                     )
                     .unwrap_or(0);
+                if matches!(motion, TreeMotion::PageUp | TreeMotion::PageDown) {
+                    let backwards = motion == TreeMotion::PageUp;
+                    let indices: Box<dyn Iterator<Item = usize>> = if backwards {
+                        Box::new((0..index).rev())
+                    } else {
+                        Box::new(index + 1..rows.len())
+                    };
+                    let mut targets = Vec::new();
+                    let mut boundary = None;
+                    for i in indices {
+                        match rows[i] {
+                            RemoteRow::Entry { entry, .. } => {
+                                targets.push(entry.id);
+                                if targets.len() == height.max(1) {
+                                    break;
+                                }
+                            }
+                            RemoteRow::Gap { parent, before, .. } => {
+                                boundary = Some((parent, before));
+                                break;
+                            }
+                            RemoteRow::Loading { .. } => break,
+                        }
+                    }
+                    if let Some((parent, before)) = boundary {
+                        if let Some(&target) = targets.last() {
+                            self.selected = target;
+                        }
+                        self.page_pending = Some((backwards, height.max(1) - targets.len()));
+                        self.request_gap(parent, before, false);
+                        self.fit_viewport(height);
+                        return (self.selected != prior)
+                            .then_some(PaneIntent::RevealEntry(self.selected));
+                    }
+                }
+                let gap = match motion {
+                    TreeMotion::Down | TreeMotion::PageDown => rows.get(index + 1),
+                    TreeMotion::Up | TreeMotion::PageUp => {
+                        index.checked_sub(1).and_then(|i| rows.get(i))
+                    }
+                    TreeMotion::Last => rows.last(),
+                    _ => None,
+                };
+                if let Some(RemoteRow::Gap { parent, before, .. }) = gap {
+                    let (parent, before) = (*parent, *before);
+                    if motion == TreeMotion::Last {
+                        self.end_pending = true;
+                    }
+                    self.request_gap(parent, before, motion == TreeMotion::Last);
+                    return None;
+                }
+                if motion == TreeMotion::Last
+                    && matches!(rows.last(), Some(RemoteRow::Loading { .. }))
+                {
+                    self.end_pending = true;
+                    return None;
+                }
                 let entry_at = |i: usize| match rows.get(i) {
                     Some(RemoteRow::Entry { entry, .. }) => Some(entry.id),
                     _ => None,
@@ -576,27 +839,30 @@ impl RemoteTree {
                         .take_while(|&i| !matches!(rows[i], RemoteRow::Loading { .. }))
                         .find_map(entry_at),
                     TreeMotion::First => entry_at(0),
-                    TreeMotion::Last
-                        if !rows
-                            .iter()
-                            .any(|row| matches!(row, RemoteRow::Loading { .. })) =>
-                    {
-                        (0..rows.len()).rev().find_map(entry_at)
-                    }
+                    TreeMotion::Last => (0..rows.len()).rev().find_map(entry_at),
                     TreeMotion::PageUp => (0..index)
                         .rev()
-                        .take_while(|&i| !matches!(rows[i], RemoteRow::Loading { .. }))
+                        .take_while(|&i| {
+                            !matches!(rows[i], RemoteRow::Loading { .. } | RemoteRow::Gap { .. })
+                        })
                         .filter_map(entry_at)
                         .nth(height.max(1) - 1)
                         .or_else(|| {
                             (0..index)
                                 .rev()
-                                .take_while(|&i| !matches!(rows[i], RemoteRow::Loading { .. }))
+                                .take_while(|&i| {
+                                    !matches!(
+                                        rows[i],
+                                        RemoteRow::Loading { .. } | RemoteRow::Gap { .. }
+                                    )
+                                })
                                 .filter_map(entry_at)
                                 .last()
                         }),
                     TreeMotion::PageDown => (index + 1..rows.len())
-                        .take_while(|&i| !matches!(rows[i], RemoteRow::Loading { .. }))
+                        .take_while(|&i| {
+                            !matches!(rows[i], RemoteRow::Loading { .. } | RemoteRow::Gap { .. })
+                        })
                         .filter_map(entry_at)
                         .take(height.max(1))
                         .last(),
@@ -646,6 +912,9 @@ impl RemoteTree {
                 };
                 if let Some(id) = target {
                     self.selected = id;
+                }
+                if motion == TreeMotion::Last {
+                    self.end_pending = false;
                 }
             }
             TreeAction::Reveal(id) => {
@@ -698,12 +967,9 @@ impl RemoteTree {
             TreeAction::SetSort(sort) => {
                 if self.sort != sort {
                     self.sort = sort;
-                    self.generation = self.generation.wrapping_add(1);
-                    for state in self.children.values_mut().filter(|state| !state.complete) {
-                        *state = Children::default();
-                    }
-                    if let Some(request) = &mut self.search_request {
-                        request.generation = self.generation;
+                    if self.query.text.is_empty() {
+                        let root = self.entries[&self.root].clone();
+                        let _ = self.reset_revision(root, self.revision);
                     }
                 }
             }
@@ -876,7 +1142,12 @@ impl RemoteTreeWidget<'_> {
                 expanded,
             } = row
             else {
-                write(buf, name, "  Loading...", self.base);
+                let label = match row {
+                    RemoteRow::Gap { before: true, .. } => "  ... previous entries",
+                    RemoteRow::Gap { before: false, .. } => "  ... more entries",
+                    _ => "  Loading...",
+                };
+                write(buf, name, label, self.base);
                 continue;
             };
             let selected = entry.id == self.state.cursor();

@@ -27,6 +27,10 @@ fn page(
         DirectoryResult {
             revision: request.revision,
             directory: parent.clone(),
+            previous: request
+                .after
+                .and_then(|_| entries.first().map(|entry| entry.id)),
+            total: 300,
             children: entries,
             next,
         },
@@ -35,7 +39,8 @@ fn page(
 }
 
 #[test]
-fn incomplete_siblings_are_labeled_until_every_page_is_validated() {
+fn loaded_window_exposes_an_explicit_gap() {
+    use zdirstat::tui::tree::TreeMotion;
     let snapshot = fixture::snapshot(Path::new("root"));
     let root = snapshot.root().clone();
     let children: Vec<_> = snapshot
@@ -43,10 +48,8 @@ fn incomplete_siblings_are_labeled_until_every_page_is_validated() {
         .filter(|entry| entry.parent == Some(root.id))
         .cloned()
         .collect();
-    assert!(children.len() >= 2);
     let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
     let request = tree.pending_requests().pop().unwrap();
-    assert!(matches!(tree.visible()[1], RemoteRow::Loading { .. }));
     page(
         &mut tree,
         &request,
@@ -54,30 +57,25 @@ fn incomplete_siblings_are_labeled_until_every_page_is_validated() {
         vec![children[0].clone()],
         Some(children[0].id),
     );
-    assert!(matches!(tree.visible()[1], RemoteRow::Loading { .. }));
+    assert!(
+        tree.visible()
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Gap { before: false, .. }))
+    );
+    tree.action(TreeAction::Reveal(children[0].id), 4);
+    tree.action(TreeAction::Move(TreeMotion::Down), 4);
     let request = tree.pending_requests().pop().unwrap();
     assert_eq!(request.after, Some(children[0].id));
     page(&mut tree, &request, &root, children[1..].to_vec(), None);
     assert!(
         tree.visible()
             .iter()
-            .all(|row| matches!(row, RemoteRow::Entry { .. }))
+            .any(|row| matches!(row, RemoteRow::Gap { before: true, .. }))
     );
-    tree.action(TreeAction::SetSort(TreeSort::Name), 4);
-    let paths: Vec<_> = tree
-        .visible()
-        .into_iter()
-        .skip(1)
-        .map(|row| match row {
-            RemoteRow::Entry { entry, .. } => entry.path.clone(),
-            RemoteRow::Loading { .. } => unreachable!(),
-        })
-        .collect();
-    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
-    tree.action(TreeAction::Reveal(children[0].id), 4);
+    assert_eq!(tree.cursor(), children[1].id);
     assert_eq!(
         tree.action(TreeAction::ToggleMark, 4),
-        Some(PaneIntent::ToggleMark(MarkTarget::Entry(children[0].id)))
+        Some(PaneIntent::ToggleMark(MarkTarget::Entry(children[1].id)))
     );
 }
 
@@ -95,7 +93,9 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
                 revision: Revision(7),
                 directory: root.clone(),
                 children: vec![],
-                next: None
+                next: None,
+                previous: None,
+                total: 0,
             }
         ),
         Err(FetchError::Stale)
@@ -113,7 +113,9 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
                 revision: Revision(8),
                 directory: root.clone(),
                 children: vec![child.clone(), child],
-                next: None
+                next: None,
+                previous: None,
+                total: 0,
             }
         ),
         Err(FetchError::InvalidPage)
@@ -240,7 +242,7 @@ fn remote_widget_shows_loading_and_applies_mark_style_in_ascii() {
 }
 
 #[test]
-fn large_directory_does_not_navigate_into_incomplete_pages() {
+fn last_and_previous_use_bounded_windows() {
     use zdirstat::snapshot::EntryId;
     use zdirstat::tui::tree::TreeMotion;
     let snapshot = fixture::snapshot(Path::new("root"));
@@ -265,21 +267,40 @@ fn large_directory_does_not_navigate_into_incomplete_pages() {
         Some(children[255].id),
     );
     tree.action(TreeAction::Move(TreeMotion::Last), 8);
-    assert_eq!(tree.cursor(), root.id);
-    tree.action(TreeAction::Move(TreeMotion::PageDown), 8);
-    assert_eq!(tree.cursor(), root.id);
-    let second = tree.pending_requests().pop().unwrap();
-    page(&mut tree, &second, &root, children[256..].to_vec(), None);
-    tree.action(TreeAction::SetSort(TreeSort::Name), 8);
-    tree.action(TreeAction::Move(TreeMotion::Last), 8);
+    let last = tree.pending_requests().pop().unwrap();
+    assert!(last.last);
+    tree.accept_page(
+        &last,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root.clone(),
+            children: children[44..].to_vec(),
+            previous: Some(children[44].id),
+            next: None,
+            total: 300,
+        },
+    )
+    .unwrap();
     assert_eq!(tree.cursor(), children[299].id);
-    tree.action(TreeAction::Move(TreeMotion::PageUp), 8);
-    assert_eq!(tree.cursor(), children[291].id);
-    assert!(
-        tree.rows(8)
-            .iter()
-            .any(|row| matches!(row, RemoteRow::Entry { entry, .. } if entry.id == tree.cursor()))
-    );
+    assert!(tree.entry(children[0].id).is_none());
+    tree.action(TreeAction::Reveal(children[44].id), 8);
+    tree.action(TreeAction::Move(TreeMotion::Up), 8);
+    let previous = tree.pending_requests().pop().unwrap();
+    assert_eq!(previous.before, Some(children[44].id));
+    tree.accept_page(
+        &previous,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root,
+            children: children[..44].to_vec(),
+            previous: None,
+            next: Some(children[43].id),
+            total: 300,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[43].id);
+    assert!(tree.entry(children[299].id).is_none());
 }
 
 #[test]
@@ -301,6 +322,8 @@ fn changing_sort_invalidates_an_in_flight_sorted_page() {
                 directory: root.clone(),
                 children: vec![],
                 next: None,
+                previous: None,
+                total: 0,
             }
         ),
         Err(FetchError::Stale)
@@ -371,4 +394,85 @@ fn clearing_search_after_revision_restores_verified_pre_search_cursor() {
     .unwrap();
     tree.action(TreeAction::SetQuery(TreeQuery::default()), 5);
     assert_eq!(tree.cursor(), leaf.id);
+}
+
+#[test]
+fn a_late_navigation_page_does_not_override_a_new_cursor() {
+    use zdirstat::tui::tree::TreeMotion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let children: Vec<_> = snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(root.id))
+        .cloned()
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let initial = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &initial,
+        &root,
+        children[..2].to_vec(),
+        Some(children[1].id),
+    );
+    tree.action(TreeAction::Reveal(children[1].id), 5);
+    tree.action(TreeAction::Move(TreeMotion::Down), 5);
+    let pending = tree.pending_requests().pop().unwrap();
+    tree.action(TreeAction::Reveal(children[0].id), 5);
+    let response = DirectoryResult {
+        revision: Revision(7),
+        directory: root,
+        children: children[2..].to_vec(),
+        next: None,
+        previous: Some(children[2].id),
+        total: 300,
+    };
+    assert_eq!(tree.accept_page(&pending, response), Err(FetchError::Stale));
+    assert_eq!(tree.cursor(), children[0].id);
+    assert!(tree.entry(children[0].id).is_some());
+}
+
+#[test]
+fn page_down_continues_across_a_remote_window_boundary() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::TreeMotion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::RECENT).unwrap();
+    let children: Vec<_> = (0..300)
+        .map(|i| {
+            let mut entry = template.clone();
+            entry.id = EntryId(2000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("child-{i:03}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(10), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &first,
+        &root,
+        children[..256].to_vec(),
+        Some(children[255].id),
+    );
+    tree.action(TreeAction::Reveal(children[254].id), 4);
+    tree.action(TreeAction::Move(TreeMotion::PageDown), 4);
+    assert_eq!(tree.cursor(), children[255].id);
+    let next = tree.pending_requests().pop().unwrap();
+    assert_eq!(next.after, Some(children[255].id));
+    tree.accept_page(
+        &next,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root,
+            children: children[256..].to_vec(),
+            previous: Some(children[256].id),
+            next: None,
+            total: 300,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[258].id);
 }
