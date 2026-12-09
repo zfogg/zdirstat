@@ -1086,28 +1086,28 @@ async fn run_union(
         let (staged, marks) = match staged {
             Ok(Some(staged)) => staged,
             other => {
-                let close_error = close_union_sessions(&client, &mut sessions).await;
-                let reply = match other {
-                    Err(error) => MixedWorkerReply::Failed {
+                let mut errors = Vec::new();
+                if let Some(error) = close_union_sessions(&client, &mut sessions).await {
+                    errors.push(error);
+                }
+                if let Err(error) = other {
+                    errors.push(error);
+                }
+                for reply in stage_replies.try_iter() {
+                    match reply {
+                        MixedWorkerReply::Failed { error, .. }
+                        | MixedWorkerReply::Closed { error: Some(error) } => errors.push(error),
+                        _ => {}
+                    }
+                }
+                let error = (!errors.is_empty()).then(|| errors.join("; "));
+                let reply = if *cancelled.borrow() {
+                    MixedWorkerReply::Closed { error }
+                } else {
+                    MixedWorkerReply::Failed {
                         request: None,
-                        error: format!("{error}; close: {close_error:?}"),
-                    },
-                    _ if *cancelled.borrow() => MixedWorkerReply::Closed { error: close_error },
-                    _ => match stage_replies.try_recv() {
-                        Ok(MixedWorkerReply::Failed { request, error }) => {
-                            MixedWorkerReply::Failed {
-                                request,
-                                error: format!("{error}; close: {close_error:?}"),
-                            }
-                        }
-                        Ok(MixedWorkerReply::Closed { error }) => MixedWorkerReply::Closed {
-                            error: error.or(close_error),
-                        },
-                        _ => MixedWorkerReply::Failed {
-                            request: None,
-                            error: format!("staging failed; close: {close_error:?}"),
-                        },
-                    },
+                        error: error.unwrap_or_else(|| "staging failed".into()),
+                    }
                 };
                 let _ = replies.send(reply);
                 return;
@@ -1809,6 +1809,7 @@ mod tests {
         let failure_barrier = Arc::new(std::sync::Barrier::new(2));
         let entered_probe = failure_entered.clone();
         let barrier_probe = failure_barrier.clone();
+        let stage_count = std::sync::atomic::AtomicUsize::new(0);
         let failed_worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
             directory: temp.path().to_owned(),
             client: client.clone(),
@@ -1821,26 +1822,33 @@ mod tests {
             test_remove: None,
             test_sessions: Some(failed_sessions.clone()),
             test_stage_probe: Some(Arc::new(move || {
-                entered_probe.notify_one();
-                barrier_probe.wait();
+                if stage_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    entered_probe.notify_one();
+                    barrier_probe.wait();
+                }
             })),
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(10), failure_entered.notified())
             .await
             .unwrap();
+        let recorded_failure = failed_sessions.lock().unwrap().clone();
+        assert_eq!(recorded_failure.len(), 2);
+        client.selection_close(&recorded_failure[0]).await.unwrap();
         let scan = index_handle
             .scan(&roots[0], |_| ControlFlow::Continue(()))
             .unwrap();
         index_handle.commit(&[scan]).unwrap();
         failure_barrier.wait();
-        assert!(matches!(
-            next(&failed_worker).await,
-            MixedWorkerReply::Failed { .. }
-        ));
-        let recorded_failure = failed_sessions.lock().unwrap().clone();
-        assert_eq!(recorded_failure.len(), 1);
-        assert!(client.selection_close(&recorded_failure[0]).await.is_err());
+        match next(&failed_worker).await {
+            MixedWorkerReply::Failed { error, .. } => {
+                assert!(error.contains("selection session is unavailable"))
+            }
+            _ => panic!("expected evidence and close failure"),
+        }
+        for session in recorded_failure {
+            assert!(client.selection_close(&session).await.is_err());
+        }
         server.abort();
     }
 
