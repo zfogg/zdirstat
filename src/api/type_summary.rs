@@ -365,6 +365,39 @@ mod tests {
             first.apparent_age.total,
             browse.entry.subtree_bytes.apparent
         );
+        let snapshot = read.snapshot(&root).unwrap().unwrap();
+        for (metric, got) in [
+            (ByteMetric::Apparent, first.apparent_age),
+            (ByteMetric::Allocated, first.allocated_age),
+        ] {
+            let expected =
+                crate::map::ModificationBytes::for_directory(&snapshot, browse.entry.id, metric)
+                    .unwrap();
+            assert_eq!(got.total, expected.total);
+            assert_eq!(got.coverage, expected.coverage);
+            assert_eq!(
+                (
+                    got.recent,
+                    got.middle,
+                    got.old,
+                    got.unknown_mtime,
+                    got.other,
+                    got.unattributed
+                ),
+                (
+                    expected.recent,
+                    expected.middle,
+                    expected.old,
+                    expected.unknown_mtime,
+                    expected.other,
+                    expected.unattributed
+                )
+            );
+            assert_eq!(
+                got.files_with_incomplete_sizes,
+                expected.files_with_incomplete_sizes as u64
+            );
+        }
         let second = summary(
             &read,
             &TypeSummaryRequest {
