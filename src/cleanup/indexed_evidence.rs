@@ -435,6 +435,12 @@ impl IndexedReview {
     pub(super) fn resolved_root(&self) -> Option<&Path> {
         self.resolved_root.as_deref()
     }
+    pub(super) fn source_endpoint(&self) -> Option<String> {
+        self.evidence
+            .source
+            .as_ref()
+            .map(|(client, _)| client.endpoint())
+    }
     pub(super) fn accept_validated(self) -> ConfirmedIndexedReview {
         ConfirmedIndexedReview(self)
     }
