@@ -546,6 +546,9 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
         .await
         .unwrap();
+    let last_target = evidence.targets_before(None, 1).unwrap();
+    assert_eq!(last_target.len(), 1);
+    assert_eq!(last_target[0].indexed.entry.path, folder);
     let local = zdirstat::cleanup::NativeCleanupRoot::capture(&root).unwrap();
     let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
         .unwrap()
@@ -586,8 +589,13 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].outcome, Some(CleanupOutcome::Removed));
     let owner = items[0].target.owner;
+    assert_eq!(
+        results.items_before(None, 1).unwrap()[0].target.owner,
+        owner
+    );
     let mut after = None;
     let mut names = Vec::new();
+    let mut name_ids = Vec::new();
     loop {
         let page = results.names_page(owner, after, 1).unwrap();
         if page.is_empty() {
@@ -595,9 +603,23 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         }
         assert_eq!(page[0].state, IndexedNameState::Changed);
         after = Some(page[0].member.indexed.entry.id);
+        name_ids.push(page[0].member.indexed.entry.id);
         names.push(page[0].member.indexed.entry.path.clone());
     }
     assert_eq!(names.len(), 3);
+    let mut before = None;
+    let mut reverse_ids = Vec::new();
+    loop {
+        let page = results.names_before(owner, before, 1).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert_eq!(page[0].state, IndexedNameState::Changed);
+        before = Some(page[0].member.indexed.entry.id);
+        reverse_ids.push(page[0].member.indexed.entry.id);
+    }
+    name_ids.reverse();
+    assert_eq!(reverse_ids, name_ids);
     assert!(!folder.exists());
     assert!(client.selection_close(&session).await.unwrap());
     server.abort();
@@ -822,6 +844,20 @@ fn indexed_review_pages_a_large_disposable_directory() {
         after = page.last().map(|item| item.indexed.entry.id);
     }
     assert_eq!(count, 3001);
+    let mut before = None;
+    let mut reverse_count = 0;
+    loop {
+        let page = evidence
+            .target_members_before(target.owner, before, 17)
+            .unwrap();
+        assert!(page.len() <= 17);
+        if page.is_empty() {
+            break;
+        }
+        reverse_count += page.len();
+        before = page.first().map(|item| item.indexed.entry.id);
+    }
+    assert_eq!(reverse_count, count);
     let local = NativeCleanupRoot::capture(&root).unwrap();
     let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
     assert!(matches!(

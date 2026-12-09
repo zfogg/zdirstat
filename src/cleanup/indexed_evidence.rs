@@ -923,6 +923,32 @@ impl IndexedEvidence {
         rows.map(|row| decode(&row.map_err(database)?)).collect()
     }
 
+    /// Read the page preceding `before`, or the last page when it is absent.
+    pub fn targets_before(
+        &self,
+        before: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        if !self.complete() || limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("review evidence is incomplete or page is invalid"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT data FROM members WHERE id = owner AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+        ).map_err(database)?;
+        let before = before.map(key);
+        let rows = statement
+            .query_map(
+                params![before.as_ref().map(|value| value.as_slice()), limit],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(database)?;
+        let mut result: Vec<InventoryEntry> = rows
+            .map(|row| decode(&row.map_err(database)?))
+            .collect::<io::Result<_>>()?;
+        result.reverse();
+        Ok(result)
+    }
+
     /// Page the exact frozen members of one outermost target, including itself.
     pub fn target_members_page(
         &self,
@@ -948,6 +974,37 @@ impl IndexedEvidence {
             )
             .map_err(database)?;
         rows.map(|row| decode(&row.map_err(database)?)).collect()
+    }
+
+    /// Read the members preceding `before`, or the last page when absent.
+    pub fn target_members_before(
+        &self,
+        owner: EntryId,
+        before: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        if !self.complete() || limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("review evidence is incomplete or page is invalid"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT data FROM members WHERE owner = ?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3",
+        ).map_err(database)?;
+        let before = before.map(key);
+        let rows = statement
+            .query_map(
+                params![
+                    key(owner).as_slice(),
+                    before.as_ref().map(|value| value.as_slice()),
+                    limit
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(database)?;
+        let mut result: Vec<InventoryEntry> = rows
+            .map(|row| decode(&row.map_err(database)?))
+            .collect::<io::Result<_>>()?;
+        result.reverse();
+        Ok(result)
     }
 
     /// Confirm that a revision is still current before using evidence for review.
@@ -1060,6 +1117,38 @@ impl IndexedCleanupResults {
         .collect()
     }
 
+    /// Read the result targets preceding `before`, or the last page when absent.
+    pub fn items_before(
+        &self,
+        before: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<IndexedCleanupItem>> {
+        if limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("invalid result page"));
+        }
+        let mut statement = self.evidence.connection.prepare(
+            "SELECT data, outcome FROM results WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+        ).map_err(database)?;
+        let before = before.map(key);
+        let rows = statement
+            .query_map(
+                params![before.as_ref().map(|value| value.as_slice()), limit],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .map_err(database)?;
+        let mut result: Vec<IndexedCleanupItem> = rows
+            .map(|row| {
+                let (target, outcome) = row.map_err(database)?;
+                Ok(IndexedCleanupItem {
+                    target: decode(&target)?,
+                    outcome: outcome.map(|value| decode(&value)).transpose()?,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        result.reverse();
+        Ok(result)
+    }
+
     pub fn names_page(
         &self,
         owner: EntryId,
@@ -1097,6 +1186,49 @@ impl IndexedCleanupResults {
             })
         })
         .collect()
+    }
+
+    /// Read result names preceding `before`, or the last page when absent.
+    pub fn names_before(
+        &self,
+        owner: EntryId,
+        before: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<IndexedCleanupName>> {
+        if limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("invalid result page"));
+        }
+        let mut statement = self.evidence.connection.prepare(
+            "SELECT data, state FROM result_names WHERE owner = ?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3",
+        ).map_err(database)?;
+        let before = before.map(key);
+        let rows = statement
+            .query_map(
+                params![
+                    key(owner).as_slice(),
+                    before.as_ref().map(|value| value.as_slice()),
+                    limit
+                ],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(database)?;
+        let mut result: Vec<IndexedCleanupName> = rows
+            .map(|row| {
+                let (member, state) = row.map_err(database)?;
+                let state = match state {
+                    0 => IndexedNameState::Untouched,
+                    1 => IndexedNameState::Changed,
+                    2 => IndexedNameState::Uncertain,
+                    _ => return Err(error("invalid result state")),
+                };
+                Ok(IndexedCleanupName {
+                    member: decode(&member)?,
+                    state,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        result.reverse();
+        Ok(result)
     }
 }
 
