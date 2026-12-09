@@ -92,7 +92,7 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
     .unwrap();
     let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
     let server = tokio::spawn(bound.serve(std::future::pending()));
-    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let mut worker = RankedTypeWorker::start(client.clone()).unwrap();
     let storage = tempfile::tempdir().unwrap();
     let capture = |filesystem, types| IndexedCaptureRequest {
         directory: storage.path().to_owned(),
@@ -170,7 +170,60 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
         captured.marks.reasons(&alias).unwrap(),
         ["Marked from tree"]
     );
-    drop(captured);
+    // Carry the actual captured union through the indexed review worker and
+    // render the page: both independent reasons must survive the handoff.
+    use zdirstat::tui::cleanup_review::{
+        MixedDockerInput, MixedReviewWorker, MixedWorkerReply, UnstagedMixedWorkerConfig,
+    };
+    let review_worker = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+        directory: storage.path().to_owned(),
+        client: client.clone(),
+        marks: captured.marks,
+        root_identity: source.object,
+        local_root: None,
+        docker: MixedDockerInput::Owned(Vec::new()),
+        expected_docker: 0,
+        engine: zdirstat::docker::DockerEngine::default(),
+        refresh: Box::new(|_| Ok(())),
+        reason: Box::new(|_| "fallback".into()),
+    })
+    .unwrap();
+    let next_reply = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reply) = review_worker.try_reply().unwrap() {
+                    break reply;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let MixedWorkerReply::Ready(mut review) = next_reply().await else {
+        panic!("expected review")
+    };
+    review_worker.submit(review.initial_request()).unwrap();
+    let MixedWorkerReply::Page(page) = next_reply().await else {
+        panic!("expected review page")
+    };
+    review.set_page(page).unwrap();
+    let area = Rect::new(0, 0, 240, 200);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    review.draw(
+        area,
+        &mut buffer,
+        ratatui::style::Style::default(),
+        zdirstat::tui::Glyphs::Utf8,
+    );
+    let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(rendered.contains("Cache candidate; Marked file type (.txt)"));
+    review_worker.cancel();
+    assert!(matches!(
+        next_reply().await,
+        MixedWorkerReply::Closed { error: None }
+    ));
+    drop(review_worker);
 
     let invalid_reasons =
         FilesystemMark::from_indexed(&source, &marked_file, vec![String::new()]).unwrap();
