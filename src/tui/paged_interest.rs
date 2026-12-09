@@ -14,9 +14,25 @@ use std::{
 };
 
 use crate::{index::Revision, snapshot::Entry};
+use tokio::sync::{mpsc, oneshot, watch};
 
-#[derive(Clone, Default)]
-pub struct InterestFence(Arc<AtomicU64>);
+struct FenceState {
+    generation: AtomicU64,
+    changed: watch::Sender<()>,
+}
+
+#[derive(Clone)]
+pub struct InterestFence(Arc<FenceState>);
+
+impl Default for InterestFence {
+    fn default() -> Self {
+        let (changed, _) = watch::channel(());
+        Self(Arc::new(FenceState {
+            generation: AtomicU64::new(0),
+            changed,
+        }))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterestToken(u64);
 
@@ -30,6 +46,9 @@ pub struct InterestSnapshot {
     pub token: InterestToken,
     pub entries: Vec<Entry>,
     pub unresolved_marks: usize,
+    /// True only after the host has made those marks non-actionable and
+    /// exposed their unresolved status to the user.
+    pub unresolved_quarantined: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +68,13 @@ impl StagedRevision {
             && self.revision > self.displayed
             && self.token == snapshot.token
             && fence.current(self.token)
-            && snapshot.unresolved_marks == 0
+            && (snapshot.unresolved_marks == 0 || snapshot.unresolved_quarantined)
             && snapshot.entries.len() <= super::paged_projection::MAX_TRACKED
     }
 }
 impl InterestFence {
     pub fn token(&self) -> InterestToken {
-        InterestToken(self.0.load(Ordering::SeqCst))
+        InterestToken(self.0.generation.load(Ordering::SeqCst))
     }
     pub fn current(&self, token: InterestToken) -> bool {
         self.token() == token
@@ -63,11 +82,64 @@ impl InterestFence {
     /// Invalidate in-flight work. Exhaustion must block rather than wrap and
     /// accidentally make an old token current again.
     pub fn advance(&self) -> Option<InterestToken> {
-        self.0
+        let previous = self
+            .0
+            .generation
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 value.checked_add(1)
             })
-            .ok()
-            .map(|previous| InterestToken(previous + 1))
+            .ok()?;
+        self.0.changed.send_modify(|_| {});
+        Some(InterestToken(previous + 1))
+    }
+}
+
+struct Offer {
+    staged: StagedRevision,
+    reply: oneshot::Sender<bool>,
+}
+
+/// Reliable one-at-a-time worker-to-terminal approval channel.
+pub struct StageSender(mpsc::Sender<Offer>);
+pub struct StageReceiver(mpsc::Receiver<Offer>);
+
+pub fn stage_channel() -> (StageSender, StageReceiver) {
+    let (sender, receiver) = mpsc::channel(1);
+    (StageSender(sender), StageReceiver(receiver))
+}
+
+impl StageSender {
+    /// The caller must keep the reducer transaction uncommitted while waiting.
+    /// False means drop it and replay from the displayed revision; never ACK.
+    pub async fn approve(&self, staged: StagedRevision, fence: &InterestFence) -> bool {
+        let mut changed = fence.0.changed.subscribe();
+        if !fence.current(staged.token) {
+            return false;
+        }
+        let token = staged.token;
+        let (reply, response) = oneshot::channel();
+        let offer = Offer { staged, reply };
+        tokio::select! {
+            biased;
+            _ = changed.changed() => return false,
+            result = self.0.send(offer) => if result.is_err() { return false; },
+        }
+        tokio::select! {
+            biased;
+            _ = changed.changed() => false,
+            accepted = response => accepted.unwrap_or(false) && fence.current(token),
+        }
+    }
+}
+
+impl StageReceiver {
+    /// Called only by the terminal event loop using its current visible state.
+    pub fn resolve_next(&mut self, snapshot: &InterestSnapshot, fence: &InterestFence) -> bool {
+        let Ok(offer) = self.0.try_recv() else {
+            return false;
+        };
+        let accepted = offer.staged.matches(snapshot, fence);
+        let _ = offer.reply.send(accepted);
+        true
     }
 }
