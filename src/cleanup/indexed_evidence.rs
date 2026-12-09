@@ -907,7 +907,20 @@ impl ConfirmedIndexedReview {
                 limit: 1,
             })
             .await?;
-        if !page.identities_resolved || page.members.is_empty() {
+        let frozen = self.0.evidence.marks_page(0, 1)?;
+        let current = page.members.first();
+        if !page.identities_resolved
+            || current.is_none()
+            || frozen.len() != 1
+            || current.is_some_and(|member| {
+                member.indexed != frozen[0].indexed
+                    || member.ancestry != frozen[0].ancestry
+                    || member.mark.path != frozen[0].mark.path
+                    || member.mark.object != frozen[0].mark.object
+                    || member.mark.kind != frozen[0].mark.kind
+                    || member.mark.created != frozen[0].mark.created
+            })
+        {
             return Err(error("indexed selection is unresolved").into());
         }
         let mode = self.0.mode;
