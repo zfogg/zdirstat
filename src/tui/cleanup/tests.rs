@@ -116,6 +116,7 @@ async fn app_review_preserves_confirmed_targets_and_reports_reconciliation_outco
             false,
             None,
             false,
+            None,
         )
         .unwrap();
         wait(&mut remote, &mut marks).await;
@@ -131,6 +132,7 @@ async fn app_review_preserves_confirmed_targets_and_reports_reconciliation_outco
             true,
             Some(client),
             false,
+            None,
         )
         .unwrap();
         wait(&mut review, &mut marks).await;

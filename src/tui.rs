@@ -49,6 +49,7 @@ pub enum Outcome {
     Candidates,
     Flag,
     Review,
+    ReviewPermanent,
     Volumes,
 }
 

@@ -551,6 +551,7 @@ pub(super) struct Review {
     snapshot: Option<Arc<Snapshot>>,
     index: Option<Client>,
     revision: Option<Revision>,
+    explicit_mode: Option<CleanupMode>,
     view: Option<super::cleanup_review::CleanupReview>,
     state: ReviewState,
     input: Input,
@@ -565,16 +566,19 @@ impl Review {
         local: bool,
         index: Option<Client>,
         vim: bool,
+        explicit_mode: Option<CleanupMode>,
     ) -> io::Result<Self> {
         let source = snapshot.clone();
+        let mode = explicit_mode.unwrap_or(CleanupMode::Trash);
         let work = Job::start(move || match (&source, local) {
-            (Some(source), false) => selection.preview_indexed(source, CleanupMode::Trash),
-            _ => selection.plan(source.as_deref(), CleanupMode::Trash),
+            (Some(source), false) => selection.preview_indexed(source, mode),
+            _ => selection.plan(source.as_deref(), mode),
         })?;
         Ok(Self {
             snapshot,
             index,
             revision,
+            explicit_mode,
             view: None,
             state: ReviewState::Planning(work),
             input: Input::new(vim),
@@ -591,7 +595,12 @@ impl Review {
                 let Some(plan) = work.poll()? else {
                     return Ok((false, None));
                 };
-                self.view = Some(super::cleanup_review::CleanupReview::new(plan));
+                let view = super::cleanup_review::CleanupReview::new(plan);
+                self.view = Some(if self.explicit_mode.is_some() {
+                    view.with_default_no()
+                } else {
+                    view
+                });
                 self.state = ReviewState::Ready;
                 Ok((true, None))
             }

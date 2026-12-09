@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     api::Client,
-    cleanup::CleanupSelection,
+    cleanup::{CleanupMode, CleanupSelection, FilesystemMark},
     config::{Config, Scope},
     index::Revision,
     palette::TerminalPalette,
@@ -40,6 +40,9 @@ use crate::{
 
 const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 struct Workspace {
@@ -76,6 +79,7 @@ impl Workspace {
         &mut self,
         app: Option<&mut MapApp<'_, R>>,
         vim: bool,
+        mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
         let mut selection = self.selection.clone();
         let (revision, snapshot) = match app {
@@ -83,6 +87,10 @@ impl Workspace {
                 if map.types.is_some() {
                     map.prepare_types();
                 }
+                let marked_cohort = map
+                    .types
+                    .as_ref()
+                    .is_some_and(|types| types.marked_keys().next().is_some());
                 if let Some(types) = &map.types
                     && let Some(selected) = types.review_selection([])
                 {
@@ -95,6 +103,20 @@ impl Workspace {
                             selection.flag_filesystem(mark);
                         }
                     }
+                }
+                if mode.is_some()
+                    && !marked_cohort
+                    && selection.filesystem().is_empty()
+                    && selection.docker().is_empty()
+                    && let Some(entry) = map.active_entry()
+                    && entry.id != map.state.browse_root()
+                    && let Some(mark) = FilesystemMark::from_snapshot(
+                        &map.snapshot,
+                        entry.id,
+                        vec!["Focused path".into()],
+                    )
+                {
+                    selection.flag_filesystem(mark);
                 }
                 map.reset_input();
                 (map.revision, Some(map.shared_snapshot()))
@@ -113,6 +135,7 @@ impl Workspace {
             self.local,
             self.reconcile.clone(),
             vim,
+            mode,
         )?);
         Ok(())
     }
@@ -720,7 +743,7 @@ fn event_loop<R: FrameSource>(
                             map.reset_input();
                         }
                     }
-                    Outcome::Review => workspace.open_review(app.as_mut(), vim)?,
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
                     Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
                     _ => {}
                 }
@@ -741,7 +764,7 @@ fn event_loop<R: FrameSource>(
                         }
                     }
                     Outcome::Flag => search.flag_selected(),
-                    Outcome::Review => workspace.open_review(app.as_mut(), vim)?,
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
                     _ => {}
                 }
             }
@@ -802,9 +825,14 @@ fn event_loop<R: FrameSource>(
                     dirty = true;
                 }
             }
-            Outcome::Review => {
+            Outcome::Review | Outcome::ReviewPermanent => {
                 if let Some(workspace) = &mut workspace {
-                    workspace.open_review(app.as_mut(), vim)?;
+                    let mode = if outcome == Outcome::ReviewPermanent {
+                        CleanupMode::Permanent
+                    } else {
+                        CleanupMode::Trash
+                    };
+                    workspace.open_review(app.as_mut(), vim, Some(mode))?;
                     dirty = true;
                 }
             }

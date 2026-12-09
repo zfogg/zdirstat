@@ -385,7 +385,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
-            (Group::Map, &[ENTRIES, DETAILS]),
+            (Group::Map, &[ENTRIES, DETAILS, REVIEW_PERMANENT]),
             (Group::Map, &[CLOSE_LIST]),
             (
                 Group::Global,
@@ -530,7 +530,7 @@ impl Input {
             FocusPane(_) => vim,
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes => workspace,
-            ToggleMark | ReviewCleanup => {
+            ToggleMark | ReviewCleanup | PermanentlyDeleteSelection => {
                 workspace || matches!(context, Context::Map | Context::Tree | Context::Types)
             }
             _ => true,

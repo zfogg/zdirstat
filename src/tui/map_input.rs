@@ -173,11 +173,18 @@ impl<R: FrameSource> MapApp<'_, R> {
             {
                 return Ok(Outcome::Flag);
             }
-            Action::ReviewCleanup
+            Action::ReviewCleanup | Action::PermanentlyDeleteSelection
                 if self.input.workspace_available()
-                    && (self.panels.focus() == Pane::Map || self.list.is_some()) =>
+                    && matches!(
+                        self.context(),
+                        Context::Map | Context::Entries | Context::Tree | Context::Types
+                    ) =>
             {
-                return Ok(Outcome::Review);
+                return Ok(if action == Action::PermanentlyDeleteSelection {
+                    Outcome::ReviewPermanent
+                } else {
+                    Outcome::Review
+                });
             }
             Action::Details => self.inspect(),
             Action::ToggleAge => {

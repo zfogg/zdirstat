@@ -253,9 +253,6 @@ impl<R: FrameSource> MapApp<'_, R> {
             {
                 return Outcome::Flag;
             }
-            Ok(Some(PaneIntent::ReviewCleanup(_))) if self.input.workspace_available() => {
-                return Outcome::Review;
-            }
             Ok(Some(PaneIntent::ToggleMark(MarkTarget::Entry(id)))) => {
                 self.tree.toggle_mark(snapshot, id);
             }
