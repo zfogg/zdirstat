@@ -988,7 +988,8 @@ impl PagedFeed {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                if let Some(frame) = view.borrow().frame.clone() {
+                let frame = { view.borrow().frame.clone() };
+                if let Some(frame) = frame {
                     let source = frame.snapshot.root().path.clone();
                     let displayed = frame.page.watermark;
                     let page = frame.request.clone();
@@ -1010,7 +1011,8 @@ impl PagedFeed {
                         }));
                     }
                 }
-                if let Some(snapshot) = interest.borrow().as_ref() {
+                let snapshot = { interest.borrow().clone() };
+                if let Some(snapshot) = snapshot.as_ref() {
                     stages.resolve_next(snapshot, &fence);
                 }
                 thread::sleep(Duration::from_millis(5));
