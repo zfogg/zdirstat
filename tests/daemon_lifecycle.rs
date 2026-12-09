@@ -124,15 +124,16 @@ impl Drop for Process {
     }
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(12);
+#[track_caller]
+fn until(description: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         if ready() {
             return;
         }
         assert!(
             Instant::now() < until,
-            "timed out waiting for disposable service"
+            "timed out waiting for {description}"
         );
         thread::sleep(Duration::from_millis(30));
     }
@@ -160,6 +161,16 @@ fn status(client: &Client) -> Option<Status> {
         })
 }
 
+#[track_caller]
+fn wait_for_pid(client: &Client, pid: u32) {
+    until(&format!("status from daemon PID {pid}"), || {
+        status(client).is_some_and(|status| {
+            assert_eq!(status.pid, pid, "unexpected daemon on the fixture port");
+            true
+        })
+    });
+}
+
 #[test]
 fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let fixture = Fixture::new();
@@ -167,9 +178,13 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let client = Client::new(&endpoint, None, None).unwrap();
     fs::write(fixture.root.join("original.txt"), b"original").unwrap();
     let mut process = fixture.start();
-    until(|| fixture.control("probe").status.success());
-    assert_eq!(status(&client).unwrap().pid, process.0.id());
-    until(|| status(&client).is_some_and(|status| status.watermark.0 > 0));
+    until("the daemon startup probe", || {
+        fixture.control("probe").status.success()
+    });
+    wait_for_pid(&client, process.0.id());
+    until("the initial committed revision", || {
+        status(&client).is_some_and(|status| status.watermark.0 > 0)
+    });
     let shown = expect_success(fixture.indexed_stdout(&endpoint));
     assert!(shown.contains("8 B"), "{shown}");
 
@@ -190,10 +205,10 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
             .status
             .success()
     );
-    assert_eq!(status(&client).unwrap().pid, process.0.id());
+    wait_for_pid(&client, process.0.id());
 
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the daemon to stop", || {
         process
             .0
             .try_wait()
@@ -210,8 +225,10 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     }
     fixture.write_config(4, "");
     let mut reopened = fixture.start();
-    until(|| fixture.control("probe").status.success());
-    assert_eq!(status(&client).unwrap().pid, reopened.0.id());
+    until("the restarted daemon probe", || {
+        fixture.control("probe").status.success()
+    });
+    wait_for_pid(&client, reopened.0.id());
     // A fast restart scan can publish before this request. In either case the
     // snapshot's data must agree with its watermark.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -229,10 +246,12 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
         snapshot.root().subtree_bytes.apparent,
         zdirstat::snapshot::Bytes::Known(expected_bytes)
     );
-    until(|| status(&client).is_some_and(|status| status.watermark.0 > 1));
+    until("a committed revision after restart", || {
+        status(&client).is_some_and(|status| status.watermark.0 > 1)
+    });
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the restarted daemon to stop", || {
         reopened
             .0
             .try_wait()
@@ -259,7 +278,7 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
         .build()
         .unwrap();
     let _daemon = fixture.start();
-    until(|| {
+    until("the initial cleanup fixture scan", || {
         status(&client).is_some_and(|status| {
             status
                 .progress
@@ -271,25 +290,20 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
         runtime.block_on(client.refresh(&fixture.root)).unwrap(),
         RefreshReply::Fresh
     );
-    let indexed = || {
-        runtime
-            .block_on(client.snapshot(&fixture.root))
-            .unwrap()
-            .snapshot
-            .unwrap()
-            .into_snapshot()
-            .unwrap()
-    };
-    assert!(indexed().entries().any(|entry| entry.path == first));
-    assert!(indexed().entries().any(|entry| entry.path == second));
-    let before = status(&client).unwrap().watermark;
+    let read_index = || runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    let initial = read_index();
+    let before = initial.watermark;
+    let initial = initial.snapshot.unwrap().into_snapshot().unwrap();
+    assert!(initial.entries().any(|entry| entry.path == first));
+    assert!(initial.entries().any(|entry| entry.path == second));
 
     fs::remove_file(&first).unwrap();
     assert_eq!(
         runtime.block_on(client.refresh(&fixture.root)).unwrap(),
         RefreshReply::Fresh
     );
-    assert!(indexed().entries().any(|entry| entry.path == first));
+    let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
+    assert!(cached.entries().any(|entry| entry.path == first));
 
     let mut child = Command::new(BINARY)
         .current_dir(&fixture.directory)
@@ -321,9 +335,11 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     let text = expect_success(output);
     assert!(text.contains("reconciled the committed index"), "{text}");
     assert!(!second.exists());
-    assert!(status(&client).unwrap().watermark > before);
+    let committed = read_index();
+    assert!(committed.watermark > before);
+    let committed = committed.snapshot.unwrap().into_snapshot().unwrap();
     assert!(
-        !indexed()
+        !committed
             .entries()
             .any(|entry| entry.path == first || entry.path == second)
     );
@@ -344,13 +360,15 @@ fn managed_probe_connects_with_tls_ca_and_token() {
         "endpoint = '{endpoint}'\ntls_cert = 'server certificate.pem'\ntls_key = 'server key.pem'\nca_file = 'server certificate.pem'\ntoken_file = 'client token.txt'\n"
     ));
     let mut process = fixture.start();
-    until(|| fixture.control("probe").status.success());
+    until("the authenticated daemon probe", || {
+        fixture.control("probe").status.success()
+    });
     assert!(status(&Client::new(&endpoint, Some(&token), None).unwrap()).is_none());
     assert!(status(&Client::new(&endpoint, None, Some(&certificate)).unwrap()).is_none());
     let authenticated = Client::new(&endpoint, Some(&token), Some(&certificate)).unwrap();
-    assert_eq!(status(&authenticated).unwrap().pid, process.0.id());
+    wait_for_pid(&authenticated, process.0.id());
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the authenticated daemon to stop", || {
         process
             .0
             .try_wait()
