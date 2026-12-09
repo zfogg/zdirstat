@@ -1673,8 +1673,26 @@ mod paged_host_races {
     #[test]
     fn offered_source_baseline_requires_exact_source_page_and_watermark() {
         use crate::tui::paged_interest::{InterestFence, InterestSnapshot};
-        let source = snapshot(true);
-        let retained = frame(&source, EntryId(1), 7);
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                [entry(1, None, root.to_str().unwrap(), EntryKind::Directory)],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let mut frame = Arc::try_unwrap(frame(&source, EntryId(1), 7)).ok().unwrap();
+        frame.request.root = root;
+        frame.effective_request = frame.request.clone();
+        let retained = Arc::new(frame);
         let mut interest = InterestSnapshot {
             source: source.root().path.clone(),
             displayed: Revision(7),
