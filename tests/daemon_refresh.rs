@@ -1,0 +1,302 @@
+use std::{
+    fs,
+    num::NonZeroU32,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+use zdirstat::{
+    daemon::{Progress, RefreshHandle, RefreshRequest, Runtime, Settings},
+    index::Index,
+    snapshot::{ByteMetric, Bytes},
+};
+
+fn until(receiver: &Receiver<Progress>, predicate: impl Fn(&Progress) -> bool) -> Progress {
+    let until = Instant::now() + Duration::from_secs(12);
+    let mut last = None;
+    loop {
+        let progress = receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| {
+                panic!("waiting for refresh status: {error}; last status {last:?}")
+            });
+        if predicate(&progress) {
+            return progress;
+        }
+        last = Some(progress);
+    }
+}
+
+fn complete(progress: &Progress) -> bool {
+    !progress.active && progress.error.is_none()
+}
+
+fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
+    index
+        .read()
+        .unwrap()
+        .snapshot(root)
+        .unwrap()
+        .map(|snapshot| snapshot.root().subtree_bytes.get(ByteMetric::Apparent))
+}
+
+#[test]
+fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("scan me");
+    let changed = root.join("changed");
+    let fresh = root.join("fresh");
+    fs::create_dir_all(&changed).unwrap();
+    fs::create_dir_all(&fresh).unwrap();
+    let file = changed.join("file");
+    let top_file = root.join("top level");
+    fs::write(&file, b"123").unwrap();
+    fs::write(&top_file, b"").unwrap();
+    fs::write(fresh.join("unchanged"), b"4567").unwrap();
+
+    let settings = Settings {
+        roots: vec![root],
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let root = &handle.roots()[0];
+    let changed = root.join("changed");
+    let fresh = root.join("fresh");
+    let file = changed.join("file");
+    let top_file = root.join("top level");
+    assert_eq!(handle.request_refresh(root), RefreshRequest::AlreadyPending);
+    assert_eq!(
+        handle.request_refresh(temporary.path()),
+        RefreshRequest::UnknownRoot
+    );
+
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle.clone(),
+        |_| Ok(()),
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    let quiet = Instant::now() + Duration::from_secs(4);
+    while handle.request_refresh(root) != RefreshRequest::Fresh {
+        assert!(
+            Instant::now() < quiet,
+            "watcher did not settle after the first scan"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = index.read().unwrap();
+    let last_fresh = before
+        .by_path(root, &fresh)
+        .unwrap()
+        .unwrap()
+        .entry
+        .observed_at;
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(7)));
+
+    fs::write(&file, b"12345678").unwrap();
+    until(&receive, |progress| {
+        complete(progress) && (progress.path == changed || progress.path == file)
+    });
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(12)));
+    assert_eq!(
+        index
+            .read()
+            .unwrap()
+            .by_path(root, &fresh)
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_at,
+        last_fresh,
+    );
+    assert_eq!(
+        before
+            .snapshot(root)
+            .unwrap()
+            .unwrap()
+            .root()
+            .subtree_bytes
+            .apparent,
+        Bytes::Known(7)
+    );
+    fs::write(&top_file, b"12").unwrap();
+    until(&receive, |progress| {
+        complete(progress) && progress.path == top_file
+    });
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(14)));
+    assert_eq!(
+        index
+            .read()
+            .unwrap()
+            .by_path(root, &fresh)
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_at,
+        last_fresh
+    );
+    drop(before);
+    drop(runtime);
+    assert_eq!(handle.request_refresh(root), RefreshRequest::Stopping);
+
+    fs::remove_file(file).unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(14)));
+    let _runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    assert_eq!(apparent(&index, root), Some(Bytes::Known(6)));
+}
+
+#[test]
+fn stop_cancels_uncommitted_first_scan_and_wakes_the_throttle() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("first scan");
+    fs::create_dir(&root).unwrap();
+    for number in 0..32 {
+        fs::write(root.join(number.to_string()), b"123").unwrap();
+    }
+    let settings = Settings {
+        roots: vec![root],
+        observations_per_second: NonZeroU32::MIN,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let root = &handle.roots()[0];
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        |_| Ok(()),
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, |progress| {
+        progress.active && progress.observed > 0
+    });
+    assert_eq!(apparent(&index, root), None);
+    for _ in 0..16 {
+        assert_eq!(handle.request_refresh(root), RefreshRequest::AlreadyPending);
+    }
+    let start = Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(apparent(&index, root), None);
+    assert_eq!(index.read().unwrap().watermark().0, 0);
+}
+
+#[test]
+fn publication_failure_retries_the_committed_revision() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let observer = index.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let (send, receive) = mpsc::channel();
+    let _runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        move |commits| {
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].revision.0, 1);
+            assert_eq!(observer.read().unwrap().watermark().0, 1);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("subscriber temporarily unavailable").into());
+            }
+            Ok(())
+        },
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn dirty_branch_commits_while_another_root_is_reconciling() {
+    let temporary = tempfile::tempdir().unwrap();
+    let small = temporary.path().join("a hot root");
+    let large = temporary.path().join("z cold root");
+    fs::create_dir_all(small.join("branch")).unwrap();
+    fs::create_dir(&large).unwrap();
+    let file = small.join("branch/data");
+    fs::write(&file, b"old").unwrap();
+    for number in 0..64 {
+        fs::write(large.join(number.to_string()), b"x").unwrap();
+    }
+    let settings = Settings {
+        roots: vec![small, large],
+        observations_per_second: NonZeroU32::new(8).unwrap(),
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let roots = handle.roots();
+    let small = &roots[0];
+    let large = &roots[1];
+    let file = small.join("branch/data");
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+    )
+    .unwrap();
+    until(&receive, |progress| {
+        complete(progress) && progress.root == *small
+    });
+    until(&receive, |progress| {
+        progress.active && progress.root == *large && progress.observed > 0
+    });
+    fs::write(&file, b"dirty branch").unwrap();
+    let start = Instant::now();
+    until(&receive, |progress| {
+        complete(progress)
+            && progress.root == *small
+            && (progress.path == small.join("branch") || progress.path == file)
+    });
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(apparent(&index, small), Some(Bytes::Known(12)));
+    assert_eq!(apparent(&index, large), None);
+    drop(runtime);
+    assert_eq!(apparent(&index, large), None);
+}
