@@ -1083,6 +1083,67 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
     server.abort();
 }
 
+#[tokio::test]
+async fn scoped_search_stays_in_requested_root_and_browse_directory() {
+    use zdirstat::{api::ScopedSearchRequest, snapshot::ByteMetric};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let browse = root.join("browse");
+    let nested = browse.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(browse.join("needle-a"), b"a").unwrap();
+    fs::write(nested.join("needle-b"), b"b").unwrap();
+    fs::write(root.join("needle-outside"), b"c").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = |path: &std::path::Path| {
+        index
+            .scan(path, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan(&root), scan(&nested)]).unwrap();
+    let read = index.read().unwrap();
+    let browse_id = read.by_path(&root, &browse).unwrap().unwrap().entry.id;
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut request = ScopedSearchRequest {
+        root: root.clone(),
+        browse_id,
+        watermark: Revision(1),
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "needle".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+        cursor: None,
+        limit: 10,
+    };
+    let page = client.scoped_search(&request).await.unwrap();
+    assert_eq!(page.hits.len(), 2);
+    for hit in page.hits {
+        assert_eq!(hit.hit.root, root);
+        assert!(hit.hit.indexed.entry.path.starts_with(&browse));
+        assert_eq!(hit.ancestry.last().unwrap().entry.id, browse_id);
+    }
+    request.query.scope = Some(root.clone());
+    assert!(matches!(
+        client.scoped_search(&request).await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    server.abort();
+}
+
 mod extensive {
     use super::*;
     use futures_util::StreamExt;
