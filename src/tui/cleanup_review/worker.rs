@@ -1622,7 +1622,7 @@ mod tests {
         let read = index.read().unwrap();
         let revision = read.watermark();
         let mut scope_sets = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut scopes = Vec::new();
             for root in &roots {
                 let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
@@ -1654,6 +1654,7 @@ mod tests {
         let scopes = scope_sets.remove(0);
         let cancel_scopes = scope_sets.remove(0);
         let failure_scopes = scope_sets.remove(0);
+        let denied_scopes = scope_sets.remove(0);
         drop(read);
         let index_handle = index.clone();
         let api = Api::new(index, Arc::new(Roots(roots.clone()))).unwrap();
@@ -1701,6 +1702,55 @@ mod tests {
         assert_eq!(recorded_cancel.len(), 1);
         assert!(client.selection_close(&recorded_cancel[0]).await.is_err());
         assert!(roots.iter().all(|root| root.join("file").exists()));
+        let denied_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let denied_worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes: denied_scopes,
+            local: false,
+            docker: MixedDockerInput::Owned(Vec::new()),
+            expected_docker: 0,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| panic!("untrusted review must not refresh")),
+            test_remove: None,
+            test_sessions: Some(denied_sessions.clone()),
+            test_stage_probe: None,
+        })
+        .unwrap();
+        let denied_widget = match next(&denied_worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected read-only review"),
+        };
+        let denied_id = denied_widget.review_id();
+        denied_worker
+            .submit(denied_widget.initial_request())
+            .unwrap();
+        assert!(matches!(
+            next(&denied_worker).await,
+            MixedWorkerReply::Page(_)
+        ));
+        denied_worker
+            .submit(IndexedReviewEvent::Confirm {
+                review_id: denied_id,
+                request_id: 1,
+                mode: CleanupMode::Trash,
+            })
+            .unwrap();
+        assert!(matches!(
+            next(&denied_worker).await,
+            MixedWorkerReply::Failed { .. }
+        ));
+        assert!(roots.iter().all(|root| root.join("file").exists()));
+        denied_worker.cancel();
+        assert!(matches!(
+            next(&denied_worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
+        let denied_recorded = denied_sessions.lock().unwrap().clone();
+        assert_eq!(denied_recorded.len(), 2);
+        for session in denied_recorded {
+            assert!(client.selection_close(&session).await.is_err());
+        }
         let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
         let refreshed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let refresh_capture = refreshed.clone();
