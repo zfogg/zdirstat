@@ -384,6 +384,22 @@ impl IndexedCleanupReview {
         }
     }
 
+    /// Request a mode change through the same worker acknowledgement as the
+    /// interactive mode keys. No confirmation is possible while it is pending.
+    pub fn request_mode(&mut self, mode: CleanupMode) -> Option<IndexedReviewEvent> {
+        if self.busy || self.page.is_none() || self.mode == mode {
+            return None;
+        }
+        self.busy = true;
+        self.pending_mode = Some(mode);
+        self.request_id = self.request_id.saturating_add(1);
+        Some(IndexedReviewEvent::Mode {
+            review_id: self.review_id,
+            request_id: self.request_id,
+            mode,
+        })
+    }
+
     /// Reject stale, unexpected, oversized or non-monotonic worker responses.
     pub fn set_page(&mut self, page: IndexedPage) -> io::Result<()> {
         let end = page.offset.checked_add(page.rows.len() as u64);
@@ -775,15 +791,8 @@ impl IndexedCleanupReview {
                 } else {
                     CleanupMode::Permanent
                 };
-                if mode != self.mode {
-                    self.busy = true;
-                    self.pending_mode = Some(mode);
-                    self.request_id = self.request_id.saturating_add(1);
-                    return IndexedReviewEvent::Mode {
-                        review_id: self.review_id,
-                        request_id: self.request_id,
-                        mode,
-                    };
+                if let Some(request) = self.request_mode(mode) {
+                    return request;
                 }
             }
             Some(Action::Activate)

@@ -11,7 +11,7 @@ use ratatui::{
 
 use super::super::input::{Context, Input};
 use super::{IndexedCleanupReview, IndexedReviewEvent, MixedReviewWorker, MixedWorkerReply};
-use crate::{index::Revision, map::Glyphs};
+use crate::{cleanup::CleanupMode, index::Revision, map::Glyphs};
 
 trait Worker {
     fn submit(&self, event: IndexedReviewEvent) -> io::Result<()>;
@@ -200,6 +200,59 @@ mod tests {
                 .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
         );
     }
+
+    #[test]
+    fn initial_permanent_mode_waits_for_worker_acknowledgement() {
+        use crate::snapshot::Bytes;
+        let (mut host, state) = setup();
+        host.initial_mode = Some(CleanupMode::Permanent);
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        let page = review.host_fixture_page();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Page(page));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        let request_id = match state.borrow().requests.last().unwrap() {
+            IndexedReviewEvent::Mode {
+                request_id,
+                mode: CleanupMode::Permanent,
+                ..
+            } => *request_id,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Wait
+        );
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Mode {
+                review_id: id,
+                request_id,
+                mode: CleanupMode::Permanent,
+                estimate: Bytes::Unknown,
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(
+            !state
+                .borrow()
+                .requests
+                .iter()
+                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
+        );
+    }
 }
 
 impl Worker for MixedReviewWorker {
@@ -231,11 +284,18 @@ pub struct IndexedReviewHost {
     error: Option<String>,
     closing: bool,
     closed: bool,
+    initial_mode: Option<CleanupMode>,
 }
 
 impl IndexedReviewHost {
     pub fn new(worker: MixedReviewWorker) -> Self {
         Self::with_worker(Box::new(worker))
+    }
+
+    pub fn with_initial_mode(worker: MixedReviewWorker, mode: Option<CleanupMode>) -> Self {
+        let mut host = Self::new(worker);
+        host.initial_mode = mode;
+        host
     }
 
     fn with_worker(worker: Box<dyn Worker>) -> Self {
@@ -245,6 +305,7 @@ impl IndexedReviewHost {
             error: None,
             closing: false,
             closed: false,
+            initial_mode: None,
         }
     }
 
@@ -315,8 +376,18 @@ impl IndexedReviewHost {
                         .as_mut()
                         .ok_or_else(|| io::Error::other("review is not ready"))
                         .and_then(|review| review.set_page(page));
-                    if let Err(error) = result {
-                        self.fail(error.to_string());
+                    match result {
+                        Ok(()) => {
+                            if let Some(mode) = self.initial_mode.take()
+                                && let Some(request) = self
+                                    .review
+                                    .as_mut()
+                                    .and_then(|review| review.request_mode(mode))
+                            {
+                                self.submit(request);
+                            }
+                        }
+                        Err(error) => self.fail(error.to_string()),
                     }
                 }
                 MixedWorkerReply::Mode {
