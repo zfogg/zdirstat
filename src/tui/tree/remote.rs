@@ -183,6 +183,7 @@ pub struct RemoteTree {
     saved_expanded: Vec<Identity>,
     saved_cursor: Vec<Identity>,
     invalidated: BTreeMap<EntryId, Option<PathBuf>>,
+    saved_revision: Option<Revision>,
 }
 
 impl RemoteTree {
@@ -238,6 +239,7 @@ impl RemoteTree {
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
             invalidated: BTreeMap::new(),
+            saved_revision: None,
         })
     }
 
@@ -357,6 +359,7 @@ impl RemoteTree {
         }
         let same_root = Identity::of(&self.entries[&self.root]).matches(&root);
         self.before_search_revision = None;
+        self.saved_revision = None;
         if !same_root {
             self.before_search_restoration = None;
         }
@@ -1048,6 +1051,10 @@ impl RemoteTree {
         } else {
             page.children.first().map(|entry| entry.id)
         };
+        let same_revision = self.saved_revision == Some(self.revision);
+        let matches_saved = |identity: &Identity, entry: &Entry| {
+            identity.matches(entry) || (same_revision && *identity == Identity::of(entry))
+        };
         for entry in page.children {
             if entry.kind == EntryKind::Directory
                 && self
@@ -1057,17 +1064,25 @@ impl RemoteTree {
             {
                 self.expanded.insert(entry.id);
             }
-            if self.saved_expanded.iter().any(|old| old.matches(&entry)) {
+            if self
+                .saved_expanded
+                .iter()
+                .any(|old| matches_saved(old, &entry))
+            {
                 self.expanded.insert(entry.id);
             }
-            if let Some(rank) = self.saved_cursor.iter().position(|old| old.matches(&entry)) {
+            if let Some(rank) = self
+                .saved_cursor
+                .iter()
+                .position(|old| matches_saved(old, &entry))
+            {
                 let current_rank = self
                     .entries
                     .get(&self.selected)
                     .and_then(|current| {
                         self.saved_cursor
                             .iter()
-                            .position(|old| old.matches(current))
+                            .position(|old| matches_saved(old, current))
                     })
                     .unwrap_or(usize::MAX);
                 if rank < current_rank {
@@ -1088,7 +1103,7 @@ impl RemoteTree {
                 && !self.children[&request.directory]
                     .members
                     .iter()
-                    .any(|id| desired.matches(&self.entries[id]))
+                    .any(|id| matches_saved(desired, &self.entries[id]))
                 && let Some(next) = self.children[&request.directory].next
             {
                 self.children.get_mut(&request.directory).unwrap().fetch =
@@ -1689,6 +1704,7 @@ impl RemoteTree {
                     && let Some((cursor, expanded)) = self.before_search_restoration.take()
                 {
                     let same_revision = self.before_search_revision.take() == Some(self.revision);
+                    self.saved_revision = same_revision.then_some(self.revision);
                     self.saved_cursor = cursor;
                     self.saved_expanded = expanded;
                     self.selected = self
