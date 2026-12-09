@@ -66,6 +66,7 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 mod tests;
 
 mod saved_sources;
+mod source_proofs;
 
 #[derive(Default)]
 struct Workspace {

@@ -2848,7 +2848,8 @@ mod paged_host_races {
             .await
             .is_err()
         );
-        let mut feed = PagedFeed::start(client, request, Duration::from_millis(16)).unwrap();
+        let mut feed =
+            PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let token = saved.offer(&feed).unwrap();
         let mut views = feed.view.clone();
         let mut saw_change = false;
@@ -2943,6 +2944,36 @@ mod paged_host_races {
             );
         }
         drop(feed);
+        if !replace {
+            let input = super::source_proofs::ProofInput {
+                saved,
+                marks: vec![mark],
+                evidence,
+                quarantined: HashSet::new(),
+            };
+            let mut coordinator = super::source_proofs::SourceProofs::start(
+                &client,
+                vec![input],
+                target,
+                Duration::from_millis(16),
+                Duration::from_secs(20),
+            )
+            .unwrap_or_else(|error| panic!("proof start failed: {}", error.error));
+            let scopes = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(scopes) = coordinator.poll().unwrap() {
+                        break scopes;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("mark proof did not finish");
+            assert_eq!(scopes.len(), 1);
+            assert_eq!(scopes[0].revision, target);
+            assert_eq!(scopes[0].marks[0].mark.path, selected);
+            assert_eq!(coordinator.into_saved().len(), 1);
+        }
         server.abort();
     }
 
