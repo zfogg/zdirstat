@@ -1299,8 +1299,13 @@ fn accept_paged_view<R: FrameSource>(
             if let Some(map) = app.as_mut() {
                 map.state = super::MapState::new(&map.snapshot);
                 let editor = map.tree.editor.take();
+                let mut review = map.tree.review.take();
+                if let Some(review) = &mut review {
+                    review.invalidate_scope();
+                }
                 map.tree = Default::default();
                 map.tree.editor = editor;
+                map.tree.review = review;
                 map.remote_tree = None;
                 if let Some(list) = &mut map.list {
                     list.entries.clear();
@@ -1821,6 +1826,12 @@ fn page_input_blocked<R: FrameSource>(
         if map.tree.editor.is_some() {
             return matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Enter)
                 || matches!(event, Event::Mouse(_));
+        }
+        if map.overlay.is_some() || map.list.is_some() {
+            use crossterm::event::KeyCode;
+            return !matches!(event, Event::Key(key)
+                if key.modifiers.is_empty()
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
         return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
     }

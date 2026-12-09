@@ -110,6 +110,16 @@ impl CleanupReview {
         self.plan.as_ref()
     }
 
+    /// Keep the modal and its draft visible while permanently preventing a
+    /// stale plan from authorizing an operation after a lost index history.
+    pub(super) fn invalidate_scope(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            self.plan = Some(plan.into_read_only_preview());
+        }
+        self.message = Some("Index changed; reopen this review to execute");
+        self.display = None;
+    }
+
     pub fn finish(&mut self, results: CleanupResults) {
         self.plan = None;
         self.editor = None;

@@ -446,6 +446,9 @@ mod paged_host_races {
             assert_eq!(types.marked_keys().count(), 1);
             prior.types = Some(types);
             prior.tree.editor = Some(crate::tui::input::LineEditor::new("draft".into(), false));
+            prior.tree.review = Some(crate::tui::cleanup_review::CleanupReview::new(
+                CleanupSelection::default().plan(None, CleanupMode::Trash),
+            ));
             prior
                 .event(
                     key(KeyCode::Char('?'), KeyModifiers::NONE),
@@ -522,6 +525,15 @@ mod paged_host_races {
                 assert_eq!(map.type_recovery.unresolved_count(), 1);
                 assert!(map.help.is_open());
                 assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draft");
+                assert!(
+                    map.tree
+                        .review
+                        .as_ref()
+                        .unwrap()
+                        .plan()
+                        .unwrap()
+                        .is_read_only()
+                );
                 map.event(
                     key(KeyCode::Esc, KeyModifiers::NONE),
                     Rect::new(0, 0, 80, 24),
@@ -660,6 +672,51 @@ mod paged_host_races {
             assert_eq!(fresh.marked_keys().count(), 0);
             assert!(fresh.review_selection([]).is_none());
         }
+    }
+
+    #[test]
+    fn gap_keeps_details_and_entry_list_closable_without_stale_activation() {
+        use crate::tui::widgets::{EntryList, Overlay};
+        let mut map = app(snapshot(true));
+        let workspace = Workspace {
+            gap_barrier: Some((Revision(1), 7)),
+            ..Workspace::default()
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        map.overlay = Some(Overlay::Details {
+            scroll: 1,
+            limit: 3,
+        });
+        let down = key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(!page_input_blocked(Some(&workspace), Some(&map), &down));
+        map.event(down, area, 2.0).unwrap();
+        assert!(matches!(
+            map.overlay,
+            Some(Overlay::Details { scroll: 2, .. })
+        ));
+        assert!(page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Delete, KeyModifiers::NONE)
+        ));
+        let escape = key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!page_input_blocked(Some(&workspace), Some(&map), &escape));
+        map.event(escape, area, 2.0).unwrap();
+        assert!(map.overlay.is_none());
+        map.list = Some(EntryList {
+            title: "fixture",
+            entries: Vec::new(),
+            focus: 0,
+        });
+        assert!(page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        let escape = key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!page_input_blocked(Some(&workspace), Some(&map), &escape));
+        map.event(escape, area, 2.0).unwrap();
+        assert!(map.list.is_none());
     }
 
     #[test]
