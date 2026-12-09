@@ -50,6 +50,28 @@ The map and tree share path marks. The map marks individual entries with **Tab**
 
 Press **F3** to show file types. The tree and types share the upper row when both are visible. On wide terminals the lower map keeps its details pane on the right. On narrow terminals the active upper panel uses the full width and details move below the map. **Space** on a type marks its current cohort. The review resolves those marks and the tree's explicit marks to exact paths in the displayed snapshot.
 
+## File actions
+
+- **Ctrl+Enter** edits the focused local regular file. `EDITOR` accepts an
+  executable and quoted arguments. zdirstat tries `nvim` and then `vim` when
+  the configured command is absent. A terminal that sends plain Enter for
+  Ctrl+Enter retains the ordinary Enter binding.
+- **Ctrl+Shift+Enter** opens the focused native file or directory through its
+  desktop association. Archive entries and aggregate tiles have no native target.
+- **Delete** reviews Trash or Recycle Bin. **Ctrl+Delete** reviews permanent
+  deletion. Marks take precedence over focus. Check the frozen target list,
+  select Yes with Left or Tab, and press Enter. Enter on No or Escape cancels.
+
+Indexed maps allow native edit and desktop opening only with
+`--local-file-actions`, a loopback endpoint and native identity verification
+within the explicitly opened local root. Indexed cleanup remains preview-only.
+
+Run the opt-in Linux terminal smoke test with Neovim, Vim and tmux installed.
+
+```sh
+python3 tests/file_actions_pty.py target/debug/zdirstat
+```
+
 ## Development fixture
 
 The fixture runs the Ratatui 0.30.2 and Crossterm 0.29.0 session over the shared test snapshot with the production treemap adapter. Run it inside an interactive terminal.

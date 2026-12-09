@@ -25,9 +25,14 @@ const WAIT: Duration = Duration::from_millis(100);
 /// boundary with watchers, reconciliation and service-owned scheduling.
 pub struct Foreground {
     roots: BTreeSet<PathBuf>,
-    pending: Mutex<BTreeMap<PathBuf, Option<ReconcileCompletion>>>,
+    pending: Mutex<BTreeMap<PathBuf, Request>>,
     requests: mpsc::SyncSender<PathBuf>,
     stop: AtomicBool,
+}
+
+struct Request {
+    path: Option<PathBuf>,
+    completion: Option<ReconcileCompletion>,
 }
 
 impl Foreground {
@@ -53,16 +58,26 @@ impl Refresh for Foreground {
     }
 
     fn request(&self, root: &Path) -> RefreshReply {
-        self.enqueue(root, None)
+        self.enqueue(root, None, None)
+    }
+
+    fn reconcile_path(&self, root: &Path, path: &Path, completion: ReconcileCompletion) -> bool {
+        super::mutation_path_in_scope(root, path)
+            && self.enqueue(root, Some(path.into()), Some(completion)) == RefreshReply::Queued
     }
 
     fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
-        self.enqueue(root, Some(completion)) == RefreshReply::Queued
+        self.enqueue(root, None, Some(completion)) == RefreshReply::Queued
     }
 }
 
 impl Foreground {
-    fn enqueue(&self, root: &Path, completion: Option<ReconcileCompletion>) -> RefreshReply {
+    fn enqueue(
+        &self,
+        root: &Path,
+        path: Option<PathBuf>,
+        completion: Option<ReconcileCompletion>,
+    ) -> RefreshReply {
         if self.stop.load(Ordering::Relaxed) || !self.roots.contains(root) {
             return RefreshReply::Busy;
         }
@@ -73,7 +88,7 @@ impl Foreground {
         if self.requests.try_send(root.into()).is_err() {
             return RefreshReply::Busy;
         }
-        pending.insert(root.into(), completion);
+        pending.insert(root.into(), Request { path, completion });
         RefreshReply::Queued
     }
 }
@@ -93,14 +108,25 @@ impl ForegroundWorker {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let result = self.refresh(&index, &mut writer, &api, &root);
+            let path = self
+                .runtime
+                .pending
+                .lock()
+                .expect("refresh queue mutex")
+                .get(&root)
+                .and_then(|request| request.path.clone());
+            let result = self.refresh(&index, &mut writer, &api, &root, path.as_deref());
             let completion = self
                 .runtime
                 .pending
                 .lock()
                 .expect("refresh queue mutex")
                 .remove(&root);
-            if let Some(Some(completion)) = completion {
+            if let Some(Request {
+                completion: Some(completion),
+                ..
+            }) = completion
+            {
                 let _ = completion.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
             }
             if let Err(error) = result {
@@ -115,6 +141,7 @@ impl ForegroundWorker {
         writer: &mut IndexWriter,
         api: &Api,
         root: &Path,
+        path: Option<&Path>,
     ) -> Result<(), index::Error> {
         let mut progress = Progress {
             root: root.into(),
@@ -123,7 +150,7 @@ impl ForegroundWorker {
             issues: 0,
             message: None,
         };
-        let result = self.scan(index, writer, api, &mut progress);
+        let result = self.scan(index, writer, api, &mut progress, path);
         progress.phase = if result.is_ok() {
             RefreshPhase::Complete
         } else {
@@ -140,6 +167,7 @@ impl ForegroundWorker {
         writer: &mut IndexWriter,
         api: &Api,
         progress: &mut Progress,
+        path: Option<&Path>,
     ) -> Result<(), index::Error> {
         api.progress(progress.clone());
         if std::fs::canonicalize(&progress.root)? != progress.root {
@@ -149,7 +177,23 @@ impl ForegroundWorker {
         }
         let mut last_report = Instant::now();
         let root = progress.root.clone();
-        let update = index.scan(&root, |event| {
+        let mut subtree = None;
+        if let Some(path) = path {
+            let read = index.read()?;
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .take_while(|parent| *parent != root)
+            {
+                if let Some(entry) = read.by_path(&root, parent)?
+                    && entry.entry.kind == crate::snapshot::EntryKind::Directory
+                {
+                    subtree = Some(entry.entry.id);
+                    break;
+                }
+            }
+        }
+        let update = index.prepare_scan(&root, subtree, 1, |event| {
             if self.runtime.stop.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
             }

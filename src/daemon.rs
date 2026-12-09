@@ -85,7 +85,7 @@ struct RootState {
     reconcile_at: Instant,
     active: bool,
     last_completed: Option<SystemTime>,
-    queued_reconcile: Option<ReconcileCompletion>,
+    queued_reconcile: Option<(PathBuf, ReconcileCompletion)>,
     active_reconcile: Option<ReconcileCompletion>,
 }
 
@@ -225,6 +225,20 @@ impl RefreshHandle {
     /// Queue a reconciliation that starts after this request, including if an
     /// earlier scan is still traversing or committing this root.
     pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        self.enqueue_mutation(root, root, completion)
+    }
+
+    pub fn reconcile_path_after_mutation(
+        &self,
+        root: &Path,
+        path: &Path,
+        completion: ReconcileCompletion,
+    ) -> bool {
+        crate::api::mutation_path_in_scope(root, path)
+            && self.enqueue_mutation(root, path, completion)
+    }
+
+    fn enqueue_mutation(&self, root: &Path, path: &Path, completion: ReconcileCompletion) -> bool {
         if self.0.stopping() {
             return false;
         }
@@ -235,8 +249,7 @@ impl RefreshHandle {
         if state.queued_reconcile.is_some() {
             return false;
         }
-        state.queued_reconcile = Some(completion);
-        state.reconcile_at = Instant::now();
+        state.queued_reconcile = Some((path.into(), completion));
         drop(states);
         self.0.wake();
         true
@@ -697,7 +710,9 @@ fn take_job(
     let eligible = |state: &RootState| {
         !state.active
             && match class {
-                ScanClass::Reconcile => state.reconcile_at <= now,
+                ScanClass::Reconcile => {
+                    state.queued_reconcile.is_some() || state.reconcile_at <= now
+                }
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
                         && ((!state.pending.is_empty() && state.ready_at <= now)
@@ -714,9 +729,21 @@ fn take_job(
     let state = states.get_mut(&root).unwrap();
     let path = match class {
         ScanClass::Reconcile => {
-            state.pending.clear();
-            state.active_reconcile = state.queued_reconcile.take();
-            root.clone()
+            let mut path = root.clone();
+            if let Some((requested, completion)) = state.queued_reconcile.take() {
+                state.active_reconcile = Some(completion);
+                if state.reconcile_at > now {
+                    // Coalesce overlapping watcher work without removing an unrelated branch.
+                    path = state
+                        .pending
+                        .iter()
+                        .find(|pending| requested.starts_with(pending))
+                        .cloned()
+                        .unwrap_or(requested);
+                }
+            }
+            state.pending.retain(|pending| !pending.starts_with(&path));
+            path
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => {
             state.pending.pop_first().unwrap()

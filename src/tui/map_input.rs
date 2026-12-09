@@ -167,9 +167,14 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::OpenSearch => return Ok(Outcome::Search),
             Action::OpenCandidates => return Ok(Outcome::Candidates),
             Action::OpenVolumes => return Ok(Outcome::Volumes),
+            Action::EditSelectedFile => return Ok(Outcome::EditSelectedFile),
+            Action::OpenNative => return Ok(Outcome::OpenNative),
             Action::ToggleMark
                 if self.input.workspace_available()
-                    && (self.panels.focus() == Pane::Map || self.list.is_some()) =>
+                    && matches!(
+                        self.context(),
+                        Context::Map | Context::Entries | Context::Tree
+                    ) =>
             {
                 return Ok(Outcome::Flag);
             }

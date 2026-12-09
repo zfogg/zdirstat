@@ -233,6 +233,15 @@ impl Refresh for ManagedRefresh {
         }
     }
 
+    fn reconcile_path(
+        &self,
+        root: &Path,
+        path: &Path,
+        completion: api::ReconcileCompletion,
+    ) -> bool {
+        self.0.reconcile_path_after_mutation(root, path, completion)
+    }
+
     fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
         self.0.reconcile_after_mutation(root, completion)
     }

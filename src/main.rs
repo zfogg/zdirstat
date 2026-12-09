@@ -75,6 +75,11 @@ fn command() -> Command {
                 .requires("tui")
                 .conflicts_with_all(["indexed", "view", "volumes"])
                 .help("Reconcile the index after confirmed cleanup from a local scan"),
+            Arg::new("local-file-actions")
+                .long("local-file-actions")
+                .action(ArgAction::SetTrue)
+                .requires_all(["tui", "indexed"])
+                .help("Allow editing and desktop opening for verified files under the local indexed root"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -549,10 +554,15 @@ fn main() -> ExitCode {
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
             let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            tui::run_indexed(
+            let local_files = options
+                .get_flag("local-file-actions")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            tui::run_indexed_with_local_files(
                 client,
                 root,
                 canonical,
+                local_files,
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,

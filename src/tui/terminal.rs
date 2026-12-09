@@ -2,13 +2,16 @@ use std::{
     collections::HashMap,
     io::{self, IsTerminal},
     num::NonZeroU16,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 #[cfg(unix)]
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
@@ -22,8 +25,11 @@ use super::{
     cleanup::{Candidates, Review, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
+    file_editor,
+    file_target::FileTarget,
     input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
+    native_open,
     search::SearchPane,
     volumes::VolumeView,
     widgets::RootHistory,
@@ -52,9 +58,13 @@ struct Workspace {
     search_open: bool,
     starts_in_search: bool,
     local: bool,
+    local_file_root: Option<PathBuf>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
     flags_changed: bool,
+    file_message: Option<String>,
+    edit_refresh: Option<Job<EditRefresh>>,
+    desktop_open: Option<Job<io::Result<()>>>,
     candidates: Option<Candidates>,
     candidates_open: bool,
     volume_open: bool,
@@ -65,7 +75,107 @@ struct Workspace {
     maps: HashMap<PathBuf, RootHistory>,
 }
 
+struct EditRefresh {
+    snapshot: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
+    message: String,
+}
+
 impl Workspace {
+    fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
+        self.local
+            || self.local_file_root.as_deref().is_some_and(|root| {
+                dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
+            })
+    }
+
+    fn edit<R: FrameSource>(
+        &mut self,
+        map: &MapApp<'_, R>,
+        session: &mut Session,
+        mouse: bool,
+    ) -> io::Result<()> {
+        if self.edit_refresh.is_some() {
+            return Ok(());
+        }
+        if !self.verified_native_root(&map.snapshot) {
+            self.file_message = Some(
+                "Editing requires a local scan or a verified --local-file-actions root".into(),
+            );
+            return Ok(());
+        }
+        let Some(target) = map
+            .active_entry()
+            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
+        else {
+            self.file_message = Some("Choose a local regular file to edit".into());
+            return Ok(());
+        };
+        if let Err(error) = target.check_for_edit() {
+            self.file_message = Some(format!("Cannot edit selected file: {error}"));
+            return Ok(());
+        }
+
+        session.restore()?;
+        let edited = file_editor::launch(target.path(), file_editor::configured_editor());
+        session.enter(mouse)?;
+
+        let original = map.shared_snapshot();
+        let local = self.local;
+        let client = if local { &self.reconcile } else { &self.client }.clone();
+        self.file_message = Some("Refreshing edited file".into());
+        self.edit_refresh = Some(Job::start(move || {
+            let mut message = match edited {
+                Ok(status) if status.success() => "Editor closed".to_owned(),
+                Ok(status) => format!("Editor exited with {status}"),
+                Err(error) => format!("Editor launch failed: {error}"),
+            };
+            let snapshot = if local {
+                match target.rescan(&original) {
+                    Ok(snapshot) => Some((original, Arc::new(snapshot))),
+                    Err(error) => {
+                        message.push_str(&format!(" | local refresh failed: {error}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(client) = client {
+                match reconcile_edited_path(&client, target.root(), target.path()) {
+                    Ok(()) => message.push_str(" | index reconciled"),
+                    Err(crate::api::Error::ReconcileStillRunning) => {
+                        message.push_str(" | index reconciliation still running");
+                    }
+                    Err(error) => message.push_str(&format!(" | index refresh failed: {error}")),
+                }
+            }
+            EditRefresh { snapshot, message }
+        })?);
+        Ok(())
+    }
+
+    fn open_native<R: FrameSource>(&mut self, map: &MapApp<'_, R>) -> io::Result<()> {
+        if self.desktop_open.is_some() {
+            return Ok(());
+        }
+        if !self.verified_native_root(&map.snapshot) {
+            self.file_message = Some(
+                "Desktop opening requires a local scan or a verified --local-file-actions root"
+                    .into(),
+            );
+            return Ok(());
+        }
+        let Some(target) = map
+            .active_entry()
+            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
+        else {
+            self.file_message = Some("Select a verified local file or directory to open".into());
+            return Ok(());
+        };
+        self.desktop_open = Some(Job::start(move || native_open::open(&target))?);
+        Ok(())
+    }
+
     fn open_volumes(&mut self, glyphs: super::Glyphs) -> io::Result<()> {
         if self.volume.is_none() && self.volume_job.is_none() {
             self.volume_job = Some(Job::start(move || {
@@ -141,6 +251,17 @@ impl Workspace {
     }
 }
 
+fn reconcile_edited_path(
+    client: &Client,
+    root: &Path,
+    path: &Path,
+) -> Result<(), crate::api::Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(client.reconcile_path_after_mutation(root, path))
+}
+
 pub(super) fn run_volume(
     volume: VolumeView,
     glyphs: super::Glyphs,
@@ -148,7 +269,7 @@ pub(super) fn run_volume(
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    with_terminal("the volume inspector", false, |terminal| {
+    with_terminal("the volume inspector", false, |terminal, session| {
         let workspace = Workspace {
             volume: Some(volume),
             volume_open: true,
@@ -161,6 +282,7 @@ pub(super) fn run_volume(
         };
         event_loop::<TerminalMapSource>(
             terminal,
+            session,
             None,
             options,
             None,
@@ -179,7 +301,7 @@ pub(super) fn run_query(
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    with_terminal("indexed search", options.mouse, |terminal| {
+    with_terminal("indexed search", options.mouse, |terminal, session| {
         let workspace = Workspace {
             client,
             search: Some(search),
@@ -189,6 +311,7 @@ pub(super) fn run_query(
         };
         event_loop(
             terminal,
+            session,
             None,
             options,
             None,
@@ -215,10 +338,19 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    with_terminal("the disk map", options.mouse, |terminal| {
+    with_terminal("the disk map", options.mouse, |terminal, session| {
         let mut app = MapApp::new(snapshot, options, renderer);
         app.set_vim(vim);
-        event_loop(terminal, Some(app), options, None, None, vim, DEFAULT_FPS)
+        event_loop(
+            terminal,
+            session,
+            Some(app),
+            options,
+            None,
+            None,
+            vim,
+            DEFAULT_FPS,
+        )
     })
 }
 
@@ -301,7 +433,7 @@ fn configured_map(
     local: Option<LocalCleanup>,
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    with_terminal("the disk map", options.mouse, |terminal| {
+    with_terminal("the disk map", options.mouse, |terminal, session| {
         let mut app = MapApp::shared(Arc::new(snapshot.clone()), options, renderer);
         app.set_vim(vim);
         app.set_config_available(true);
@@ -314,6 +446,7 @@ fn configured_map(
         };
         event_loop(
             terminal,
+            session,
             Some(app),
             options,
             Some((config, scope, palette)),
@@ -339,20 +472,46 @@ pub fn run_indexed(
     palette: TerminalPalette,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    run_indexed_with_local_files(
+        client, root, canonical, None, options, renderer, config, scope, palette, fps,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed map launch plus explicit local filesystem scope"
+)]
+pub fn run_indexed_with_local_files(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    if local_file_root.is_some() && !client.local_endpoint() {
+        return Err("local file actions require a loopback indexed endpoint".into());
+    }
     let vim = config.open(scope.clone())?.vim_bindings()?;
     let name = format!(
         "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
         client.endpoint()
     );
-    with_terminal(&name, options.mouse, |terminal| {
+    with_terminal(&name, options.mouse, |terminal, session| {
         let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
         let workspace = Workspace {
             client: Some(client),
             feed: Some(feed),
+            local_file_root,
             ..Workspace::default()
         };
         event_loop(
             terminal,
+            session,
             None,
             options,
             Some((config, scope, palette)),
@@ -363,24 +522,36 @@ pub fn run_indexed(
     })
 }
 
-pub(super) fn with_terminal(
+fn with_terminal(
     view: &str,
     mouse: bool,
-    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+    run: impl FnOnce(
+        &mut Terminal<CrosstermBackend<io::Stdout>>,
+        &mut Session,
+    ) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
     }
     let mut session = Session::default();
+    #[cfg(windows)]
+    {
+        session.console = Some(super::console_modes::ConsoleModes::capture()?);
+    }
     session.enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, &mut session);
     let restored = session.restore();
     result.and(restored.map_err(Into::into))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The active terminal session is needed for the editor handoff"
+)]
 fn event_loop<R: FrameSource>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    session: &mut Session,
     mut app: Option<MapApp<'_, R>>,
     options: Options,
     configuration: Option<(Config, Scope, TerminalPalette)>,
@@ -418,6 +589,29 @@ fn event_loop<R: FrameSource>(
             dirty = true;
         }
         if let Some(workspace) = &mut workspace {
+            if let Some(job) = &workspace.desktop_open
+                && let Some(result) = job.poll()?
+            {
+                workspace.file_message = Some(match result {
+                    Ok(()) => "Opened selected path on the desktop".into(),
+                    Err(error) => format!("Desktop open failed: {error}"),
+                });
+                workspace.desktop_open = None;
+                dirty = true;
+            }
+            if let Some(job) = &workspace.edit_refresh
+                && let Some(updated) = job.poll()?
+            {
+                if let Some(map) = &mut app
+                    && let Some((previous, snapshot)) = updated.snapshot
+                    && Arc::ptr_eq(&map.shared_snapshot(), &previous)
+                {
+                    map.replace_snapshot(snapshot);
+                }
+                workspace.file_message = Some(updated.message);
+                workspace.edit_refresh = None;
+                dirty = true;
+            }
             if let Some(job) = &workspace.volume_job
                 && let Some(lines) = job.poll()?
             {
@@ -577,7 +771,7 @@ fn event_loop<R: FrameSource>(
                 }
                 workspace.flags_changed = false;
             }
-            terminal.try_draw(|frame| {
+            terminal.try_draw(|frame| -> io::Result<()> {
                 let current = frame.area();
                 if current != area {
                     area = current;
@@ -604,6 +798,9 @@ fn event_loop<R: FrameSource>(
                         }
                     }
                     if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
+                        if review.keyboard() && let Some(app) = &mut app {
+                            app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        }
                         review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
                         Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
@@ -624,7 +821,16 @@ fn event_loop<R: FrameSource>(
                         }
                         Ok(())
                     } else if let Some(app) = &mut app {
-                        app.draw_in(frame, body, aspect).map_err(io::Error::other)
+                        app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        if let Some(message) = workspace.as_ref().and_then(|workspace| workspace.file_message.as_ref())
+                            && body.height > 2
+                        {
+                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                            frame.render_widget(ratatui::widgets::Clear, row);
+                            let message = crate::map::escape_label(message.as_ref(), options.glyphs);
+                            frame.render_widget(Paragraph::new(message), row);
+                        }
+                        Ok(())
                     } else if let Some(endpoint) = &endpoint {
                         let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help");
                         frame.render_widget(Paragraph::new(hint).wrap(ratatui::widgets::Wrap { trim: true }), body);
@@ -645,6 +851,8 @@ fn event_loop<R: FrameSource>(
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
                     || workspace.volume_job.is_some()
+                    || workspace.edit_refresh.is_some()
+                    || workspace.desktop_open.is_some()
                     || workspace.review.as_ref().is_some_and(Review::busy)
                     || workspace
                         .candidates
@@ -771,6 +979,11 @@ fn event_loop<R: FrameSource>(
             dirty = true;
             continue;
         }
+        if matches!(event, Event::Key(_))
+            && let Some(workspace) = &mut workspace
+        {
+            dirty |= workspace.file_message.take().is_some();
+        }
         let outcome = if let Some(app) = &mut app {
             app.event(event, body, aspect)?
         } else if let Some(outcome) = waiting_help.event(&mut waiting_input, &event, Context::Map) {
@@ -822,6 +1035,23 @@ fn event_loop<R: FrameSource>(
                         vec!["Selected path".into()],
                     );
                     workspace.flags_changed = true;
+                    dirty = true;
+                }
+            }
+            Outcome::OpenNative => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+                    workspace.open_native(map)?;
+                    dirty = true;
+                }
+            }
+            Outcome::EditSelectedFile => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    workspace.edit(map, session, options.mouse)?;
+                    terminal.clear()?;
+                    map.reset_input();
+                    let size = terminal.size()?;
+                    area = Rect::new(0, 0, size.width, size.height);
+                    aspect = cell_aspect(area.width, area.height);
                     dirty = true;
                 }
             }
@@ -927,23 +1157,49 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    #[cfg(not(windows))]
     raw: bool,
+    #[cfg(windows)]
+    console: Option<super::console_modes::ConsoleModes>,
     screen: bool,
     mouse: bool,
     #[cfg(unix)]
     paste: bool,
+    #[cfg(unix)]
+    keyboard_supported: Option<bool>,
+    #[cfg(unix)]
+    keyboard_active: bool,
 }
 
 impl Session {
     fn enter(&mut self, mouse: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(console) = &self.console {
+            console.restore()?;
+        }
         terminal::enable_raw_mode()?;
-        self.raw = true;
+        #[cfg(not(windows))]
+        {
+            self.raw = true;
+        }
         self.screen = true;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
         #[cfg(unix)]
         {
             self.paste = true;
             execute!(io::stdout(), EnableBracketedPaste)?;
+            let supported = *self
+                .keyboard_supported
+                .get_or_insert_with(|| terminal::supports_keyboard_enhancement().unwrap_or(false));
+            if supported {
+                self.keyboard_active = true;
+                execute!(
+                    io::stdout(),
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                )?;
+            }
         }
         if mouse {
             self.mouse = true;
@@ -958,6 +1214,10 @@ impl Session {
             result = result.and(execute!(io::stdout(), DisableMouseCapture));
         }
         #[cfg(unix)]
+        if std::mem::take(&mut self.keyboard_active) {
+            result = result.and(execute!(io::stdout(), PopKeyboardEnhancementFlags));
+        }
+        #[cfg(unix)]
         if std::mem::take(&mut self.paste) {
             result = result.and(execute!(io::stdout(), DisableBracketedPaste));
         }
@@ -965,8 +1225,13 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
+        #[cfg(not(windows))]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
+        }
+        #[cfg(windows)]
+        if let Some(console) = &self.console {
+            result = result.and(console.restore());
         }
         result
     }

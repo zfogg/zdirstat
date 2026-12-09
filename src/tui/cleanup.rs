@@ -640,6 +640,10 @@ impl Review {
         }
     }
 
+    pub fn keyboard(&self) -> bool {
+        self.explicit_mode.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         !matches!(self.state, ReviewState::Ready)
     }
@@ -736,6 +740,13 @@ impl Review {
         if area.is_empty() {
             return;
         }
+        let area = if self.keyboard() && area.width > 42 && area.height > 12 {
+            let width = area.width.saturating_sub(8).min(88);
+            let height = area.height.saturating_sub(8);
+            Rect::new(area.x + (area.width - width) / 2, area.y + 4, width, height)
+        } else {
+            area
+        };
         let panel = palette.ratatui(StyleRole::Panel);
         let context = self.context();
         let review_area = if let Some(revision) = self.revision {

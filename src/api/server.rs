@@ -29,9 +29,9 @@ use tokio::{
 
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, ReconcileReply, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus,
-    SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent,
-    codec::path::FORMAT, listener::Token,
+    QueryResult, ReconcileReply, ReconcileRequest, Refresh, RefreshPhase, RefreshReply,
+    RootRequest, RootStatus, SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck,
+    StreamEvent, codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -505,19 +505,27 @@ async fn refresh(
 
 async fn reconcile(
     State(api): State<Api>,
-    request: Result<Json<RootRequest>, JsonRejection>,
+    request: Result<Json<ReconcileRequest>, JsonRejection>,
 ) -> Result<Json<ReconcileReply>, Failure> {
-    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(ReconcileRequest { root, path }) = request.map_err(|_| Failure::BadRequest)?;
     // Leave time for the response to pass through the common API deadline.
     #[cfg(not(test))]
     let wait = RECONCILE_WAIT;
     #[cfg(test)]
     let wait = api.inner.reconcile_wait;
-    if !api.inner.refresh.roots().contains(&root) {
+    if !api.inner.refresh.roots().contains(&root)
+        || path
+            .as_ref()
+            .is_some_and(|path| !super::mutation_path_in_scope(&root, path))
+    {
         return Err(Failure::RefreshScope);
     }
     let (completion, completed) = tokio::sync::oneshot::channel();
-    if !api.inner.refresh.reconcile(&root, completion) {
+    let accepted = match path {
+        Some(path) => api.inner.refresh.reconcile_path(&root, &path, completion),
+        None => api.inner.refresh.reconcile(&root, completion),
+    };
+    if !accepted {
         return Ok(Json(ReconcileReply::Busy));
     }
     let reply = match tokio::time::timeout(wait, completed).await {

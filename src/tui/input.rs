@@ -66,6 +66,8 @@ pub enum Action {
     ClearQuery,
     ToggleMark,
     ReviewCleanup,
+    EditSelectedFile,
+    OpenNative,
     PermanentlyDeleteSelection,
     ChooseYes,
     ChooseNo,
@@ -225,6 +227,10 @@ const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCod
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
 const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
 const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
+const EDIT_SELECTED: Binding =
+    binding!(EditSelectedFile, "Edit selected local file", "Ctrl+Enter" => [ctrl(Enter)]);
+const OPEN_NATIVE: Binding = binding!(OpenNative, "Open selected local path on desktop", "Ctrl+Shift+Enter" =>
+    [Key(Enter, KeyModifiers::CONTROL.union(KeyModifiers::SHIFT))]);
 const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review selection for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
 const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review permanent deletion", "Ctrl+Delete" => [ctrl(KeyCode::Delete)]);
 const PANELS: &[Binding] = &[
@@ -348,6 +354,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Map, &[EDIT_SELECTED, OPEN_NATIVE]),
             (Group::Navigation, PANELS),
             (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
@@ -384,7 +391,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS, REVIEW_PERMANENT]),
-            (Group::Map, &[CLOSE_LIST]),
+            (Group::Map, &[CLOSE_LIST, EDIT_SELECTED, OPEN_NATIVE]),
             (
                 Group::Global,
                 &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
@@ -446,6 +453,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
     std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
+        .chain((context == Tree).then_some((Group::Map, &[EDIT_SELECTED, OPEN_NATIVE][..])))
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
@@ -527,7 +535,7 @@ impl Input {
             ToggleTypes => types,
             FocusPane(_) => vim,
             OpenSearch => indexed,
-            OpenCandidates | OpenVolumes => workspace,
+            OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
             ToggleMark | ReviewCleanup | PermanentlyDeleteSelection => {
                 workspace || matches!(context, Context::Map | Context::Tree | Context::Types)
             }
@@ -597,6 +605,8 @@ impl Input {
                     ToggleHelp
                         | Escape
                         | QuoteNext
+                        | EditSelectedFile
+                        | OpenNative
                         | ReviewCleanup
                         | PermanentlyDeleteSelection
                         | ToggleConfirmation
@@ -647,4 +657,45 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
         event.modifiers.insert(KeyModifiers::SHIFT);
     }
     Some(event)
+}
+
+#[cfg(test)]
+mod file_action_tests {
+    use super::*;
+
+    #[test]
+    fn modified_enter_is_distinct_and_stays_out_of_modal_and_editor_contexts() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            input.set_workspace_available(true, true);
+            let edit = KeyEvent::new(Enter, KeyModifiers::CONTROL);
+            let desktop = KeyEvent::new(Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+            let enter = KeyEvent::new(Enter, KeyModifiers::NONE);
+            for context in [Context::Map, Context::Entries, Context::Tree] {
+                assert_eq!(input.resolve(edit, context), Some(EditSelectedFile));
+                assert_eq!(input.resolve(desktop, context), Some(OpenNative));
+                assert_eq!(input.resolve(enter, context), Some(Activate));
+                assert_eq!(
+                    input.resolve(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), context),
+                    Some(ReviewCleanup)
+                );
+                assert_eq!(
+                    input.resolve(
+                        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+                        context
+                    ),
+                    Some(PermanentlyDeleteSelection)
+                );
+            }
+            for context in [
+                Context::Help,
+                Context::CleanupReview,
+                Editor(Mode::Insert),
+                Editor(Mode::Modeless),
+            ] {
+                assert_eq!(input.resolve(edit, context), None);
+                assert_eq!(input.resolve(desktop, context), None);
+            }
+        }
+    }
 }

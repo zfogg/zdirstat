@@ -41,6 +41,9 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    fn reconcile_path(&self, _root: &Path, _path: &Path, _completion: ReconcileCompletion) -> bool {
+        false
+    }
     fn reconcile(&self, _root: &Path, _completion: ReconcileCompletion) -> bool {
         false
     }
@@ -101,6 +104,28 @@ pub struct Status {
     pub watermark: Revision,
     pub roots: Vec<RootStatus>,
     pub progress: Vec<Progress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ReconcileRequest {
+    #[serde(with = "codec::path")]
+    root: PathBuf,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "codec::optional_path"
+    )]
+    path: Option<PathBuf>,
+}
+
+pub(crate) fn mutation_path_in_scope(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative.components().next().is_some()
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            && root.join(relative) == path
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

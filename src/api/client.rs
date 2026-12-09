@@ -24,8 +24,8 @@ use tokio_tungstenite::{
 use url::{Host, Url};
 
 use super::{
-    PATH_FORMAT_HEADER, QueryRequest, QueryResult, ReconcileReply, RefreshReply, RootRequest,
-    SnapshotResponse, Status, StreamAck, StreamEvent,
+    PATH_FORMAT_HEADER, QueryRequest, QueryResult, ReconcileReply, ReconcileRequest, RefreshReply,
+    RootRequest, SnapshotResponse, Status, StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
@@ -173,6 +173,30 @@ impl Client {
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
     /// and verify the affected paths against a later committed snapshot.
     pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
+        self.reconcile_mutation(root, None).await
+    }
+
+    /// Force observation after editing or deleting one path.
+    pub async fn reconcile_path_after_mutation(
+        &self,
+        root: &Path,
+        path: &Path,
+    ) -> Result<(), Error> {
+        let relative = dunce::simplified(path)
+            .strip_prefix(dunce::simplified(root))
+            .map_err(|_| Error::Reconcile("path is outside the selected root".into()))?;
+        self.reconcile_mutation(root, Some(relative)).await
+    }
+
+    pub(crate) fn local_endpoint(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    async fn reconcile_mutation(&self, root: &Path, relative: Option<&Path>) -> Result<(), Error> {
         let status = self.status().await?;
         let Some(root) = status
             .roots
@@ -183,7 +207,11 @@ impl Client {
                 "cleanup root is outside the server's configured scope".into(),
             ));
         };
-        let request = RootRequest { root: root.root };
+        let path = relative.map(|path| root.root.join(path));
+        let request = ReconcileRequest {
+            root: root.root,
+            path,
+        };
         let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
             match self.post("/v1/reconcile", &request, false).await? {
@@ -247,7 +275,7 @@ impl Client {
         )
         .await
         .map_err(|_| Error::Timeout)??;
-        if self.tls.is_none() && !stream.peer_addr()?.ip().is_loopback() {
+        if self.local_endpoint() && !stream.peer_addr()?.ip().is_loopback() {
             return Err(Error::PlaintextEndpoint);
         }
         stream.set_nodelay(true)?;
