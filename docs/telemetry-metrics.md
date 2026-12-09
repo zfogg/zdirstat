@@ -62,6 +62,7 @@ The native gotel Axum adapter measures streamed HTTP response completion with `h
 | `zdirstat.tui.tree.search.duration`, `zdirstat.tui.tree.search.scanned`, `zdirstat.tui.tree.search.matches` | Histograms         | `s`, `{entry}`, `{entry}` | [Tree search indexing](../src/tui/tree.rs)                                                                                                         |
 | `zdirstat.tui.tree.viewport.duration`, `zdirstat.tui.tree.viewport.rows`                                    | Histograms         | `s`, `{row}`              | [Viewport rendering and actual rows painted](../src/tui/tree/draw.rs)                                                                              |
 | `zdirstat.tui.tree.marks`                                                                                   | Gauge              | `{path}`                  | `tree.mark.state` is `resolved` or `unresolved` for explicit cleanup marks in the active source. [Standalone tree host](../src/tui/tree_host.rs)   |
+| `zdirstat.tui.tree.review.events`                                                                           | Counter            | `{transition}`            | `tree.review.transition` open/show_confirmation/cancel_preview/cancel_review/close_results, [standalone tree review](../src/tui/tree_host.rs)      |
 
 ## Service and index
 
@@ -89,7 +90,7 @@ The native gotel Axum adapter measures streamed HTTP response completion with `h
 
 Use `zdirstat::telemetry::operation` for one operation and `operation_with_attributes` for fixed dimensions. Complete critical paths with `Outcome::Cancelled` or `Outcome::Error` explicitly where the result type distinguishes them. Use `telemetry::meter()` for counters, histograms and gauges that describe that operation's domain data. Keep string dimensions and span attributes bounded to defined states. Propagate context explicitly to workers and keep synchronous attachment guards off asynchronous suspension points. Record pane or live-stream state on transitions and aggregate hot-path observations before export.
 
-Cleanup execution, the live TUI, the tree panel and the file-type panel can add their operation names and instruments when their code lands. Use actual outcomes from plan review, confirmations, execution, revalidation and refresh for cleanup. Record revision gaps, reconnects and time spent stale for live TUI. Measure expansion, filtering, counts and map jumps for the tree and file-type panels.
+Record revision gaps, reconnects and time spent stale for live TUI. Measure filtering, counts and map jumps for the file-type panel.
 
 ## Cleanup and explicit reconciliation
 
