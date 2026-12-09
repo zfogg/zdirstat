@@ -68,10 +68,12 @@ struct Workspace {
     feed: Option<LiveFeed>,
     paged: Option<PagedFeed>,
     paged_view: PagedView,
+    displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
     pending_page: Option<crate::api::DirectoryRequest>,
     page_history: super::PagedHistory,
     page_transition: Option<PageTransition>,
+    page_seek: Option<Job<Result<Option<crate::api::DirectoryRequest>, String>>>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -114,6 +116,7 @@ struct TypeLoadKey {
     revision: Revision,
 }
 
+#[derive(Clone)]
 enum PageTransition {
     Install {
         directory: crate::snapshot::EntryId,
@@ -1019,13 +1022,15 @@ fn event_loop_inner<R: FrameSource>(
             };
             if changed_frame
                 && let Some(frame) = &next.frame
+                && workspace.page_seek.is_none()
                 && workspace
                     .pending_page
                     .as_ref()
                     .is_none_or(|request| request == &frame.request)
             {
                 let snapshot = Arc::new(frame.snapshot.clone());
-                let result = match (workspace.page_transition.take(), &mut app) {
+                let transition = workspace.page_transition.take();
+                let result = match (transition.clone(), &mut app) {
                     (Some(transition), Some(map)) => {
                         let current = map.shared_snapshot();
                         let result = match transition {
@@ -1080,6 +1085,7 @@ fn event_loop_inner<R: FrameSource>(
                         });
                         live_state.snapshot = Some(snapshot);
                         live_state.revision = Some(frame.page.watermark);
+                        workspace.displayed_page = Some(Arc::clone(frame));
                         workspace.page_loading = false;
                         workspace.pending_page = None;
                         if workspace.file_message.as_deref() == Some("Loading indexed directory…")
@@ -1087,11 +1093,35 @@ fn event_loop_inner<R: FrameSource>(
                             workspace.file_message = None;
                         }
                     }
+                    Err(super::HistoryError::MissingEntry(id))
+                        if matches!(&transition, Some(PageTransition::Restore { target, .. }) if target.selection == Some(id))
+                            && let (Some(PageTransition::Restore { target, .. }), Some(client)) =
+                                (&transition, workspace.client.clone()) =>
+                    {
+                        let root = frame.snapshot.root().path.clone();
+                        let directory = target.directory;
+                        let revision = target.revision;
+                        workspace.page_transition = transition;
+                        workspace.page_seek = Some(Job::start(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|error| error.to_string())
+                                .and_then(|runtime| {
+                                    runtime
+                                        .block_on(paged_live::seek_child(
+                                            &client, &root, directory, id, revision,
+                                        ))
+                                        .map_err(|error| error.to_string())
+                                })
+                        })?);
+                        workspace.file_message = Some("Locating saved selection…".into());
+                    }
                     Err(error) => {
                         workspace.file_message =
                             Some(format!("Page changed; retry navigation ({error:?})"));
                         if let (Some(feed), Some(current)) =
-                            (&workspace.paged, &workspace.paged_view.frame)
+                            (&workspace.paged, &workspace.displayed_page)
                         {
                             let request = current.effective_request.clone();
                             feed.navigate(request.clone());
@@ -1111,6 +1141,41 @@ fn event_loop_inner<R: FrameSource>(
             live_state.progress = next.progress.clone();
             workspace.paged_view = next;
             metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some(job) = &workspace.page_seek
+            && let Some(result) = job.poll()?
+        {
+            workspace.page_seek = None;
+            match result {
+                Ok(Some(request)) => {
+                    if let Some(feed) = &workspace.paged {
+                        feed.navigate(request.clone());
+                    }
+                    workspace.pending_page = Some(request);
+                    workspace.page_loading = true;
+                }
+                result => {
+                    workspace.page_transition = None;
+                    workspace.file_message = Some(match result {
+                        Ok(None) => "Saved selection no longer belongs to this directory".into(),
+                        Err(error) => format!("Cannot locate saved selection: {error}"),
+                        Ok(Some(_)) => unreachable!(),
+                    });
+                    if let (Some(feed), Some(current)) =
+                        (&workspace.paged, &workspace.displayed_page)
+                    {
+                        let request = current.effective_request.clone();
+                        feed.navigate(request.clone());
+                        workspace.pending_page = Some(request);
+                        workspace.page_loading = true;
+                    } else {
+                        workspace.pending_page = None;
+                        workspace.page_loading = false;
+                    }
+                }
+            }
+            dirty = true;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(tree) = &mut map.remote_tree
@@ -1721,6 +1786,7 @@ fn event_loop_inner<R: FrameSource>(
                     || workspace.tree_search.is_some()
                     || workspace.type_job.is_some()
                     || workspace.selection_job.is_some()
+                    || workspace.page_seek.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
@@ -1890,7 +1956,7 @@ fn event_loop_inner<R: FrameSource>(
             && map.context() == Context::Map
             && !map.help.is_open()
             && !workspace.page_loading
-            && let Some(frame) = &workspace.paged_view.frame
+            && let Some(frame) = &workspace.displayed_page
         {
             let direction = match map.input.map_history_action(*key) {
                 Some(Action::Parent | Action::HistoryBack) => Some(super::HistoryDirection::Back),
