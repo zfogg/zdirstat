@@ -1954,6 +1954,12 @@ pub(super) async fn follow(
                 }
             }
         }
+        // Every exit from an established subscription invalidates monitors,
+        // including intentional interest changes and page/reducer restarts.
+        // Earlier error paths may have disconnected already; the helper does
+        // not increment twice for the same stream.
+        mark_disconnected(&mut view);
+        updates.send_replace(view.clone());
         if let Some(task) = loading {
             task.abort();
         }

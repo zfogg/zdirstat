@@ -266,7 +266,7 @@ struct TestTeardownGate {
 }
 
 impl ProofAdmission {
-    fn acquire(&self) -> io::Result<AdmissionLease> {
+    pub(super) fn acquire(&self) -> io::Result<AdmissionLease> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| AdmissionLease(self.busy.clone()))
@@ -307,7 +307,7 @@ impl ProofAdmission {
     }
 }
 
-struct AdmissionLease(Arc<AtomicBool>);
+pub(super) struct AdmissionLease(Arc<AtomicBool>);
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {

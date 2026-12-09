@@ -85,7 +85,7 @@ impl TypeReplay {
     }
 
     pub(super) fn poll(&mut self) -> io::Result<Option<Vec<VerifiedTypeScope>>> {
-        if Instant::now() >= self.deadline {
+        if self.feeds.iter().any(|feed| !feed.ready) && Instant::now() >= self.deadline {
             return Err(io::Error::other("type proof timed out"));
         }
         for item in &mut self.feeds {
@@ -127,6 +127,144 @@ impl TypeReplay {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Owns dedicated replay feeds after capture. Dropping this handle requests
+/// cancellation; the background thread retains admission until every feed exits.
+pub(super) struct TypeProofWorker {
+    cancelled: std::sync::Arc<AtomicBool>,
+    alive: std::sync::Arc<AtomicBool>,
+    reply: std::sync::mpsc::Receiver<
+        Result<
+            (
+                Vec<crate::cleanup::IndexedScopeMarks>,
+                Vec<crate::tui::types_evidence::TypeReplayMonitor>,
+            ),
+            String,
+        >,
+    >,
+    monitors: Option<Vec<crate::tui::types_evidence::TypeReplayMonitor>>,
+}
+
+impl TypeProofWorker {
+    pub(super) fn start(
+        client: Client,
+        marks: super::type_marks::TypeMarks,
+        target: Revision,
+        admission: &super::source_proofs::ProofAdmission,
+        directory: std::path::PathBuf,
+        interval: Duration,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let lease = admission.acquire()?;
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let alive = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let running = alive.clone();
+        let (send, reply) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zdirstat-type-proofs".into())
+            .spawn(move || {
+                let _lease = lease;
+                let run = || -> Result<(), String> {
+                    let prepared = marks.prepare().map_err(|error| error.to_string())?;
+                    let mut replay =
+                        TypeReplay::start(&client, prepared, target, interval, timeout, &stop)
+                            .map_err(|error| error.to_string())?;
+                    let scopes = loop {
+                        if stop.load(Ordering::Acquire) {
+                            return Err("type proof cancelled".into());
+                        }
+                        match replay.poll().map_err(|error| error.to_string())? {
+                            Some(scopes) => break scopes,
+                            None => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    };
+                    let monitors = replay.monitors().map_err(|error| error.to_string())?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    let captured = runtime.block_on(async {
+                        let capture = capture_scopes(&client, scopes, &directory, &stop);
+                        tokio::pin!(capture);
+                        loop {
+                            tokio::select! {
+                                result = &mut capture => break result,
+                                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                                    if stop.load(Ordering::Acquire) || !monitors.iter().all(|monitor| monitor.valid()) || replay.poll().is_err() {
+                                        stop.store(true, Ordering::Release);
+                                        let closed = capture.await;
+                                        break Err(match closed {
+                                            Err(error) => format!("type proof invalidated during capture: {error}"),
+                                            Ok(_) => "type proof invalidated during capture".into(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    })?;
+                    if stop.load(Ordering::Acquire)
+                        || !monitors.iter().all(|monitor| monitor.valid())
+                    {
+                        return Err("type proof changed before staging".into());
+                    }
+                    running.store(true, Ordering::Release);
+                    send.send(Ok((captured, monitors.clone())))
+                        .map_err(|_| "type proof consumer closed".to_string())?;
+                    while !stop.load(Ordering::Acquire) {
+                        if !monitors.iter().all(|monitor| monitor.valid()) || replay.poll().is_err()
+                        {
+                            return Err("type proof changed after staging".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                };
+                if let Err(error) = run() {
+                    running.store(false, Ordering::Release);
+                    let _ = send.send(Err(error));
+                }
+                running.store(false, Ordering::Release);
+            })?;
+        Ok(Self {
+            cancelled,
+            alive,
+            reply,
+            monitors: None,
+        })
+    }
+
+    pub(super) fn poll(&mut self) -> io::Result<Option<Vec<crate::cleanup::IndexedScopeMarks>>> {
+        match self.reply.try_recv() {
+            Ok(Ok((scopes, monitors))) => {
+                self.monitors = Some(monitors);
+                if !self.valid() {
+                    return Err(io::Error::other("type proof changed before handoff"));
+                }
+                Ok(Some(scopes))
+            }
+            Ok(Err(error)) => Err(io::Error::other(error)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("type proof worker stopped"))
+            }
+        }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self
+                .monitors
+                .as_ref()
+                .is_some_and(|monitors| monitors.iter().all(|monitor| monitor.valid()))
+    }
+}
+
+impl Drop for TypeProofWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -377,8 +515,50 @@ mod tests {
             .unwrap();
         assert_eq!(captured.len(), 2);
         assert!(captured.iter().all(|scope| scope.marks.len() == 1));
+        let previous_epoch = proof.feeds[0].feed.view.borrow().connection_epoch;
+        proof.feeds[0].feed.refresh();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                proof.feeds[0].feed.poll_stage();
+                let view = proof.feeds[0].feed.view.borrow().clone();
+                if view.connected && view.connection_epoch > previous_epoch {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("same-token page refresh must reconnect");
+        assert!(
+            !monitors[0].valid(),
+            "reconnect must invalidate the old proof even if the disconnected view was coalesced"
+        );
         drop(proof);
         assert!(monitors.iter().all(|monitor| !monitor.valid()));
+        let admission = super::super::source_proofs::ProofAdmission::default();
+        let mut lease = TypeProofWorker::start(
+            client.clone(),
+            marks.clone(),
+            target,
+            &admission,
+            temp.path().to_owned(),
+            Duration::from_millis(16),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let staged = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Some(staged) = lease.poll().unwrap() {
+                    break staged;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(lease.valid());
+        assert!(admission.is_busy());
         // A replacement with the same path/key cannot overwrite the old
         // mark's evidence, even if the new scope is visible at a newer index.
         let old_revisions = marks.revisions();
@@ -389,6 +569,21 @@ mod tests {
         let replacement = db.commit(&[scan]).unwrap().unwrap();
         let replacement_revision = replacement.revision;
         api.publish(&[replacement]).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lease.valid() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("live lease must invalidate on replacement");
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admission.is_busy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("admission must remain held through feed teardown and then release");
         let replacement_browse = db
             .read()
             .unwrap()
