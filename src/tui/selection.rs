@@ -4,6 +4,7 @@ use crate::{
     accounting::{incomplete, sum},
     cleanup::CleanupSelection,
     snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot},
+    util::format::{ByteUnits, format_pretty_bytes},
 };
 
 #[derive(Clone, Copy)]
@@ -97,9 +98,15 @@ impl SelectionSummary {
         };
         let metric_label = if compact { short } else { long };
         match self.sizes.get(metric) {
-            Bytes::Known(bytes) => format!("{metric_label} {bytes} B"),
-            Bytes::Partial(bytes) if compact => format!("{metric_label} {bytes} B+"),
-            Bytes::Partial(bytes) => format!("{metric_label} {bytes} B (partial)"),
+            Bytes::Known(bytes) => format!(
+                "{metric_label} {}",
+                format_pretty_bytes(bytes.into(), ByteUnits::Iec)
+            ),
+            Bytes::Partial(bytes) => {
+                let size = format_pretty_bytes(bytes.into(), ByteUnits::Iec);
+                let suffix = if compact { "+" } else { " (partial)" };
+                format!("{metric_label} {size}{suffix}")
+            }
             Bytes::Unknown => format!("{metric_label} unavailable"),
         }
     }
@@ -176,6 +183,23 @@ mod tests {
         let entry = app.active_entry().unwrap();
         toggle_path(selection, &app.snapshot, entry.id, vec![]);
         app.sync_selection(selection);
+    }
+
+    #[test]
+    fn selection_sizes_use_iec_units_without_losing_partial_or_unknown_states() {
+        let summary = SelectionSummary {
+            files: 1,
+            directories: 0,
+            other: 0,
+            unresolved: 0,
+            sizes: ByteSizes {
+                apparent: Bytes::Known(1536),
+                allocated: Bytes::Partial(1024 * 1024),
+            },
+        };
+        assert_eq!(summary.size(ByteMetric::Apparent, false), "Apparent 1.5 KiB");
+        assert_eq!(summary.compact(ByteMetric::Allocated), "Selection 1f 0d | Alloc 1.0 MiB+");
+        assert_eq!(summary.size(ByteMetric::Allocated, false), "Allocated 1.0 MiB (partial)");
     }
 
     #[test]
