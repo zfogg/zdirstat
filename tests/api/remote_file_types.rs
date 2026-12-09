@@ -4,7 +4,10 @@ use zdirstat::{
     api::{TypeMembers, TypeMembersRequest, TypeSummaryRequest},
     file_type::{FileTypeIndex, RemoteTypeError, SuffixRules, TypeSort},
     snapshot::{ByteMetric, Coverage},
-    tui::{input::Action, types::TypePanel},
+    tui::{
+        input::Action,
+        types::{RankedTypeNavigation, RankedTypePage, TypeIntent, TypePanel},
+    },
 };
 
 use super::*;
@@ -404,6 +407,54 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
 
     let expected = TypeKey::Extension("type0000".into());
     let mut panel = TypePanel::new(first.index, ByteMetric::Apparent);
+    let visible = Rect::new(0, 0, 40, 10);
+    let oversized = Rect::new(0, 0, 40, 140);
+    let navigation =
+        |page, preferred| TypeIntent::RankedWindow(RankedTypeNavigation { page, preferred });
+    assert_eq!(
+        panel.action(Action::PageUp, false, visible),
+        navigation(RankedTypePage::Previous, None)
+    );
+    assert_eq!(
+        panel.action(Action::PageDown, false, oversized),
+        navigation(RankedTypePage::Next, None)
+    );
+    assert_eq!(
+        panel.action(Action::First, false, visible),
+        navigation(RankedTypePage::First, None)
+    );
+    assert_eq!(
+        panel.action(Action::Last, false, visible),
+        navigation(RankedTypePage::Last, None)
+    );
+    assert!(matches!(
+        panel.action(Action::PageDown, false, visible),
+        TypeIntent::HighlightType(_)
+    ));
+    let selected = panel.selected().cloned();
+    assert_eq!(
+        panel.action(Action::SortPane, false, visible),
+        navigation(RankedTypePage::First, selected.clone())
+    );
+    panel.replace_ranked_index(
+        previous.index,
+        ByteMetric::Apparent,
+        &RankedTypeNavigation {
+            page: RankedTypePage::First,
+            preferred: selected.clone(),
+        },
+    );
+    assert_eq!(panel.selected(), selected.as_ref());
+    panel.action(Action::Filter, false, visible);
+    assert!(panel.paste(".type0000"));
+    assert_eq!(
+        panel.action(Action::Activate, false, visible),
+        navigation(RankedTypePage::First, selected.clone())
+    );
+    assert_eq!(
+        panel.action(Action::ClearQuery, false, visible),
+        navigation(RankedTypePage::First, selected)
+    );
     mark(&mut panel, ".type0000");
     let last = session
         .rank(
@@ -698,5 +749,106 @@ async fn ranked_worker_supersedes_build_and_closes_before_runtime_drop() {
         .await
         .unwrap();
     tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn ranked_worker_shutdown_does_not_block_on_a_stalled_close() {
+    use tokio::sync::Notify;
+    use zdirstat::{
+        api::{TypeBuildRequest, TypeClosed, TypeSession, TypeSessionRef},
+        file_type::{RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{TypeBuildPage, TypeRankSort, TypeRankSpec},
+        scan::NativeSnapshotProvider,
+        snapshot::LocalSnapshotProvider,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = NativeSnapshotProvider
+        .open(temp.path())
+        .unwrap()
+        .root()
+        .clone();
+    let watermark = Revision(7);
+    let entered = Arc::new(Notify::new());
+    let closing = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post(move || async move {
+                Json(TypeSession {
+                    session: "stalled-close".into(),
+                    watermark,
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post({
+                let entered = entered.clone();
+                move |Json(request): Json<TypeBuildRequest>| async move {
+                    assert_eq!(request.session, "stalled-close");
+                    entered.notify_one();
+                    std::future::pending::<Json<TypeBuildPage>>().await
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post({
+                let closing = closing.clone();
+                move |Json(request): Json<TypeSessionRef>| async move {
+                    assert_eq!(request.session, "stalled-close");
+                    closing.notify_one();
+                    std::future::pending::<Json<TypeClosed>>().await
+                }
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    for handoff in [false, true] {
+        let mut worker = RankedTypeWorker::start(client.clone()).unwrap();
+        worker.request_window(RankedTypeRequest {
+            source: source.clone(),
+            browse: source.clone(),
+            watermark,
+            spec: TypeRankSpec {
+                metric: ByteMetric::Apparent,
+                sort: TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 128,
+            },
+        });
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .unwrap();
+
+        if handoff {
+            let stopping = tokio::task::spawn_blocking(move || worker.shutdown());
+            let join = tokio::time::timeout(Duration::from_millis(750), stopping)
+                .await
+                .expect("shutdown handoff must not wait for the network")
+                .unwrap();
+            tokio::time::timeout(WAIT, closing.notified())
+                .await
+                .unwrap();
+            let completion = tokio::task::spawn_blocking(move || join.join().unwrap());
+            tokio::time::timeout(Duration::from_secs(4), completion)
+                .await
+                .expect("the worker runtime must exit despite a stalled close")
+                .unwrap();
+        } else {
+            let dropping = tokio::task::spawn_blocking(move || drop(worker));
+            tokio::time::timeout(Duration::from_millis(750), dropping)
+                .await
+                .expect("dropping a pane worker must not block its caller")
+                .unwrap();
+            tokio::time::timeout(WAIT, closing.notified())
+                .await
+                .unwrap();
+        }
+    }
     server.abort();
 }
