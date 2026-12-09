@@ -206,7 +206,11 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
-        let mut selection = self.selection.clone();
+        let mut selection = if mode.is_some() {
+            self.selection.filesystem_only()
+        } else {
+            self.selection.clone()
+        };
         let (revision, snapshot) = match app {
             Some(map) => {
                 if map.types.is_some() {
@@ -232,7 +236,6 @@ impl Workspace {
                 if mode.is_some()
                     && !marked_cohort
                     && selection.filesystem().is_empty()
-                    && selection.docker().is_empty()
                     && let Some(entry) = map.active_entry()
                     && entry.id != map.state.browse_root()
                     && let Some(mark) = FilesystemMark::from_snapshot(

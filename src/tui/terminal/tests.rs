@@ -208,3 +208,93 @@ async fn indexed_review_keeps_the_displayed_revision_when_the_map_advances() {
     assert!(!review.executing());
     assert_eq!(fs::read(&path).unwrap(), b"next revision");
 }
+
+#[tokio::test]
+async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(fixture.path()).unwrap();
+    let focused = root.join("focused-file-fixture.txt");
+    let marked = root.join("marked-file-fixture.txt");
+    for path in [&focused, &marked] {
+        fs::write(path, b"x").unwrap();
+    }
+    let snapshot = Arc::new(
+        NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap(),
+    );
+    let id = |path: &Path| {
+        snapshot
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .id
+    };
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut app = MapApp::shared(
+        snapshot.clone(),
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    app.input.set_workspace_available(true, false);
+    app.jump(id(&focused));
+    assert_eq!(app.active_entry().unwrap().id, id(&focused));
+    let area = Rect::new(0, 0, 120, 40);
+    let mut backend = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut workspace = Workspace {
+        local: true,
+        ..Workspace::default()
+    };
+    let image = "disposable-docker-fixture";
+    workspace
+        .selection
+        .flag_docker(crate::docker::DockerObject::dangling_test_image(image));
+
+    for mark_file in [false, true] {
+        if mark_file {
+            toggle_path(&mut workspace.selection, &snapshot, id(&marked), vec![]);
+        }
+        for (modifier, action, mode) in [
+            (KeyModifiers::NONE, Outcome::Review, CleanupMode::Trash),
+            (
+                KeyModifiers::CONTROL,
+                Outcome::ReviewPermanent,
+                CleanupMode::Permanent,
+            ),
+        ] {
+            assert_eq!(
+                app.event(key(KeyCode::Delete, modifier), area, 2.0)
+                    .unwrap(),
+                action
+            );
+            workspace
+                .open_review(Some(&mut app), false, Some(mode))
+                .unwrap();
+            wait(&mut workspace).await;
+            let review = workspace.review.as_mut().unwrap();
+            let preview = review_text(review, &mut backend, palette);
+            assert!(preview.contains("[No]"));
+            assert!(!preview.contains(image));
+            assert_eq!(preview.contains("marked-file-fixture.txt"), mark_file);
+            assert_eq!(preview.contains("focused-file-fixture.txt"), !mark_file);
+            assert_eq!(
+                review
+                    .event(&key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap(),
+                Outcome::Quit,
+            );
+        }
+    }
+
+    workspace.open_review(Some(&mut app), false, None).unwrap();
+    wait(&mut workspace).await;
+    let review = workspace.review.as_mut().unwrap();
+    let preview = review_text(review, &mut backend, palette);
+    assert!(preview.contains(image));
+    assert!(preview.contains("marked-file-fixture.txt"));
+    assert_eq!(workspace.selection.docker().len(), 1);
+    assert!(focused.exists() && marked.exists());
+}
