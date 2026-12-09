@@ -198,13 +198,12 @@ pub(super) fn verify_review_member(
     root: &Entry,
     entry: &Entry,
     contents: bool,
-) -> Result<(), CleanupOutcome> {
+) -> Result<Option<u64>, CleanupOutcome> {
     let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
     let member = Member::from_entry(entry)
         .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
         .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
-    member.check(mount, contents)?;
-    Ok(())
+    member.check(mount, contents)
 }
 
 pub(super) fn remove_review_member(

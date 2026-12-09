@@ -1,6 +1,6 @@
 //! A bounded, disk-backed copy of one revision's indexed review evidence.
 //!
-//! This store is review evidence only. It never authorizes filesystem mutation.
+//! Execution requires explicit confirmation, local provenance, and revalidation.
 use crate::{
     api::{Client, SelectionInventoryRequest, SelectionPageRequest, SelectionSession},
     index::{
@@ -9,7 +9,7 @@ use crate::{
             InventoryEntry, InventoryPage, SelectionMember, SelectionPage, SelectionResult,
         },
     },
-    snapshot::{Coverage, Entry, EntryId, EntryKind, ObjectId},
+    snapshot::{Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -119,6 +119,110 @@ impl IndexedReview {
         }
     }
 
+    /// Estimate allocated bytes reclaimable by the complete selected union.
+    ///
+    /// This performs filesystem I/O and should run on the review worker. Hard
+    /// links are counted once, and only when every observed link is selected.
+    pub fn reclaim_estimate(&self) -> io::Result<Bytes> {
+        self.revalidate(self.evidence.watermark())?;
+        let root = self
+            .local_root
+            .as_ref()
+            .ok_or_else(|| error("local root is unavailable"))?;
+        let connection = &self.evidence.connection;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reclaim_objects (object BLOB PRIMARY KEY, evidence BLOB NOT NULL);\
+             SAVEPOINT reclaim_estimate; DELETE FROM reclaim_objects;",
+        ).map_err(database)?;
+        let result = (|| {
+            let mut after = None;
+            loop {
+                let page = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
+                if page.is_empty() {
+                    break;
+                }
+                for member in &page {
+                    let entry = &member.indexed.entry;
+                    let links = super::filesystem::verify_review_member(root, entry, true)
+                        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+                    let links = if entry.kind == EntryKind::Directory {
+                        Some(1)
+                    } else {
+                        links
+                    };
+                    let object = encode(
+                        &entry
+                            .object
+                            .ok_or_else(|| error("object identity is unavailable"))?,
+                    )?;
+                    let previous: Option<Vec<u8>> = connection
+                        .query_row(
+                            "SELECT evidence FROM reclaim_objects WHERE object = ?1",
+                            [&object],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(database)?;
+                    let mut record: ReclaimObject = previous
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?
+                        .unwrap_or(ReclaimObject {
+                            links,
+                            allocated: entry.observed_bytes.allocated,
+                            selected: 0,
+                            inconsistent: false,
+                        });
+                    record.inconsistent |=
+                        record.links != links || record.allocated != entry.observed_bytes.allocated;
+                    record.selected = record
+                        .selected
+                        .checked_add(1)
+                        .ok_or_else(|| error("too many selected links"))?;
+                    connection.execute(
+                        "INSERT OR REPLACE INTO reclaim_objects(object, evidence) VALUES (?1, ?2)",
+                        params![object, encode(&record)?],
+                    ).map_err(database)?;
+                }
+                after = page.last().map(|member| member.indexed.entry.id);
+            }
+            let mut statement = connection
+                .prepare("SELECT evidence FROM reclaim_objects")
+                .map_err(database)?;
+            let mut rows = statement.query([]).map_err(database)?;
+            let mut total = 0u64;
+            let mut incomplete = false;
+            while let Some(row) = rows.next().map_err(database)? {
+                let value: Vec<u8> = row.get(0).map_err(database)?;
+                let object: ReclaimObject = decode(&value)?;
+                if object.inconsistent {
+                    incomplete = true;
+                    continue;
+                }
+                match (object.links, object.allocated) {
+                    (Some(links), Bytes::Known(bytes)) if links == object.selected => {
+                        incomplete |= total.checked_add(bytes).is_none();
+                        total = total.saturating_add(bytes);
+                    }
+                    (Some(links), _) if links > object.selected => {}
+                    _ => incomplete = true,
+                }
+            }
+            Ok(if incomplete {
+                Bytes::Partial(total)
+            } else {
+                Bytes::Known(total)
+            })
+        })();
+        let finish = if result.is_ok() {
+            "RELEASE reclaim_estimate"
+        } else {
+            "ROLLBACK TO reclaim_estimate; RELEASE reclaim_estimate"
+        };
+        connection.execute_batch(finish).map_err(database)?;
+        result
+    }
+
     /// Revalidate the frozen manifest without materializing the selected union.
     pub fn revalidate(&self, current: Revision) -> io::Result<()> {
         self.evidence.require_revision(current)?;
@@ -189,6 +293,14 @@ impl IndexedReview {
             Err(Box::new(self))
         }
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReclaimObject {
+    links: Option<u64>,
+    allocated: Bytes,
+    selected: u64,
+    inconsistent: bool,
 }
 
 /// Confirmation is tied to the frozen plan and the selected cleanup mode.
