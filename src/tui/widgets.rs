@@ -279,6 +279,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
         self.flags = super::cleanup::flagged_ids(selection, &self.snapshot);
+        super::tree::record_mark_state(
+            self.flags.len(),
+            selection
+                .filesystem()
+                .len()
+                .saturating_sub(self.flags.len()),
+        );
         self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
         self.flags_dirty = false;
     }

@@ -15,7 +15,7 @@ use crate::{
     util::format::{ByteUnits, format_byte_measure, format_local_timestamp},
 };
 
-use super::{TreeRow, TreeState};
+use super::{TreeRow, TreeState, metrics};
 
 pub struct TreeWidget<'a> {
     pub state: &'a TreeState,
@@ -109,6 +109,7 @@ impl TreeWidget<'_> {
         if area.is_empty() {
             return;
         }
+        let started = metrics::start();
         buf.set_style(area, self.base);
         let indicator = if self.focused { "> " } else { "  " };
         let metric = match self.state.metric() {
@@ -138,6 +139,7 @@ impl TreeWidget<'_> {
             if self.focused { self.focus } else { self.base },
         );
         if area.height < 2 {
+            metrics::painted(started, 0);
             return;
         }
         let heading = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -150,14 +152,17 @@ impl TreeWidget<'_> {
         ] {
             write(buf, rect, label, self.base);
         }
-        for (offset, row) in self
+        let mut painted = 0;
+        for (index, row) in self
             .state
             .rows(self.snapshot, Self::row_capacity(area))
             .enumerate()
         {
-            let y = area.y + 2 + offset as u16;
+            let y = area.y + 2 + index as u16;
             self.draw_row(row, Rect::new(area.x, y, area.width, 1), buf, reference);
+            painted = index + 1;
         }
+        metrics::painted(started, painted);
     }
 }
 

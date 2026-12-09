@@ -2,6 +2,7 @@
 
 mod actions;
 mod draw;
+mod metrics;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -18,6 +19,7 @@ use super::panels::{CleanupMode, MarkTarget, PaneIntent};
 pub use actions::{from_action, represented_by};
 pub(crate) use draw::append_timestamp;
 pub use draw::{TreeWidget, entry_details};
+pub use metrics::record_mark_state;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeSort {
@@ -226,6 +228,39 @@ impl TreeState {
     }
 
     pub fn action(
+        &mut self,
+        snapshot: &Snapshot,
+        action: TreeAction,
+        page: usize,
+    ) -> Result<Option<PaneIntent>, Error> {
+        if !crate::telemetry::enabled() {
+            return self.apply_action(snapshot, action, page);
+        }
+        let before = self.view_state();
+        let is_query = matches!(action, TreeAction::SetQuery(_));
+        let observation = metrics::ActionObservation::start(&action);
+        let result = self.apply_action(snapshot, action, page);
+        let outcome = match &result {
+            Err(_) => "invalid",
+            Ok(Some(PaneIntent::ToggleMark(_) | PaneIntent::ReviewCleanup(_))) => "intent",
+            Ok(_) if is_query || before != self.view_state() => "applied",
+            Ok(_) => "unchanged",
+        };
+        observation.finish(outcome, result.is_ok(), self.matches.len());
+        result
+    }
+
+    fn view_state(&self) -> (Option<EntryId>, usize, usize, usize, TreeSort) {
+        (
+            self.cursor.selected,
+            self.cursor.first_row,
+            self.cursor.expanded.len(),
+            self.visible.len(),
+            self.sort,
+        )
+    }
+
+    fn apply_action(
         &mut self,
         snapshot: &Snapshot,
         action: TreeAction,
@@ -468,6 +503,7 @@ impl TreeState {
         let (Some(root), Ok(matcher)) = (snapshot.entry(self.root), self.query.matcher()) else {
             return;
         };
+        let started = metrics::start();
         let all = walk(snapshot, root, self.sort, self.metric, |_| true, |_| true);
         let root_path = snapshot.display_path(root);
         self.search_context.insert(self.root);
@@ -482,9 +518,11 @@ impl TreeState {
                 }
             }
         }
+        metrics::searched(started, all.len(), self.matches.len());
     }
 
     fn rebuild(&mut self, snapshot: &Snapshot) {
+        let started = metrics::start();
         self.visible = snapshot.entry(self.root).map_or_else(Vec::new, |root| {
             walk(
                 snapshot,
@@ -506,6 +544,7 @@ impl TreeState {
             .selected
             .filter(|id| self.positions.contains_key(id))
             .or_else(|| self.visible.first().map(|row| row.0));
+        metrics::rebuilt(started, self.visible.len());
     }
 }
 

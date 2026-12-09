@@ -29,7 +29,7 @@ use super::{
     cleanup_review::{CleanupReview, ReviewEvent},
     input::{Action, Context, LineEditor},
     panels::{CleanupMode, MarkTarget, Pane, PaneIntent},
-    tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action},
+    tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action, record_mark_state},
     widgets::MapSnapshot,
 };
 
@@ -126,6 +126,15 @@ impl TreeHost {
             .filter_map(|mark| mark.resolve(next).map(|entry| entry.id))
             .collect();
         self.revealed = None;
+        self.report_marks();
+    }
+
+    fn report_marks(&self) {
+        let resolved = self.marked_ids.len();
+        record_mark_state(
+            resolved,
+            self.marks.filesystem().len().saturating_sub(resolved),
+        );
     }
 
     fn toggle_mark(&mut self, snapshot: &Snapshot, id: EntryId) {
@@ -155,6 +164,7 @@ impl TreeHost {
                 "The scan root cannot be removed"
             });
         }
+        self.report_marks();
     }
 }
 
@@ -432,13 +442,25 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.tree.review = Some(CleanupReview::new(plan).with_default_no())
             }
             CleanupUpdate::Finished(results, refreshed) => {
-                for path in results.items.iter().flat_map(|item| &item.changed_paths) {
+                let removed: BTreeSet<_> = results
+                    .items
+                    .iter()
+                    .flat_map(|item| &item.changed_paths)
+                    .collect();
+                for path in &removed {
                     self.tree
                         .marks
-                        .unflag(&CleanupTarget::Filesystem(path.clone()));
+                        .unflag(&CleanupTarget::Filesystem((*path).clone()));
                 }
                 if let Some(snapshot) = refreshed {
                     self.replace_snapshot(snapshot);
+                } else {
+                    self.tree.marked_ids.retain(|id| {
+                        self.snapshot
+                            .entry(*id)
+                            .is_some_and(|entry| !removed.contains(&entry.path))
+                    });
+                    self.tree.report_marks();
                 }
                 if let Some(review) = &mut self.tree.review {
                     review.finish(results);
