@@ -1196,8 +1196,22 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let worker = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for OTLP export"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("OTLP collector accept failed: {error}"),
+                }
+            };
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -1208,7 +1222,11 @@ mod tests {
             let mut length = None;
             loop {
                 line.clear();
-                reader.read_line(&mut line).unwrap();
+                assert_ne!(
+                    reader.read_line(&mut line).unwrap(),
+                    0,
+                    "incomplete OTLP headers"
+                );
                 if line == "\r\n" {
                     break;
                 }
