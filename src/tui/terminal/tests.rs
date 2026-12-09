@@ -32,6 +32,26 @@ fn tree_worker_distinguishes_changed_watermark_from_other_failures() {
 }
 
 #[test]
+fn ranked_session_recovery_retries_once_per_scope_and_revision() {
+    use crate::file_type::RemoteTypeError;
+
+    let mut workspace = Workspace::default();
+    let mut key = TypeLoadKey {
+        source: PathBuf::from("root"),
+        source_object: None,
+        browse: crate::snapshot::EntryId(1),
+        browse_object: None,
+        revision: Revision(7),
+    };
+    assert!(workspace.retry_rank_failure(&key, &RemoteTypeError::SessionUnavailable));
+    assert!(!workspace.retry_rank_failure(&key, &RemoteTypeError::RankUnavailable));
+    key.revision = Revision(8);
+    assert!(!workspace.retry_rank_failure(&key, &RemoteTypeError::Changed));
+    assert!(workspace.retry_rank_failure(&key, &RemoteTypeError::RankUnavailable));
+    assert!(!workspace.retry_rank_failure(&key, &RemoteTypeError::SessionUnavailable));
+}
+
+#[test]
 fn selection_results_do_not_cross_sources_at_the_same_revision() {
     let temp = tempfile::tempdir().unwrap();
     let first = temp.path().join("first");

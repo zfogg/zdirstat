@@ -214,6 +214,23 @@ impl Drop for TreeSearchJob {
 }
 
 impl Workspace {
+    fn retry_rank_failure(
+        &mut self,
+        key: &TypeLoadKey,
+        error: &crate::file_type::RemoteTypeError,
+    ) -> bool {
+        if matches!(
+            error,
+            crate::file_type::RemoteTypeError::SessionUnavailable
+                | crate::file_type::RemoteTypeError::RankUnavailable
+        ) && self.type_retry.as_ref() != Some(key)
+        {
+            self.type_retry = Some(key.clone());
+            true
+        } else {
+            false
+        }
+    }
     fn file_target<R: FrameSource>(&self, map: &MapApp<'_, R>) -> Option<FileTarget> {
         let entry = map.active_entry()?;
         if map.panels.focus() == super::panels::Pane::Tree
@@ -1382,13 +1399,7 @@ fn event_loop_inner<R: FrameSource>(
                     }
                     crate::file_type::RankedTypeOutcome::Window(Err(error)) if key.matches(map) => {
                         map.remote_types_ready = false;
-                        if matches!(
-                            error,
-                            crate::file_type::RemoteTypeError::SessionUnavailable
-                                | crate::file_type::RemoteTypeError::RankUnavailable
-                        ) && workspace.type_retry.as_ref() != Some(&key)
-                        {
-                            workspace.type_retry = Some(key);
+                        if workspace.retry_rank_failure(&key, &error) {
                             map.ranked_navigation = Some(navigation);
                         } else if matches!(error, crate::file_type::RemoteTypeError::Changed) {
                             workspace.type_failed = Some(key);
