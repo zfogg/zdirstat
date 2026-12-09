@@ -472,19 +472,29 @@ impl Client {
         local_spelling: bool,
     ) -> Result<(), Error> {
         let status = self.status().await?;
-        let Some(root) = status.roots.into_iter().find(|registered| {
-            registered.configured == Some(true)
-                && (registered.root == root
-                    || (local_spelling
-                        && dunce::simplified(&registered.root) == dunce::simplified(root)))
-        }) else {
+        let exact = status
+            .roots
+            .iter()
+            .find(|entry| entry.configured == Some(true) && entry.root == root);
+        let candidate = exact.or_else(|| {
+            if !local_spelling {
+                return None;
+            }
+            let mut equivalent = status.roots.iter().filter(|entry| {
+                entry.configured == Some(true)
+                    && dunce::simplified(&entry.root) == dunce::simplified(root)
+            });
+            let first = equivalent.next()?;
+            equivalent.next().is_none().then_some(first)
+        });
+        let Some(root) = candidate else {
             return Err(Error::Reconcile(
                 "cleanup root is outside the server's configured scope".into(),
             ));
         };
         let path = relative.map(|path| root.root.join(path));
         let request = ReconcileRequest {
-            root: root.root,
+            root: root.root.clone(),
             path,
         };
         let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(8);

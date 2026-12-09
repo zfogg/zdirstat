@@ -813,13 +813,17 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let (finished, done) = std::sync::mpsc::channel();
-        let local_root = root.clone();
+        let trusted_cleanup_roots = if trusted {
+            vec![crate::cleanup::NativeCleanupRoot::capture(&root).unwrap()]
+        } else {
+            Vec::new()
+        };
         let observed_path = file.clone();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
                 paged: Some(feed),
-                local_cleanup_root: trusted.then_some(local_root),
+                trusted_cleanup_roots,
                 observed_path: Some(observed_path),
                 observer: Some(observations),
                 ..Workspace::default()

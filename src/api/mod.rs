@@ -453,13 +453,15 @@ mod root_status_tests {
                 reference_at: None,
             }],
         };
+        let status = Arc::new(Mutex::new(status));
+        let shared_status = status.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let requests = seen.clone();
         let app = Router::new()
             .route(
                 "/v1/status",
                 get(move || {
-                    let status = status.clone();
+                    let status = shared_status.lock().unwrap().clone();
                     async move { Json(status) }
                 }),
             )
@@ -484,7 +486,34 @@ mod root_status_tests {
             .reconcile_after_local_mutation(&native)
             .await
             .unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![configured]);
+        assert!(
+            client
+                .reconcile_after_local_mutation(&native.join("unrelated"))
+                .await
+                .is_err()
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![configured.clone()]);
+        let configured_status = status.lock().unwrap().roots[0].clone();
+        status.lock().unwrap().roots.push(RootStatus {
+            root: native.clone(),
+            ..configured_status.clone()
+        });
+        client
+            .reconcile_after_local_mutation(&native)
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![configured.clone(), native.clone()]
+        );
+        status.lock().unwrap().roots = vec![configured_status.clone(), configured_status];
+        assert!(
+            client
+                .reconcile_after_local_mutation(&native)
+                .await
+                .is_err()
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
         server.abort();
     }
 }

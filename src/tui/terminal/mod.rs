@@ -96,7 +96,7 @@ struct Workspace {
     starts_in_search: bool,
     local: bool,
     local_file_root: Option<PathBuf>,
-    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<crate::cleanup::NativeCleanupRoot>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
     // Only entry identities captured at the displayed watermark can be fed
@@ -1198,6 +1198,7 @@ pub fn run_indexed_with_local_files(
         canonical,
         local_file_root,
         None,
+        Vec::new(),
         options,
         renderer,
         config,
@@ -1232,6 +1233,7 @@ pub fn run_indexed_appearance(
         canonical,
         local_file_root,
         None,
+        Vec::new(),
         options,
         renderer,
         config,
@@ -1253,6 +1255,43 @@ pub fn run_indexed_appearance_with_local_cleanup(
     canonical: PathBuf,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_indexed_appearance_with_cleanup_roots(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        local_cleanup_root,
+        Vec::new(),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+/// Launch an indexed view with separately asserted native source roots.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch includes explicit per-source cleanup provenance"
+)]
+pub fn run_indexed_appearance_with_cleanup_roots(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
     mut options: Options,
     mut renderer: impl FrameSource,
     config: Config,
@@ -1268,6 +1307,7 @@ pub fn run_indexed_appearance_with_local_cleanup(
         canonical,
         local_file_root,
         local_cleanup_root,
+        trusted_cleanup_roots,
         options,
         renderer,
         config,
@@ -1340,6 +1380,7 @@ fn run_indexed_inner(
     canonical: PathBuf,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -1348,9 +1389,23 @@ fn run_indexed_inner(
     fps: NonZeroU16,
     automatic: bool,
 ) -> Result<(), FrameError> {
-    if (local_file_root.is_some() || local_cleanup_root.is_some()) && !client.local_endpoint() {
+    if (local_file_root.is_some()
+        || local_cleanup_root.is_some()
+        || !trusted_cleanup_roots.is_empty())
+        && !client.local_endpoint()
+    {
         return Err("local file actions require a loopback indexed endpoint".into());
     }
+    let mut authorized_paths = trusted_cleanup_roots;
+    if let Some(root) = &local_cleanup_root
+        && !authorized_paths.contains(root)
+    {
+        authorized_paths.push(root.clone());
+    }
+    let trusted_cleanup_roots = authorized_paths
+        .iter()
+        .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
+        .collect::<io::Result<Vec<_>>>()?;
     let vim = config.open(scope.clone())?.vim_bindings()?;
     let name = format!(
         "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
@@ -1379,7 +1434,7 @@ fn run_indexed_inner(
                 client: Some(client),
                 paged: Some(feed),
                 local_file_root,
-                local_cleanup_root,
+                trusted_cleanup_roots,
                 ..Workspace::default()
             };
             event_loop(
@@ -3326,7 +3381,11 @@ where
                             client: client.clone(),
                             marks: captured.marks,
                             root_identity: captured.scope.source().object,
-                            local_root: None,
+                            local_root: workspace
+                                .trusted_cleanup_roots
+                                .iter()
+                                .find(|root| root.matches_indexed(captured.scope.source()))
+                                .cloned(),
                             docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
                             expected_docker,
                             engine: crate::docker::DockerEngine::default(),
@@ -3339,13 +3398,8 @@ where
                             #[cfg(test)]
                             test_probe: None,
                         };
-                        let worker = if let Some(root) = workspace.local_cleanup_root.clone() {
-                            super::cleanup_review::MixedReviewWorker::start_from_local_marks(
-                                config, root,
-                            )?
-                        } else {
-                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?
-                        };
+                        let worker =
+                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?;
                         let host = super::cleanup_review::IndexedReviewHost::with_initial_mode(
                             worker,
                             pending.mode,
