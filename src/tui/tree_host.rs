@@ -247,6 +247,9 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn tree_action(&mut self, action: Action, area: Rect) -> Outcome {
+        if self.indexed_page && self.remote_tree.is_none() {
+            return Outcome::Wait;
+        }
         let page = TreeWidget::row_capacity(self.tree_pane(area));
         self.tree.message = None;
         if action == Action::Filter {
@@ -277,6 +280,9 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn apply_tree(&mut self, action: TreeAction, page: usize) -> Outcome {
+        if self.indexed_page && self.remote_tree.is_none() {
+            return Outcome::Wait;
+        }
         self.tree.message = None;
         if let Some(tree) = &mut self.remote_tree {
             return match tree.action(action, page) {

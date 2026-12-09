@@ -3600,6 +3600,29 @@ mod paged_host_races {
     }
 
     #[test]
+    fn indexed_tree_waits_for_remote_adapter_after_source_switch() {
+        use crate::tui::panels::Pane;
+        let source = snapshot(true);
+        let mut map = app(source);
+        map.panels.toggle(Pane::Tree);
+        map.prepare_tree(10);
+        map.mark_indexed_page();
+        assert!(map.remote_tree.is_none());
+        assert!(map.active_entry().is_none());
+        let area = Rect::new(0, 0, 100, 32);
+        for event in [
+            key(KeyCode::Down, KeyModifiers::NONE),
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            key(KeyCode::Tab, KeyModifiers::NONE),
+        ] {
+            let _ = map.event(event, area, 2.0).unwrap();
+            assert!(map.active_entry().is_none());
+        }
+        draw(&mut map);
+        assert!(map.painted.tree_rows.is_empty());
+    }
+
+    #[test]
     fn moved_tree_target_is_invalidated_before_a_replacement_page_arrives() {
         use crate::tui::tree::{
             TreeAction,

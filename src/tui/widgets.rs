@@ -404,10 +404,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     /// Return the concrete entry under the cursor of the active pane or list.
     pub fn active_entry(&self) -> Option<&Entry> {
-        if self.panels.focus() == Pane::Tree
-            && let Some(tree) = &self.remote_tree
-        {
-            return tree.trusted_focused_entry();
+        if self.panels.focus() == Pane::Tree {
+            if let Some(tree) = &self.remote_tree {
+                return tree.trusted_focused_entry();
+            }
+            if self.indexed_page {
+                return None;
+            }
         }
         let id = if self.list.is_some() {
             self.listed_entry()
@@ -973,7 +976,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     }
                 }
                 widget.render_at(regions.tree, buf, reference);
-            } else if let Some(tree) = self.tree.states.get(&self.state.browse_root())
+            } else if !self.indexed_page
+                && let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
