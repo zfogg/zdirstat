@@ -156,6 +156,25 @@ mod paged_host_races {
     }
 
     #[test]
+    fn paged_cleanup_is_blocked_even_without_a_remote_tree() {
+        let (feed, _, _) = PagedFeed::fixture(request(EntryId(1)));
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            ..Workspace::default()
+        };
+        let mut map = app(snapshot(true));
+        assert!(map.remote_tree.is_none());
+        workspace
+            .open_review(Some(&mut map), false, Some(CleanupMode::Trash))
+            .unwrap();
+        assert!(workspace.review.is_none());
+        assert_eq!(
+            workspace.file_message.as_deref(),
+            Some("Indexed review requires complete selection evidence")
+        );
+    }
+
+    #[test]
     fn explicit_navigation_refetches_a_frame_received_during_refresh_probe() {
         let old = snapshot(true);
         let next = snapshot(false);

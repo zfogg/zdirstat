@@ -377,7 +377,7 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
-        if app.as_ref().is_some_and(|map| map.remote_tree.is_some()) {
+        if self.paged.is_some() {
             self.file_message = Some("Indexed review requires complete selection evidence".into());
             return Ok(());
         }
@@ -2170,6 +2170,9 @@ fn event_loop_inner<R: FrameSource>(
             {
                 map.mark_indexed_page();
                 map.input.set_pages_available(true);
+                if !map.remote_types {
+                    map.enable_remote_types();
+                }
                 if map.remote_types
                     && map.types.as_ref().is_none_or(|panel| {
                         let scope = panel.index().scope();
@@ -2195,7 +2198,6 @@ fn event_loop_inner<R: FrameSource>(
                     options.metric,
                 ) {
                     map.remote_tree = Some(tree);
-                    map.enable_remote_types();
                 }
             }
             if let Some(workspace) = &mut workspace {
