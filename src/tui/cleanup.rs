@@ -809,6 +809,33 @@ impl Review {
         vim: bool,
         explicit_mode: Option<CleanupMode>,
     ) -> io::Result<Self> {
+        Self::open_impl(
+            selection,
+            snapshot,
+            revision,
+            local,
+            index,
+            vim,
+            explicit_mode,
+            false,
+        )
+    }
+
+    pub fn open_provider_preview(selection: CleanupSelection, vim: bool) -> io::Result<Self> {
+        Self::open_impl(selection, None, None, false, None, vim, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_impl(
+        selection: CleanupSelection,
+        snapshot: Option<Arc<Snapshot>>,
+        revision: Option<Revision>,
+        local: bool,
+        index: Option<Client>,
+        vim: bool,
+        explicit_mode: Option<CleanupMode>,
+        read_only: bool,
+    ) -> io::Result<Self> {
         let source = snapshot.clone();
         let mode = explicit_mode.unwrap_or(CleanupMode::Trash);
         let parent = TraceContext::current();
@@ -825,6 +852,11 @@ impl Review {
             let plan = match (&source, local) {
                 (Some(source), false) => selection.preview_indexed(source, mode),
                 _ => selection.plan(source.as_deref(), mode),
+            };
+            let plan = if read_only {
+                plan.into_read_only_preview()
+            } else {
+                plan
             };
             if telemetry::enabled() {
                 REVIEW_TARGETS.record(

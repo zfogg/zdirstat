@@ -611,6 +611,12 @@ impl Workspace {
             &source,
             map.active_entry(),
         );
+        if filesystem.is_empty() && types.is_none() && !docker.is_empty() {
+            self.review = Some(Review::open_provider_preview(self.selection.clone(), vim)?);
+            self.file_message = None;
+            map.reset_input();
+            return Ok(());
+        }
         if filesystem.is_empty() && types.is_none() && docker.is_empty() {
             self.file_message = Some("No eligible selection to review".into());
             return Ok(());
