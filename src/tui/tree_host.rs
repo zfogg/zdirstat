@@ -178,10 +178,13 @@ impl TreeHost {
 
 impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn tree_cursor(&self) -> Option<EntryId> {
-        if self.panels.focus() == Pane::Tree
-            && let Some(tree) = &self.remote_tree
-        {
-            return Some(tree.cursor());
+        if self.panels.focus() == Pane::Tree {
+            if let Some(tree) = &self.remote_tree {
+                return tree.trusted_focused_entry().map(|entry| entry.id);
+            }
+            if self.indexed_page {
+                return None;
+            }
         }
         (self.panels.focus() == Pane::Tree)
             .then(|| self.tree.states.get(&self.state.browse_root())?.cursor())
@@ -227,6 +230,9 @@ impl<R: FrameSource> MapApp<'_, R> {
             if let TileId::Entry(id) = selection {
                 tree.action(TreeAction::Reveal(id), page);
             }
+            return;
+        }
+        if self.indexed_page {
             return;
         }
         let root = self.state.browse_root();

@@ -364,7 +364,7 @@ enum SourceJump {
     },
     Replaying {
         feed: PagedFeed,
-        saved: saved_sources::SavedSource,
+        saved: Box<saved_sources::SavedSource>,
         fallback: Option<PathBuf>,
         warning: Option<String>,
     },
@@ -2542,7 +2542,7 @@ fn start_saved_source(
         if saved.offer(&feed).is_ok() {
             workspace.source_jump = Some(SourceJump::Replaying {
                 feed,
-                saved,
+                saved: Box::new(saved),
                 fallback: Some(root),
                 warning: None,
             });
@@ -2567,7 +2567,7 @@ fn cancel_source_jump(workspace: &mut Workspace) {
         ..
     }) = workspace.source_jump.take()
     {
-        let _ = workspace.saved_sources.save(saved);
+        let _ = workspace.saved_sources.save(*saved);
     } else {
         workspace.source_jump = None;
     }
@@ -2639,7 +2639,7 @@ fn poll_source_jump<R: FrameSource>(
                 } else {
                     workspace.source_jump = Some(SourceJump::Replaying {
                         feed,
-                        saved,
+                        saved: Box::new(saved),
                         fallback: None,
                         warning,
                     });
@@ -2833,7 +2833,7 @@ fn poll_source_jump<R: FrameSource>(
     } else {
         workspace.page_history = super::PagedHistory::default();
     }
-    let (state, history) = saved.into_state();
+    let (state, history) = (*saved).into_state();
     let snapshot = Arc::new(frame.snapshot.clone());
     let _ = map.switch_root(snapshot.clone(), None);
     map.restore_pending_state(state);

@@ -3609,6 +3609,7 @@ mod paged_host_races {
         map.mark_indexed_page();
         assert!(map.remote_tree.is_none());
         assert!(map.active_entry().is_none());
+        assert_eq!(map.tree_cursor(), None);
         let area = Rect::new(0, 0, 100, 32);
         for event in [
             key(KeyCode::Down, KeyModifiers::NONE),
@@ -3618,8 +3619,11 @@ mod paged_host_races {
             let _ = map.event(event, area, 2.0).unwrap();
             assert!(map.active_entry().is_none());
         }
+        map.tree.states.clear();
         draw(&mut map);
         assert!(map.painted.tree_rows.is_empty());
+        assert!(map.tree.states.is_empty());
+        assert_eq!(map.tree_cursor(), None);
     }
 
     #[test]

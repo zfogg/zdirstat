@@ -759,7 +759,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if !regions.tree.is_empty() && self.list.is_none() {
             let page = TreeWidget::row_capacity(regions.tree);
-            self.prepare_tree(page);
+            if !self.indexed_page {
+                self.prepare_tree(page);
+            }
             if self.panels.focus() == Pane::Map {
                 self.reveal_map_selection(page);
             }
