@@ -70,8 +70,9 @@ Indexed maps allow native edit and desktop opening only with
 `--local-file-actions`, a loopback endpoint and native identity verification
 within the explicitly opened local root. `--trust-local-cleanup-index` separately
 asserts that the selected indexed root was scanned on this machine; use it only
-when that provenance is known. Indexed cleanup remains preview-only until the
-terminal execution path is cleared.
+when that provenance is known. With this assertion, reviewed indexed cleanup
+also requires a loopback endpoint and matching native root identity. Without it,
+indexed filesystem cleanup remains preview-only.
 
 Run the opt-in Linux terminal smoke test with Neovim, Vim and tmux installed.
 

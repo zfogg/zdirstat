@@ -489,6 +489,15 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_confirmed_indexed_cleanup_refreshes_the_live_map() {
+        terminal_indexed_cleanup(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_indexed_cleanup_without_local_provenance_is_denied() {
+        terminal_indexed_cleanup(false).await;
+    }
+
+    async fn terminal_indexed_cleanup(trusted: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply, StreamEvent};
         use crate::daemon::{RefreshHandle, RefreshRequest, Runtime, Settings};
         use crate::index::Index;
@@ -591,8 +600,7 @@ mod paged_host_races {
             let workspace = Workspace {
                 client: Some(client),
                 paged: Some(feed),
-                local_cleanup_root: Some(local_root),
-                allow_indexed_execution: true,
+                local_cleanup_root: trusted.then_some(local_root),
                 observed_path: Some(observed_path),
                 observer: Some(observations),
                 ..Workspace::default()
@@ -643,8 +651,36 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::CONTROL))
             .unwrap();
         wait(&|state| {
-            state.review_state == Some((true, CleanupMode::Permanent, false, false, false))
+            state.review_state == Some((true, CleanupMode::Permanent, !trusted, false, false))
         });
+        if !trusted {
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.review_open);
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10))
+                .expect("event loop exit")
+                .unwrap();
+            ui.join().unwrap();
+            assert!(
+                file.exists(),
+                "unverified indexed cleanup must not remove the file"
+            );
+            assert!(
+                index
+                    .read()
+                    .unwrap()
+                    .by_path(&root, &file)
+                    .unwrap()
+                    .is_some()
+            );
+            server.abort();
+            return;
+        }
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();

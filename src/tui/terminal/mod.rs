@@ -126,8 +126,6 @@ struct Workspace {
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
-    allow_indexed_execution: bool,
-    #[cfg(test)]
     observed_path: Option<PathBuf>,
     #[cfg(test)]
     observer: Option<std::sync::mpsc::SyncSender<LoopObservation>>,
@@ -2645,14 +2643,6 @@ where
                             worker,
                             pending.mode,
                         );
-                        #[cfg(test)]
-                        let host = {
-                            let mut host = host;
-                            if workspace.allow_indexed_execution {
-                                host.allow_verified_execution_for_test();
-                            }
-                            host
-                        };
                         workspace.indexed_review = Some(IndexedModal {
                             host,
                             scope: captured.scope,
