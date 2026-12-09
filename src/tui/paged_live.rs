@@ -639,6 +639,7 @@ pub(super) async fn tree_search(
 pub(super) struct PagedSnapshot {
     pub snapshot: Snapshot,
     pub page: DirectoryPage,
+    pub ancestors: Vec<IndexedEntry>,
     pub request: DirectoryRequest,
     pub effective_request: DirectoryRequest,
 }
@@ -648,6 +649,8 @@ pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
     /// Last ordered stream revision received; the displayed frame may lag.
     pub observed: Option<Revision>,
+    pub transition_revision: Option<Revision>,
+    pub identity_changes: Vec<super::paged_projection::IdentityChange>,
     pub connected: bool,
     pub refreshing: bool,
     pub problem: Option<String>,
@@ -673,9 +676,30 @@ fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision,
     );
 }
 
+fn projection_reducer(
+    frame: &PagedSnapshot,
+) -> io::Result<super::paged_projection::PagedProjection> {
+    let mut identities = frame.ancestors.clone();
+    if !identities
+        .iter()
+        .any(|item| item.entry.id == frame.page.directory.entry.id)
+    {
+        identities.push(frame.page.directory.clone());
+    }
+    super::paged_projection::PagedProjection::new(
+        &std::env::temp_dir(),
+        frame.snapshot.root().path.clone(),
+        frame.page.watermark,
+        frame.page.directory.entry.id,
+        frame.page.children.clone(),
+        identities,
+    )
+}
+
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     request: watch::Sender<DirectoryRequest>,
+    identity_ack: watch::Sender<Option<Revision>>,
     stop: Option<watch::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -690,11 +714,13 @@ impl PagedFeed {
         watch::Sender<PagedView>,
     ) {
         let (request, requests) = watch::channel(request);
+        let (identity_ack, _) = watch::channel(None);
         let (updates, view) = watch::channel(PagedView::default());
         (
             Self {
                 view,
                 request,
+                identity_ack,
                 stop: None,
                 worker: None,
             },
@@ -719,6 +745,7 @@ impl PagedFeed {
         interval: Duration,
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
+        let (identity_ack, acknowledgements) = watch::channel(None);
         let (updates, view) = watch::channel(PagedView::default());
         let (stop, mut stopped) = watch::channel(());
         let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -731,7 +758,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, updates, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, updates, canonical, interval) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -741,6 +768,7 @@ impl PagedFeed {
         Ok(Self {
             view,
             request,
+            identity_ack,
             stop: Some(stop),
             worker: Some(worker),
         })
@@ -752,6 +780,10 @@ impl PagedFeed {
 
     pub fn refresh(&self) {
         self.request.send_modify(|_| {});
+    }
+
+    pub fn acknowledge_identities(&self, revision: Revision) {
+        self.identity_ack.send_replace(Some(revision));
     }
 }
 
@@ -767,6 +799,7 @@ impl Drop for PagedFeed {
 pub(super) async fn follow(
     client: Client,
     mut requests: watch::Receiver<DirectoryRequest>,
+    mut acknowledgements: watch::Receiver<Option<Revision>>,
     updates: watch::Sender<PagedView>,
     canonical: Option<PathBuf>,
     interval: Duration,
@@ -824,6 +857,18 @@ pub(super) async fn follow(
         };
         let revision = frame.page.watermark;
         let refresh_root = frame.snapshot.root().path.clone();
+        let mut reducer = match projection_reducer(&frame) {
+            Ok(reducer) => reducer,
+            Err(error) => {
+                view.problem = Some(format!(
+                    "Could not initialize paged revision state: {error}"
+                ));
+                view.connected = false;
+                updates.send_replace(view.clone());
+                time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         view.frame = Some(frame);
         view.observed = Some(revision);
         view.connected = false;
@@ -858,6 +903,28 @@ pub(super) async fn follow(
         let mut future_frame = None::<PagedSnapshot>;
         loop {
             let event = tokio::select! {
+                changed = acknowledgements.changed() => {
+                    if changed.is_err() { return; }
+                    let acknowledged = *acknowledgements.borrow_and_update();
+                    if acknowledged == view.transition_revision {
+                        view.identity_changes.clear();
+                        if let Some(revision) = acknowledged { reducer.acknowledge_identity_changes_at(revision); }
+                        view.transition_revision = None;
+                        if let Some(frame) = future_frame.take() {
+                            if frame.page.watermark == observed {
+                                match projection_reducer(&frame) {
+                                    Ok(next) => { reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
+                                }
+                            } else if frame.page.watermark.0 > observed.0 {
+                                future_frame = Some(frame);
+                            } else { dirty = true; }
+                        }
+                        update_catchup(&mut view, observed, replay_to, admitted);
+                        updates.send_replace(view.clone());
+                    }
+                    continue;
+                }
                 result = &mut refresh, if !admitted => {
                     admitted = true;
                     if result.is_ok() { admitted_root = Some(refresh_root.clone()); }
@@ -894,9 +961,14 @@ pub(super) async fn follow(
                     match result.expect("a loading task produced the result") {
                         Ok(Ok(frame)) => {
                             let displayed = frame.page.watermark;
-                            if displayed == observed {
-                                view.frame = Some(Arc::new(frame));
-                                dirty = false;
+                            if displayed == observed && view.identity_changes.is_empty() {
+                                match projection_reducer(&frame) {
+                                    Ok(next) => { reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
+                                }
+                            } else if displayed == observed {
+                                future_frame = Some(frame);
+                                dirty = true;
                             } else if displayed.0 > observed.0 {
                                 // Never display a revision before its stream batch has
                                 // been processed. Keep the old frame while catching up.
@@ -924,7 +996,7 @@ pub(super) async fn follow(
                     updates.send_replace(view.clone());
                     continue;
                 }
-                event = stream.recv() => event,
+                event = stream.recv_deferred() => event,
             };
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
@@ -949,11 +1021,66 @@ pub(super) async fn follow(
                         updates.send_replace(view.clone());
                         break;
                     }
+                    let applied = (|| -> io::Result<()> {
+                        let mut transaction = reducer.begin(commit.revision)?;
+                        for root in &commit.roots {
+                            transaction.begin_root(&root.root)?;
+                            for change in &root.entries {
+                                transaction.push(change)?;
+                            }
+                            transaction.end_root()?;
+                        }
+                        transaction.finish()
+                    })();
+                    if let Err(error) = applied {
+                        admitted_root = None;
+                        view.connected = false;
+                        view.refreshing = true;
+                        view.problem = Some(format!("Could not apply index revision: {error}"));
+                        updates.send_replace(view.clone());
+                        break;
+                    }
                     observed = commit.revision;
                     view.observed = Some(observed);
+                    for change in reducer.identity_changes() {
+                        if let Some(existing) = view
+                            .identity_changes
+                            .iter_mut()
+                            .find(|old| old.id == change.id)
+                        {
+                            existing.disappeared |= change.disappeared;
+                            existing.replaced |= change.replaced;
+                            existing.moved |= change.moved;
+                        } else {
+                            view.identity_changes.push(change);
+                        }
+                    }
+                    if !view.identity_changes.is_empty() {
+                        view.transition_revision = Some(observed);
+                    }
+                    updates.send_replace(view.clone());
+                    if let Err(error) = stream.acknowledge(observed).await {
+                        admitted_root = None;
+                        view.connected = false;
+                        view.refreshing = true;
+                        view.problem =
+                            Some(format!("Could not acknowledge applied revision: {error}"));
+                        updates.send_replace(view.clone());
+                        break;
+                    }
                     if let Some(frame) = future_frame.take() {
-                        if frame.page.watermark == observed {
-                            view.frame = Some(Arc::new(frame));
+                        if frame.page.watermark == observed && view.identity_changes.is_empty() {
+                            match projection_reducer(&frame) {
+                                Ok(next) => {
+                                    reducer = next;
+                                    view.frame = Some(Arc::new(frame));
+                                }
+                                Err(error) => {
+                                    view.problem = Some(error.to_string());
+                                }
+                            }
+                        } else if frame.page.watermark == observed {
+                            future_frame = Some(frame);
                         } else if frame.page.watermark.0 > observed.0 {
                             future_frame = Some(frame);
                         }
@@ -1071,10 +1198,12 @@ async fn fetch_page(
             }
             result => result?,
         };
-        let snapshot = projection(&page, ancestors.entries)?;
+        let ancestors = ancestors.entries;
+        let snapshot = projection(&page, ancestors.clone())?;
         return Ok(PagedSnapshot {
             snapshot,
             page,
+            ancestors,
             request: requested,
             effective_request: effective,
         });

@@ -3,7 +3,7 @@ mod input;
 use input::MapInput;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, IsTerminal},
     num::NonZeroU16,
     path::{Path, PathBuf},
@@ -113,6 +113,7 @@ struct Workspace {
     selection_job: Option<SelectionJob>,
     selection_current: Option<SelectionKey>,
     selection_failed: Option<SelectionKey>,
+    invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
 }
 
 struct IndexedCapture {
@@ -1247,6 +1248,35 @@ fn accept_paged_view<R: FrameSource>(
     pane: &'static str,
     dirty: &mut bool,
 ) -> Result<bool, FrameError> {
+    if let Some(map) = app.as_mut()
+        && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
+        && workspace.invalidated_page_ids.contains(&selected)
+    {
+        map.state.clear_selection();
+        *dirty = true;
+    }
+    if !next.identity_changes.is_empty()
+        && let Some(map) = app.as_mut()
+    {
+        workspace.invalidated_page_ids.extend(
+            next.identity_changes
+                .iter()
+                .filter(|change| change.disappeared || change.replaced)
+                .map(|change| change.id),
+        );
+        if let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
+            && next
+                .identity_changes
+                .iter()
+                .any(|change| change.id == selected && (change.disappeared || change.replaced))
+        {
+            map.state.clear_selection();
+            *dirty = true;
+        }
+        if let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision) {
+            feed.acknowledge_identities(revision);
+        }
+    }
     let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
         (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
         (None, None) => false,
@@ -1435,6 +1465,7 @@ fn accept_paged_view<R: FrameSource>(
                 live_state.snapshot = Some(snapshot);
                 live_state.revision = Some(frame.page.watermark);
                 workspace.displayed_page = Some(Arc::clone(frame));
+                workspace.invalidated_page_ids.clear();
                 workspace.page_loading = false;
                 workspace.pending_page = None;
                 if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
@@ -1745,6 +1776,13 @@ fn event_loop_inner<R: FrameSource>(
             if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
                 continue;
             }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
+            && workspace.invalidated_page_ids.contains(&selected)
+        {
+            map.state.clear_selection();
+            dirty = true;
         }
         if let Some(workspace) = &mut workspace
             && let Some(seek) = &workspace.search_seek

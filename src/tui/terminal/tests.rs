@@ -99,6 +99,7 @@ mod paged_host_races {
         let request = request(directory);
         Arc::new(paged_live::PagedSnapshot {
             snapshot: (**snapshot).clone(),
+            ancestors: Vec::new(),
             page: DirectoryPage {
                 watermark: Revision(revision),
                 reference_at: UNIX_EPOCH,
