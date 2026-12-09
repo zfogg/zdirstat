@@ -2729,10 +2729,10 @@ mod paged_host_races {
             index::Index,
             tui::{MapState, PagedHistory},
         };
-        struct Fresh(PathBuf);
+        struct Fresh(PathBuf, PathBuf);
         impl Refresh for Fresh {
             fn roots(&self) -> Vec<PathBuf> {
-                vec![self.0.clone()]
+                vec![self.0.clone(), self.1.clone()]
             }
             fn request(&self, _: &Path) -> RefreshReply {
                 RefreshReply::Fresh
@@ -2742,12 +2742,24 @@ mod paged_host_races {
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
+        let other_root = temp.path().join("other-root");
+        fs::create_dir(&other_root).unwrap();
+        let other_root = fs::canonicalize(other_root).unwrap();
+        let other_marked = other_root.join("marked");
+        fs::write(&other_marked, b"other").unwrap();
         let selected = root.join("selected");
         fs::write(&selected, b"old").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
-        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        db.commit(&[scan]).unwrap();
-        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let scans: Vec<_> = [&root, &other_root]
+            .into_iter()
+            .map(|root| db.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        db.commit(&scans).unwrap();
+        let api = Api::new(
+            db.clone(),
+            Arc::new(Fresh(root.clone(), other_root.clone())),
+        )
+        .unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
@@ -2793,6 +2805,35 @@ mod paged_host_races {
             .unwrap()
             .id;
         let expected = first.snapshot.entry(id).unwrap().clone();
+        let second_request = DirectoryRequest {
+            root: other_root.clone(),
+            watermark: Some(first.page.watermark),
+            ..request.clone()
+        };
+        let second = Arc::new(paged_live::fetch(&client, second_request).await.unwrap());
+        let second_entry = second
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == other_marked)
+            .unwrap()
+            .clone();
+        let second_mark = FilesystemMark::from_indexed(
+            second.snapshot.root(),
+            &second_entry,
+            vec!["second root".into()],
+        )
+        .unwrap();
+        let mut second_state = MapState::new(&second.snapshot);
+        second_state.select(crate::map::TileId::Entry(second_entry.id));
+        let second_saved = SavedSource::capture(
+            second.clone(),
+            second_state,
+            PagedHistory::default(),
+            second.page.watermark,
+            vec![second_entry.clone()],
+            0,
+            false,
+        );
         let mark = FilesystemMark::from_indexed(
             first.snapshot.root(),
             &expected,
@@ -2951,9 +2992,18 @@ mod paged_host_races {
                 evidence,
                 quarantined: HashSet::new(),
             };
+            let second_input = super::source_proofs::ProofInput {
+                saved: second_saved,
+                marks: vec![second_mark],
+                evidence: HashMap::from([(
+                    other_marked.clone(),
+                    (second.page.watermark, second_entry),
+                )]),
+                quarantined: HashSet::new(),
+            };
             let mut coordinator = super::source_proofs::SourceProofs::start(
                 &client,
-                vec![input],
+                vec![input, second_input],
                 target,
                 Duration::from_millis(16),
                 Duration::from_secs(20),
@@ -2969,10 +3019,12 @@ mod paged_host_races {
             })
             .await
             .expect("mark proof did not finish");
-            assert_eq!(scopes.len(), 1);
+            assert_eq!(scopes.len(), 2);
             assert_eq!(scopes[0].revision, target);
             assert_eq!(scopes[0].marks[0].mark.path, selected);
-            assert_eq!(coordinator.into_saved().len(), 1);
+            assert_eq!(scopes[1].revision, target);
+            assert_eq!(scopes[1].marks[0].mark.path, other_marked);
+            assert_eq!(coordinator.into_saved().len(), 2);
         }
         server.abort();
     }
