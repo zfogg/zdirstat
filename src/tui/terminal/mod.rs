@@ -2838,6 +2838,7 @@ fn poll_source_jump<R: FrameSource>(
     let _ = map.switch_root(snapshot.clone(), None);
     map.restore_pending_state(state);
     map.remote_tree = None;
+    workspace.tree_rebuild_after = None;
     map.invalidate_types_history();
     map.revision = Some(frame.page.watermark);
     workspace.page_history = history;

@@ -2444,6 +2444,7 @@ mod paged_host_races {
             job,
         });
         workspace.page_loading = true;
+        workspace.tree_rebuild_after = Some(Revision(revision.0 + 1));
         let mut map = Some(map);
         let mut live = LiveView::default();
         let mut dirty = false;
@@ -2464,6 +2465,11 @@ mod paged_host_races {
         .await
         .expect("cross-root jump did not complete");
         let current = map.as_ref().unwrap();
+        assert_eq!(
+            workspace.tree_rebuild_after, None,
+            "old source tree barrier must not delay destination"
+        );
+        assert_eq!(current.revision, Some(revision));
         assert_eq!(current.snapshot.root().path, b);
         assert_eq!(
             current.active_entry().map(|entry| &entry.path),
