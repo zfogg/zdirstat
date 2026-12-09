@@ -3,10 +3,13 @@
 mod config;
 pub mod input;
 mod map_input;
+pub mod panels;
 mod renderer;
 mod search;
 mod state;
 mod terminal;
+pub mod tree;
+mod tree_host;
 mod volumes;
 mod widgets;
 

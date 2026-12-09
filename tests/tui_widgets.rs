@@ -297,7 +297,7 @@ fn map_help_captures_keys_and_pointer_and_restores_the_view_after_resize() {
             .unwrap();
     }
     assert_eq!(
-        app.event(key(KeyCode::F(2)), wide, 2.0).unwrap(),
+        app.event(key(KeyCode::F(4)), wide, 2.0).unwrap(),
         Outcome::Config
     );
     assert_eq!(
@@ -371,7 +371,7 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
     .unwrap();
     let parent = app.state().viewport();
     assert!(parent.origin().0 > 0.0);
-    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Char('e')), area, 2.0).unwrap();
     app.event(key(KeyCode::Down), area, 2.0).unwrap();
     app.event(key(KeyCode::Down), area, 2.0).unwrap();
     app.event(key(KeyCode::Enter), area, 2.0).unwrap();
@@ -442,7 +442,7 @@ fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
     let down = MouseEventKind::Down(MouseButton::Left);
     let up = MouseEventKind::Up(MouseButton::Left);
     for use_mouse in [false, true] {
-        app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+        app.event(key(KeyCode::Char('e')), area, 2.0).unwrap();
         app.event(key(KeyCode::End), area, 2.0).unwrap();
         draw(&mut app, &mut terminal);
         assert!(line(terminal.backend().buffer(), 5).contains("unknown"));
@@ -466,13 +466,13 @@ fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
         draw(&mut app, &mut terminal);
         assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
     }
-    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Char('e')), area, 2.0).unwrap();
     app.event(key(KeyCode::Home), area, 2.0).unwrap();
     app.event(key(KeyCode::Down), area, 2.0).unwrap();
     app.event(key(KeyCode::Down), area, 2.0).unwrap();
     app.event(key(KeyCode::Enter), area, 2.0).unwrap();
     assert_eq!(app.state().root(), snapshot::DOCS);
-    app.event(key(KeyCode::Tab), area, 2.0).unwrap();
+    app.event(key(KeyCode::Char('e')), area, 2.0).unwrap();
     app.event(key(KeyCode::Enter), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
     assert_eq!(
@@ -827,7 +827,7 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     };
     let mut production = MapApp::new(&seed, Options::default(), TerminalMapSource::new(palette));
     for code in [
-        KeyCode::Tab,
+        KeyCode::Char('e'),
         KeyCode::Down,
         KeyCode::Down,
         KeyCode::Char('d'),

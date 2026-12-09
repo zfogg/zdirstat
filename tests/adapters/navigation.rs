@@ -223,7 +223,7 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
         status.trim_end(),
         "Dir partial | Allocated bytes | Age reference 2027-01-15T08:00:00Z"
     );
-    app.event(key(KeyCode::Tab, KeyModifiers::NONE), wide.area, 2.0)
+    app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     // The entry list provides access to a directory even if child tiles cover it.
     let list = screen(&mut app, WIDE);

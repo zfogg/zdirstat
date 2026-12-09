@@ -21,6 +21,9 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     Map,
+    Tree,
+    Types,
+    CleanupReview,
     Entries,
     Details,
     Search,
@@ -47,6 +50,17 @@ pub enum Action {
     Quit,
     ToggleHelp,
     ToggleEntries,
+    ToggleTree,
+    ToggleTypes,
+    FocusPane(Direction),
+    ExpandTree,
+    CollapseTree,
+    SortPane,
+    NextMatch,
+    PreviousMatch,
+    ClearQuery,
+    ToggleMark,
+    ReviewCleanup,
     ToggleAge,
     Details,
     Parent,
@@ -99,7 +113,7 @@ impl Group {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Key(KeyCode, KeyModifiers);
 
 impl Key {
@@ -179,8 +193,46 @@ const PAGE_UP: Binding =
     binding!(PageUp, "Page up", "PgUp" => [key(KeyCode::PageUp)], "Ctrl+B" => [ctrl(Char('b'))]);
 const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCode::PageDown)], "Ctrl+F" => [ctrl(Char('f'))]);
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
-const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "Tab" => [key(Tab)]);
-const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F2" => [key(KeyCode::F(2))]);
+const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
+const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
+const PANELS: &[Binding] = &[
+    binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
+    binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
+    binding!(FocusNext, "Focus next pane", "Tab" => [key(Tab)]),
+    binding!(FocusPrevious, "Focus previous pane", "Shift+Tab" => [shift(BackTab), shift(Tab)]),
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('h'))]),
+        ..binding!(FocusPane(Left), "Focus pane left", "" => [], "Ctrl+W h" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('j'))]),
+        ..binding!(FocusPane(Down), "Focus pane below", "" => [], "Ctrl+W j" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('k'))]),
+        ..binding!(FocusPane(Up), "Focus pane above", "" => [], "Ctrl+W k" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('l'))]),
+        ..binding!(FocusPane(Right), "Focus pane right", "" => [], "Ctrl+W l" => [])
+    },
+];
+const PANE_ACTIONS: &[Binding] = &[
+    binding!(SortPane, "Cycle sort column", "s" => [key(Char('s'))]),
+    binding!(Filter, "Edit pane search", "/" => [key(Char('/'))]),
+    binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
+    binding!(NextMatch, "Next search match", "n" => [key(Char('n'))]),
+    binding!(PreviousMatch, "Previous search match", "N" => [key(Char('N'))]),
+    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+    binding!(ReviewCleanup, "Review marked paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]),
+    DETAILS,
+];
+const TREE: &[Binding] = &[
+    binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
+    binding!(CollapseTree, "Collapse directory recursively", "_" => [key(Char('_'))]),
+    ENTRIES,
+];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -243,6 +295,19 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Navigation, PANELS),
+        ],
+        Tree | Types => &[
+            (Group::Global, QUIT),
+            (Group::Global, &[CONFIG_ROUTE]),
+            (Group::Navigation, NAVIGATION),
+            (Group::Navigation, SCROLL),
+            (Group::Navigation, PANELS),
+            (Group::Map, PANE_ACTIONS),
+        ],
+        CleanupReview => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -301,6 +366,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
+        .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
@@ -319,9 +385,10 @@ pub struct Shortcut {
 pub struct Input {
     vim: bool,
     context: Option<Context>,
-    pending: Option<(&'static Binding, Key)>,
+    pending: Option<Key>,
     quote_next: bool,
     config: bool,
+    types: bool,
 }
 
 impl Input {
@@ -347,6 +414,10 @@ impl Input {
         self.config = available;
     }
 
+    pub fn set_types_available(&mut self, available: bool) {
+        self.types = available;
+    }
+
     /// Clear transient input when a widget loses focus, including switches
     /// between different widgets with the same binding context.
     pub fn clear(&mut self) {
@@ -356,7 +427,7 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(context, self.vim, self.config).map(|(group, row)| Shortcut {
+        active_bindings(context, self.vim, self.config, self.types).map(|(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
@@ -392,17 +463,29 @@ impl Input {
         {
             return Some(InsertChar(c));
         }
-        if let Some((binding, last)) = self.pending.take()
-            && event.kind == KeyEventKind::Press
-            && last.matches(event)
-        {
-            return Some(binding.action);
-        }
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
-        for (_, row) in active_bindings(context, self.vim, self.config) {
+        if let Some(pending) = self.pending.take()
+            && event.kind == KeyEventKind::Press
+            && let Some((_, row)) = active_bindings(context, self.vim, self.config, self.types)
+                .find(|(_, row)| {
+                    row.sequence
+                        .is_some_and(|[first, last]| first == pending && last.matches(event))
+                })
+        {
+            return Some(row.action);
+        }
+        for (_, row) in active_bindings(context, self.vim, self.config, self.types) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
-                if matches!(row.action, ToggleHelp | Escape | QuoteNext)
-                    && event.kind != KeyEventKind::Press
+                if matches!(
+                    row.action,
+                    ToggleHelp
+                        | Escape
+                        | QuoteNext
+                        | ReviewCleanup
+                        | ToggleMark
+                        | ToggleTree
+                        | ToggleTypes
+                ) && event.kind != KeyEventKind::Press
                 {
                     return None;
                 }
@@ -410,11 +493,11 @@ impl Input {
                 return Some(row.action);
             }
             if vim
-                && let Some([first, last]) = row.sequence
+                && let Some([first, _]) = row.sequence
                 && first.matches(event)
             {
                 if event.kind == KeyEventKind::Press {
-                    self.pending = Some((row, last));
+                    self.pending = Some(first);
                 }
                 return None;
             }
@@ -430,8 +513,14 @@ fn active_bindings(
     context: Context,
     vim: bool,
     config: bool,
+    types: bool,
 ) -> impl Iterator<Item = (Group, &'static Binding)> {
-    bindings(context, vim).filter(move |(_, row)| row.action != Config || config)
+    bindings(context, vim).filter(move |(_, row)| match row.action {
+        Config => config,
+        ToggleTypes => types,
+        FocusPane(_) => vim,
+        _ => true,
+    })
 }
 
 fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
