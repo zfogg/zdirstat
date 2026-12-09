@@ -97,13 +97,13 @@ class Screen:
         self.text(13, 0, location, bold=True)
         self.text(COLS - len(status) - 1, 0, status, status_color, True)
         for x, label in [
-            (1, "1 Map"),
-            (12, "2 Search"),
-            (25, "3 Cleanup"),
-            (39, "4 Volumes"),
-            (54, "5 Config"),
+            (1, "Map"),
+            (12, "/ Search"),
+            (25, "F5 Cleanup"),
+            (39, "F7 Volumes"),
+            (54, "F4 Config"),
         ]:
-            if label.endswith(" " + tab):
+            if label.split()[-1] == tab:
                 self.box(x - 1, 2, len(label) + 2, 1, "select")
                 self.text(x, 2, label, "cyan", True)
             else:
@@ -180,7 +180,7 @@ def shortcut_help(s, context, vim_keys):
                     else ("Home End", "gg G", "First or last setting")
                 ),
                 (
-                    ("Tab", "", "Toggle entry list")
+                    ("e", "", "Toggle entry list")
                     if is_map
                     else ("Tab", "", "Next field")
                 ),
@@ -275,20 +275,23 @@ def overview(show_help=False):
     tile(s, 55, 7, 18, 11, "media", "22.0 GiB", "#BAA0F1", "░")
     tile(s, 30, 18, 43, 3, "cache", "16.0 GiB", "#C9DF78", "▓")
     tile(s, 30, 21, 43, 1, "tmp", "4.0 GiB", "#EEC08A", "░")
-    s.box(74, 7, 30, 15, "panel")
+    s.box(74, 7, 30, 16, "panel")
     for row, text, color in (
-        (8, "SELECTED DIRECTORY", "cyan"),
-        (9, "/srv/projects", "fg"),
-        (11, "48.0 GiB allocated", "fg"),
-        (12, "49.8 GiB apparent", "dim"),
-        (13, "642,181 files", "fg"),
-        (14, "19,382 directories", "fg"),
-        (15, "Modified 14 min ago", "dim"),
-        (17, "Largest child", "dim"),
-        (18, "api/target · 18.0 GiB", "fg"),
-        (20, "0 items flagged", "dim"),
+        (8, "/srv/projects", "cyan"),
+        (9, "App: 49.8 GiB", "fg"),
+        (10, "Alloc: 48.0 GiB", "fg"),
+        (11, "Items: 642 files, 193 dirs", "fg"),
+        (12, "Coverage: complete", "dim"),
+        (14, "Modified:", "dim"),
+        (15, "2026-12-09 03:03:00", "fg"),
+        (16, "14 minutes ago", "dim"),
+        (17, "Largest child:", "dim"),
+        (18, "api  18.0 GiB", "fg"),
+        (20, "Selection", "cyan"),
+        (21, "2 files | 1 directory", "fg"),
+        (22, "Allocated 3.2 GiB", "fg"),
     ):
-        s.text(75, row, text, color, row in (8, 9))
+        s.text(75, row, text, color, row == 8)
     s.text(
         1,
         23,
@@ -296,7 +299,7 @@ def overview(show_help=False):
         "dim",
     )
     s.footer(
-        "Arrows Select   +/- Zoom   Shift+Arrows Pan   Enter Open   Backspace Parent",
+        "Arrows Select  +/- Zoom  Shift+Arrows Pan  Enter Open  Backspace Back  Tab Mark  Shift+Tab Pane",
         "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×",
     )
     if show_help:

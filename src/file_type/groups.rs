@@ -278,6 +278,10 @@ impl FileTypeIndex {
         &self.scope
     }
 
+    pub(crate) fn set_revision(&mut self, revision: Option<Revision>) {
+        self.scope.revision = revision;
+    }
+
     pub fn coverage(&self) -> Coverage {
         self.coverage
     }

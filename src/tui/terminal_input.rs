@@ -393,6 +393,38 @@ mod tests {
     }
 
     #[test]
+    fn decodes_modified_file_action_keys_alongside_an_osc_reply() {
+        let mut router = Router::default();
+        router.feed(
+            Instant::now(),
+            b"\x1b[13;5u\x1b]11;rgb:ff/ff/ff\x07\x1b[13;6u\x1b[3;5~\r",
+        );
+        let keys: Vec<_> = router
+            .events
+            .into_iter()
+            .filter_map(|input| match input {
+                Input::User(event) => match map_event(event) {
+                    Some(CrosstermEvent::Key(key)) => Some((key.code, key.modifiers)),
+                    _ => None,
+                },
+                Input::Background(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (crossterm::event::KeyCode::Enter, KeyModifiers::CONTROL),
+                (
+                    crossterm::event::KeyCode::Enter,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                (crossterm::event::KeyCode::Delete, KeyModifiers::CONTROL),
+                (crossterm::event::KeyCode::Enter, KeyModifiers::NONE),
+            ]
+        );
+    }
+
+    #[test]
     fn malformed_and_truncated_osc_never_become_actions() {
         let mut router = Router::default();
         let start = Instant::now();

@@ -69,6 +69,23 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("fps")
+                .long("fps")
+                .value_name("FPS")
+                .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
+                .requires("tui")
+                .help("Maximum TUI frames per second [default: 60]"),
+            Arg::new("refresh-index")
+                .long("refresh-index")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .conflicts_with_all(["indexed", "view", "volumes"])
+                .help("Reconcile the index after confirmed cleanup from a local scan"),
+            Arg::new("local-file-actions")
+                .long("local-file-actions")
+                .action(ArgAction::SetTrue)
+                .requires_all(["tui", "indexed"])
+                .help("Allow editing and desktop opening for verified files under the local indexed root"),
             Arg::new("root")
                 .long("root")
                 .value_name("PATH")
@@ -137,7 +154,7 @@ fn command() -> Command {
         ])
         .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
-        .group(ArgGroup::new("indexed-selection").args(["indexed", "view"]).multiple(true))
+        .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
         .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
@@ -626,6 +643,10 @@ fn dispatch(
         mouse: !options.get_flag("no-mouse"),
         ..tui::Options::default()
     };
+    let fps = options
+        .get_one::<std::num::NonZeroU16>("fps")
+        .copied()
+        .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
     if let Some(roots) = options.get_many::<PathBuf>("root") {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -641,19 +662,25 @@ fn dispatch(
                     snapshots.push(snapshot);
                 }
             }
-            tui::run_map_configured(
+            let reconcile = options
+                .get_flag("refresh-index")
+                .then(|| api_cli::client(&config, options))
+                .transpose()?;
+            tui::run_map_configured_at(
                 snapshots,
                 map_options,
                 config,
                 config_cli::scope(options),
                 appearance,
+                fps,
+                reconcile,
             )
         })();
         return finish(result, appearance);
     }
     if options.contains_id("view") {
         return finish(
-            query_cli::run(options, map_options, output_palette),
+            query_cli::run(options, map_options, output_palette, fps),
             appearance,
         );
     }
@@ -668,7 +695,7 @@ fn dispatch(
         let result = if options.get_flag("tui") {
             config_cli::startup(options).and_then(|config| {
                 let vim = config.open(config_cli::scope(options))?.vim_bindings()?;
-                tui::run_volumes(&report, glyphs, output_palette, vim)
+                tui::run_volumes_at(&report, glyphs, output_palette, vim, fps)
             })
         } else {
             let mut stdout = stdout.lock();
@@ -678,6 +705,38 @@ fn dispatch(
                 .try_for_each(|line| writeln!(stdout, "{line}"))
                 .map_err(Into::into)
         };
+        return finish(result, appearance);
+    }
+    if options.get_flag("tui") && options.get_flag("indexed") {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let scope = config_cli::scope(options);
+            let client = api_cli::client(&config, options)?;
+            let absolute = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+            let local_files = options
+                .get_flag("local-file-actions")
+                .then(|| local_input::resolve_directory(&absolute))
+                .transpose()?;
+            let result = tui::run_indexed_with_local_files_appearance(
+                client,
+                absolute,
+                canonical,
+                local_files,
+                map_options,
+                config.clone(),
+                scope.clone(),
+                appearance,
+                fps,
+            );
+            if matches!(&result, Err(error) if error.is::<tui::IndexedMapLimit>())
+                && !options.get_flag("local-file-actions")
+            {
+                api_cli::open_directory_view(config, options, root, map_options, scope, appearance)
+            } else {
+                result
+            }
+        })();
         return finish(result, appearance);
     }
     let output = if !options.get_flag("tui") {
@@ -703,19 +762,6 @@ fn dispatch(
     } else {
         None
     };
-    if options.get_flag("indexed") && output.is_none() {
-        return finish(
-            api_cli::open_directory_view(
-                config.expect("indexed config"),
-                options,
-                root,
-                map_options,
-                config_cli::scope(options),
-                appearance,
-            ),
-            appearance,
-        );
-    }
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
@@ -742,12 +788,19 @@ fn dispatch(
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_map_configured(
+                let config = config.map_or_else(|| config_cli::startup(options), Ok)?;
+                let reconcile = options
+                    .get_flag("refresh-index")
+                    .then(|| api_cli::client(&config, options))
+                    .transpose()?;
+                tui::run_map_configured_at(
                     vec![snapshot],
                     map_options,
-                    config.map_or_else(|| config_cli::startup(options), Ok)?,
+                    config,
                     config_cli::scope(options),
                     appearance,
+                    fps,
+                    reconcile,
                 )
             }
         };

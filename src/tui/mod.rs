@@ -1,19 +1,26 @@
 //! Read-only snapshot navigation and terminal presentation.
 
+mod cleanup;
 pub mod cleanup_job;
 pub mod cleanup_review;
 mod config;
 #[cfg(windows)]
 mod console_modes;
+mod file_editor;
+mod file_target;
 pub mod input;
+mod live;
 mod map_input;
+mod native_open;
 pub mod panels;
 mod renderer;
 mod search;
+mod selection;
 mod state;
 mod terminal;
 #[cfg(unix)]
 mod terminal_input;
+mod terminal_metrics;
 pub mod tree;
 mod tree_host;
 pub mod types;
@@ -21,14 +28,16 @@ mod volumes;
 mod widgets;
 
 pub use renderer::TerminalMapSource;
-pub use search::run_search;
+pub use search::{run_search, run_search_at};
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::{
-    INDEXED_MAP_PAGE_SIZE, run, run_configured, run_indexed_directory,
-    run_indexed_directory_appearance, run_local_configured, run_local_roots_configured,
-    run_map_configured, run_roots_configured, run_with_vim,
+    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at, run_indexed,
+    run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
+    run_indexed_with_local_files_appearance, run_local_configured, run_local_configured_at,
+    run_local_roots_configured, run_map_configured, run_map_configured_at, run_roots_configured,
+    run_roots_configured_at, run_with_vim,
 };
-pub use volumes::run_volumes;
+pub use volumes::{run_volumes, run_volumes_at};
 pub use widgets::MapApp;
 
 use std::borrow::Cow;
@@ -48,6 +57,14 @@ pub enum Outcome {
     Redraw,
     Quit,
     Config,
+    Search,
+    Candidates,
+    Flag,
+    Review,
+    ReviewPermanent,
+    EditSelectedFile,
+    OpenNative,
+    Volumes,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

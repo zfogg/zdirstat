@@ -1,5 +1,7 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
+use std::path::PathBuf;
+
 use crossterm::event::Event;
 use ratatui::{
     buffer::Buffer,
@@ -35,6 +37,7 @@ pub struct CleanupReview {
     choice: Option<bool>,
     editor: Option<LineEditor>,
     results: Option<CleanupResults>,
+    reconciliation: Option<Vec<PathBuf>>,
     message: Option<&'static str>,
     scroll: usize,
     limit: usize,
@@ -58,6 +61,7 @@ impl CleanupReview {
             choice: None,
             editor: None,
             results: None,
+            reconciliation: None,
             message: None,
             scroll: 0,
             limit: 0,
@@ -101,6 +105,15 @@ impl CleanupReview {
         self.scroll = 0;
         self.limit = 0;
         self.display = None;
+    }
+
+    pub(super) fn finish_with_reconciliation(
+        &mut self,
+        results: CleanupResults,
+        pending: Vec<PathBuf>,
+    ) {
+        self.finish(results);
+        self.reconciliation = Some(pending);
     }
 
     pub fn event(&mut self, input: &mut Input, event: &Event) -> ReviewEvent {
@@ -306,6 +319,12 @@ impl CleanupReview {
                         "Refresh failed {path}  {}",
                         escape_label(error.as_ref(), glyphs)
                     ));
+                } else if let Some(pending) = &self.reconciliation {
+                    if pending.contains(&refresh.root) {
+                        lines.push(format!("Index reconciliation still running {path}"));
+                    } else {
+                        lines.push(format!("Refreshed {path} | index reconciled"));
+                    }
                 } else {
                     lines.push(format!("Refreshed {path}"));
                 }

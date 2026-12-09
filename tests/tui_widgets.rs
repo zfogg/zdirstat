@@ -429,9 +429,10 @@ fn aggregate_leaves_open_details_with_enter_and_click() {
     assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 0 B"));
     let buf = terminal.backend().buffer();
     let direct = (3..23)
-        .find(|&y| line(buf, y).contains("Direct apparent:"))
+        .find(|&y| line(buf, y).contains("Direct app:"))
         .unwrap();
     assert!(line(buf, direct + 1).contains("64 B"));
+    assert!(line(buf, direct + 2).contains("Direct alloc:"));
     assert!(line(buf, direct + 3).contains("40 B"));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
@@ -824,19 +825,17 @@ fn selection_summary_survives_focus_changes_and_fits_the_narrow_details() {
         app.event(key(code), area, 2.0).unwrap();
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
-        let heading = (3..20)
+        let heading = (3..39)
             .find(|&y| line(buf, y).trim_end().ends_with("Selection"))
             .unwrap();
-        assert!(line(buf, heading + 1).contains("Files: 2  Dirs: 1"));
-        assert!(line(buf, heading + 2).contains("Alloc: 48 B partial"));
+        assert!(line(buf, heading + 1).contains("2 files | 1 directory"));
+        assert!(line(buf, heading + 2).contains("Allocated 48 B (partial)"));
     }
     terminal.backend_mut().resize(40, 12);
     app.set_selection_summary(summary(1, 0, Bytes::Unknown));
     draw(&mut app, &mut terminal);
     let buf = terminal.backend().buffer();
-    assert_eq!(line(buf, 8).trim_end(), "Selection");
-    assert_eq!(line(buf, 9).trim_end(), "Files: 1  Dirs: 0");
-    assert_eq!(line(buf, 10).trim_end(), "Alloc: unavailable");
+    assert!((0..12).any(|y| line(buf, y).contains("Selection 1f 0d | Alloc unavailable")));
     app.set_selection_summary(None);
     draw(&mut app, &mut terminal);
     assert!((0..12).all(|y| !line(terminal.backend().buffer(), y).contains("Selection")));
@@ -935,19 +934,21 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     draw(&mut production, &mut terminal);
     let screen = |terminal: &Terminal<TestBackend>| {
         (0..area.height)
-            .map(|y| line(terminal.backend().buffer(), y))
+            .map(|y| line(terminal.backend().buffer(), y).trim_end().to_owned())
             .collect::<Vec<_>>()
             .join("\n")
     };
     let directory = screen(&terminal);
     assert!(directory.contains("Newest indexed file modification"));
-    let offset = chrono::DateTime::from_timestamp(1_800_000_000, 0)
-        .unwrap()
-        .with_timezone(&chrono::Local)
-        .format("%:z");
-    assert!(!directory.contains(&format!(" {offset}")));
-    assert!(directory.contains("Age coverage:"));
-    assert!(directory.contains("mtime after age reference, incomplete scan"));
+    assert!(
+        directory.contains(
+            &chrono::DateTime::<chrono::Local>::from(seed.times().reference_at)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        )
+    );
+    assert!(directory.contains("Age coverage:\npartial"));
+    assert!(directory.contains("Age evidence:\nmtime after age reference, incomplete scan"));
     for code in [KeyCode::Backspace, KeyCode::End, KeyCode::Enter] {
         production.event(key(code), area, 2.0).unwrap();
     }

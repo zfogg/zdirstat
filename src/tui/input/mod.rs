@@ -50,6 +50,7 @@ pub enum Action {
     FocusNext,
     FocusPrevious,
     Activate,
+    PromoteRoot,
     Escape,
     Quit,
     ToggleHelp,
@@ -65,12 +66,12 @@ pub enum Action {
     ClearQuery,
     ToggleMark,
     ReviewCleanup,
+    EditSelectedFile,
+    OpenNative,
     PermanentlyDeleteSelection,
     ChooseYes,
     ChooseNo,
     ToggleConfirmation,
-    ChooseTrash,
-    ChoosePermanent,
     ToggleAge,
     Details,
     Parent,
@@ -82,6 +83,12 @@ pub enum Action {
     ZoomOut,
     Config,
     Filter,
+    OpenSearch,
+    OpenCandidates,
+    OpenVolumes,
+    SwitchCandidates,
+    ChoosePermanent,
+    ChooseTrash,
     Create,
     Edit,
     Delete,
@@ -183,12 +190,27 @@ const TOGGLE_HELP: Binding =
 const ESCAPE: Binding = binding!(Escape, "Back / close", "Esc" => [key(Esc)]);
 const LEAVE_INSERT: Binding = binding!(Escape, "Return to normal mode", "Esc" => [key(Esc)]);
 const ACTIVATE: Binding = binding!(Activate, "Open / select", "Enter" => [key(Enter)]);
+const PROMOTE_ROOT: Binding =
+    binding!(PromoteRoot, "Use directory as browse root", "Shift+Enter" => [shift(Enter)]);
 const FOCUS_NEXT: Binding = binding!(FocusNext, "Next field", "Tab" => [key(Tab)]);
 const FOCUS_PREVIOUS: Binding =
     binding!(FocusPrevious, "Previous field", "Shift+Tab" => [shift(BackTab)]);
 const SEARCH_JUMP: Binding =
     binding!(Activate, "Open selected path in map", "Enter" => [key(Enter)]);
 const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [key(Char('/'))]);
+const OPEN_SEARCH: Binding = binding!(OpenSearch, "Open indexed search", "/" => [key(Char('/'))]);
+const OPEN_CANDIDATES: Binding =
+    binding!(OpenCandidates, "Open cleanup candidates", "F5" => [key(KeyCode::F(5))]);
+const OPEN_VOLUMES: Binding =
+    binding!(OpenVolumes, "Inspect volumes", "F7" => [key(KeyCode::F(7))]);
+const FLAG: Binding = binding!(ToggleMark, "Toggle path flag", "Space" => [key(Char(' '))]);
+const REVIEW: Binding = binding!(ReviewCleanup, "Review flagged paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
+const CANDIDATE_ACTIONS: &[Binding] = &[
+    FLAG,
+    REVIEW,
+    OPEN_VOLUMES,
+    binding!(SwitchCandidates, "Switch filesystem / Docker candidates", "F6" => [key(KeyCode::F(6))]),
+];
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -208,6 +230,10 @@ const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCod
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
 const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
 const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
+const EDIT_SELECTED: Binding =
+    binding!(EditSelectedFile, "Edit selected local file", "Ctrl+Enter" => [ctrl(Enter)]);
+const OPEN_NATIVE: Binding = binding!(OpenNative, "Open selected local path on desktop", "Ctrl+Shift+Enter" =>
+    [Key(Enter, KeyModifiers::CONTROL.union(KeyModifiers::SHIFT))]);
 const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review selection for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
 const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review permanent deletion", "Ctrl+Delete" => [ctrl(KeyCode::Delete)]);
 const PANELS: &[Binding] = &[
@@ -242,6 +268,7 @@ const PANE_ACTIONS: &[Binding] = &[
     DETAILS,
 ];
 const TREE: &[Binding] = &[
+    PROMOTE_ROOT,
     binding!(ToggleMark, "Toggle cleanup mark", "Tab" => [key(Tab)]),
     binding!(Activate, "Expand or collapse directory", "Enter" => [key(Enter)]),
     binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
@@ -275,12 +302,13 @@ const MAP: &[Binding] = &[
     binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
-    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('[')), ctrl(KeyCode::Esc)]),
+    binding!(Parent, "Previous map page", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('[')), ctrl(KeyCode::Esc)]),
     // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
     binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
     REVIEW_MARKS,
+    PROMOTE_ROOT,
     REVIEW_PERMANENT,
     DETAILS,
     ENTRIES,
@@ -335,8 +363,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Map, &[EDIT_SELECTED, OPEN_NATIVE]),
             (Group::Map, ROOTS),
             (Group::Navigation, PANELS),
+            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         Tree | Types => &[
             (Group::Global, QUIT),
@@ -348,11 +378,17 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Navigation, PANELS),
             (Group::Map, PANE_ACTIONS),
+            (Group::Global, &[OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         CleanupReview => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
             (Group::Map, CLEANUP_PREVIEW),
+        ],
+        CleanupProgress | CleanupApplying => &[],
+        CleanupResults => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
         ],
         CleanupConfirm => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
@@ -364,17 +400,16 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
-            (Group::Map, &[ENTRIES, DETAILS]),
-            (Group::Map, &[CLOSE_LIST]),
+            (Group::Map, &[ENTRIES, DETAILS, REVIEW_PERMANENT]),
+            (Group::Map, &[CLOSE_LIST, EDIT_SELECTED, OPEN_NATIVE]),
+            (
+                Group::Global,
+                &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
+            ),
             (Group::Map, ROOTS),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
-            (Group::Navigation, SCROLL),
-        ],
-        CleanupProgress | CleanupApplying => &[],
-        CleanupResults => &[
-            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
         ],
         Help => &[
@@ -403,10 +438,18 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
                     PAGE_DOWN,
                     SEARCH_JUMP,
                     SEARCH_EDIT,
+                    FLAG,
+                    REVIEW,
                 ],
             ),
         ],
-        Cleanup | Context::Config | ConfigReview | FilePicker => &[
+        Cleanup => &[
+            (Group::Global, QUIT),
+            (Group::Navigation, NAVIGATION),
+            (Group::Navigation, SCROLL),
+            (Group::Global, CANDIDATE_ACTIONS),
+        ],
+        Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),
@@ -421,6 +464,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
     std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
+        .chain((context == Tree).then_some((Group::Map, &[EDIT_SELECTED, OPEN_NATIVE][..])))
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
@@ -446,6 +490,8 @@ pub struct Input {
     quote_next: bool,
     config: bool,
     types: bool,
+    workspace: bool,
+    indexed: bool,
     multiple_roots: bool,
 }
 
@@ -476,6 +522,41 @@ impl Input {
         self.types = available;
     }
 
+    pub(super) fn set_workspace_available(&mut self, available: bool, indexed: bool) {
+        self.workspace = available;
+        self.indexed = indexed;
+    }
+
+    pub(super) fn workspace_available(&self) -> bool {
+        self.workspace
+    }
+
+    fn bindings(
+        &self,
+        context: Context,
+    ) -> impl Iterator<Item = (Group, &'static Binding)> + use<> {
+        let (vim, config, types, workspace, indexed, multiple_roots) = (
+            self.vim,
+            self.config,
+            self.types,
+            self.workspace,
+            self.indexed,
+            self.multiple_roots,
+        );
+        bindings(context, vim).filter(move |(_, row)| match row.action {
+            Config => config,
+            ToggleTypes => types,
+            PreviousRoot | NextRoot => multiple_roots,
+            FocusPane(_) => vim,
+            OpenSearch => indexed,
+            OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
+            ToggleMark | ReviewCleanup | PermanentlyDeleteSelection => {
+                workspace || matches!(context, Context::Map | Context::Tree | Context::Types)
+            }
+            _ => true,
+        })
+    }
+
     pub(super) fn set_multiple_roots(&mut self, available: bool) {
         self.multiple_roots = available;
     }
@@ -489,14 +570,7 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(
-            context,
-            self.vim,
-            self.config,
-            self.types,
-            self.multiple_roots,
-        )
-        .map(|(group, row)| Shortcut {
+        self.bindings(context).map(|(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
@@ -535,33 +609,22 @@ impl Input {
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
         if let Some(pending) = self.pending.take()
             && event.kind == KeyEventKind::Press
-            && let Some((_, row)) = active_bindings(
-                context,
-                self.vim,
-                self.config,
-                self.types,
-                self.multiple_roots,
-            )
-            .find(|(_, row)| {
+            && let Some((_, row)) = self.bindings(context).find(|(_, row)| {
                 row.sequence
                     .is_some_and(|[first, last]| first == pending && last.matches(event))
             })
         {
             return Some(row.action);
         }
-        for (_, row) in active_bindings(
-            context,
-            self.vim,
-            self.config,
-            self.types,
-            self.multiple_roots,
-        ) {
+        for (_, row) in self.bindings(context) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
                 if (matches!(
                     row.action,
                     ToggleHelp
                         | Escape
                         | QuoteNext
+                        | EditSelectedFile
+                        | OpenNative
                         | ReviewCleanup
                         | PermanentlyDeleteSelection
                         | ToggleConfirmation
@@ -593,22 +656,6 @@ impl Input {
     }
 }
 
-fn active_bindings(
-    context: Context,
-    vim: bool,
-    config: bool,
-    types: bool,
-    multiple_roots: bool,
-) -> impl Iterator<Item = (Group, &'static Binding)> {
-    bindings(context, vim).filter(move |(_, row)| match row.action {
-        Config => config,
-        ToggleTypes => types,
-        PreviousRoot | NextRoot => multiple_roots,
-        FocusPane(_) => vim,
-        _ => true,
-    })
-}
-
 fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
     if event.kind == KeyEventKind::Release {
         return None;
@@ -628,6 +675,47 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
         event.modifiers.insert(KeyModifiers::SHIFT);
     }
     Some(event)
+}
+
+#[cfg(test)]
+mod file_action_tests {
+    use super::*;
+
+    #[test]
+    fn modified_enter_is_distinct_and_stays_out_of_modal_and_editor_contexts() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            input.set_workspace_available(true, true);
+            let edit = KeyEvent::new(Enter, KeyModifiers::CONTROL);
+            let desktop = KeyEvent::new(Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+            let enter = KeyEvent::new(Enter, KeyModifiers::NONE);
+            for context in [Context::Map, Context::Entries, Context::Tree] {
+                assert_eq!(input.resolve(edit, context), Some(EditSelectedFile));
+                assert_eq!(input.resolve(desktop, context), Some(OpenNative));
+                assert_eq!(input.resolve(enter, context), Some(Activate));
+                assert_eq!(
+                    input.resolve(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), context),
+                    Some(ReviewCleanup)
+                );
+                assert_eq!(
+                    input.resolve(
+                        KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+                        context
+                    ),
+                    Some(PermanentlyDeleteSelection)
+                );
+            }
+            for context in [
+                Context::Help,
+                Context::CleanupReview,
+                Editor(Mode::Insert),
+                Editor(Mode::Modeless),
+            ] {
+                assert_eq!(input.resolve(edit, context), None);
+                assert_eq!(input.resolve(desktop, context), None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

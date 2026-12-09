@@ -98,9 +98,16 @@ struct RootState {
     reconcile_at: Instant,
     active: bool,
     last_completed: Option<SystemTime>,
-    request_parent: Option<Context>,
-    queued_reconcile: Option<ReconcileCompletion>,
+    queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
+    request_parent: Option<Context>,
+}
+
+struct ReconcileRequest {
+    path: PathBuf,
+    completion: ReconcileCompletion,
+    queued_at: Instant,
+    parent: Option<Context>,
 }
 
 impl RootState {
@@ -207,9 +214,9 @@ impl RefreshHandle {
                     reconcile_at: now,
                     active: false,
                     last_completed: None,
-                    request_parent: None,
                     queued_reconcile: None,
                     active_reconcile: None,
+                    request_parent: None,
                 };
                 (root, state)
             })
@@ -256,6 +263,20 @@ impl RefreshHandle {
     /// Queue a reconciliation that starts after this request, including if an
     /// earlier scan is still traversing or committing this root.
     pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        self.enqueue_mutation(root, root, completion)
+    }
+
+    pub fn reconcile_path_after_mutation(
+        &self,
+        root: &Path,
+        path: &Path,
+        completion: ReconcileCompletion,
+    ) -> bool {
+        crate::api::mutation_path_in_scope(root, path)
+            && self.enqueue_mutation(root, path, completion)
+    }
+
+    fn enqueue_mutation(&self, root: &Path, path: &Path, completion: ReconcileCompletion) -> bool {
         if self.0.stopping() {
             return false;
         }
@@ -266,9 +287,12 @@ impl RefreshHandle {
         if state.queued_reconcile.is_some() {
             return false;
         }
-        state.queued_reconcile = Some(completion);
-        state.request_parent = telemetry::enabled().then(Context::current);
-        state.reconcile_at = Instant::now();
+        state.queued_reconcile = Some(ReconcileRequest {
+            path: path.into(),
+            completion,
+            queued_at: Instant::now(),
+            parent: telemetry::enabled().then(Context::current),
+        });
         drop(states);
         self.0.wake();
         true
@@ -766,10 +790,10 @@ fn finish_scan(
     } else {
         Outcome::Success
     };
-    let result = status.error.clone().map_or(Ok(()), Err);
+    let reply = status.error.clone().map_or(Ok(()), Err);
     progress(status);
     if let Some(completion) = completion {
-        let _ = completion.send(result);
+        let _ = completion.send(reply);
     }
     outcome
 }
@@ -807,7 +831,9 @@ fn take_job(
     let eligible = |state: &RootState| {
         !state.active
             && match class {
-                ScanClass::Reconcile => state.reconcile_at <= now,
+                ScanClass::Reconcile => {
+                    state.queued_reconcile.is_some() || state.reconcile_at <= now
+                }
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
                         && ((!state.pending.is_empty() && state.ready_at <= now)
@@ -824,17 +850,29 @@ fn take_job(
     let state = states.get_mut(&root).unwrap();
     let (path, ready_at, kind) = match class {
         ScanClass::Reconcile => {
-            state.pending.clear();
-            state.active_reconcile = state.queued_reconcile.take();
-            (
-                root.clone(),
-                state.reconcile_at,
-                if state.active_reconcile.is_some() {
-                    "requested"
-                } else {
-                    "reconcile"
-                },
-            )
+            let mut path = root.clone();
+            let mut ready_at = state.reconcile_at;
+            if let Some(request) = state.queued_reconcile.take() {
+                state.active_reconcile = Some(request.completion);
+                state.request_parent = request.parent;
+                ready_at = request.queued_at;
+                if state.reconcile_at > now {
+                    // Coalesce overlapping watcher work without dropping an unrelated branch.
+                    path = state
+                        .pending
+                        .iter()
+                        .find(|pending| request.path.starts_with(pending))
+                        .cloned()
+                        .unwrap_or(request.path);
+                }
+            }
+            state.pending.retain(|pending| !pending.starts_with(&path));
+            let kind = if state.active_reconcile.is_some() {
+                "requested"
+            } else {
+                "reconcile"
+            };
+            (path, ready_at, kind)
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),

@@ -1,9 +1,15 @@
 mod input;
+mod paged;
 
-use input::MapInput;
+pub use paged::{INDEXED_MAP_PAGE_SIZE, run_indexed_directory, run_indexed_directory_appearance};
+
+use self::input::MapInput;
 
 use std::{
+    collections::HashMap,
     io::{self, IsTerminal},
+    num::NonZeroU16,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,92 +17,337 @@ use std::{
 #[cfg(unix)]
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragraph};
 
 use super::{
-    FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource, config::ConfigView,
-    widgets::MapSnapshot,
+    FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource,
+    cleanup::{Candidates, Review, toggle_path},
+    cleanup_job::CleanupJob as Job,
+    config::ConfigView,
+    file_editor,
+    file_target::FileTarget,
+    input::{Action, Context, Input, ShortcutHelp},
+    live::{LiveFeed, LiveView},
+    native_open,
+    search::SearchPane,
+    terminal_metrics as metrics,
+    volumes::VolumeView,
+    widgets::RootHistory,
 };
 use crate::{
-    api::{DirectoryPage, DirectoryRequest, Error as ApiError},
+    api::Client,
     appearance::Appearance,
+    cleanup::{CleanupMode, CleanupSelection, FilesystemMark},
     config::{Config, Scope},
-    operation_metrics::{Count, Distribution, measured},
+    index::Revision,
+    operation_metrics::measured,
     palette::TerminalPalette,
-    snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
+    query::{self, Query, View},
+    snapshot::Snapshot,
     telemetry::{self, KeyValue},
 };
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-static FRAMES: Count = Count::new("zdirstat.tui.frames", "{frame}");
-static RENDER_TIME: Distribution = Distribution::seconds("zdirstat.tui.render.duration");
-static INPUT: Count = Count::new("zdirstat.tui.input.events", "{event}");
-static INPUT_TIME: Distribution = Distribution::seconds("zdirstat.tui.input.duration");
-static COALESCED: Count = Count::new("zdirstat.tui.frames.coalesced", "{frame}");
-static PANES: Count = Count::new("zdirstat.tui.panes", "{transition}");
+#[derive(Debug, thiserror::Error)]
+#[error("the indexed root exceeds the full snapshot limit")]
+pub struct IndexedMapLimit;
 
-pub(super) fn render<T, E>(
-    pane: &'static str,
-    draw: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
-    if !telemetry::enabled() {
-        return draw();
-    }
-    let started = Instant::now();
-    let result = draw();
-    let labels = [
-        KeyValue::new("tui.pane", pane),
-        KeyValue::new(
-            "operation.outcome",
-            if result.is_ok() { "success" } else { "error" },
-        ),
-    ];
-    FRAMES.add(1, &labels);
-    RENDER_TIME.record(started.elapsed().as_secs_f64(), &labels);
-    result
+const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
+const BACKGROUND_POLL: Duration = Duration::from_millis(16);
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+struct Workspace {
+    client: Option<Client>,
+    feed: Option<LiveFeed>,
+    search: Option<SearchPane>,
+    search_open: bool,
+    starts_in_search: bool,
+    local: bool,
+    local_file_root: Option<PathBuf>,
+    reconcile: Option<Client>,
+    selection: CleanupSelection,
+    flags_changed: bool,
+    file_message: Option<String>,
+    edit_refresh: Option<Job<EditRefresh>>,
+    desktop_open: Option<Job<io::Result<()>>>,
+    candidates: Option<Candidates>,
+    candidates_open: bool,
+    volume_open: bool,
+    volume: Option<VolumeView>,
+    volume_job: Option<Job<Vec<String>>>,
+    review: Option<Review>,
+    search_source: Option<(Revision, Arc<Snapshot>)>,
+    maps: HashMap<PathBuf, RootHistory>,
 }
 
-pub(super) fn event_kind(event: &Event) -> &'static str {
-    match event {
-        Event::Key(_) => "key",
-        Event::Mouse(_) => "mouse",
-        Event::Resize(..) => "resize",
-        Event::Paste(_) => "paste",
-        Event::FocusGained | Event::FocusLost => "focus",
+struct EditRefresh {
+    snapshot: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
+    message: String,
+}
+
+impl Workspace {
+    fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
+        self.local
+            || self.local_file_root.as_deref().is_some_and(|root| {
+                dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
+            })
+    }
+
+    fn edit<R: FrameSource>(
+        &mut self,
+        map: &MapApp<'_, R>,
+        session: &mut Session,
+        mouse: bool,
+    ) -> io::Result<()> {
+        if self.edit_refresh.is_some() {
+            return Ok(());
+        }
+        if !self.verified_native_root(&map.snapshot) {
+            self.file_message = Some(
+                "Editing requires a local scan or a verified --local-file-actions root".into(),
+            );
+            return Ok(());
+        }
+        let Some(target) = map
+            .active_entry()
+            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
+        else {
+            self.file_message = Some("Choose a local regular file to edit".into());
+            return Ok(());
+        };
+        if let Err(error) = target.check_for_edit() {
+            self.file_message = Some(format!("Cannot edit selected file: {error}"));
+            return Ok(());
+        }
+
+        session.restore()?;
+        let edited = file_editor::launch(target.path(), file_editor::configured_editor());
+        session.enter(mouse)?;
+
+        let original = map.shared_snapshot();
+        let local = self.local;
+        let client = if local { &self.reconcile } else { &self.client }.clone();
+        self.file_message = Some("Refreshing edited file".into());
+        self.edit_refresh = Some(Job::start(move || {
+            let mut message = match edited {
+                Ok(status) if status.success() => "Editor closed".to_owned(),
+                Ok(status) => format!("Editor exited with {status}"),
+                Err(error) => format!("Editor launch failed: {error}"),
+            };
+            let snapshot = if local {
+                match target.rescan(&original) {
+                    Ok(snapshot) => Some((original, Arc::new(snapshot))),
+                    Err(error) => {
+                        message.push_str(&format!(" | local refresh failed: {error}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(client) = client {
+                match reconcile_edited_path(&client, target.root(), target.path()) {
+                    Ok(()) => message.push_str(" | index reconciled"),
+                    Err(crate::api::Error::ReconcileStillRunning) => {
+                        message.push_str(" | index reconciliation still running");
+                    }
+                    Err(error) => message.push_str(&format!(" | index refresh failed: {error}")),
+                }
+            }
+            EditRefresh { snapshot, message }
+        })?);
+        Ok(())
+    }
+
+    fn open_native<R: FrameSource>(&mut self, map: &MapApp<'_, R>) -> io::Result<()> {
+        if self.desktop_open.is_some() {
+            return Ok(());
+        }
+        if !self.verified_native_root(&map.snapshot) {
+            self.file_message = Some(
+                "Desktop opening requires a local scan or a verified --local-file-actions root"
+                    .into(),
+            );
+            return Ok(());
+        }
+        let Some(target) = map
+            .active_entry()
+            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
+        else {
+            self.file_message = Some("Select a verified local file or directory to open".into());
+            return Ok(());
+        };
+        self.desktop_open = Some(Job::start(move || native_open::open(&target))?);
+        Ok(())
+    }
+
+    fn open_volumes(&mut self, glyphs: super::Glyphs) -> io::Result<()> {
+        if self.volume.is_none() && self.volume_job.is_none() {
+            self.volume_job = Some(Job::start(move || {
+                crate::volumes::inspect(&[]).lines(glyphs)
+            })?);
+        }
+        self.volume_open = true;
+        Ok(())
+    }
+    fn open_review<R: FrameSource>(
+        &mut self,
+        app: Option<&mut MapApp<'_, R>>,
+        vim: bool,
+        mode: Option<CleanupMode>,
+    ) -> Result<(), FrameError> {
+        let mut selection = if mode.is_some() {
+            self.selection.filesystem_only()
+        } else {
+            self.selection.clone()
+        };
+        let (revision, snapshot) = match app {
+            Some(map) => {
+                if map.types.is_some() {
+                    map.prepare_types();
+                }
+                let marked_cohort = map
+                    .types
+                    .as_ref()
+                    .is_some_and(|types| types.marked_keys().next().is_some());
+                if let Some(types) = &map.types
+                    && let Some(selected) = types.review_selection([])
+                {
+                    for id in selected.entries {
+                        if let Some(mark) = crate::cleanup::FilesystemMark::from_snapshot(
+                            &map.snapshot,
+                            id,
+                            vec!["Marked file type".into()],
+                        ) {
+                            selection.flag_filesystem(mark);
+                        }
+                    }
+                }
+                if mode.is_some()
+                    && !marked_cohort
+                    && selection.filesystem().is_empty()
+                    && let Some(entry) = map.active_entry()
+                    && entry.id != map.state.browse_root()
+                    && let Some(mark) = FilesystemMark::from_snapshot(
+                        &map.snapshot,
+                        entry.id,
+                        vec!["Focused path".into()],
+                    )
+                {
+                    selection.flag_filesystem(mark);
+                }
+                map.reset_input();
+                (map.revision, Some(map.shared_snapshot()))
+            }
+            None => self
+                .search_source
+                .as_ref()
+                .map_or((None, None), |(revision, snapshot)| {
+                    (Some(*revision), Some(snapshot.clone()))
+                }),
+        };
+        self.review = Some(Review::open(
+            selection,
+            snapshot,
+            revision,
+            self.local,
+            self.reconcile.clone(),
+            vim,
+            mode,
+        )?);
+        Ok(())
     }
 }
 
-pub(super) fn input<T>(pane: &'static str, kind: &'static str, handle: impl FnOnce() -> T) -> T {
-    if !telemetry::enabled() {
-        return handle();
-    }
-    let started = Instant::now();
-    let result = handle();
-    let labels = [
-        KeyValue::new("tui.pane", pane),
-        KeyValue::new("tui.event", kind),
-    ];
-    INPUT.add(1, &labels);
-    INPUT_TIME.record(started.elapsed().as_secs_f64(), &labels);
-    result
+fn reconcile_edited_path(
+    client: &Client,
+    root: &Path,
+    path: &Path,
+) -> Result<(), crate::api::Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(client.reconcile_path_after_mutation(root, path))
 }
 
-pub(super) fn enter_pane(pane: &'static str) {
-    PANES.add(1, &[KeyValue::new("tui.pane", pane)]);
+pub(super) fn run_volume(
+    volume: VolumeView,
+    glyphs: super::Glyphs,
+    palette: TerminalPalette,
+    vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    with_terminal(
+        "the volume inspector",
+        "volumes",
+        false,
+        |terminal, session| {
+            let workspace = Workspace {
+                volume: Some(volume),
+                volume_open: true,
+                ..Workspace::default()
+            };
+            let options = Options {
+                glyphs,
+                mouse: false,
+                ..Options::default()
+            };
+            event_loop::<TerminalMapSource>(
+                terminal,
+                session,
+                None,
+                options,
+                None,
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
-fn invalidate(dirty: &mut bool, pane: &'static str) {
-    if *dirty {
-        COALESCED.add(1, &[KeyValue::new("tui.pane", pane)]);
-    }
-    *dirty = true;
+pub(super) fn run_query(
+    search: SearchPane,
+    client: Option<Client>,
+    options: Options,
+    palette: TerminalPalette,
+    vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    with_terminal(
+        "indexed search",
+        "search",
+        options.mouse,
+        |terminal, session| {
+            let workspace = Workspace {
+                client,
+                search: Some(search),
+                search_open: true,
+                starts_in_search: true,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 /// Open an interactive terminal over an existing immutable snapshot.
@@ -115,19 +366,23 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    run_app(
-        vec![MapSnapshot::Borrowed(snapshot)],
-        options,
-        renderer,
-        vim,
-        None,
-        false,
-        false,
-    )
+    with_terminal("the disk map", "map", options.mouse, |terminal, session| {
+        let mut app = MapApp::new(snapshot, options, renderer);
+        app.set_vim(vim);
+        event_loop(
+            terminal,
+            session,
+            Some(app),
+            options,
+            None,
+            None,
+            vim,
+            DEFAULT_FPS,
+        )
+    })
 }
 
-/// Open a snapshot and enable the Config route with the launch settings.
-/// Use this route for snapshots supplied by an index or remote service.
+/// Open the local map and enable the Config route with the launch settings.
 pub fn run_configured(
     snapshot: &Snapshot,
     options: Options,
@@ -136,16 +391,40 @@ pub fn run_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
-    run_roots_configured(
-        std::slice::from_ref(snapshot),
+    run_configured_at(
+        snapshot,
         options,
         renderer,
         config,
         scope,
         palette,
+        DEFAULT_FPS,
     )
 }
 
+pub fn run_configured_at(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    configured_map(
+        vec![Arc::new(snapshot.clone())],
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        None,
+        false,
+    )
+}
+
+/// Open several local scans with independent map, tree, and browse history.
 pub fn run_roots_configured(
     snapshots: &[Snapshot],
     options: Options,
@@ -154,19 +433,100 @@ pub fn run_roots_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
-    let vim = config.open(scope.clone())?.vim_bindings()?;
-    run_app(
-        snapshots.iter().map(MapSnapshot::Borrowed).collect(),
+    run_roots_configured_at(
+        snapshots,
         options,
         renderer,
-        vim,
-        Some((config, scope, palette)),
-        false,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Native root launch options and optional indexed refresh"
+)]
+pub fn run_roots_configured_at(
+    snapshots: &[Snapshot],
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    configured_map(
+        snapshots.iter().cloned().map(Arc::new).collect(),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
         false,
     )
 }
 
-/// Open the configured TUI with cleanup available for a locally scanned tree.
+/// Open native roots with the production terminal appearance policy.
+pub fn run_map_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    run_map_configured_at(
+        snapshots,
+        options,
+        config,
+        scope,
+        appearance,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+pub fn run_map_configured_at(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    let (palette, automatic) = appearance_settings(appearance);
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
+    };
+    configured_map(
+        snapshots.into_iter().map(Arc::new).collect(),
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
+        automatic,
+    )
+}
+
+fn appearance_settings(appearance: Appearance) -> (TerminalPalette, bool) {
+    #[cfg(windows)]
+    let appearance = Appearance {
+        theme: Some(appearance.resolve_cli()),
+        ..appearance
+    };
+    (appearance.palette(&io::stdout()), appearance.eligible())
+}
+
 pub fn run_local_configured(
     snapshot: Snapshot,
     options: Options,
@@ -186,270 +546,253 @@ pub fn run_local_roots_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
-    let vim = config.open(scope.clone())?.vim_bindings()?;
-    run_app(
-        snapshots
-            .into_iter()
-            .map(|snapshot| MapSnapshot::Shared(Arc::new(snapshot)))
-            .collect(),
+    configured_map(
+        snapshots.into_iter().map(Arc::new).collect(),
         options,
         renderer,
-        vim,
-        Some((config, scope, palette)),
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        Some(LocalCleanup { index: None }),
         false,
-        true,
     )
 }
 
-/// Open the production map, resolving appearance before Windows native input, or
-/// alongside the sole Unix input reader.
-pub fn run_map_configured(
-    snapshots: Vec<Snapshot>,
-    options: Options,
-    config: Config,
-    scope: Scope,
-    appearance: Appearance,
-) -> Result<(), FrameError> {
-    let vim = config.open(scope.clone())?.vim_bindings()?;
-    #[cfg(windows)]
-    let appearance = Appearance {
-        theme: Some(appearance.resolve_cli()),
-        ..appearance
-    };
-    let palette = appearance.palette(&io::stdout());
-    let options = Options {
-        theme: super::Theme::from(palette.theme),
-        ..options
-    };
-    run_app(
-        snapshots
-            .into_iter()
-            .map(|snapshot| MapSnapshot::Shared(Arc::new(snapshot)))
-            .collect(),
-        options,
-        TerminalMapSource::new(palette),
-        vim,
-        Some((config, scope, palette)),
-        appearance.eligible(),
-        true,
-    )
+struct LocalCleanup {
+    index: Option<Client>,
 }
 
-fn run_app(
-    snapshots: Vec<MapSnapshot<'_>>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Native scan uses the same launch options plus an optional index"
+)]
+pub fn run_local_configured_at(
+    snapshot: &Snapshot,
     options: Options,
     renderer: impl FrameSource,
-    vim: bool,
-    configuration: Option<(Config, Scope, TerminalPalette)>,
-    automatic: bool,
-    local_scan: bool,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
 ) -> Result<(), FrameError> {
-    with_session(
+    configured_map(
+        vec![Arc::new(snapshot.clone())],
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Launch options plus optional local cleanup provenance"
+)]
+fn configured_map(
+    snapshots: Vec<Arc<Snapshot>>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    local: Option<LocalCleanup>,
+    automatic: bool,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    with_appearance(
         "the disk map",
         "map",
         options.mouse,
         automatic,
-        |terminal| {
-            let mut input = MapInput::new(automatic)?;
-            let mut app = MapApp::new_roots(snapshots, options, renderer)
+        |terminal, session| {
+            let mut app = MapApp::from_shared_roots(snapshots, options, renderer)
                 .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
-            app.set_config_available(configuration.is_some());
-            app.local_roots = local_scan;
-            app.tree.native = local_scan && app.snapshot.archive().is_none();
-            let result = event_loop(terminal, &mut input, app, configuration, vim, None);
-            result.and(input.finish().map_err(Into::into)).map(|_| ())
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(true, false);
+            let workspace = Workspace {
+                local: local.is_some(),
+                reconcile: local.and_then(|local| local.index),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
         },
     )
 }
 
-/// Browse a single page of the indexed directory map at a time.
-pub fn run_indexed_directory(
-    root: std::path::PathBuf,
-    page: DirectoryPage,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Same launch settings as the local map plus API root"
+)]
+pub fn run_indexed(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
     options: Options,
+    renderer: impl FrameSource,
     config: Config,
     scope: Scope,
     palette: TerminalPalette,
-    fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
+    fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    run_indexed_directory_inner(root, page, options, config, scope, palette, false, fetch)
+    run_indexed_with_local_files(
+        client, root, canonical, None, options, renderer, config, scope, palette, fps,
+    )
 }
 
-/// Browse an indexed map using the same automatic appearance policy as the local map.
-pub fn run_indexed_directory_appearance(
-    root: std::path::PathBuf,
-    page: DirectoryPage,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed map launch plus explicit local filesystem scope"
+)]
+pub fn run_indexed_with_local_files(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    indexed_map(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed map launch plus terminal appearance and native scope"
+)]
+pub fn run_indexed_with_local_files_appearance(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
     options: Options,
     config: Config,
     scope: Scope,
     appearance: Appearance,
-    fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
+    fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    #[cfg(windows)]
-    let appearance = Appearance {
-        theme: Some(appearance.resolve_cli()),
-        ..appearance
+    let (palette, automatic) = appearance_settings(appearance);
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
     };
-    let palette = appearance.palette(&io::stdout());
-    run_indexed_directory_inner(
+    indexed_map(
+        client,
         root,
-        page,
+        canonical,
+        local_file_root,
         options,
+        TerminalMapSource::new(palette),
         config,
         scope,
         palette,
-        appearance.eligible(),
-        fetch,
+        fps,
+        automatic,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_indexed_directory_inner(
-    root: std::path::PathBuf,
-    mut page: DirectoryPage,
+#[expect(clippy::too_many_arguments, reason = "Indexed map launch settings")]
+fn indexed_map(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
     options: Options,
+    renderer: impl FrameSource,
     config: Config,
     scope: Scope,
-    mut palette: TerminalPalette,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
     automatic: bool,
-    mut fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
 ) -> Result<(), FrameError> {
-    with_session(
-        "the indexed disk map",
-        "map",
+    if local_file_root.is_some() && !client.local_endpoint() {
+        return Err("local file actions require a loopback indexed endpoint".into());
+    }
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let name = format!(
+        "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
+        client.endpoint()
+    );
+    with_appearance(
+        &name,
+        "indexed_map",
         options.mouse,
         automatic,
-        |terminal| {
-            let mut input = MapInput::new(automatic)?;
-            let result = (|| -> Result<(), FrameError> {
-                loop {
-                    let edges = PageEdges {
-                        root: page.directory.entry.id,
-                        parent: page.directory.entry.parent,
-                        next: page.next,
-                        previous: page.previous,
-                    };
-                    let watermark = page.watermark;
-                    let snapshot = directory_projection(page)?;
-                    let vim = config.open(scope.clone())?.vim_bindings()?;
-                    let page_options = Options {
-                        theme: super::Theme::from(palette.theme),
-                        ..options
-                    };
-                    let mut app = MapApp::new(
-                        &snapshot,
-                        page_options,
-                        super::TerminalMapSource::new(palette),
-                    );
-                    app.set_vim(vim);
-                    app.set_config_available(true);
-                    app.mark_indexed_page();
-                    let movement = event_loop(
-                        terminal,
-                        &mut input,
-                        app,
-                        Some((config.clone(), scope.clone(), palette)),
-                        vim,
-                        Some(edges),
-                    )?;
-                    if let Some(theme) = input.theme() {
-                        palette.theme = theme;
-                    }
-                    let (directory, after, before) = match movement {
-                        MapExit::Quit => return Ok(()),
-                        MapExit::Directory(id) => (id, None, None),
-                        MapExit::Next(cursor) => (edges.root, Some(cursor), None),
-                        MapExit::Previous(cursor) => (edges.root, None, Some(cursor)),
-                    };
-                    let mut request = DirectoryRequest {
-                        root: root.clone(),
-                        directory: Some(directory),
-                        after,
-                        before,
-                        limit: INDEXED_MAP_PAGE_SIZE,
-                        watermark: Some(watermark),
-                    };
-                    page = match fetch(&request) {
-                        Err(error) if error.watermark_changed() => {
-                            request.watermark = None;
-                            request.after = None;
-                            request.before = None;
-                            fetch(&request)?
-                        }
-                        result => result?,
-                    };
-                }
-            })();
-            result.and(input.finish().map_err(Into::into))
+        |terminal, session| {
+            let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
+            let workspace = Workspace {
+                client: Some(client),
+                feed: Some(feed),
+                local_file_root,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, Some(renderer), palette)),
+                vim,
+                fps,
+            )
         },
     )
 }
 
-pub const INDEXED_MAP_PAGE_SIZE: u32 = 256;
-
-fn directory_projection(mut page: DirectoryPage) -> Result<Snapshot, FrameError> {
-    page.directory.entry.parent = None;
-    let id = page.directory.entry.id;
-    let reference = page.reference_at;
-    let children = std::iter::once(page.directory).chain(page.children);
-    let mut ages = Vec::new();
-    let entries = children.map(|indexed| {
-        if indexed.entry.kind == crate::snapshot::EntryKind::Directory {
-            ages.push((
-                indexed.entry.id,
-                IndexedAge {
-                    modified: indexed.newest_file_mtime,
-                    created: indexed.earliest_file_birth,
-                },
-            ));
-        }
-        indexed.entry
-    });
-    Ok(Snapshot::new(
-        id,
-        entries,
-        SnapshotTimes {
-            started_at: reference,
-            finished_at: reference,
-            reference_at: reference,
-        },
-        ByteAttribution::OncePerObject,
-        Vec::new(),
-    )?
-    .with_indexed_ages(ages))
-}
-
-#[derive(Clone, Copy)]
-struct PageEdges {
-    root: EntryId,
-    parent: Option<EntryId>,
-    next: Option<EntryId>,
-    previous: Option<EntryId>,
-}
-
-enum MapExit {
-    Quit,
-    Directory(EntryId),
-    Next(EntryId),
-    Previous(EntryId),
-}
-
-pub(super) fn with_terminal(
+fn with_terminal(
     view: &str,
     pane: &'static str,
     mouse: bool,
-    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+    run: impl FnOnce(
+        &mut Terminal<CrosstermBackend<io::Stdout>>,
+        &mut Session,
+    ) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
-    with_session(view, pane, mouse, false, run)
+    with_appearance(view, pane, mouse, false, run)
 }
 
-fn with_session(
+fn with_appearance(
     view: &str,
     pane: &'static str,
     mouse: bool,
-    report_focus: bool,
-    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+    automatic: bool,
+    run: impl FnOnce(
+        &mut Terminal<CrosstermBackend<io::Stdout>>,
+        &mut Session,
+    ) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
     let operation =
         telemetry::operation_with_attributes("tui.session", &[KeyValue::new("tui.pane", pane)]);
@@ -461,12 +804,26 @@ fn with_session(
                     "{view} requires an interactive terminal"
                 )));
             }
-            let mut session = Session::default();
-            session.enter(mouse, report_focus)?;
-            Ok((session, Terminal::new(CrosstermBackend::new(io::stdout()))?))
+            let mut session = Session {
+                automatic,
+                #[cfg(unix)]
+                focus: false,
+                #[cfg(not(windows))]
+                raw: false,
+                #[cfg(windows)]
+                console: Some(super::console_modes::ConsoleModes::capture()?),
+                screen: false,
+                mouse: false,
+                #[cfg(unix)]
+                paste: false,
+                #[cfg(unix)]
+                keyboard_active: false,
+            };
+            session.enter(mouse)?;
+            let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            Ok((session, terminal))
         })?;
-        enter_pane(pane);
-        let result = run(&mut terminal);
+        let result = run(&mut terminal, &mut session);
         let restored = session.restore();
         result.and(restored.map_err(Into::into))
     })();
@@ -475,61 +832,391 @@ fn with_session(
     result
 }
 
-fn event_loop(
+fn surface<R: FrameSource>(
+    app: Option<&MapApp<'_, R>>,
+    workspace: Option<&Workspace>,
+    config_open: bool,
+) -> &'static str {
+    if config_open {
+        return "config";
+    }
+    if let Some(workspace) = workspace {
+        if workspace.review.is_some() {
+            return "review";
+        }
+        if workspace.volume_open {
+            return "volumes";
+        }
+        if workspace.candidates_open {
+            return "candidates";
+        }
+        if workspace.search_open {
+            return "search";
+        }
+    }
+    app.map_or("map", |map| match map.context() {
+        Context::Entries => "entries",
+        Context::Details => "details",
+        _ => match map.panels.focus() {
+            super::panels::Pane::Map => "map",
+            super::panels::Pane::Tree => "tree",
+            super::panels::Pane::Types => "types",
+        },
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The active terminal session is needed for the editor handoff"
+)]
+fn event_loop<R: FrameSource>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    reader: &mut MapInput,
-    mut app: MapApp<'_, impl FrameSource>,
+    session: &mut Session,
+    mut app: Option<MapApp<'_, R>>,
+    options: Options,
     mut configuration: Option<(Config, Scope, TerminalPalette)>,
-    vim: bool,
-    edges: Option<PageEdges>,
-) -> Result<MapExit, FrameError> {
+    workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
+    mut vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    let interval = frame_interval(fps);
+    let mut reader = MapInput::new(session.automatic)?;
+    let (mut workspace, mut live_renderer, mut palette) = match workspace {
+        Some((workspace, renderer, palette)) => (Some(workspace), renderer, Some(palette)),
+        None => (None, None, None),
+    };
+    let mut live_state = LiveView::default();
+    let mut waiting_input = Input::new(vim);
+    waiting_input.set_config_available(configuration.is_some());
+    let mut waiting_help = ShortcutHelp::default();
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
+    let mut body = area;
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
-    let mut requested = true;
     let mut next_draw = Instant::now();
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
+    let mut previous_pane = None;
+    metrics::viewport(area.width, area.height);
     loop {
-        dirty |= app.poll_tree_cleanup();
-        let now = Instant::now();
-        let pane = if config_open { "config" } else { "map" };
-        if dirty && now >= next_draw {
-            render(pane, || {
-                terminal.try_draw(|frame| {
-                    let current = frame.area();
-                    if current != area {
-                        area = current;
-                        aspect = cell_aspect(area.width, area.height);
-                    }
-                    if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-                        view.draw(frame);
-                        Ok(())
-                    } else {
-                        app.draw(frame, aspect).map_err(io::Error::other)
-                    }
-                })
-            })?;
-            dirty = false;
-            next_draw = now + FRAME_INTERVAL;
-            if std::mem::take(&mut requested) {
-                reader.request()?;
+        let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if let Some(map) = &mut app {
+            dirty |= map.poll_tree_cleanup();
+        }
+        if let Some(feed) = workspace
+            .as_mut()
+            .and_then(|workspace| workspace.feed.as_mut())
+            && feed.view.has_changed().map_err(io::Error::other)?
+        {
+            live_state = feed.view.borrow_and_update().clone();
+            if live_state.snapshot_limit {
+                reader.finish()?;
+                return Err(IndexedMapLimit.into());
+            }
+            metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace {
+            if let Some(job) = &workspace.desktop_open
+                && let Some(result) = job.poll()?
+            {
+                workspace.file_message = Some(match result {
+                    Ok(()) => "Opened selected path on the desktop".into(),
+                    Err(error) => format!("Desktop open failed: {error}"),
+                });
+                workspace.desktop_open = None;
+                dirty = true;
+            }
+            if let Some(job) = &workspace.edit_refresh
+                && let Some(updated) = job.poll()?
+            {
+                if let Some(map) = &mut app
+                    && let Some((previous, snapshot)) = updated.snapshot
+                {
+                    map.apply_local_refresh(&previous, snapshot);
+                }
+                workspace.file_message = Some(updated.message);
+                workspace.edit_refresh = None;
+                dirty = true;
+            }
+            if let Some(job) = &workspace.volume_job
+                && let Some(lines) = job.poll()?
+            {
+                workspace.volume = Some(VolumeView::new(lines, vim));
+                workspace.volume_job = None;
+                dirty = true;
+            }
+            if let Some(review) = &mut workspace.review {
+                let executing = review.executing();
+                let (changed, refreshed) = review.poll(&mut workspace.selection)?;
+                if changed
+                    && executing
+                    && let Some(candidates) = &mut workspace.candidates
+                {
+                    candidates.invalidate_docker()?;
+                }
+                workspace.flags_changed |= changed && executing;
+                if let Some(snapshot) = refreshed
+                    && let Some(map) = &mut app
+                {
+                    map.replace_snapshot(snapshot);
+                }
+                dirty |= changed;
+            }
+            if let Some(candidates) = &mut workspace.candidates {
+                let snapshot = workspace
+                    .candidates_open
+                    .then(|| app.as_ref().map(MapApp::shared_snapshot))
+                    .flatten();
+                dirty |= candidates.update(snapshot, app.as_ref().and_then(|map| map.revision))?;
             }
         }
-        let deadline = if app.tree.cleanup_pending() {
-            let poll = Instant::now() + FRAME_INTERVAL;
-            Some(if dirty { next_draw.min(poll) } else { poll })
+        if let Some(workspace) = &mut workspace
+            && let Some(search) = &mut workspace.search
+        {
+            dirty |= search.poll()?;
+            if workspace.search_open
+                && workspace.review.is_none()
+                && let Some((revision, selected, snapshot)) = search.take_flag()
+            {
+                toggle_path(
+                    &mut workspace.selection,
+                    &snapshot,
+                    selected,
+                    vec!["Indexed search result".into()],
+                );
+                workspace.flags_changed = true;
+                workspace.search_source = Some((revision, Arc::new(snapshot)));
+                dirty = true;
+            }
+            if workspace.search_open
+                && workspace.review.is_none()
+                && !config_open
+                && let Some((root, revision, selected, snapshot)) = search.take_jump()
+            {
+                let snapshot = Arc::new(snapshot);
+                let same_root = app
+                    .as_ref()
+                    .is_some_and(|map| map.snapshot.root().path == root);
+                if !same_root && let Some(client) = &workspace.client {
+                    drop(workspace.feed.take());
+                    workspace.feed = Some(LiveFeed::start(
+                        client.clone(),
+                        root.clone(),
+                        root.clone(),
+                        interval,
+                    )?);
+                    live_state = LiveView {
+                        snapshot: Some(snapshot.clone()),
+                        revision: Some(revision),
+                        catching_up: true,
+                        ..LiveView::default()
+                    };
+                }
+                let target = if same_root {
+                    let latest = live_state
+                        .snapshot
+                        .clone()
+                        .unwrap_or_else(|| snapshot.clone());
+                    let same_entry = snapshot
+                        .entry(selected)
+                        .zip(latest.entry(selected))
+                        .is_some_and(|(before, after)| {
+                            before.path == after.path
+                                && before.kind == after.kind
+                                && before.object == after.object
+                        });
+                    if !same_entry {
+                        search.jump_changed();
+                        dirty = true;
+                        continue;
+                    }
+                    latest
+                } else {
+                    snapshot
+                };
+                if let Some(map) = &mut app {
+                    if same_root {
+                        map.replace_snapshot(target);
+                    } else if let Some((previous_root, history)) =
+                        map.switch_root(target, workspace.maps.remove(&root))
+                    {
+                        workspace.maps.insert(previous_root, history);
+                    }
+                } else if let Some(renderer) = live_renderer.take() {
+                    let mut map = MapApp::shared(target, options, renderer);
+                    map.input
+                        .set_workspace_available(true, workspace.client.is_some());
+                    map.set_vim(vim);
+                    map.set_config_available(configuration.is_some());
+                    map.input.set_types_available(true);
+                    app = Some(map);
+                }
+                if let Some(map) = &mut app {
+                    map.revision = live_state.revision.or(Some(revision));
+                    map.jump(selected);
+                }
+                workspace.search_open = false;
+                dirty = true;
+            }
+        }
+        let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if previous_pane != Some(pane) {
+            metrics::enter(pane);
+            previous_pane = Some(pane);
+        }
+        let endpoint = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.feed.as_ref())
+            .map(|feed| feed.endpoint.clone());
+        let now = Instant::now();
+        if dirty && now >= next_draw {
+            if let Some(snapshot) = live_state.snapshot.clone() {
+                if let Some(app) = &mut app {
+                    app.replace_snapshot(snapshot);
+                    app.revision = live_state.revision;
+                } else if let Some(renderer) = live_renderer.take() {
+                    let mut map = MapApp::shared(snapshot, options, renderer);
+                    map.set_vim(vim);
+                    map.set_config_available(configuration.is_some());
+                    map.input.set_workspace_available(true, true);
+                    map.input.set_types_available(true);
+                    map.revision = live_state.revision;
+                    map.help = std::mem::take(&mut waiting_help);
+                    app = Some(map);
+                }
+            }
+            if let Some(workspace) = &mut workspace {
+                if let Some(candidates) = &mut workspace.candidates
+                    && (workspace.flags_changed || candidates.flags_dirty)
+                {
+                    candidates.update_flags(&workspace.selection);
+                }
+                if let Some(map) = &mut app
+                    && (workspace.flags_changed || map.flags_dirty)
+                {
+                    map.sync_selection(&workspace.selection);
+                }
+                if let Some(search) = &mut workspace.search
+                    && workspace.flags_changed
+                {
+                    search.set_flags(workspace.selection.filesystem().to_vec());
+                }
+                workspace.flags_changed = false;
+            }
+            metrics::render(pane, || {
+                terminal.try_draw(|frame| -> io::Result<()> {
+                let current = frame.area();
+                if current != area {
+                    area = current;
+                    aspect = cell_aspect(area.width, area.height);
+                }
+                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                    view.draw(frame);
+                    Ok(())
+                } else {
+                    body = area;
+                    if let Some(endpoint) = &endpoint {
+                        let cached_disconnect = live_state.problem.is_some() && app.is_some();
+                        body = live_layout(area, cached_disconnect);
+                        let displayed = app.as_ref().and_then(|map| map.revision);
+                        let mut status = live_state.status(displayed);
+                        if live_state.snapshot.is_none() && displayed.is_some() {
+                            status.push_str(" | cached map is stale");
+                        }
+                        let status = crate::map::escape_label(std::ffi::OsStr::new(&status), options.glyphs);
+                        frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
+                        if cached_disconnect && area.height >= 2 {
+                            let hint = format!("{endpoint} | Start the zdirstat daemon or run zdirstat server");
+                            frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
+                        }
+                    }
+                    if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
+                        if review.keyboard() && let Some(app) = &mut app {
+                            app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        }
+                        review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
+                        Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
+                        if let Some(volume) = &mut workspace.volume {
+                            volume.draw(frame, body, palette.expect("workspace palette"));
+                        } else {
+                            frame.render_widget(Paragraph::new("Inspecting volumes…  Esc Back"), body);
+                        }
+                        Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.candidates_open) {
+                        if let Some(candidates) = &mut workspace.candidates {
+                            candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
+                        }
+                        Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
+                        if let (Some(search), Some(palette)) = (&mut workspace.search, palette) {
+                            search.draw(frame, body, palette, options.glyphs);
+                        }
+                        Ok(())
+                    } else if let Some(app) = &mut app {
+                        app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        if let Some(message) = workspace.as_ref().and_then(|workspace| workspace.file_message.as_ref())
+                            && body.height > 2
+                        {
+                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                            frame.render_widget(ratatui::widgets::Clear, row);
+                            let message = crate::map::escape_label(message.as_ref(), options.glyphs);
+                            frame.render_widget(Paragraph::new(message), row);
+                        }
+                        Ok(())
+                    } else if let Some(endpoint) = &endpoint {
+                        let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help");
+                        frame.render_widget(Paragraph::new(hint).wrap(ratatui::widgets::Wrap { trim: true }), body);
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        waiting_help.draw(body, frame.buffer_mut(), style, &waiting_input, Context::Map);
+                        Ok(())
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            })?;
+            if endpoint.is_some() && !config_open {
+                metrics::displayed(app.as_ref().and_then(|map| map.revision));
+            }
+            dirty = false;
+            next_draw = now + interval;
+            reader.request()?;
+        }
+        let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
+        let delay = if endpoint.is_some()
+            || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
+            || workspace.as_ref().is_some_and(|workspace| {
+                workspace.search_open
+                    || workspace.volume_job.is_some()
+                    || workspace.edit_refresh.is_some()
+                    || workspace.desktop_open.is_some()
+                    || workspace.review.as_ref().is_some_and(Review::busy)
+                    || workspace
+                        .candidates
+                        .as_ref()
+                        .is_some_and(Candidates::pending)
+            }) {
+            Some(delay.map_or(BACKGROUND_POLL, |delay| delay.min(BACKGROUND_POLL)))
         } else {
-            dirty.then_some(next_draw)
+            delay
         };
-        let (event, theme) = reader.read(deadline)?;
+        let (event, theme) = reader.read(delay.map(|delay| Instant::now() + delay))?;
         if let Some(theme) = theme {
-            app.set_theme(theme);
-            if let Some((_, _, palette)) = configuration.as_mut() {
+            if let Some(app) = &mut app {
+                app.set_theme(theme);
+            }
+            if let Some(renderer) = &mut live_renderer {
+                renderer.set_theme(theme);
+            }
+            if let Some(palette) = &mut palette {
                 palette.theme = theme;
             }
-            if let Some(view) = config_view.as_mut() {
+            if let Some((_, _, palette)) = &mut configuration {
+                palette.theme = theme;
+            }
+            if let Some(view) = &mut config_view {
                 view.set_theme(theme);
             }
             dirty = true;
@@ -538,46 +1225,151 @@ fn event_loop(
         if event == Event::FocusGained {
             reader.request()?;
         }
-        let kind = event_kind(&event);
+        let kind = metrics::event_kind(&event);
         if let Event::Resize(width, height) = event {
+            metrics::viewport(width, height);
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
+            body = if endpoint.is_some() {
+                live_layout(area, live_state.problem.is_some() && app.is_some())
+            } else {
+                area
+            };
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-            match input(pane, kind, || view.event(event)) {
+            match metrics::input(pane, kind, || view.event(event)) {
                 Outcome::Quit => {
                     config_open = false;
-                    app.reset_input();
-                    enter_pane("map");
-                    invalidate(&mut dirty, "map");
+                    if let Some(app) = &mut app {
+                        app.reset_input();
+                    }
+                    dirty = true;
                 }
-                Outcome::Redraw => invalidate(&mut dirty, pane),
+                Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
                 _ => {}
             }
-            app.set_vim(view.vim());
-            requested |= dirty;
+            vim = view.vim();
+            waiting_input.set_vim(vim);
+            if let Some(app) = &mut app {
+                app.set_vim(vim);
+            }
+            if let Some(search) = workspace
+                .as_mut()
+                .and_then(|workspace| workspace.search.as_mut())
+            {
+                search.set_vim(vim);
+            }
             continue;
         }
-        if let Some(edges) = edges
-            && app.panels.focus() == super::panels::Pane::Map
-            && !app.help.is_open()
-            && app.overlay.is_none()
-            && app.list.is_none()
-            && let Event::Key(key) = &event
-            && key.kind == KeyEventKind::Press
-            && key.modifiers.is_empty()
+        if let Some(workspace) = &mut workspace
+            && let Some(review) = &mut workspace.review
         {
-            let movement = match key.code {
-                KeyCode::Backspace => edges.parent.map(MapExit::Directory),
-                KeyCode::PageDown => edges.next.map(MapExit::Next),
-                KeyCode::PageUp => edges.previous.map(MapExit::Previous),
-                _ => None,
-            };
-            if let Some(movement) = movement {
-                return Ok(movement);
+            let outcome = metrics::input(pane, kind, || review.event(&event))?;
+            if outcome == Outcome::Quit {
+                workspace.review = None;
             }
+            if outcome != Outcome::Wait {
+                metrics::invalidate(&mut dirty, pane);
+            }
+            continue;
         }
-        match input(pane, kind, || app.event(event, area, aspect))? {
+        if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
+            let outcome = metrics::input(pane, kind, || {
+                if let Some(volume) = &mut workspace.volume {
+                    volume.event(&event)
+                } else if let Event::Key(key) = event {
+                    if matches!(
+                        waiting_input.resolve(key, Context::Volumes),
+                        Some(Action::Quit | Action::Escape)
+                    ) {
+                        Outcome::Quit
+                    } else {
+                        Outcome::Wait
+                    }
+                } else {
+                    Outcome::Redraw
+                }
+            });
+            if outcome == Outcome::Quit {
+                if app.is_none() {
+                    return Ok(());
+                }
+                workspace.volume_open = false;
+            }
+            if outcome != Outcome::Wait {
+                metrics::invalidate(&mut dirty, pane);
+            }
+            continue;
+        }
+        if let Some(workspace) = workspace
+            .as_mut()
+            .filter(|workspace| workspace.candidates_open)
+        {
+            if let Some(candidates) = &mut workspace.candidates {
+                let outcome = metrics::input(pane, kind, || {
+                    candidates.event(&event, &mut workspace.selection)
+                })?;
+                workspace.flags_changed |= outcome == Outcome::Flag;
+                match outcome {
+                    Outcome::Quit => {
+                        workspace.candidates_open = false;
+                        if let Some(map) = &mut app {
+                            map.reset_input();
+                        }
+                    }
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                    Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
+                    _ => {}
+                }
+                if outcome != Outcome::Wait {
+                    metrics::invalidate(&mut dirty, pane);
+                }
+            }
+            continue;
+        }
+        if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
+            if let Some(search) = &mut workspace.search {
+                match metrics::input(pane, kind, || search.event(&event)) {
+                    Outcome::Quit => {
+                        if let Some(app) = &mut app {
+                            workspace.search_open = false;
+                            search.reset_input();
+                            app.reset_input();
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    Outcome::Flag => search.flag_selected(),
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                    _ => {}
+                }
+            }
+            dirty = true;
+            continue;
+        }
+        if matches!(event, Event::Key(_))
+            && let Some(workspace) = &mut workspace
+        {
+            dirty |= workspace.file_message.take().is_some();
+        }
+        let outcome = metrics::input(pane, kind, || {
+            Ok::<_, FrameError>(if let Some(app) = &mut app {
+                app.event(event, body, aspect)?
+            } else if let Some(outcome) =
+                waiting_help.event(&mut waiting_input, &event, Context::Map)
+            {
+                outcome
+            } else if let Event::Key(key) = event {
+                match waiting_input.resolve(key, Context::Map) {
+                    Some(Action::Quit | Action::Escape) => Outcome::Quit,
+                    Some(Action::Config) => Outcome::Config,
+                    _ => Outcome::Wait,
+                }
+            } else {
+                Outcome::Redraw
+            })
+        })?;
+        match outcome {
             Outcome::Wait => {}
             Outcome::Config => {
                 if let Some((settings, scope, palette)) = &configuration {
@@ -585,21 +1377,136 @@ fn event_loop(
                         ConfigView::new(settings.clone(), scope.clone(), vim, *palette)
                     });
                     config_open = true;
-                    app.reset_input();
-                    enter_pane("config");
-                    invalidate(&mut dirty, "config");
+                    if let Some(app) = &mut app {
+                        app.reset_input();
+                    }
+                    dirty = true;
                 }
             }
-            Outcome::Redraw => invalidate(&mut dirty, pane),
-            Outcome::Quit => return Ok(MapExit::Quit),
+            Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
+            Outcome::Candidates => {
+                if let Some(workspace) = &mut workspace {
+                    workspace
+                        .candidates
+                        .get_or_insert_with(|| Candidates::new(vim));
+                    workspace.candidates_open = true;
+                    if let Some(map) = &mut app {
+                        map.reset_input();
+                    }
+                    dirty = true;
+                }
+            }
+            Outcome::Flag => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &app)
+                    && let Some(entry) = map.active_entry()
+                {
+                    toggle_path(
+                        &mut workspace.selection,
+                        &map.snapshot,
+                        entry.id,
+                        vec!["Selected path".into()],
+                    );
+                    workspace.flags_changed = true;
+                    dirty = true;
+                }
+            }
+            Outcome::OpenNative => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+                    workspace.open_native(map)?;
+                    dirty = true;
+                }
+            }
+            Outcome::EditSelectedFile => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    reader.before_handoff()?;
+                    workspace.edit(map, session, options.mouse)?;
+                    terminal.clear()?;
+                    map.reset_input();
+                    let size = terminal.size()?;
+                    area = Rect::new(0, 0, size.width, size.height);
+                    aspect = cell_aspect(area.width, area.height);
+                    dirty = true;
+                }
+            }
+            Outcome::Review | Outcome::ReviewPermanent => {
+                if let Some(workspace) = &mut workspace {
+                    let mode = if outcome == Outcome::ReviewPermanent {
+                        CleanupMode::Permanent
+                    } else {
+                        CleanupMode::Trash
+                    };
+                    workspace.open_review(app.as_mut(), vim, Some(mode))?;
+                    dirty = true;
+                }
+            }
+            Outcome::Volumes => {
+                if let Some(workspace) = &mut workspace {
+                    if let Some(map) = &mut app {
+                        map.reset_input();
+                    }
+                    workspace.open_volumes(options.glyphs)?;
+                    dirty = true;
+                }
+            }
+            Outcome::Search | Outcome::Quit
+                if workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.starts_in_search)
+                    || outcome == Outcome::Search =>
+            {
+                if let Some(workspace) = &mut workspace {
+                    if let (Some(client), Some(map)) = (&workspace.client, &app)
+                        && let Some(scope) = map
+                            .snapshot
+                            .entry(map.state.browse_root())
+                            .map(|entry| &entry.path)
+                        && (workspace.search.is_none()
+                            || !workspace.starts_in_search
+                                && workspace.search.as_ref().and_then(SearchPane::scope)
+                                    != Some(scope.as_path()))
+                    {
+                        let query = Query {
+                            view: View::Search,
+                            text: Default::default(),
+                            scope: Some(scope.clone()),
+                            metric: map.options.metric,
+                            filters: Default::default(),
+                        };
+                        workspace.search = Some(SearchPane::open(
+                            Box::new(query::Managed::new(client.clone())?),
+                            query,
+                            String::new(),
+                            50,
+                            vim,
+                            true,
+                        )?);
+                        workspace.flags_changed = true;
+                    }
+                    workspace.search_open = workspace.search.is_some();
+                    if let Some(app) = &mut app {
+                        app.reset_input();
+                    }
+                    dirty = true;
+                }
+            }
+            Outcome::Quit => return reader.finish().map_err(Into::into),
+            _ => {}
         }
-        if let Some(edges) = edges
-            && app.state.root() != edges.root
-        {
-            return Ok(MapExit::Directory(app.state.root()));
-        }
-        requested |= dirty;
     }
+}
+
+fn live_layout(area: Rect, cached_disconnect: bool) -> Rect {
+    let status = area.height.min(if cached_disconnect { 2 } else { 1 });
+    Rect::new(
+        area.x,
+        area.y.saturating_add(status),
+        area.width,
+        area.height - status,
+    )
+}
+
+fn frame_interval(fps: NonZeroU16) -> Duration {
+    Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps.get())))
 }
 
 pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
@@ -621,9 +1528,11 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
         .unwrap_or(2.0)
 }
 
-#[derive(Default)]
 struct Session {
+    automatic: bool,
     #[cfg(unix)]
+    focus: bool,
+    #[cfg(not(windows))]
     raw: bool,
     #[cfg(windows)]
     console: Option<super::console_modes::ConsoleModes>,
@@ -632,17 +1541,17 @@ struct Session {
     #[cfg(unix)]
     paste: bool,
     #[cfg(unix)]
-    focus: bool,
+    keyboard_active: bool,
 }
 
 impl Session {
-    fn enter(&mut self, mouse: bool, _report_focus: bool) -> io::Result<()> {
+    fn enter(&mut self, mouse: bool) -> io::Result<()> {
         #[cfg(windows)]
-        {
-            self.console = Some(super::console_modes::ConsoleModes::capture()?);
+        if let Some(console) = &self.console {
+            console.restore()?;
         }
         terminal::enable_raw_mode()?;
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
             self.raw = true;
         }
@@ -652,9 +1561,19 @@ impl Session {
         {
             self.paste = true;
             execute!(io::stdout(), EnableBracketedPaste)?;
-            if _report_focus {
+            if self.automatic {
                 self.focus = true;
                 execute!(io::stdout(), EnableFocusChange)?;
+            }
+            // Push and pop the Kitty mode without a second terminal reader.
+            if std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")) {
+                self.keyboard_active = true;
+                execute!(
+                    io::stdout(),
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                )?;
             }
         }
         if mouse {
@@ -670,6 +1589,10 @@ impl Session {
             result = result.and(execute!(io::stdout(), DisableMouseCapture));
         }
         #[cfg(unix)]
+        if std::mem::take(&mut self.keyboard_active) {
+            result = result.and(execute!(io::stdout(), PopKeyboardEnhancementFlags));
+        }
+        #[cfg(unix)]
         if std::mem::take(&mut self.focus) {
             result = result.and(execute!(io::stdout(), DisableFocusChange));
         }
@@ -681,12 +1604,12 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
         }
         #[cfg(windows)]
-        if let Some(console) = self.console.take() {
+        if let Some(console) = &self.console {
             result = result.and(console.restore());
         }
         result
@@ -696,45 +1619,5 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.restore();
-    }
-}
-
-#[cfg(test)]
-mod indexed_page_tests {
-    use super::*;
-    use crate::{index::Index, map::ModificationBytes, snapshot::ByteMetric};
-
-    #[test]
-    fn projected_page_keeps_the_directory_rollup_without_loading_omitted_children() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("tree");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("first"), b"x").unwrap();
-        std::fs::write(root.join("second"), b"xx").unwrap();
-        let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
-        let update = index
-            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
-            .unwrap();
-        index.commit(&[update]).unwrap();
-        let read = index.read().unwrap();
-        let directory = read.by_path(&root, &root).unwrap().unwrap();
-        let id = directory.entry.id;
-        let children = read.children_after(&root, id, None, 1).unwrap();
-        let page = DirectoryPage {
-            watermark: read.watermark(),
-            reference_at: read.root_reference(&root).unwrap().unwrap(),
-            next: Some(children[0].entry.id),
-            previous: None,
-            directory,
-            children,
-        };
-        let snapshot = directory_projection(page).unwrap();
-        assert_eq!(snapshot.children(id).len(), 1);
-        assert_eq!(snapshot.root().descendants.files, 2);
-        assert!(snapshot.indexed_age(id).unwrap().modified.is_some());
-        assert_eq!(
-            ModificationBytes::for_directory(&snapshot, id, ByteMetric::Apparent),
-            None
-        );
     }
 }

@@ -6,6 +6,8 @@ mod queries;
 mod replay;
 pub(crate) mod staging;
 mod storage;
+
+pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
 mod writer;
 
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};

@@ -72,6 +72,10 @@ enum CleanupUpdate {
 }
 
 impl TreeHost {
+    pub(super) fn selection(&self) -> &CleanupSelection {
+        &self.marks
+    }
+
     pub(super) fn cleanup_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -133,7 +137,7 @@ impl TreeHost {
         self.report_marks();
     }
 
-    pub(super) fn report_marks(&self) {
+    fn report_marks(&self) {
         let resolved = self.marked_ids.len();
         record_mark_state(
             resolved,
@@ -175,7 +179,7 @@ impl TreeHost {
 impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn tree_cursor(&self) -> Option<EntryId> {
         (self.panels.focus() == Pane::Tree)
-            .then(|| self.tree.states.get(&self.state.root())?.cursor())
+            .then(|| self.tree.states.get(&self.state.browse_root())?.cursor())
             .flatten()
     }
 
@@ -202,15 +206,19 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn prepare_tree(&mut self, page: usize) -> &mut TreeState {
-        self.tree
-            .prepare(&self.snapshot, self.state.root(), self.options.metric, page)
+        self.tree.prepare(
+            &self.snapshot,
+            self.state.browse_root(),
+            self.options.metric,
+            page,
+        )
     }
 
     pub(super) fn reveal_map_selection(&mut self, page: usize) {
         let Some(selection) = self.state.selection() else {
             return;
         };
-        let root = self.state.root();
+        let root = self.state.browse_root();
         if self.tree.revealed == Some((root, selection)) {
             return;
         }
@@ -251,10 +259,18 @@ impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn apply_tree(&mut self, action: TreeAction, page: usize) -> Outcome {
         self.tree.message = None;
         let snapshot = &self.snapshot;
-        let state = self
-            .tree
-            .prepare(snapshot, self.state.root(), self.options.metric, page);
+        let state = self.tree.prepare(
+            snapshot,
+            self.state.browse_root(),
+            self.options.metric,
+            page,
+        );
         match state.action(snapshot, action, page) {
+            Ok(Some(PaneIntent::ToggleMark(MarkTarget::Entry(_))))
+                if self.input.workspace_available() =>
+            {
+                return Outcome::Flag;
+            }
             Ok(Some(PaneIntent::ToggleMark(MarkTarget::Entry(id)))) => {
                 self.tree.toggle_mark(snapshot, id);
             }
@@ -619,8 +635,8 @@ mod tests {
                 Arc::new(NativeSnapshotProvider.open(&root).unwrap())
             })
             .collect();
-        let mut app = MapApp::new_roots(
-            roots.iter().cloned().map(MapSnapshot::Shared).collect(),
+        let mut app = MapApp::from_shared_roots(
+            roots.clone(),
             Options::default(),
             TerminalMapSource::new(TerminalPalette {
                 theme: PaletteTheme::Dark,
@@ -628,7 +644,6 @@ mod tests {
             }),
         )
         .unwrap();
-        app.local_roots = true;
         app.tree.native = true;
         event(&mut app, KeyCode::F(2));
         let first_file = find(&roots[0], "same.txt");

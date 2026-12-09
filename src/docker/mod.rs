@@ -290,3 +290,36 @@ fn revalidate_with_version(
     };
     Ok((result, now.api_minor))
 }
+
+#[cfg(test)]
+impl DockerObject {
+    pub(crate) fn dangling_test_image(id: &str) -> Self {
+        Self {
+            object_ref: DockerObjectRef {
+                context: DockerContext {
+                    name: "test".into(),
+                    endpoint: context::Endpoint {
+                        host: "tcp://127.0.0.1:1".into(),
+                        skip_tls_verify: false,
+                        tls_dir: None,
+                    },
+                    daemon_id: "test".into(),
+                    rootless: false,
+                },
+                kind: DockerKind::Image,
+                id: id.into(),
+                volume: None,
+                image_names: Vec::new(),
+            },
+            names: Vec::new(),
+            disposition: DockerDisposition::DanglingImage,
+            activity: None,
+            containers: Vec::new(),
+            dependent_images: Vec::new(),
+            daemon_references: None,
+            size: None,
+            shared_image_bytes: None,
+            reclaim: DockerReclaim::Unknown,
+        }
+    }
+}

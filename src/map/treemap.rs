@@ -237,6 +237,44 @@ impl TileDetails<'_> {
             children,
         })
     }
+
+    pub(crate) fn for_group_with_age<'a>(
+        snapshot: &'a Snapshot,
+        parent: EntryId,
+        members: &[EntryId],
+        age_source: AgeSource,
+    ) -> Option<TileDetails<'a>> {
+        let children = members
+            .iter()
+            .map(|id| snapshot.entry(*id))
+            .collect::<Option<Vec<_>>>()?;
+        if children.is_empty() || children.iter().any(|entry| entry.parent != Some(parent)) {
+            return None;
+        }
+        let tree = Tree::new(snapshot, children.iter().copied(), age_source);
+        let attributed = ByteSizes {
+            apparent: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.apparent)),
+            allocated: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.allocated)),
+        };
+        let mut counts = Counts::default();
+        for entry in &children {
+            counts.files = counts
+                .files
+                .saturating_add(entry.descendants.files)
+                .saturating_add(u64::from(entry.kind == EntryKind::File));
+            counts.directories = counts
+                .directories
+                .saturating_add(entry.descendants.directories)
+                .saturating_add(u64::from(entry.kind == EntryKind::Directory));
+        }
+        Some(TileDetails {
+            entry: None,
+            attributed,
+            counts,
+            age: tree.age(parent, members),
+            children,
+        })
+    }
 }
 
 impl Tile {
@@ -252,41 +290,7 @@ impl Tile {
         match self.id {
             TileId::Entry(id) => TileDetails::for_entry_with_age(snapshot, id, age_source),
             TileId::Group(id) => {
-                let children = self
-                    .members
-                    .iter()
-                    .map(|id| snapshot.entry(*id))
-                    .collect::<Option<Vec<_>>>()?;
-                if children.is_empty()
-                    || children.iter().any(|entry| entry.parent != Some(id.parent))
-                {
-                    return None;
-                }
-                let tree = Tree::new(snapshot, children.iter().copied(), age_source);
-                let attributed = ByteSizes {
-                    apparent: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.apparent)),
-                    allocated: sum_bytes(
-                        children.iter().map(|entry| entry.subtree_bytes.allocated),
-                    ),
-                };
-                let mut counts = Counts::default();
-                for entry in &children {
-                    counts.files = counts
-                        .files
-                        .saturating_add(entry.descendants.files)
-                        .saturating_add(u64::from(entry.kind == EntryKind::File));
-                    counts.directories = counts
-                        .directories
-                        .saturating_add(entry.descendants.directories)
-                        .saturating_add(u64::from(entry.kind == EntryKind::Directory));
-                }
-                Some(TileDetails {
-                    entry: None,
-                    attributed,
-                    counts,
-                    age: tree.age(id.parent, &self.members),
-                    children,
-                })
+                TileDetails::for_group_with_age(snapshot, id.parent, &self.members, age_source)
             }
         }
     }

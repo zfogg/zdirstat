@@ -105,6 +105,10 @@ impl TypePanel {
         &self.index
     }
 
+    pub(super) fn set_revision(&mut self, revision: Option<crate::index::Revision>) {
+        self.index.set_revision(revision);
+    }
+
     pub fn context(&self) -> Context {
         self.editor
             .as_ref()

@@ -6,6 +6,7 @@ use super::{
     input::{Action, Context},
     panels::{CleanupMode, Pane},
     tree::{TreeAction, TreeWidget},
+    types::TypeIntent,
     widgets::{Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
@@ -28,8 +29,20 @@ enum Hit {
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
+    pub(super) fn reconcile_pointer(&mut self, root_changed: bool) {
+        if root_changed {
+            self.drag = None;
+        } else if let Some(drag) = &mut self.drag {
+            // Keep an active pan. A click needs both hits from the same snapshot.
+            drag.hit = None;
+        }
+    }
+
     pub fn set_vim(&mut self, enabled: bool) {
         self.input.set_vim(enabled);
+        if let Some(types) = &mut self.types {
+            types.set_vim(enabled);
+        }
         if let Some(editor) = &mut self.tree.editor {
             editor.set_vim(enabled);
         }
@@ -53,7 +66,15 @@ impl<R: FrameSource> MapApp<'_, R> {
         } else if self.list.is_some() {
             Context::Entries
         } else {
-            self.tree_context().unwrap_or(Context::Map)
+            self.tree_context().unwrap_or_else(|| {
+                if self.panels.focus() == Pane::Types {
+                    self.types
+                        .as_ref()
+                        .map_or(Context::Types, |panel| panel.context())
+                } else {
+                    Context::Map
+                }
+            })
         }
     }
 
@@ -90,7 +111,24 @@ impl<R: FrameSource> MapApp<'_, R> {
                 None => Ok(Outcome::Wait),
             },
             Event::Resize(_, _) => Ok(Outcome::Redraw),
+            Event::Paste(text) if self.panels.focus() == Pane::Types => {
+                if self.types.as_mut().is_some_and(|types| types.paste(&text)) {
+                    Ok(Outcome::Redraw)
+                } else {
+                    Ok(Outcome::Wait)
+                }
+            }
             Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .painted
+                        .types
+                        .contains(Position::new(mouse.column, mouse.row))
+                {
+                    self.panels.set_focus(Pane::Types);
+                    self.reset_input();
+                    return Ok(Outcome::Redraw);
+                }
                 Ok(self.mouse(mouse))
             }
             _ => Ok(Outcome::Wait),
@@ -126,8 +164,37 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
                 return Ok(Outcome::Config);
             }
+            Action::OpenSearch => return Ok(Outcome::Search),
+            Action::OpenCandidates => return Ok(Outcome::Candidates),
+            Action::OpenVolumes => return Ok(Outcome::Volumes),
+            Action::EditSelectedFile => return Ok(Outcome::EditSelectedFile),
+            Action::OpenNative => return Ok(Outcome::OpenNative),
+            Action::ToggleMark
+                if self.input.workspace_available()
+                    && matches!(
+                        self.context(),
+                        Context::Map | Context::Entries | Context::Tree
+                    ) =>
+            {
+                return Ok(Outcome::Flag);
+            }
+            Action::ReviewCleanup | Action::PermanentlyDeleteSelection
+                if self.input.workspace_available()
+                    && matches!(
+                        self.context(),
+                        Context::Map | Context::Entries | Context::Tree | Context::Types
+                    ) =>
+            {
+                return Ok(if action == Action::PermanentlyDeleteSelection {
+                    Outcome::ReviewPermanent
+                } else {
+                    Outcome::Review
+                });
+            }
             Action::Details => self.inspect(),
-            Action::PreviousRoot | Action::NextRoot => self.cycle_root(action == Action::NextRoot),
+            Action::PreviousRoot | Action::NextRoot => {
+                self.switch_local_root(action == Action::NextRoot)
+            }
             Action::ToggleAge => {
                 use crate::map::AgeSource;
                 self.options.age_source = match self.options.age_source {
@@ -152,7 +219,16 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
                 self.reset_input();
             }
-            Action::FocusNext | Action::FocusPrevious => {
+            Action::ToggleTypes => {
+                self.panels.toggle(Pane::Types);
+                if self.panels.visible(Pane::Types) {
+                    self.prepare_types();
+                }
+                self.reset_input();
+            }
+            Action::FocusNext | Action::FocusPrevious
+                if !matches!(self.context(), Context::Editor(_)) =>
+            {
                 self.panels.cycle(action == Action::FocusPrevious);
                 self.reset_input();
             }
@@ -160,18 +236,54 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.panels.move_focus(direction);
                 self.reset_input();
             }
+            Action::PromoteRoot => {
+                let Some(entry) = self.active_entry() else {
+                    return Ok(Outcome::Wait);
+                };
+                let id = entry.id;
+                if !self.state.promote(&self.snapshot, id) {
+                    return Ok(Outcome::Wait);
+                }
+                self.reset_input();
+            }
             Action::Escape if self.panels.focus() == Pane::Tree => {
                 self.panels.set_focus(Pane::Map);
                 self.reset_input();
             }
             _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
+            Action::Escape if self.context() == Context::Types => {
+                self.panels.set_focus(Pane::Map);
+                self.reset_input();
+            }
+            _ if self.panels.focus() == Pane::Types => {
+                let pane = self.type_pane(area);
+                let vim = self.input.vim();
+                let intent = self.types.as_mut().map_or(TypeIntent::Unhandled, |types| {
+                    types.action(action, vim, pane)
+                });
+                return Ok(match intent {
+                    TypeIntent::Unhandled => Outcome::Wait,
+                    TypeIntent::RevealEntry(id) => {
+                        self.select(TileId::Entry(id));
+                        if !self.panels.visible(Pane::Tree) {
+                            self.panels.toggle(Pane::Tree);
+                        }
+                        self.panels.set_focus(Pane::Tree);
+                        self.reveal_map_selection(TreeWidget::row_capacity(self.tree_pane(area)));
+                        self.reset_input();
+                        Outcome::Redraw
+                    }
+                    TypeIntent::ReviewCleanup => Outcome::Review,
+                    _ => Outcome::Redraw,
+                });
+            }
             Action::ToggleMark => return Ok(self.mark_map_selection()),
             Action::ReviewCleanup => return Ok(self.review_marks(CleanupMode::Trash)),
             Action::PermanentlyDeleteSelection => {
                 return Ok(self.review_marks(CleanupMode::Permanent));
             }
             Action::Parent | Action::Escape => {
-                if !(self.state.history_back() || self.state.back(&self.snapshot)) {
+                if !self.state.history_back() && !self.state.back(&self.snapshot) {
                     return Ok(if action == Action::Escape {
                         Outcome::Quit
                     } else {

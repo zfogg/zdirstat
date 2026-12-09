@@ -205,6 +205,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &[".", "--tui"],
         &["--tui"],
         &["tui", "--scan", "."],
+        &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
     ] {
@@ -228,6 +229,9 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!temp.path().join("out.txt").exists());
     for args in [
+        &["--tui", "--fps", "0"][..],
+        &["--fps", "24"],
+        &["--indexed", "--tui", "--refresh-index"],
         &["--root", "."][..],
         &["--tui", ".", "--root", "other"],
         &["--tui", "--indexed", "--root", "other"],

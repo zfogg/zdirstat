@@ -37,7 +37,7 @@ pub enum CleanupTarget {
     Docker(Box<DockerObjectRef>),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CleanupSelection {
     filesystem: Vec<FilesystemMark>,
     docker: Vec<DockerObject>,
@@ -63,6 +63,13 @@ impl CleanupSelection {
         }
     }
 
+    pub(crate) fn filesystem_only(&self) -> Self {
+        Self {
+            filesystem: self.filesystem.clone(),
+            docker: Vec::new(),
+        }
+    }
+
     pub fn filesystem(&self) -> &[FilesystemMark] {
         &self.filesystem
     }
@@ -83,11 +90,20 @@ impl CleanupSelection {
     /// Supply a snapshot scanned on this host. An indexed or remote snapshot
     /// without local provenance can supply marks, but must pass `None` here.
     pub fn plan(&self, local_snapshot: Option<&Snapshot>, mode: CleanupMode) -> CleanupPlan {
-        instrumentation::plan(mode, || self.build_plan(local_snapshot, mode))
+        instrumentation::plan(mode, || self.build_plan(local_snapshot, mode, true))
     }
 
-    fn build_plan(&self, local_snapshot: Option<&Snapshot>, mode: CleanupMode) -> CleanupPlan {
-        let (mut rows, filesystem_estimate) = filesystem::review(&self.filesystem, local_snapshot);
+    pub fn preview_indexed(&self, snapshot: &Snapshot, mode: CleanupMode) -> CleanupPlan {
+        instrumentation::plan(mode, || self.build_plan(Some(snapshot), mode, false))
+    }
+
+    fn build_plan(
+        &self,
+        snapshot: Option<&Snapshot>,
+        mode: CleanupMode,
+        local: bool,
+    ) -> CleanupPlan {
+        let (mut rows, filesystem_estimate) = filesystem::review(&self.filesystem, snapshot, local);
         rows.extend(self.docker.iter().map(|object| {
             let estimate = match object.reclaim {
                 DockerReclaim::Estimated(bytes) => Bytes::Known(bytes),

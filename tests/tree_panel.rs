@@ -551,19 +551,19 @@ fn physical_tree_keys_page_the_current_viewport_and_keep_navigation_local() {
                 .draw(|frame| app.draw(frame, 2.0).unwrap())
                 .unwrap();
             let buf = terminal.backend().buffer();
-            // The tree starts immediately below the four header lines. Its
+            // This scan-root view has three header lines. The tree's
             // row cursor uses an independent marker at the left edge.
-            let height = buf.area.height.saturating_sub(5) / 2;
-            assert_eq!(buf[(0, 4)].symbol(), ">");
-            assert!((6..4 + height).any(|y| buf[(0, y)].symbol() == ">"));
+            let height = buf.area.height.saturating_sub(4) / 2;
+            assert_eq!(buf[(0, 3)].symbol(), ">");
+            assert!((5..3 + height).any(|y| buf[(0, y)].symbol() == ">"));
         };
         key(&mut app, KeyCode::F(2), wide);
         key(&mut app, KeyCode::Home, wide);
         key(&mut app, KeyCode::Backspace, wide);
         assert_cursor(&mut app, &mut terminal, root);
         key(&mut app, KeyCode::PageDown, wide);
-        // Upper height is nine rows, with a title and column header.
-        assert_cursor(&mut app, &mut terminal, rows[7]);
+        // Upper height is ten rows, with a title and column header.
+        assert_cursor(&mut app, &mut terminal, rows[8]);
         key(&mut app, KeyCode::PageUp, wide);
         assert_cursor(&mut app, &mut terminal, root);
         key(&mut app, KeyCode::End, wide);
@@ -574,7 +574,7 @@ fn physical_tree_keys_page_the_current_viewport_and_keep_navigation_local() {
         app.event(Event::Resize(40, 12), narrow, 2.0).unwrap();
         assert_cursor(&mut app, &mut terminal, *rows.last().unwrap());
         key(&mut app, KeyCode::PageUp, narrow);
-        assert_cursor(&mut app, &mut terminal, rows[rows.len() - 2]);
+        assert_cursor(&mut app, &mut terminal, rows[rows.len() - 3]);
 
         key(&mut app, KeyCode::Char('/'), narrow);
         app.event(Event::Paste("folder-0000".into()), narrow, 2.0)

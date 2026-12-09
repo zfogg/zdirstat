@@ -77,8 +77,10 @@ struct DirectoryView {
 }
 
 pub struct MapState {
+    scan_root: EntryId,
     root: EntryId,
     views: HashMap<EntryId, DirectoryView>,
+    promotions: Vec<BrowsePromotion>,
     group: Option<(TileId, Arc<[EntryId]>)>,
     group_view: DirectoryView,
     previous: Vec<Page>,
@@ -90,43 +92,23 @@ struct Page {
     root: EntryId,
     group: Option<(TileId, Arc<[EntryId]>)>,
     view: DirectoryView,
+    promotions: Vec<BrowsePromotion>,
 }
 
-fn reconcile_page(
+#[derive(Clone)]
+struct BrowsePromotion {
     root: EntryId,
-    group: &mut Option<(TileId, Arc<[EntryId]>)>,
-    view: &mut DirectoryView,
-    snapshot: &Snapshot,
-) {
-    if let Some((_, members)) = group {
-        let retained: Vec<_> = members
-            .iter()
-            .copied()
-            .filter(|id| {
-                snapshot
-                    .entry(*id)
-                    .is_some_and(|entry| entry.parent == Some(root))
-            })
-            .collect();
-        if retained.is_empty() {
-            *group = None;
-        } else if retained.len() != members.len() {
-            *members = retained.into();
-        }
-    }
-    if let Some(TileId::Entry(id)) = view.selected
-        && snapshot.entry(id).is_none()
-    {
-        view.selected = None;
-    }
+    previous_view: EntryId,
 }
 
 impl MapState {
     pub fn new(snapshot: &Snapshot) -> Self {
         let root = snapshot.root().id;
         Self {
+            scan_root: root,
             root,
             views: HashMap::from([(root, DirectoryView::default())]),
+            promotions: Vec::new(),
             group: None,
             group_view: DirectoryView::default(),
             previous: Vec::new(),
@@ -136,6 +118,13 @@ impl MapState {
 
     pub fn root(&self) -> EntryId {
         self.root
+    }
+
+    /// The effective browse root survives ordinary descent within the map.
+    pub fn browse_root(&self) -> EntryId {
+        self.promotions
+            .last()
+            .map_or(self.scan_root, |promotion| promotion.root)
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -155,61 +144,134 @@ impl MapState {
     }
 
     pub(super) fn reconcile(&mut self, before: &Snapshot, after: &Snapshot) {
+        let remap = |id| {
+            let old = before.entry(id)?;
+            if let Some(entry) = after.entry(id).filter(|entry| {
+                entry.kind == old.kind
+                    && (entry.path == old.path
+                        || old.object.is_some() && entry.object == old.object)
+            }) {
+                return Some(entry);
+            }
+            // A replacement index can assign a different ID to the same native path.
+            let relative = old.path.strip_prefix(&after.root().path).ok()?;
+            let mut current = after.root();
+            for component in relative.components() {
+                current = after
+                    .children(current.id)
+                    .find(|child| child.path.file_name() == Some(component.as_os_str()))?;
+            }
+            (current.kind == old.kind).then_some(current)
+        };
         let mut root = Some(self.root);
         self.root = loop {
             let Some(id) = root else {
                 break after.root().id;
             };
-            if after
-                .entry(id)
-                .is_some_and(|entry| entry.kind == EntryKind::Directory)
-            {
-                break id;
+            if let Some(directory) = remap(id).filter(|entry| entry.kind == EntryKind::Directory) {
+                break directory.id;
             }
             root = before.entry(id).and_then(|entry| entry.parent);
         };
-        self.views.retain(|id, view| {
-            let Some(directory) = after
-                .entry(*id)
-                .filter(|entry| entry.kind == EntryKind::Directory)
-            else {
-                return false;
-            };
-            if let Some(TileId::Entry(selected)) = view.selected {
-                view.selected =
-                    std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
-                        .find(|candidate| {
-                            after.entry(*candidate).is_some_and(|entry| {
-                                entry.id != *id && entry.path.starts_with(&directory.path)
+        self.views = std::mem::take(&mut self.views)
+            .into_iter()
+            .filter_map(|(id, mut view)| {
+                let directory = remap(id).filter(|entry| entry.kind == EntryKind::Directory)?;
+                if let Some(TileId::Entry(selected)) = view.selected {
+                    view.selected =
+                        std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
+                            .filter_map(remap)
+                            .find(|entry| {
+                                entry.id != directory.id && entry.path.starts_with(&directory.path)
                             })
-                        })
-                        .or_else(|| {
-                            let children = after.children(*id);
-                            if let Some(old) = before.entry(selected) {
-                                children
-                                    .min_by_key(|entry| (entry.path < old.path, &entry.path))
-                                    .map(|entry| entry.id)
-                            } else {
-                                children
-                                    .min_by_key(|entry| &entry.path)
-                                    .map(|entry| entry.id)
-                            }
-                        })
-                        .map(TileId::Entry);
-            }
-            true
-        });
-        self.views.entry(self.root).or_default();
-        reconcile_page(self.root, &mut self.group, &mut self.group_view, after);
-        for history in [&mut self.previous, &mut self.next] {
-            history.retain_mut(|page| {
-                if !self.views.contains_key(&page.root) {
-                    return false;
+                            .or_else(|| {
+                                let children = after.children(directory.id);
+                                if let Some(old) = before.entry(selected) {
+                                    children
+                                        .min_by_key(|entry| (entry.path < old.path, &entry.path))
+                                } else {
+                                    children.min_by_key(|entry| &entry.path)
+                                }
+                            })
+                            .map(|entry| TileId::Entry(entry.id));
                 }
-                reconcile_page(page.root, &mut page.group, &mut page.view, after);
-                true
-            });
+                Some((directory.id, view))
+            })
+            .collect();
+        self.scan_root = after.root().id;
+        let promotions = |saved: Vec<BrowsePromotion>| {
+            let mut updated: Vec<BrowsePromotion> = Vec::new();
+            for promotion in saved {
+                let outer = updated.last().map_or(after.root().id, |entry| entry.root);
+                let Some(root) = remap(promotion.root)
+                    .filter(|root| root.id != outer && under(after, root.id, outer))
+                else {
+                    break;
+                };
+                let previous_view = remap(promotion.previous_view)
+                    .filter(|view| under(after, view.id, outer))
+                    .map_or(outer, |view| view.id);
+                updated.push(BrowsePromotion {
+                    root: root.id,
+                    previous_view,
+                });
+            }
+            updated
+        };
+        let group = |(id, members): (TileId, Arc<[EntryId]>)| {
+            let TileId::Group(mut group) = id else {
+                return None;
+            };
+            group.parent = remap(group.parent)?.id;
+            let members: Vec<EntryId> = members
+                .iter()
+                .filter_map(|member| remap(*member))
+                .filter(|member| member.parent == Some(group.parent))
+                .map(|member| member.id)
+                .collect();
+            let first = *members.first()?;
+            group.anchor = remap(group.anchor)
+                .map(|entry| entry.id)
+                .filter(|id| members.contains(id))
+                .unwrap_or(first);
+            Some((TileId::Group(group), members.into()))
+        };
+        let selection = |view: &mut DirectoryView, root| {
+            if let Some(TileId::Entry(id)) = view.selected {
+                view.selected = remap(id)
+                    .filter(|entry| entry.id != root && under(after, entry.id, root))
+                    .map(|entry| TileId::Entry(entry.id));
+            }
+        };
+        let page = |mut page: Page| {
+            page.root = remap(page.root)?.id;
+            page.promotions = promotions(page.promotions);
+            let browse = page
+                .promotions
+                .last()
+                .map_or(after.root().id, |entry| entry.root);
+            if !under(after, page.root, browse) {
+                return None;
+            }
+            page.group = page.group.and_then(group);
+            selection(&mut page.view, page.root);
+            Some(page)
+        };
+        self.promotions = promotions(std::mem::take(&mut self.promotions));
+        self.group = self.group.take().and_then(group);
+        selection(&mut self.group_view, self.root);
+        self.previous = std::mem::take(&mut self.previous)
+            .into_iter()
+            .filter_map(page)
+            .collect();
+        self.next = std::mem::take(&mut self.next)
+            .into_iter()
+            .filter_map(page)
+            .collect();
+        if !under(after, self.root, self.browse_root()) {
+            self.root = self.browse_root();
         }
+        self.views.entry(self.root).or_default();
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -261,20 +323,51 @@ impl MapState {
         if self.group.is_some() {
             return self.history_back();
         }
+        if self.root == self.browse_root() {
+            let Some(previous) = self.promotions.pop() else {
+                return false;
+            };
+            self.root = previous.previous_view;
+            self.views.entry(self.root).or_default();
+            return true;
+        }
         snapshot
             .entry(self.root)
             .and_then(|entry| entry.parent)
             .is_some_and(|parent| self.go_to_ancestor(snapshot, parent))
     }
 
+    pub(super) fn promote(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
+        if id == self.browse_root()
+            || !snapshot
+                .entry(id)
+                .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            || !under(snapshot, id, self.browse_root())
+        {
+            return false;
+        }
+        self.record_page();
+        self.promotions.push(BrowsePromotion {
+            root: id,
+            previous_view: self.root,
+        });
+        self.root = id;
+        self.group = None;
+        self.views.entry(id).or_default();
+        true
+    }
+
     pub(super) fn jump(&mut self, snapshot: &Snapshot, id: EntryId) {
         let Some(entry) = snapshot.entry(id) else {
             return;
         };
-        self.root = snapshot.root().id;
+        let previous = self.page();
+        let history_len = self.previous.len();
+        if !under(snapshot, id, self.browse_root()) {
+            self.promotions.clear();
+        }
+        self.root = self.browse_root();
         self.group = None;
-        self.previous.clear();
-        self.next.clear();
         if let Some(parent) = entry.parent {
             if entry.kind == EntryKind::Directory {
                 self.open_directory(snapshot, id);
@@ -283,9 +376,15 @@ impl MapState {
                 self.select(TileId::Entry(id));
             }
         }
+        self.previous.truncate(history_len);
+        self.previous.push(previous);
+        self.next.clear();
     }
 
     pub fn go_to_ancestor(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
+        if !under(snapshot, id, self.browse_root()) {
+            return false;
+        }
         if id == self.root && self.group.is_some() {
             self.record_page();
             self.group = None;
@@ -347,6 +446,7 @@ impl MapState {
             root: self.root,
             group: self.group.clone(),
             view: *self.view(),
+            promotions: self.promotions.clone(),
         }
     }
 
@@ -358,6 +458,8 @@ impl MapState {
     fn restore(&mut self, page: Page) {
         self.root = page.root;
         self.group = page.group;
+        self.promotions = page.promotions;
+        self.views.entry(self.root).or_default();
         *self.current() = page.view;
     }
 
@@ -378,6 +480,13 @@ impl MapState {
         self.restore(page);
         true
     }
+}
+
+fn under(snapshot: &Snapshot, entry: EntryId, root: EntryId) -> bool {
+    snapshot
+        .entry(entry)
+        .zip(snapshot.entry(root))
+        .is_some_and(|(entry, root)| entry.path.starts_with(&root.path))
 }
 
 /// Bounds of the frontmost cells that a viewer can actually select. A fully

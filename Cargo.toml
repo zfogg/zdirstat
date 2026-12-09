@@ -93,6 +93,7 @@ zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+shlex = "2"
 rustix = { version = "1", features = ["event"] }
 signal-hook = "0.3"
 termina = "0.4.0"
@@ -111,6 +112,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_FileSystem",
   "Win32_Storage_Vhd",
   "Win32_System_Console",
+  "Win32_System_Com",
+  "Win32_System_RemoteDesktop",
+  "Win32_UI_Shell",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_System_Threading",
