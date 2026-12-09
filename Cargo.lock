@@ -1519,7 +1519,9 @@ source = "git+https://github.com/zfogg/gotel?rev=1edc69e6b422947c5bd79cdb7fcb4a8
 dependencies = [
  "async-trait",
  "axum",
+ "http",
  "http-body",
+ "libc",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
@@ -1534,6 +1536,7 @@ dependencies = [
  "tokio",
  "tonic",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5669,7 +5672,6 @@ dependencies = [
  "notify",
  "opentelemetry",
  "opentelemetry-proto",
- "opentelemetry_sdk",
  "percent-encoding",
  "pkcs8",
  "plist",
