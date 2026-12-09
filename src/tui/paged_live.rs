@@ -1,0 +1,703 @@
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, thread, time::Duration};
+
+use opentelemetry::trace::FutureExt;
+use tokio::{runtime::Builder, sync::watch, time};
+
+use crate::{
+    api::{
+        Client, DirectoryPage, DirectoryRequest, DirectorySort, Progress, Query, QueryRequest,
+        RefreshReply, ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
+        SortedDirectoryRequest, StreamEvent,
+    },
+    index::{IndexedEntry, Revision},
+    operation_metrics::{Count, Distribution, Level, Size},
+    snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
+    telemetry::{self, KeyValue},
+};
+
+use super::{
+    FrameError,
+    tree::{
+        TreeSort,
+        remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
+    },
+};
+
+static PAGE_REQUESTS: Count = Count::new("zdirstat.tui.live.page.requests", "{request}");
+static PAGE_DURATION: Distribution = Distribution::seconds("zdirstat.tui.live.page.duration");
+static PAGE_ENTRIES: Size = Size::new("zdirstat.tui.live.page.entries", "{entry}");
+static RECEIVED_REVISION: Level =
+    Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
+static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
+
+/// Stage the exact frozen marks for summary accounting. This result is not a
+/// cleanup plan; its identities must be resolved again during review.
+pub(super) async fn selection_summary(
+    client: &Client,
+    root: &crate::snapshot::Entry,
+    revision: Revision,
+    marks: &[crate::cleanup::FilesystemMark],
+) -> Result<crate::index::selection::SelectionResult, FrameError> {
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.path.clone(),
+            root_identity: root.object,
+            watermark: revision,
+        })
+        .await?;
+    let result = async {
+        let mut offset = 0;
+        for chunk in marks.chunks(512) {
+            let evidence = chunk
+                .iter()
+                .map(|mark| {
+                    mark.indexed_evidence(root)
+                        .ok_or("selection belongs to a different indexed root")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = client
+                .selection_append(&SelectionAppend {
+                    session: session.session.clone(),
+                    offset,
+                    marks: evidence,
+                })
+                .await?;
+            let expected = offset + chunk.len() as u64;
+            if result.next != expected {
+                return Err("selection staging returned an inconsistent offset".into());
+            }
+            offset = result.next;
+        }
+        let mut finish_offset = 0;
+        let result = loop {
+            let page = client
+                .selection_finish_page(&SelectionPageRequest {
+                    session: session.session.clone(),
+                    offset: finish_offset,
+                    limit: 512,
+                })
+                .await?;
+            if page.watermark != revision {
+                return Err("selection finish revision changed".into());
+            }
+            match (page.next, page.result) {
+                (None, Some(result)) => break result,
+                (Some(next), None) if next > finish_offset && next <= marks.len() as u64 => {
+                    finish_offset = next
+                }
+                _ => return Err("selection finish returned inconsistent progress".into()),
+            }
+        };
+        if result.watermark != revision || result.marks != marks.len() as u64 {
+            return Err("selection staging returned an inconsistent summary".into());
+        }
+        Ok(result)
+    }
+    .await;
+    let _ = client.selection_close(&session).await;
+    result
+}
+
+/// Resolve a tree page without accepting a response from another generation.
+/// The tree checks generation and directory identity when it installs it.
+pub(super) async fn tree_directory(
+    client: &Client,
+    request: &DirectoryFetch,
+) -> Result<DirectoryResult, FrameError> {
+    let sort = match request.sort {
+        TreeSort::Name => DirectorySort::Name,
+        TreeSort::Size => DirectorySort::Size,
+        TreeSort::Modified => DirectorySort::Modified,
+        TreeSort::Created => DirectorySort::Created,
+    };
+    let page = client
+        .sorted_directory(&SortedDirectoryRequest {
+            root: request.root.clone(),
+            directory: request.directory,
+            watermark: request.revision,
+            sort,
+            metric: request.metric,
+            after: request.after,
+            before: request.before,
+            last: request.last,
+            limit: request.limit,
+        })
+        .await?;
+    if page.watermark != request.revision {
+        return Err("tree page revision changed".into());
+    }
+    Ok(DirectoryResult {
+        revision: page.watermark,
+        directory: page.directory.entry,
+        children: page.children.into_iter().map(|item| item.entry).collect(),
+        next: page.next,
+        previous: page.previous,
+        total: page.total,
+    })
+}
+
+/// Find a page starting at a still-existing direct child without assuming an
+/// unloaded page means that the child was deleted.
+#[derive(Debug)]
+pub(super) enum SeekResult {
+    Found(DirectoryRequest),
+    Missing,
+    Moved,
+}
+
+pub(super) async fn seek_child(
+    client: &Client,
+    root: &std::path::Path,
+    directory: EntryId,
+    selected: EntryId,
+    revision: Revision,
+) -> Result<SeekResult, FrameError> {
+    let result = client
+        .query(&QueryRequest {
+            root: root.to_path_buf(),
+            watermark: Some(revision),
+            query: Query::Entry { id: selected },
+        })
+        .await?;
+    let Some(entry) = result
+        .entries
+        .into_iter()
+        .find(|item| item.entry.id == selected)
+    else {
+        return Ok(SeekResult::Missing);
+    };
+    if entry.entry.parent != Some(directory) {
+        return Ok(SeekResult::Moved);
+    }
+    let preceding = client
+        .directory(&DirectoryRequest {
+            root: root.to_path_buf(),
+            directory: Some(directory),
+            after: None,
+            before: Some(selected),
+            limit: 1,
+            watermark: Some(revision),
+        })
+        .await?;
+    let after = preceding.children.last().map(|item| item.entry.id);
+    Ok(SeekResult::Found(DirectoryRequest {
+        root: root.to_path_buf(),
+        directory: Some(directory),
+        after,
+        before: None,
+        limit: 256,
+        watermark: None,
+    }))
+}
+
+/// Resolve a bounded result window, replaying cursor pages when needed.
+pub(super) async fn tree_search(
+    client: &Client,
+    request: &SearchFetch,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SearchResult, FrameError> {
+    let filters = crate::query::Filters {
+        pattern: request.query.pattern,
+        ..Default::default()
+    };
+    let mut query = ScopedSearchRequest {
+        root: request.root.clone(),
+        browse_id: request.browse,
+        watermark: request.revision,
+        query: crate::query::Query {
+            view: crate::query::View::Search,
+            text: request.query.text.clone(),
+            scope: None,
+            metric: crate::snapshot::ByteMetric::Apparent,
+            filters,
+        },
+        cursor: match &request.position {
+            SearchPosition::After(cursor) => Some(cursor.clone()),
+            _ => None,
+        },
+        limit: request.limit,
+    };
+    // Bound cursor replay as well as retained rows, including a malformed
+    // server that cycles through more than one cursor.
+    for _ in 0..4096 {
+        if cancelled() {
+            return Err("tree search cancelled".into());
+        }
+        let page = client.scoped_search(&query).await?;
+        if cancelled() {
+            return Err("tree search cancelled".into());
+        }
+        if page.revision != request.revision {
+            return Err("tree search revision changed".into());
+        }
+        if page.hits.len() > request.limit as usize {
+            return Err("tree search page exceeded its limit".into());
+        }
+        let done = match &request.position {
+            SearchPosition::First | SearchPosition::After(_) => true,
+            SearchPosition::Before(cursor) => page.next.as_ref() == Some(cursor),
+            SearchPosition::Last => page.next.is_none(),
+        };
+        let mut paths = Vec::new();
+        for hit in page.hits {
+            let mut ancestry: Vec<_> = hit.ancestry.into_iter().map(|item| item.entry).collect();
+            ancestry.reverse();
+            paths.push(ancestry);
+        }
+        if done {
+            return Ok(SearchResult {
+                revision: page.revision,
+                start_cursor: query.cursor,
+                next: page.next,
+                chains: paths,
+            });
+        }
+        match page.next {
+            None => return Err("tree search cursor is no longer reachable".into()),
+            Some(next) if query.cursor.as_ref() != Some(&next) => query.cursor = Some(next),
+            Some(_) => return Err("tree search repeated its cursor".into()),
+        }
+    }
+    Err("tree search exceeded its page limit".into())
+}
+
+/// One directory page and its ancestry, read at the same global watermark.
+pub(super) struct PagedSnapshot {
+    pub snapshot: Snapshot,
+    pub page: DirectoryPage,
+    pub request: DirectoryRequest,
+    pub effective_request: DirectoryRequest,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct PagedView {
+    pub frame: Option<Arc<PagedSnapshot>>,
+    /// Last ordered stream revision received; the displayed frame may lag.
+    pub observed: Option<Revision>,
+    pub connected: bool,
+    pub refreshing: bool,
+    pub problem: Option<String>,
+    pub refresh_problem: Option<String>,
+    pub progress: Option<Progress>,
+}
+
+fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
+    view.refreshing = !admitted
+        || observed.0 < replay_to.0
+        || view
+            .frame
+            .as_ref()
+            .is_none_or(|frame| frame.page.watermark != observed);
+    RECEIVED_REVISION.record(observed.0, &[]);
+    DISPLAY_LAG.record(
+        observed.0.saturating_sub(
+            view.frame
+                .as_ref()
+                .map_or(observed.0, |frame| frame.page.watermark.0),
+        ),
+        &[],
+    );
+}
+
+pub(super) struct PagedFeed {
+    pub view: watch::Receiver<PagedView>,
+    request: watch::Sender<DirectoryRequest>,
+    stop: Option<watch::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl PagedFeed {
+    pub fn start(
+        client: Client,
+        request: DirectoryRequest,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_with_canonical(client, request, None, interval)
+    }
+
+    pub fn start_with_canonical(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        let (request, requests) = watch::channel(request);
+        let (updates, view) = watch::channel(PagedView::default());
+        let (stop, mut stopped) = watch::channel(());
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let parent = telemetry::Context::current();
+        let worker = thread::Builder::new()
+            .name("zdirstat-paged-live".into())
+            .spawn(move || {
+                let operation = telemetry::operation_with_parent("tui.live.follow", &parent);
+                runtime.block_on(
+                    async {
+                        tokio::select! {
+                            _ = stopped.changed() => {}
+                            _ = follow(client, requests, updates, canonical, interval) => {}
+                        }
+                    }
+                    .with_context(operation.context().clone()),
+                );
+                operation.finish(telemetry::Outcome::Success);
+            })?;
+        Ok(Self {
+            view,
+            request,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn navigate(&self, request: DirectoryRequest) {
+        self.request.send_replace(request);
+    }
+
+    pub fn refresh(&self) {
+        self.request.send_modify(|_| {});
+    }
+}
+
+impl Drop for PagedFeed {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) async fn follow(
+    client: Client,
+    mut requests: watch::Receiver<DirectoryRequest>,
+    updates: watch::Sender<PagedView>,
+    canonical: Option<PathBuf>,
+    interval: Duration,
+) {
+    let mut view = PagedView::default();
+    let mut next_load = time::Instant::now();
+    let mut canonical_alias = None::<(PathBuf, PathBuf)>;
+    let mut admitted_root = None::<PathBuf>;
+    loop {
+        let mut request = requests.borrow_and_update().clone();
+        if let Some((alias, resolved)) = &canonical_alias
+            && request.root == *alias
+        {
+            request.root = resolved.clone();
+        }
+        request.watermark = None;
+        view.refreshing = true;
+        updates.send_replace(view.clone());
+        let result = tokio::select! {
+            changed = requests.changed() => {
+                if changed.is_err() { return; }
+                continue;
+            }
+            result = async {
+                time::sleep_until(next_load).await;
+                match fetch(&client, request.clone()).await {
+                    Err(error) if request.directory.is_none()
+                        && error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "invalid_request"))
+                        && canonical.as_ref().is_some_and(|path| path != &request.root) => {
+                            let mut fallback = request.clone();
+                            fallback.root = canonical.clone().unwrap();
+                            fetch(&client, fallback).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
+                        }
+                    result => result.map(|frame| (frame, None)),
+                }
+            } => result,
+        };
+        let frame = match result {
+            Ok((frame, alias)) => {
+                if alias.is_some() {
+                    canonical_alias = alias;
+                }
+                Arc::new(frame)
+            }
+            Err(error) => {
+                view.connected = false;
+                view.problem = Some(error.to_string());
+                updates.send_replace(view.clone());
+                tokio::select! {
+                    changed = requests.changed() => if changed.is_err() { return; },
+                    _ = time::sleep(Duration::from_millis(500)) => {}
+                }
+                continue;
+            }
+        };
+        let revision = frame.page.watermark;
+        let refresh_root = frame.snapshot.root().path.clone();
+        view.frame = Some(frame);
+        view.observed = Some(revision);
+        view.connected = false;
+        view.refreshing = true;
+        view.problem = None;
+        updates.send_replace(view.clone());
+        next_load = time::Instant::now() + interval;
+        let mut stream = match client.subscribe(revision).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                view.connected = false;
+                view.problem = Some(error.to_string());
+                updates.send_replace(view.clone());
+                time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        let mut observed = revision;
+        let mut replay_to = revision;
+        let refresh = async {
+            loop {
+                match client.refresh(&refresh_root).await? {
+                    RefreshReply::Busy => time::sleep(Duration::from_millis(500)).await,
+                    _ => return Ok::<(), crate::api::Error>(()),
+                }
+            }
+        };
+        tokio::pin!(refresh);
+        let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
+        let mut dirty = false;
+        let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
+        loop {
+            let event = tokio::select! {
+                result = &mut refresh, if !admitted => {
+                    admitted = true;
+                    if result.is_ok() { admitted_root = Some(refresh_root.clone()); }
+                    view.refresh_problem = result.err().map(|error| error.to_string());
+                    update_catchup(&mut view, observed, replay_to, admitted);
+                    updates.send_replace(view.clone());
+                    continue;
+                }
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    if let Some(task) = loading.take() { task.abort(); }
+                    break;
+                }
+                _ = time::sleep_until(next_load), if dirty && loading.is_none() => {
+                    let mut request = requests.borrow().clone();
+                    if let Some((alias, resolved)) = &canonical_alias && request.root == *alias {
+                        request.root = resolved.clone();
+                    }
+                    request.watermark = None;
+                    let client = client.clone();
+                    let context = telemetry::Context::current();
+                    loading = Some(tokio::spawn(async move { fetch(&client, request).with_context(context).await }));
+                    continue;
+                }
+                result = async {
+                    match &mut loading {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    loading = None;
+                    // A newer navigation always wins over an in-flight result.
+                    if requests.has_changed().unwrap_or(true) { break; }
+                    match result.expect("a loading task produced the result") {
+                        Ok(Ok(frame)) => {
+                            let displayed = frame.page.watermark;
+                            view.frame = Some(Arc::new(frame));
+                            dirty = displayed.0 < observed.0;
+                            update_catchup(&mut view, observed, replay_to, admitted);
+                            view.problem = None;
+                            next_load = time::Instant::now() + interval;
+                        }
+                        Ok(Err(error)) => {
+                            view.refreshing = true;
+                            view.problem = Some(error.to_string());
+                            next_load = time::Instant::now() + Duration::from_millis(500);
+                        }
+                        Err(error) => {
+                            view.refreshing = true;
+                            view.problem = Some(error.to_string());
+                            next_load = time::Instant::now() + Duration::from_millis(500);
+                        }
+                    }
+                    updates.send_replace(view.clone());
+                    continue;
+                }
+                event = stream.recv() => event,
+            };
+            match event {
+                Ok(StreamEvent::Ready { watermark }) => {
+                    view.connected = true;
+                    replay_to = watermark;
+                    update_catchup(&mut view, observed, replay_to, admitted);
+                    view.problem = None;
+                    updates.send_replace(view.clone());
+                }
+                Ok(StreamEvent::Progress { roots }) => {
+                    view.progress = roots
+                        .into_iter()
+                        .find(|progress| progress.root == refresh_root);
+                    updates.send_replace(view.clone());
+                }
+                Ok(StreamEvent::Commit { commit }) => {
+                    observed = commit.revision;
+                    view.observed = Some(observed);
+                    dirty = view
+                        .frame
+                        .as_ref()
+                        .is_none_or(|frame| frame.page.watermark.0 < observed.0);
+                    update_catchup(&mut view, observed, replay_to, admitted);
+                    updates.send_replace(view.clone());
+                }
+                Ok(StreamEvent::Resnapshot { .. }) => {
+                    admitted_root = None;
+                    break;
+                }
+                Err(error) => {
+                    admitted_root = None;
+                    view.connected = false;
+                    view.problem = Some(error.to_string());
+                    updates.send_replace(view.clone());
+                    time::sleep(Duration::from_millis(500)).await;
+                    break;
+                }
+            }
+        }
+        if let Some(task) = loading {
+            task.abort();
+        }
+    }
+}
+
+pub(super) async fn fetch(
+    client: &Client,
+    request: DirectoryRequest,
+) -> Result<PagedSnapshot, FrameError> {
+    let operation = telemetry::operation("tui.live.page");
+    let started = time::Instant::now();
+    let result = fetch_page(client, request)
+        .with_context(operation.context().clone())
+        .await;
+    let labels = [KeyValue::new(
+        "operation.outcome",
+        if result.is_ok() { "success" } else { "error" },
+    )];
+    PAGE_REQUESTS.add(1, &labels);
+    PAGE_DURATION.record(started.elapsed().as_secs_f64(), &labels);
+    if let Ok(frame) = &result {
+        PAGE_ENTRIES.record(frame.page.children.len() as u64, &[]);
+    } else {
+        operation.event(telemetry::Severity::Warn, "tui.live.page.failed", &labels);
+    }
+    operation.finish_result(&result);
+    result
+}
+
+async fn fetch_page(
+    client: &Client,
+    mut request: DirectoryRequest,
+) -> Result<PagedSnapshot, FrameError> {
+    let mut requested = request.clone();
+    requested.watermark = None;
+    // A commit can land between the directory read and its ancestry read.
+    // Retry with a fresh watermark without mixing data from the two reads.
+    for _ in 0..3 {
+        let mut effective = request.clone();
+        effective.watermark = None;
+        let mut page = match client.directory(&request).await {
+            Err(error) if error.watermark_changed() => {
+                request.watermark = None;
+                continue;
+            }
+            result => result?,
+        };
+        // A deletion can empty a formerly valid last page. Keep the user in
+        // the nearest surviving page instead of stranding them with no cursor
+        // or previous-page token. Pin the fallback to the same watermark.
+        if page.children.is_empty()
+            && let Some(anchor) = request.after
+        {
+            let mut previous = request.clone();
+            previous.after = None;
+            previous.before = Some(anchor);
+            previous.watermark = Some(page.watermark);
+            page = match client.directory(&previous).await {
+                Err(error) if error.watermark_changed() => {
+                    request.watermark = None;
+                    continue;
+                }
+                result => result?,
+            };
+            if page.children.len() < request.limit as usize && page.previous.is_none() {
+                previous.before = None;
+                page = match client.directory(&previous).await {
+                    Err(error) if error.watermark_changed() => {
+                        request.watermark = None;
+                        continue;
+                    }
+                    result => result?,
+                };
+            }
+            effective = previous;
+            effective.watermark = None;
+        }
+        let query = QueryRequest {
+            root: request.root.clone(),
+            watermark: Some(page.watermark),
+            query: Query::Ancestry {
+                id: page.directory.entry.id,
+            },
+        };
+        let ancestors = match client.query(&query).await {
+            Err(error) if error.watermark_changed() => {
+                request.watermark = None;
+                continue;
+            }
+            result => result?,
+        };
+        let snapshot = projection(&page, ancestors.entries)?;
+        return Ok(PagedSnapshot {
+            snapshot,
+            page,
+            request: requested,
+            effective_request: effective,
+        });
+    }
+    Err("indexed directory changed repeatedly while loading its page".into())
+}
+
+fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snapshot, FrameError> {
+    let root = ancestors
+        .iter()
+        .find(|entry| entry.entry.parent.is_none())
+        .ok_or("indexed directory ancestry has no root")?
+        .entry
+        .id;
+    let mut entries = BTreeMap::new();
+    for indexed in ancestors
+        .into_iter()
+        .chain(std::iter::once(page.directory.clone()))
+        .chain(page.children.iter().cloned())
+    {
+        entries.insert(indexed.entry.id, indexed);
+    }
+    let ages: Vec<(EntryId, IndexedAge)> = entries
+        .values()
+        .filter(|entry| entry.entry.kind == crate::snapshot::EntryKind::Directory)
+        .map(|entry| {
+            (
+                entry.entry.id,
+                IndexedAge {
+                    modified: entry.newest_file_mtime,
+                    created: entry.earliest_file_birth,
+                },
+            )
+        })
+        .collect();
+    let reference = page.reference_at;
+    Ok(Snapshot::new(
+        root,
+        entries.into_values().map(|entry| entry.entry),
+        SnapshotTimes {
+            started_at: reference,
+            finished_at: reference,
+            reference_at: reference,
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )?
+    .with_indexed_ages(ages))
+}

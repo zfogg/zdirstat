@@ -6,6 +6,15 @@ use crate::tui::{Direction, input::Action, panels::CleanupMode};
 /// Map actions resolved by the shared input registry to widget actions.
 /// Hosts handle pane focus and search editing before calling this adapter.
 pub fn from_action(action: Action, state: &TreeState) -> Option<TreeAction> {
+    from_action_with_sort(action, state.sort())
+}
+
+/// Resolve registry actions without consulting the map projection.
+pub fn from_remote_action(action: Action, state: &super::remote::RemoteTree) -> Option<TreeAction> {
+    from_action_with_sort(action, state.sort())
+}
+
+fn from_action_with_sort(action: Action, sort: super::TreeSort) -> Option<TreeAction> {
     let motion = match action {
         Action::Move(Direction::Up) => TreeMotion::Up,
         Action::Move(Direction::Down) => TreeMotion::Down,
@@ -23,7 +32,7 @@ pub fn from_action(action: Action, state: &TreeState) -> Option<TreeAction> {
         Action::CollapseTree => {
             return Some(TreeAction::SetExpanded(Expansion::CollapseRecursively));
         }
-        Action::SortPane => return Some(TreeAction::SetSort(state.sort().next())),
+        Action::SortPane => return Some(TreeAction::SetSort(sort.next())),
         Action::ClearQuery => return Some(TreeAction::SetQuery(TreeQuery::default())),
         Action::ToggleMark => return Some(TreeAction::ToggleMark),
         Action::ReviewCleanup => return Some(TreeAction::ReviewCleanup(CleanupMode::Trash)),

@@ -3,7 +3,11 @@
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
 mod queries;
+mod replay;
+pub mod selection;
+pub(crate) mod staging;
 mod storage;
+pub mod type_stage;
 mod writer;
 
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
@@ -21,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    scan::{NativeSnapshotProvider, Observation, ScanEvent},
+    scan::{NativeSnapshotProvider, Observation, PriorSnapshot, ScanEvent},
     snapshot::{Coverage, Entry, EntryId, ScanIssue, Snapshot},
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
@@ -339,6 +343,13 @@ impl Index {
         storage::read(database.as_ref())
     }
 
+    pub(crate) fn staging_directory(&self) -> &Path {
+        self.database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
     pub fn read(&self) -> Result<Read, Error> {
         storage::read(&self.database)
     }
@@ -375,7 +386,7 @@ impl Index {
         let read = self.read()?;
         let expected = read.root_revision(&root)?;
         let key = storage::NativePath::new(&root);
-        let (path, parent, ancestors, records) = if let Some(id) = subtree {
+        let (path, parent, ancestors) = if let Some(id) = subtree {
             let mut ancestry = read.ancestry(&root, id)?.into_iter();
             let entry = ancestry
                 .next()
@@ -387,35 +398,45 @@ impl Index {
                 ));
             }
             let ancestors = ancestry.rev().map(|entry| entry.entry).collect::<Vec<_>>();
-            (
-                entry.path,
-                entry.parent,
-                ancestors,
-                storage::subtree(&read.connection, &key, id)?,
-            )
+            (entry.path, entry.parent, ancestors)
         } else {
-            (
-                root.clone(),
-                None,
-                Vec::new(),
-                storage::root_records(&read.connection, &key)?,
-            )
+            (root.clone(), None, Vec::new())
         };
         drop(read);
 
-        let previous = storage::previous_snapshot(&path, &records)?;
-        let mut direct = std::collections::HashMap::new();
-        let mut links = std::collections::HashMap::new();
+        let mut records = Vec::new();
+        let mut prior_error = None;
+        let mut load_prior = || -> io::Result<Option<Snapshot>> {
+            let load = || -> Result<Vec<storage::Record>, Error> {
+                let read = self.read()?;
+                match subtree {
+                    Some(id) => storage::subtree(&read.connection, &key, id),
+                    None => storage::root_records(&read.connection, &key),
+                }
+            };
+            let result = load().and_then(|loaded| {
+                records = loaded;
+                storage::previous_snapshot(&path, &records)
+            });
+            result.map_err(|error| {
+                prior_error = Some(error);
+                io::Error::other("read previous index data")
+            })
+        };
         let mut observed = 0;
         let mut issues = 0;
         let mut scan_bytes = 0usize;
         let mut limit_error = None;
         let next = NativeSnapshotProvider.scan_with_ancestors(
             &path,
-            previous.as_ref(),
+            PriorSnapshot::Deferred(&mut load_prior),
             &ancestors,
             worker_limit,
-            false,
+            Some(
+                self.database
+                    .parent()
+                    .ok_or(Error::Invalid("index has no staging directory"))?,
+            ),
             |event| {
                 scan_bytes += match &event {
                     ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
@@ -431,7 +452,7 @@ impl Index {
                     return ControlFlow::Break(());
                 }
                 match &event {
-                    ScanEvent::Observed(observation) => {
+                    ScanEvent::Observed(_) => {
                         if observed == storage::MAX_ENTRIES {
                             limit_error = Some(Error::limit(
                                 "indexed scan",
@@ -441,10 +462,6 @@ impl Index {
                             return ControlFlow::Break(());
                         }
                         observed += 1;
-                        links.insert(observation.path.clone(), observation.links);
-                    }
-                    ScanEvent::DirectoryFinished { path, coverage } => {
-                        direct.insert(path.to_path_buf(), *coverage);
                     }
                     ScanEvent::Issue(_) => {
                         if issues == storage::MAX_SCAN_ISSUES {
@@ -465,8 +482,11 @@ impl Index {
         if let Some(error) = limit_error {
             return Err(error);
         }
-        let next = next?;
-        drop(previous);
+        if let Some(error) = prior_error {
+            return Err(error);
+        }
+        let tree = next?;
+        let next = tree.snapshot;
         if next.entries().len() > storage::MAX_ENTRIES as usize {
             return Err(Error::limit(
                 "indexed scan with retained entries",
@@ -494,7 +514,11 @@ impl Index {
             root,
             expected,
             changes: writer::Changes::Refresh(Box::new(writer::Refresh::prepare(
-                records, &next, &direct, &links, subtree, parent,
+                records,
+                &next,
+                &tree.observations,
+                subtree,
+                parent,
             ))),
         })
     }

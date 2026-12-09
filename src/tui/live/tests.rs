@@ -92,6 +92,474 @@ fn renderer() -> TerminalMapSource {
     })
 }
 
+#[tokio::test]
+async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
+    use crate::api::DirectoryRequest;
+    use crate::tui::paged_live;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountedFresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountedFresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Fresh
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    for number in 0..257 {
+        fs::write(root.join("nested").join(format!("file-{number:03}")), b"a").unwrap();
+    }
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let nested = db
+        .read()
+        .unwrap()
+        .by_path(&root, &root.join("nested"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        db.clone(),
+        Arc::new(CountedFresh {
+            root: root.clone(),
+            requests: Arc::clone(&refreshes),
+        }),
+    )
+    .unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut alias_feed = paged_live::PagedFeed::start_with_canonical(
+        client.clone(),
+        DirectoryRequest {
+            root: temp.path().join("unregistered-alias"),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Some(root.clone()),
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.connected
+                && state
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.snapshot.root().path == root)
+            {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut request = DirectoryRequest {
+        root: root.clone(),
+        directory: Some(nested),
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let first = paged_live::fetch(&client, request.clone()).await.unwrap();
+    assert_eq!(first.page.children.len(), 256);
+    assert_eq!(first.snapshot.root().path, root);
+    assert_eq!(first.snapshot.children(nested).count(), 256);
+    let source = first.snapshot.root();
+    let type_index = crate::file_type::FileTypeIndex::fetch_remote(
+        &client,
+        source,
+        source,
+        first.page.watermark,
+    )
+    .await
+    .unwrap();
+    let mut paged_app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    paged_app.revision = Some(first.page.watermark);
+    paged_app.enable_remote_types();
+    paged_app.prepare_types();
+    assert!(paged_app.types.is_none());
+    assert!(paged_app.install_remote_types(type_index));
+    paged_app.prepare_types();
+    assert!(paged_app.types.as_ref().unwrap().index().is_remote());
+    assert_eq!(
+        paged_app
+            .types
+            .as_ref()
+            .unwrap()
+            .index()
+            .rows(
+                crate::snapshot::ByteMetric::Apparent,
+                crate::file_type::TypeSort::default()
+            )
+            .iter()
+            .map(|row| row.files)
+            .sum::<usize>(),
+        257
+    );
+    let marked = &first.page.children[0].entry;
+    let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
+    assert_eq!(mark.path(), marked.path);
+    let summary = paged_live::selection_summary(
+        &client,
+        source,
+        first.page.watermark,
+        std::slice::from_ref(&mark),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.marks, 1);
+    assert!(summary.identities_resolved);
+    assert!(crate::cleanup::FilesystemMark::from_indexed(source, source, Vec::new()).is_none());
+    let mut outside = marked.clone();
+    outside.path = root.parent().unwrap().join("outside");
+    assert!(crate::cleanup::FilesystemMark::from_indexed(source, &outside, Vec::new()).is_none());
+    let mut unverified = marked.clone();
+    unverified.object = None;
+    assert!(
+        crate::cleanup::FilesystemMark::from_indexed(source, &unverified, Vec::new()).is_none()
+    );
+    let tree_request = crate::tui::tree::remote::DirectoryFetch {
+        generation: 1,
+        revision: first.page.watermark,
+        root: root.clone(),
+        directory: nested,
+        after: None,
+        before: None,
+        last: false,
+        sort: crate::tui::tree::TreeSort::Name,
+        metric: crate::snapshot::ByteMetric::Apparent,
+        limit: 256,
+    };
+    let tree_page = paged_live::tree_directory(&client, &tree_request)
+        .await
+        .unwrap();
+    assert_eq!(tree_page.children.len(), 256);
+    assert!(tree_page.next.is_some());
+    assert_eq!(tree_page.total, 257);
+    let mut last_tree_request = tree_request.clone();
+    last_tree_request.last = true;
+    let last_tree_page = paged_live::tree_directory(&client, &last_tree_request)
+        .await
+        .unwrap();
+    assert_eq!(last_tree_page.children.len(), 256);
+    assert!(last_tree_page.previous.is_some());
+    let mut remote_tree = crate::tui::tree::remote::RemoteTree::new_in_root(
+        root.clone(),
+        first.page.directory.entry.clone(),
+        first.page.watermark,
+        crate::snapshot::ByteMetric::Apparent,
+    )
+    .unwrap();
+    let remote_request = remote_tree.pending_requests().pop().unwrap();
+    let page = paged_live::tree_directory(&client, &remote_request)
+        .await
+        .unwrap();
+    remote_tree.accept_page(&remote_request, page).unwrap();
+    remote_tree.action(
+        crate::tui::tree::TreeAction::Move(crate::tui::tree::TreeMotion::Down),
+        10,
+    );
+    let focused = remote_tree.focused_entry().id;
+    paged_app.remote_tree = Some(remote_tree);
+    paged_app.panels.toggle(crate::tui::panels::Pane::Tree);
+    assert_eq!(paged_app.active_entry().unwrap().id, focused);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| paged_app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let search_request = crate::tui::tree::remote::SearchFetch {
+        generation: 1,
+        revision: first.page.watermark,
+        root: root.clone(),
+        browse: nested,
+        query: crate::tui::tree::TreeQuery {
+            text: "file-".into(),
+            pattern: false,
+        },
+        position: crate::tui::tree::remote::SearchPosition::First,
+        limit: 256,
+    };
+    let matches = paged_live::tree_search(&client, &search_request, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(matches.chains.len(), 256);
+    assert!(
+        matches
+            .chains
+            .iter()
+            .all(|chain| chain.first().unwrap().id == nested)
+    );
+    let mut search_last = search_request.clone();
+    search_last.position = crate::tui::tree::remote::SearchPosition::Last;
+    assert!(
+        paged_live::tree_search(&client, &search_last, &|| true)
+            .await
+            .is_err()
+    );
+    let last_matches = paged_live::tree_search(&client, &search_last, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(last_matches.chains.len(), 1);
+    let mut search_before = search_request.clone();
+    search_before.position =
+        crate::tui::tree::remote::SearchPosition::Before(last_matches.start_cursor.unwrap());
+    assert_eq!(
+        paged_live::tree_search(&client, &search_before, &|| false)
+            .await
+            .unwrap()
+            .chains
+            .len(),
+        256
+    );
+    request.after = first.page.next;
+    request.watermark = Some(first.page.watermark);
+    let last_request = request.clone();
+    let last = paged_live::fetch(&client, request.clone()).await.unwrap();
+    assert_eq!(last.page.children.len(), 1);
+    assert!(last.page.previous.is_some());
+    let last_id = last.page.children[0].entry.id;
+    assert!(matches!(
+        paged_live::seek_child(
+            &client,
+            &root,
+            first.snapshot.root().id,
+            last_id,
+            last.page.watermark
+        )
+        .await
+        .unwrap(),
+        paged_live::SeekResult::Moved
+    ));
+    let paged_live::SeekResult::Found(seek) =
+        paged_live::seek_child(&client, &root, nested, last_id, last.page.watermark)
+            .await
+            .unwrap()
+    else {
+        panic!("saved entry should be found");
+    };
+    assert!(
+        paged_live::fetch(&client, seek)
+            .await
+            .unwrap()
+            .page
+            .children
+            .iter()
+            .any(|item| item.entry.id == last_id)
+    );
+    let mut feed =
+        paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
+            .unwrap();
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            if view.borrow_and_update().connected
+                && view
+                    .borrow()
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.children.len() == 1)
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    fs::write(root.join("nested/new-file"), b"new").unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    api.publish(
+        &db.commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let updated = paged_live::fetch(&client, request).await.unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == updated.page.watermark && frame.snapshot.root().path == root
+            }) {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(alias_feed);
+    paged_app.revision = Some(updated.page.watermark);
+    paged_app.prepare_types();
+    assert_eq!(
+        paged_app.types.as_ref().unwrap().index().scope().revision,
+        Some(first.page.watermark)
+    );
+    paged_app.remote_types_ready = false;
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    let area = terminal.get_frame().area();
+    paged_app
+        .event(key(KeyCode::Char(' '), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    assert_eq!(paged_app.types.as_ref().unwrap().marked_keys().count(), 0);
+    assert!(
+        paged_live::selection_summary(&client, source, first.page.watermark, &[mark])
+            .await
+            .is_err()
+    );
+    assert!(
+        paged_live::tree_search(&client, &search_request, &|| false)
+            .await
+            .is_err()
+    );
+    assert!(
+        paged_live::tree_directory(&client, &tree_request)
+            .await
+            .is_err()
+    );
+    assert!(updated.page.watermark.0 > last.page.watermark.0);
+    assert_eq!(updated.snapshot.root().path, root);
+    assert_eq!(updated.snapshot.children(nested).count(), 2);
+    time::timeout(WAIT, async {
+        loop {
+            if view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| {
+                    frame.page.watermark == updated.page.watermark && frame.page.children.len() == 2
+                })
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let current = view.borrow().frame.as_ref().unwrap().page.clone();
+    let previous = DirectoryRequest {
+        root: root.clone(),
+        directory: Some(nested),
+        after: None,
+        before: current.previous,
+        limit: 256,
+        watermark: Some(current.watermark),
+    };
+    feed.navigate(previous);
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            if view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| {
+                    frame.page.watermark == updated.page.watermark
+                        && frame.page.children.len() == 256
+                })
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(root.join("nested/file-256")).unwrap();
+    fs::remove_file(root.join("nested/new-file")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    api.publish(
+        &db.commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let fallback = paged_live::fetch(&client, last_request).await.unwrap();
+    assert_eq!(fallback.page.children.len(), 256);
+    assert!(fallback.request.after.is_some());
+    assert!(fallback.effective_request.after.is_none());
+    assert!(fallback.effective_request.before.is_none());
+    assert!(fallback.page.watermark.0 > updated.page.watermark.0);
+    assert!(matches!(
+        paged_live::seek_child(&client, &root, nested, last_id, fallback.page.watermark)
+            .await
+            .unwrap(),
+        paged_live::SeekResult::Missing
+    ));
+    let mut final_revision = fallback.page.watermark;
+    for number in 0..4 {
+        fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();
+        let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commits = db
+            .commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        final_revision = commits.last().unwrap().revision;
+        api.publish(&commits).unwrap();
+    }
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            let state = view.borrow_and_update().clone();
+            if state.observed == Some(final_revision)
+                && state
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.watermark == final_revision)
+                && !state.refreshing
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+    drop(feed);
+    server.abort();
+}
+
 #[test]
 fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     let (_temp, root, _, snapshot) = indexed_tree();

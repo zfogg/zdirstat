@@ -83,9 +83,14 @@ pub struct MapApp<'a, R> {
     pub(super) drag: Option<super::map_input::Drag>,
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
+    pub(super) remote_tree: Option<super::tree::remote::RemoteTree>,
+    remote_selection: CleanupSelection,
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
+    pub(super) remote_types: bool,
+    pub(super) remote_types_ready: bool,
+    pub(super) remote_types_message: Option<String>,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -152,6 +157,11 @@ pub(super) enum Overlay {
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.options.theme = theme.into();
+        self.renderer.set_theme(theme);
+    }
+
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
         Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
     }
@@ -182,9 +192,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             drag: None,
             panels: Panels::default(),
             tree: TreeHost::default(),
+            remote_tree: None,
+            remote_selection: CleanupSelection::default(),
             types: None,
             revision: None,
             types_dirty: true,
+            remote_types: false,
+            remote_types_ready: false,
+            remote_types_message: None,
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -309,6 +324,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn replace_paged_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        let state = self.state.clone();
+        self.replace_snapshot(snapshot);
+        self.state = state;
+    }
+
+    pub(super) fn restore_pending_state(&mut self, state: MapState) {
+        self.state = state;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
+    }
+
     pub(super) fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,
@@ -360,6 +388,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     /// Return the concrete entry under the cursor of the active pane or list.
     pub fn active_entry(&self) -> Option<&Entry> {
+        if self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            return Some(tree.focused_entry());
+        }
         let id = if self.list.is_some() {
             self.listed_entry()
         } else {
@@ -379,6 +412,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
+        self.remote_selection = selection.clone();
         self.flags = super::cleanup::flagged_ids(selection, &self.snapshot);
         super::tree::record_mark_state(
             self.flags.len(),
@@ -387,11 +421,27 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .len()
                 .saturating_sub(self.flags.len()),
         );
-        self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
+        self.selection_summary = if self.remote_tree.is_some() {
+            SelectionSummary::pending(selection)
+        } else {
+            SelectionSummary::new(&self.snapshot, selection, &self.flags)
+        };
         self.flags_dirty = false;
     }
 
+    pub(super) fn install_remote_selection(
+        &mut self,
+        result: &crate::index::selection::SelectionResult,
+    ) {
+        self.selection_summary = Some(SelectionSummary::indexed(result));
+    }
+
     pub(super) fn prepare_types(&mut self) {
+        // A page is not a whole-scope index. Remote summaries are supplied by
+        // the host only after the pinned request and scope have been checked.
+        if self.remote_types {
+            return;
+        }
         let root = self.state.browse_root();
         if !self.types_dirty
             && let Some(types) = &mut self.types
@@ -412,6 +462,44 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.types = Some(TypePanel::new(index, metric));
         }
         self.types_dirty = false;
+    }
+
+    pub(super) fn enable_remote_types(&mut self) {
+        self.remote_types = true;
+        self.remote_types_ready = false;
+        self.remote_types_message = None;
+        self.types = None;
+        self.types_dirty = false;
+    }
+
+    pub(super) fn install_remote_types(&mut self, index: FileTypeIndex) -> bool {
+        let scope = index.scope();
+        let root = self.state.browse_root();
+        let Some(browse) = self.snapshot.entry(root) else {
+            return false;
+        };
+        let source = self.snapshot.root();
+        if !index.is_remote()
+            || scope.revision != self.revision
+            || scope.root != root
+            || scope.source != source.path
+            || scope.source_object != source.object
+            || scope.browse_path != browse.path
+            || scope.browse_object != browse.object
+        {
+            return false;
+        }
+        let metric = effective_metric(browse, self.options.metric);
+        if let Some(panel) = &mut self.types {
+            panel.replace_index(index, metric);
+        } else {
+            self.types = Some(TypePanel::new(index, metric));
+        }
+        self.remote_types = true;
+        self.remote_types_ready = true;
+        self.remote_types_message = None;
+        self.types_dirty = false;
+        true
     }
 
     pub(super) fn shared_snapshot(&self) -> Arc<Snapshot> {
@@ -806,7 +894,45 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             self.draw_map(buf, &regions, colors, &mut painted);
-            if let Some(tree) = self.tree.states.get(&self.state.browse_root())
+            if let Some(tree) = &self.remote_tree
+                && !regions.tree.is_empty()
+            {
+                use super::tree::remote::{RemoteRow, RemoteTreeWidget};
+                let marked = |entry: &Entry| {
+                    self.remote_selection
+                        .filesystem()
+                        .iter()
+                        .any(|mark| mark.matches_hit(&self.snapshot.root().path, entry))
+                };
+                let highlighted = |_entry: &Entry| false;
+                let widget = RemoteTreeWidget {
+                    state: tree,
+                    glyphs: self.options.glyphs,
+                    focused: self.panels.focus() == Pane::Tree,
+                    base: colors.panel,
+                    focus: colors.focus,
+                    marked: &marked,
+                    highlighted: &highlighted,
+                };
+                for (index, row) in tree
+                    .rows(TreeWidget::row_capacity(regions.tree))
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let RemoteRow::Entry { entry, .. } = row {
+                        painted.tree_rows.push((
+                            Rect::new(
+                                regions.tree.x,
+                                regions.tree.y + 2 + index as u16,
+                                regions.tree.width,
+                                1,
+                            ),
+                            entry.id,
+                        ));
+                    }
+                }
+                widget.render_at(regions.tree, buf, reference);
+            } else if let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
@@ -908,6 +1034,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         );
         if self.list.is_none()
             && self.overlay.is_none()
+            && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
             panel.draw(
@@ -920,6 +1047,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     panel: colors.panel,
                     focus: colors.focus,
                 },
+            );
+        } else if self.remote_types && !self.remote_types_ready && !regions.types.is_empty() {
+            frame.render_widget(
+                Paragraph::new(
+                    self.remote_types_message
+                        .as_deref()
+                        .unwrap_or("Loading file types…"),
+                ),
+                regions.types,
             );
         }
         let buf = frame.buffer_mut();
@@ -1348,6 +1484,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn details(&self, reference: SystemTime) -> (String, Details) {
+        if self.list.is_none()
+            && self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            let entry = tree.focused_entry();
+            let (summary, fields) = entry_detail_fields(entry, reference);
+            return (self.selection_path(entry), Details { summary, fields });
+        }
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
         {

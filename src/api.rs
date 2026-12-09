@@ -4,7 +4,26 @@ mod client;
 pub(crate) mod codec;
 mod foreground;
 mod listener;
+mod scoped_search;
+mod selection;
 mod server;
+mod sorted_directory;
+mod type_sessions;
+pub(crate) mod type_summary;
+pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
+pub use selection::{
+    SelectionAppend, SelectionInventoryRequest, SelectionOffset, SelectionPageRequest,
+    SelectionSession, SelectionStart,
+};
+pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
+pub use type_sessions::{
+    TypeBuildRequest, TypeClosed, TypeLookup, TypeLookupRequest, TypeRankRequest, TypeRankStart,
+    TypeRankToken, TypeSession, TypeSessionRef, TypeSessionStart,
+};
+pub use type_summary::{
+    AgeBuckets, TypeCohort, TypeKey, TypeMember, TypeMembers, TypeMembersRequest, TypeSummary,
+    TypeSummaryRequest,
+};
 
 pub use client::{Client, Error, Subscription};
 pub use foreground::Foreground;
@@ -230,6 +249,45 @@ pub struct QueryResult {
     pub watermark: Revision,
     pub entries: Vec<IndexedEntry>,
     pub next: Option<EntryId>,
+}
+
+/// Direct children and stored rollup of a directory at one committed watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    /// Use None to select the indexed root itself.
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+    pub watermark: Option<Revision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryPage {
+    pub watermark: Revision,
+    #[serde(with = "codec::time")]
+    pub reference_at: SystemTime,
+    pub directory: IndexedEntry,
+    pub children: Vec<IndexedEntry>,
+    pub next: Option<EntryId>,
+    pub previous: Option<EntryId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunkRequest {
+    pub revision: Revision,
+    pub ordinal: u32,
+}
+
+/// A fragment of the version-two journal encoding for one committed revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunk {
+    pub revision: Revision,
+    pub ordinal: u32,
+    pub encoded_bytes: u64,
+    pub data: Vec<u8>,
 }
 
 /// A ranked query evaluated against one committed database read.

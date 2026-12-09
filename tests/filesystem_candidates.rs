@@ -28,6 +28,7 @@ fn at<'a>(report: &'a Report, path: &str) -> Option<&'a Candidate> {
 
 fn cli(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .arg("cleanup")
         .arg("--candidates")
         .args(args)
         .arg(root)
@@ -453,8 +454,8 @@ fn cli_failure_paths_create_no_index_or_flags_and_render_no_candidate_rows() {
             "without '..'",
         ),
         (&archive, vec![], "require a filesystem directory"),
-        (root, vec!["--tui"], "cannot be used with"),
-        (root, vec!["--indexed"], "cannot be used with"),
+        (root, vec!["--tui"], "unexpected argument"),
+        (root, vec!["--indexed"], "unexpected argument"),
     ] {
         let output = cli(path, &options);
         assert!(
@@ -468,6 +469,56 @@ fn cli_failure_paths_create_no_index_or_flags_and_render_no_candidate_rows() {
     assert!(!missing.exists());
     assert!(fs::read(empty).unwrap().is_empty());
     assert_eq!(fs::read(invalid).unwrap(), original);
+}
+
+#[test]
+fn candidate_route_help_and_cleanup_modes_are_isolated() {
+    let temp = tempfile::tempdir().unwrap();
+    write(temp.path(), "file.bin", b"fixture");
+    let binary = || Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    let help = binary().args(["cleanup", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("--candidates") && text.contains("--candidate-min-bytes"));
+    assert!(text.contains("--path") && text.contains("--execute"));
+
+    for args in [
+        vec!["--candidates"],
+        vec!["cleanup", "--candidate-min-bytes", "1"],
+        vec!["cleanup", "--candidates", "--execute"],
+        vec!["cleanup", "--candidates", "--path", "file.bin"],
+        vec![
+            "cleanup",
+            "--candidates",
+            "--candidate-min-bytes",
+            "invalid",
+        ],
+    ] {
+        let result = binary().args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+    }
+
+    let result = binary()
+        .args(["cleanup", "--candidates", "--root"])
+        .arg(temp.path())
+        .args(["--candidate-min-bytes", "1"])
+        .output()
+        .unwrap();
+    let report = stdout(result);
+    assert!(report.contains("file.bin"));
+    let preview = binary()
+        .args(["cleanup", "--root"])
+        .arg(temp.path())
+        .args(["--path", "file.bin", "--preview"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(temp.path().join("file.bin").exists());
 }
 
 #[cfg(unix)]

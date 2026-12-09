@@ -78,6 +78,10 @@ counts are unsigned 64-bit JSON integers.
 | `GET /v1/status`         | Instance PID, global watermark, configured and indexed roots with per-root revision and reference time, and current provisional progress. A configured root awaiting its first scan has revision zero.                                                                                                                                                                                                                                                                     |
 | `POST /v1/snapshot`      | `{"root":"<native path>"}` returns the root's map snapshot and global watermark from one SQLite read. A configured root with no committed data returns a null snapshot. An unknown root returns 404. The snapshot includes whole-root and branch scan reports for clients applying later deltas.                                                                                                                                                                           |
 | `POST /v1/query`         | `QueryRequest` contains a root, optional global watermark and a tagged query. Its result contains the pinned watermark, matching `IndexedEntry` values and an optional next entry ID.                                                                                                                                                                                                                                                                                      |
+| `POST /v1/directory`     | Page direct children with a recursive rollup and pinned watermark. Use `after` or `before` cursors to navigate.                                                                                                                                                                                                                                                                                                                                                            |
+| `POST /v1/commit-chunk`  | Fetch a bounded journal fragment by revision and ordinal.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `POST /v1/type-summary`  | Read revision-pinned browse-scope file type cohorts and byte-age aggregates.                                                                                                                                                                                                                                                                                                                                                                                               |
+| `POST /v1/type-members`  | Page complete native member identities and ancestry for selected cohorts at the pinned watermark.                                                                                                                                                                                                                                                                                                                                                                          |
 | `POST /v1/search`        | `SearchRequest` contains a ranked query, page limit, optional cursor and optional catch-up flag. The result contains the revision, age reference, ranked hits and optional next cursor.                                                                                                                                                                                                                                                                                    |
 | `POST /v1/refresh`       | Request a configured root using the snapshot request shape. Returns `queued` or `already_pending` (202), `fresh` (200), or `busy` (429). An out-of-scope root returns 403. Follow status or the stream for progress.                                                                                                                                                                                                                                                       |
 | `POST /v1/reconcile`     | Reconcile a configured root after a mutation. The request includes the native `root` and an optional native `path` strictly below it. A path request re-observes that name or a containing branch, including deletion and atomic replacement. Omitting the path requests a full root scan. Returns `complete` after the commit and publication, `busy` if admission was unavailable, or `still_running` when the 20-second wait expires. An out-of-scope root returns 403. |
@@ -149,3 +153,77 @@ with `Api::progress`. Validate listener settings and bind before reporting readi
 `Client::status` and compare its PID to the process they started. Pass a shutdown future to
 `BoundApi::serve` and drain the managed writer under the runtime's supervision.
 Service install and watcher policy are covered by [#6](https://github.com/zfogg/zdirstat/issues/6).
+
+## Staged indexed selections
+
+A selection session covers one indexed root and a required global watermark. `POST
+/v1/selection/start` takes `root`, `root_identity` and `watermark` and returns an opaque session ID.
+Append frozen `{path, object, kind, created}` marks with `/v1/selection/append`, passing the expected
+`offset`; each request accepts up to 512 marks and commits atomically. Batches are staged in a private
+temporary SQLite file beside the index, so the total number of marks does not need to fit in server memory. Repeating
+an accepted offset is rejected; clients must restart the session if they cannot determine whether an
+append succeeded. Duplicate paths are rejected. Close abandoned or completed sessions with
+`/v1/selection/close`; sessions expire after 30 minutes of inactivity, and the server admits at most
+64 sessions. Expired staging files are removed on session creation, access to that session or server shutdown.
+Restarting the server discards sessions.
+
+`/v1/selection/finish-page` freezes the marks and resolves them incrementally. Send `session`,
+`offset: 0` and `limit` (at most 512), then follow `next`. Only the final page returns `result`, which
+contains counts, unresolved count, and indexed apparent and allocated totals. Retrying the most recent
+request with the same offset and limit is idempotent. A failed or cancelled page does not advance the
+cursor; a changed watermark returns HTTP 409. Do not publish totals or a review before the final result.
+The older `/v1/selection/finish` is a synchronous convenience and can time out for large selections.
+Outermost marked paths contribute once; their existing index attribution
+accounts for hard links. These are indexed usage figures, not reclaim estimates. An unresolved identity
+makes `identities_resolved` false and totals partial. `/v1/selection/page` accepts `session`, `offset`,
+and `limit` and returns bounded pages of marks with the matching indexed entry and its ancestry to the
+root, or an empty entry for an unresolved mark. Every page repeats `identities_resolved`. Do not treat
+partial evidence as an actionable review: even a complete indexed result requires the cleanup workflow
+to independently review and revalidate filesystem identities and scope. Each append, finish and page
+checks the watermark; a changed index returns HTTP 409 and the client must start again.
+
+`/v1/selection/inventory` streams the selected union after a successful finish. Pass `session`,
+`after: null` and `limit` initially; follow each returned `next` until `complete` is true. A request
+scans at most 512 index entries, so an empty page can still have a continuation. Results are ordered by
+entry ID, contain the original indexed metadata, and identify the outermost selected owner for each
+member. Overlapping selected directories and their children appear once. Selection identity pages
+supply the selected roots and their ancestry back to the indexed root. Retrying the most recent request
+with the same cursor and limit returns the same page; another cursor or a restart requires a new session.
+
+Each inventory request checks the pinned watermark. A changed watermark returns HTTP 409; an unresolved
+mark, stale or incomplete subtree, unsupported entry kind, missing object identity, cross-volume member,
+or broken ancestry returns HTTP 422 with `selection_incomplete`. On any error discard the partial
+inventory and do not construct a review. A terminal `complete` page certifies the indexed inventory was
+traversed, not that filesystem execution is safe: retain evidence in bounded disk-backed storage and
+perform the cleanup workflow's independent review and live filesystem revalidation.
+
+## Ranked file-type sessions
+
+`/v1/type-session/start` takes `root`, `browse_id` and `watermark` and returns a session and the pinned
+watermark. `/v1/type-session/build` takes `session` and an initially null `after` cursor. Follow `next`
+until `complete` is true; a step reads at most 512 index entries and the most recent identical step can
+be retried. No cohort result is exposed until the build completes. The final `summary` contains the
+browse entry, root reference time, observed file total and both age summaries. Cohorts are aggregated in
+a private SQLite file beside the index; resident memory is bounded independently of the number of files
+and distinct extensions. The returned coverage and byte values retain the index's attribution rules.
+
+`/v1/type-session/rank-start` takes `session` and `spec` containing `metric`, `sort` (`type`, `count` or
+`size`), `search`, mutually exclusive `after` and `before` type-key anchors, `last`, and a `limit` of 1 to
+512. It returns a rank token. The type sort is native-key ascending; count is descending; size is
+descending by the selected metric, with known values before equally sized partial values and unknown
+values last. All ties use native-key order. Search uses lowercase matching on the escaped UTF-8 label or
+an unambiguous MIME hint from the pinned MIME database.
+
+Call `/v1/type-session/rank` with `session`, `token` and initially `offset: 0`; follow `next_offset`
+until `result` appears. Intermediate progress does not contain a partial window. The most recent step,
+including its completed result, can be retried unchanged. The result has `cohorts`, `next` and `previous`
+exclusive anchors; `before` and `last` return results in forward display order. Starting another rank
+supersedes the prior token, keeping token state bounded. `/v1/type-session/lookup` takes up to 512 keys
+and returns one `{key, cohort}` row per input key in input order, using null for a missing key. Lookup
+is independent of the visible rank or filter.
+
+All build, rank and lookup requests check the pinned watermark; a changed index returns HTTP 409. An
+expired, closed or unknown session and a superseded rank token return distinct HTTP 404 codes. Sessions
+expire after 30 minutes idle, are capped at 64 concurrent sessions, and are discarded on server restart.
+Close a session with `/v1/type-session/close`. Keep the panel unavailable or pending until the complete
+ranked result has arrived, and discard partial work when the scope or revision changes.

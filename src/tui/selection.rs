@@ -17,6 +17,41 @@ pub(super) struct SelectionSummary {
 }
 
 impl SelectionSummary {
+    pub(super) fn pending(selection: &CleanupSelection) -> Option<Self> {
+        let marks = selection.filesystem();
+        if marks.is_empty() {
+            return None;
+        }
+        let files = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::File)
+            .count();
+        let directories = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::Directory)
+            .count();
+        Some(Self {
+            files: files as u64,
+            directories: directories as u64,
+            other: (marks.len() - files - directories) as u64,
+            unresolved: 0,
+            sizes: ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            },
+        })
+    }
+
+    pub(super) fn indexed(result: &crate::index::selection::SelectionResult) -> Self {
+        Self {
+            files: result.files,
+            directories: result.directories,
+            other: result.other,
+            unresolved: usize::try_from(result.unresolved).unwrap_or(usize::MAX),
+            sizes: result.sizes,
+        }
+    }
+
     pub(super) fn from_counts(counts: Counts, sizes: ByteSizes) -> Self {
         Self {
             files: counts.files,

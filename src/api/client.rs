@@ -173,6 +173,128 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub async fn directory(
+        &self,
+        request: &super::DirectoryRequest,
+    ) -> Result<super::DirectoryPage, Error> {
+        self.post("/v1/directory", request, false).await
+    }
+
+    pub async fn commit_chunk(
+        &self,
+        request: super::CommitChunkRequest,
+    ) -> Result<super::CommitChunk, Error> {
+        self.post("/v1/commit-chunk", &request, false).await
+    }
+
+    pub async fn selection_start(
+        &self,
+        request: &super::SelectionStart,
+    ) -> Result<super::SelectionSession, Error> {
+        self.post("/v1/selection/start", request, false).await
+    }
+    pub async fn selection_append(
+        &self,
+        request: &super::SelectionAppend,
+    ) -> Result<super::SelectionOffset, Error> {
+        self.post("/v1/selection/append", request, false).await
+    }
+    pub async fn selection_finish(
+        &self,
+        request: &super::SelectionSession,
+    ) -> Result<crate::index::selection::SelectionResult, Error> {
+        self.post("/v1/selection/finish", request, false).await
+    }
+    pub async fn selection_finish_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionFinishPage, Error> {
+        self.post("/v1/selection/finish-page", request, false).await
+    }
+
+    pub async fn selection_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionPage, Error> {
+        self.post("/v1/selection/page", request, false).await
+    }
+    pub async fn selection_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<crate::index::selection::InventoryPage, Error> {
+        self.post("/v1/selection/inventory", request, false).await
+    }
+
+    pub async fn selection_close(&self, request: &super::SelectionSession) -> Result<bool, Error> {
+        self.post("/v1/selection/close", request, false).await
+    }
+
+    pub async fn scoped_search(
+        &self,
+        request: &super::ScopedSearchRequest,
+    ) -> Result<super::ScopedSearchPage, Error> {
+        self.post("/v1/scoped-search", request, false).await
+    }
+
+    pub async fn sorted_directory(
+        &self,
+        request: &super::SortedDirectoryRequest,
+    ) -> Result<super::SortedDirectoryPage, Error> {
+        self.post("/v1/sorted-directory", request, false).await
+    }
+
+    pub async fn type_session_start(
+        &self,
+        request: &super::TypeSessionStart,
+    ) -> Result<super::TypeSession, Error> {
+        self.post("/v1/type-session/start", request, false).await
+    }
+    pub async fn type_session_build(
+        &self,
+        request: &super::TypeBuildRequest,
+    ) -> Result<crate::index::type_stage::TypeBuildPage, Error> {
+        self.post("/v1/type-session/build", request, false).await
+    }
+    pub async fn type_rank_start(
+        &self,
+        request: &super::TypeRankStart,
+    ) -> Result<super::TypeRankToken, Error> {
+        self.post("/v1/type-session/rank-start", request, false)
+            .await
+    }
+    pub async fn type_rank(
+        &self,
+        request: &super::TypeRankRequest,
+    ) -> Result<crate::index::type_stage::TypeRankPage, Error> {
+        self.post("/v1/type-session/rank", request, false).await
+    }
+    pub async fn type_lookup(
+        &self,
+        request: &super::TypeLookupRequest,
+    ) -> Result<super::TypeLookup, Error> {
+        self.post("/v1/type-session/lookup", request, false).await
+    }
+    pub async fn type_session_close(
+        &self,
+        request: &super::TypeSessionRef,
+    ) -> Result<super::TypeClosed, Error> {
+        self.post("/v1/type-session/close", request, false).await
+    }
+
+    pub async fn type_summary(
+        &self,
+        request: &super::TypeSummaryRequest,
+    ) -> Result<super::TypeSummary, Error> {
+        self.post("/v1/type-summary", request, false).await
+    }
+
+    pub async fn type_members(
+        &self,
+        request: &super::TypeMembersRequest,
+    ) -> Result<super::TypeMembers, Error> {
+        self.post("/v1/type-members", request, false).await
+    }
+
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await

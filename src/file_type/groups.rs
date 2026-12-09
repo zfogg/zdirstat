@@ -6,6 +6,14 @@ use std::{
     time::SystemTime,
 };
 
+mod ranked;
+mod remote;
+pub use ranked::{
+    RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession,
+    RankedTypeWindow, RankedTypeWorker, ResolvedRankedReview,
+};
+pub use remote::{RemoteTypeError, RemoteTypeReview};
+
 use super::{
     SuffixRules, TypeKey,
     metrics::{Dimensions, Source},
@@ -138,6 +146,7 @@ pub struct FileTypeIndex {
     coverage: Coverage,
     pub(crate) telemetry: Dimensions,
     groups: BTreeMap<TypeKey, FileTypeRow>,
+    ranked_order: Option<Vec<TypeKey>>,
     entries: HashMap<EntryId, TypeKey>,
 }
 
@@ -217,6 +226,7 @@ impl FileTypeIndex {
             coverage: directory.coverage,
             telemetry,
             groups: BTreeMap::new(),
+            ranked_order: None,
             entries: HashMap::new(),
         };
         let mut pending = vec![root];
@@ -279,7 +289,9 @@ impl FileTypeIndex {
     }
 
     pub(crate) fn set_revision(&mut self, revision: Option<Revision>) {
-        self.scope.revision = revision;
+        if !self.is_remote() {
+            self.scope.revision = revision;
+        }
     }
 
     pub fn coverage(&self) -> Coverage {
@@ -295,6 +307,9 @@ impl FileTypeIndex {
     }
 
     pub fn rows(&self, metric: ByteMetric, sort: TypeSort) -> Vec<&FileTypeRow> {
+        if let Some(order) = &self.ranked_order {
+            return order.iter().map(|key| &self.groups[key]).collect();
+        }
         let mut rows: Vec<_> = self.groups.values().collect();
         match sort {
             TypeSort::Type => {}

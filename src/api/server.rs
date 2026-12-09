@@ -77,6 +77,8 @@ struct Shared {
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
+    selections: super::selection::Sessions,
+    type_sessions: super::type_sessions::Sessions,
     #[cfg(test)]
     reconcile_wait: Duration,
     #[cfg(test)]
@@ -100,6 +102,8 @@ impl Api {
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
+                selections: super::selection::Sessions::default(),
+                type_sessions: super::type_sessions::Sessions::default(),
                 #[cfg(test)]
                 reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
@@ -153,6 +157,25 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route("/v1/directory", post(directory_page))
+            .route("/v1/type-summary", post(type_summary))
+            .route("/v1/type-session/start", post(type_session_start))
+            .route("/v1/type-session/build", post(type_session_build))
+            .route("/v1/type-session/rank-start", post(type_rank_start))
+            .route("/v1/type-session/rank", post(type_rank))
+            .route("/v1/type-session/lookup", post(type_lookup))
+            .route("/v1/type-session/close", post(type_session_close))
+            .route("/v1/sorted-directory", post(sorted_directory))
+            .route("/v1/scoped-search", post(scoped_search))
+            .route("/v1/selection/start", post(selection_start))
+            .route("/v1/selection/append", post(selection_append))
+            .route("/v1/selection/finish", post(selection_finish))
+            .route("/v1/selection/finish-page", post(selection_finish_page))
+            .route("/v1/selection/page", post(selection_page))
+            .route("/v1/selection/inventory", post(selection_inventory))
+            .route("/v1/selection/close", post(selection_close))
+            .route("/v1/type-members", post(type_members))
+            .route("/v1/commit-chunk", post(commit_chunk))
             .route(
                 "/v1/search",
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
@@ -220,11 +243,27 @@ async fn observe_response(request: Request, next: Next) -> Response {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Failure {
+pub(super) enum Failure {
+    #[error("selection evidence is incomplete: {0}")]
+    SelectionIncomplete(&'static str),
+    #[error("type session is unavailable")]
+    MissingTypeSession,
+    #[error("type rank token is unavailable")]
+    MissingTypeRank,
+    #[error("selection session is unavailable")]
+    MissingSession,
+    #[error("too many selection sessions")]
+    SessionLimit,
+    #[error("too many type sessions")]
+    TypeSessionLimit,
     #[error("invalid indexed API request")]
     BadRequest,
     #[error("root is absent from this index")]
     MissingRoot,
+    #[error("directory is absent from this indexed root")]
+    MissingDirectory,
+    #[error("commit chunk is unavailable for this revision and ordinal")]
+    MissingCommitChunk,
     #[error("root is outside the configured refresh scope")]
     RefreshScope,
     #[error("index watermark changed; restart the query")]
@@ -243,6 +282,7 @@ impl From<index::Error> for Failure {
     fn from(error: index::Error) -> Self {
         match error {
             index::Error::Invalid(_) => Self::BadRequest,
+            index::Error::Conflict { .. } => Self::Changed,
             index::Error::LimitExceeded { .. } => Self::IndexLimit(error.to_string()),
             _ => {
                 eprintln!("zdirstat API: {error:?}");
@@ -256,7 +296,17 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::SelectionIncomplete(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "selection_incomplete")
+            }
+            Self::MissingSession => (StatusCode::NOT_FOUND, "missing_selection_session"),
+            Self::MissingTypeSession => (StatusCode::NOT_FOUND, "missing_type_session"),
+            Self::MissingTypeRank => (StatusCode::NOT_FOUND, "missing_type_rank"),
+            Self::SessionLimit => (StatusCode::TOO_MANY_REQUESTS, "selection_sessions_full"),
+            Self::TypeSessionLimit => (StatusCode::TOO_MANY_REQUESTS, "type_sessions_full"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
+            Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
+            Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
@@ -397,6 +447,443 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn type_session_start(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSessionStart>, JsonRejection>,
+) -> Result<Json<super::TypeSession>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let directory = api.inner.index.staging_directory().to_path_buf();
+    let watermark = request.watermark;
+    let stage = api
+        .read(move |read| {
+            if read.watermark() != request.watermark {
+                return Err(Failure::Changed);
+            }
+            let browse = read
+                .entry(&request.root, request.browse_id)?
+                .filter(|row| row.entry.kind == crate::snapshot::EntryKind::Directory)
+                .ok_or(Failure::MissingDirectory)?;
+            let reference = read
+                .root_reference(&request.root)?
+                .ok_or(Failure::MissingRoot)?;
+            Ok(index::type_stage::TypeStage::new(
+                &directory,
+                request.root,
+                browse,
+                request.watermark,
+                reference,
+            )?)
+        })
+        .await?;
+    Ok(Json(super::TypeSession {
+        session: api.inner.type_sessions.insert(stage, watermark)?,
+        watermark,
+    }))
+}
+async fn type_session_build(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeBuildRequest>, JsonRejection>,
+) -> Result<Json<index::type_stage::TypeBuildPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .build(&read, request.after, &|| stop.load(Ordering::Relaxed))
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn type_rank_start(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeRankStart>, JsonRejection>,
+) -> Result<Json<super::TypeRankToken>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let (watermark, token) = api
+        .read(move |read| {
+            let token = stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .rank_start(&read, request.spec)?;
+            Ok((read.watermark(), token))
+        })
+        .await?;
+    Ok(Json(super::TypeRankToken { watermark, token }))
+}
+async fn type_rank(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeRankRequest>, JsonRejection>,
+) -> Result<Json<index::type_stage::TypeRankPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            if !stage.has_rank(request.token) {
+                return Err(Failure::MissingTypeRank);
+            }
+            stage
+                .rank_step(&read, request.token, request.offset, &|| {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn type_lookup(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeLookupRequest>, JsonRejection>,
+) -> Result<Json<super::TypeLookup>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let (watermark, rows) = api
+        .read(move |read| {
+            let rows = stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .lookup(&read, request.keys)?;
+            Ok((read.watermark(), rows))
+        })
+        .await?;
+    Ok(Json(super::TypeLookup { watermark, rows }))
+}
+async fn type_session_close(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSessionRef>, JsonRejection>,
+) -> Result<Json<super::TypeClosed>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let watermark = api.inner.type_sessions.remove(&request.session)?;
+    Ok(Json(super::TypeClosed {
+        watermark,
+        closed: true,
+    }))
+}
+
+async fn selection_start(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionStart>, JsonRejection>,
+) -> Result<Json<super::SelectionSession>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let directory = api.inner.index.staging_directory().to_path_buf();
+    let stage = api
+        .read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            Ok(index::selection::SelectionStage::new(
+                &directory,
+                request.root,
+                request.root_identity,
+                request.watermark,
+            )?)
+        })
+        .await?;
+    Ok(Json(super::SelectionSession {
+        session: api.inner.selections.insert(stage)?,
+    }))
+}
+async fn selection_append(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionAppend>, JsonRejection>,
+) -> Result<Json<super::SelectionOffset>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.marks.is_empty() || request.marks.len() > MAX_QUERY_PAGE as usize {
+        return Err(Failure::BadRequest);
+    }
+    let stage = api.inner.selections.get(&request.session)?;
+    let next = api
+        .read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            stage.check_revision(&read)?;
+            stage.append(request.offset, &request.marks)?;
+            Ok(stage.count())
+        })
+        .await?;
+    Ok(Json(super::SelectionOffset { next }))
+}
+async fn selection_finish(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionSession>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionResult>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .resolve(&read)
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn selection_finish_page(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionPageRequest>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionFinishPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            stage
+                .resolve_page(&read, request.offset, request.limit, &|| {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+
+async fn selection_page(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionPageRequest>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .page(&read, request.offset, request.limit)
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn selection_inventory(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionInventoryRequest>, JsonRejection>,
+) -> Result<Json<index::selection::InventoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            Ok(
+                stage.inventory_with(&read, request.after, request.limit, &|| {
+                    stop.load(Ordering::Relaxed)
+                }),
+            )
+        })
+        .await?;
+    match result {
+        Ok(page) => Ok(Json(page)),
+        Err(index::selection::InventoryError::Index(error)) => Err(error.into()),
+        Err(index::selection::InventoryError::Incomplete(reason)) => {
+            Err(Failure::SelectionIncomplete(reason))
+        }
+        Err(index::selection::InventoryError::Cancelled) => Err(Failure::BadRequest),
+    }
+}
+
+async fn selection_close(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionSession>, JsonRejection>,
+) -> Result<Json<bool>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    api.inner.selections.remove(&request.session)?;
+    Ok(Json(true))
+}
+
+async fn scoped_search(
+    State(api): State<Api>,
+    request: Result<Json<super::ScopedSearchRequest>, JsonRejection>,
+) -> Result<Json<super::ScopedSearchPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
+        return Err(Failure::BadRequest);
+    }
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            Ok(super::scoped_search::search(&read, request, &|| {
+                stop.load(Ordering::Relaxed)
+            }))
+        })
+        .await?;
+    match result {
+        Ok(Some(page)) => Ok(Json(page)),
+        Ok(None) => Err(Failure::MissingDirectory),
+        Err(report::Error::Changed { .. } | report::Error::Restart) => Err(Failure::Changed),
+        Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
+        Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
+        Err(error) => {
+            eprintln!("zdirstat API scoped search: {error:?}");
+            Err(Failure::Internal)
+        }
+    }
+}
+
+async fn sorted_directory(
+    State(api): State<Api>,
+    request: Result<Json<super::SortedDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::SortedDirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+        || (request.last && (request.after.is_some() || request.before.is_some()))
+    {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::sorted_directory::sorted_directory(&read, &request)?
+                .ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
+}
+
+async fn type_summary(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSummaryRequest>, JsonRejection>,
+) -> Result<Json<super::TypeSummary>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::type_summary::summary(&read, &request)?.ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
+}
+
+async fn type_members(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeMembersRequest>, JsonRejection>,
+) -> Result<Json<super::TypeMembers>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || request.keys.is_empty()
+        || request.keys.len() > MAX_QUERY_PAGE as usize
+    {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::type_summary::members(&read, &request)?.ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
+}
+
+async fn directory_page(
+    State(api): State<Api>,
+    request: Result<Json<super::DirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::DirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let page = api
+        .read(move |read| {
+            let watermark = read.watermark();
+            if request
+                .watermark
+                .is_some_and(|expected| expected != watermark)
+            {
+                return Err(Failure::Changed);
+            }
+            let reference_at = read
+                .root_reference(&request.root)?
+                .ok_or(Failure::MissingRoot)?;
+            let directory = match request.directory {
+                Some(id) => read.entry(&request.root, id)?,
+                None => read.by_path(&request.root, &request.root)?,
+            }
+            .filter(|indexed| indexed.entry.kind == crate::snapshot::EntryKind::Directory)
+            .ok_or(Failure::MissingDirectory)?;
+            let mut children = if let Some(before) = request.before {
+                read.children_before(&request.root, directory.entry.id, before, request.limit + 1)?
+            } else {
+                read.children_after(
+                    &request.root,
+                    directory.entry.id,
+                    request.after,
+                    request.limit + 1,
+                )?
+            };
+            let overflow = children.len() > request.limit as usize;
+            if overflow {
+                children.pop();
+            }
+            if request.before.is_some() {
+                children.reverse();
+            }
+            let next = (request.before.is_some() || overflow)
+                .then(|| children.last().map(|child| child.entry.id))
+                .flatten();
+            let previous = (request.after.is_some() || (request.before.is_some() && overflow))
+                .then(|| children.first().map(|child| child.entry.id))
+                .flatten();
+            Ok(super::DirectoryPage {
+                watermark,
+                reference_at,
+                directory,
+                children,
+                next,
+                previous,
+            })
+        })
+        .await?;
+    Ok(Json(page))
+}
+
+async fn commit_chunk(
+    State(api): State<Api>,
+    request: Result<Json<super::CommitChunkRequest>, JsonRejection>,
+) -> Result<Json<super::CommitChunk>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let chunk = api
+        .read(move |read| {
+            let (encoded_bytes, data) = read
+                .commit_chunk(request.revision, request.ordinal)?
+                .ok_or(Failure::MissingCommitChunk)?;
+            Ok(super::CommitChunk {
+                revision: request.revision,
+                ordinal: request.ordinal,
+                encoded_bytes,
+                data,
+            })
+        })
+        .await?;
+    Ok(Json(chunk))
 }
 
 async fn query(

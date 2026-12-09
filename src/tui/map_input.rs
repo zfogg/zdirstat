@@ -68,6 +68,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         } else {
             self.tree_context().unwrap_or_else(|| {
                 if self.panels.focus() == Pane::Types {
+                    if self.remote_types && !self.remote_types_ready {
+                        return Context::Types;
+                    }
                     self.types
                         .as_ref()
                         .map_or(Context::Types, |panel| panel.context())
@@ -112,6 +115,9 @@ impl<R: FrameSource> MapApp<'_, R> {
             },
             Event::Resize(_, _) => Ok(Outcome::Redraw),
             Event::Paste(text) if self.panels.focus() == Pane::Types => {
+                if self.remote_types && !self.remote_types_ready {
+                    return Ok(Outcome::Wait);
+                }
                 if self.types.as_mut().is_some_and(|types| types.paste(&text)) {
                     Ok(Outcome::Redraw)
                 } else {
@@ -255,6 +261,9 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
             }
             _ if self.panels.focus() == Pane::Types => {
+                if self.remote_types && !self.remote_types_ready {
+                    return Ok(Outcome::Wait);
+                }
                 let pane = self.type_pane(area);
                 let vim = self.input.vim();
                 let intent = self.types.as_mut().map_or(TypeIntent::Unhandled, |types| {

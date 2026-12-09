@@ -759,7 +759,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             assert!(!export.exists());
         }
     }
-    for args in [&[][..], &["--tui"], &["--candidates"]] {
+    for args in [&[][..], &["--tui"]] {
         let result = render(root).args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
@@ -770,6 +770,19 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             "{error}"
         );
     }
+    let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["cleanup", "--candidates"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("permission denied")
+            && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

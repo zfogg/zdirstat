@@ -7,7 +7,11 @@ use std::{
 
 mod groups;
 pub(crate) mod metrics;
-pub use groups::{FileIcon, FileTypeIndex, FileTypeRow, TypeScope, TypeSort};
+pub use groups::{
+    FileIcon, FileTypeIndex, FileTypeRow, RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome,
+    RankedTypeRequest, RankedTypeSession, RankedTypeWindow, RankedTypeWorker, RemoteTypeError,
+    RemoteTypeReview, ResolvedRankedReview, TypeScope, TypeSort,
+};
 
 /// Native, lossless identity of a filename extension cohort.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
