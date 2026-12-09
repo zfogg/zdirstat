@@ -59,11 +59,6 @@ use crate::{
 const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 
-type PageSeek = (
-    Arc<paged_live::PagedSnapshot>,
-    Job<Result<paged_live::SeekResult, String>>,
-);
-
 #[cfg(test)]
 mod tests;
 
