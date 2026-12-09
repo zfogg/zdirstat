@@ -695,7 +695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.1",
  "proptest",
  "serde_core",
 ]
@@ -1515,7 +1515,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gotel"
 version = "0.14.4"
-source = "git+https://github.com/zfogg/gotel?rev=058ca7d7ed8602306ce20a5dff833a3375006136#058ca7d7ed8602306ce20a5dff833a3375006136"
+source = "git+https://github.com/zfogg/gotel?rev=a6753714247c8f9ca63f3ec1e9568ed06142587b#a6753714247c8f9ca63f3ec1e9568ed06142587b"
 dependencies = [
  "async-trait",
  "axum",
