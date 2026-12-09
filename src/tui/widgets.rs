@@ -67,6 +67,7 @@ pub struct MapApp<'a, R> {
     local_roots: Vec<Arc<Snapshot>>,
     root_index: usize,
     local_root_history: Vec<Option<RootHistory>>,
+    pub(super) indexed_page: bool,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
@@ -152,6 +153,11 @@ pub(super) enum Overlay {
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.options.theme = theme.into();
+        self.renderer.set_theme(theme);
+    }
+
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
         Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
     }
@@ -167,6 +173,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             local_roots: Vec::new(),
             root_index: 0,
             local_root_history: Vec::new(),
+            indexed_page: false,
             options,
             renderer,
             cached: None,
@@ -225,6 +232,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.local_root_history[self.root_index] = Some(history);
         }
         self.root_index = next;
+    }
+
+    pub(super) fn mark_indexed_page(&mut self) {
+        self.indexed_page = true;
     }
 
     fn has_breadcrumbs(&self) -> bool {
@@ -734,6 +745,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     summary
                 }
             };
+            let status = if self.indexed_page {
+                format!("Child page | {status}")
+            } else {
+                status
+            };
             text(buf, row(area, header_row), status, colors.base);
         }
         if area.height > 2 {
@@ -1157,6 +1173,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 key(Action::ToggleMark),
                 key(Action::FocusPrevious),
                 key(Action::ToggleHelp)
+            );
+        }
+        if self.indexed_page {
+            return format!(
+                "PgUp/PgDn Page | {} Open | Backspace Parent | {help}",
+                key(Action::Activate)
             );
         }
         let age = format!("{} Age", key(Action::ToggleAge));

@@ -83,6 +83,10 @@ impl AgeSummary {
         }
     }
 
+    pub(super) fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
     fn include_timestamp(&mut self, time: SystemTime, source: AgeSource) {
         self.timestamp = Some(self.timestamp.map_or(time, |current| match source {
             AgeSource::Modification => current.max(time),
@@ -141,7 +145,7 @@ pub struct ModificationBytes {
 impl ModificationBytes {
     pub fn for_directory(snapshot: &Snapshot, id: EntryId, metric: ByteMetric) -> Option<Self> {
         let dir = snapshot.entry(id)?;
-        if dir.kind != EntryKind::Directory {
+        if dir.kind != EntryKind::Directory || snapshot.indexed_age(id).is_some() {
             return None;
         }
         let total = dir.subtree_bytes.get(metric);

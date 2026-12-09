@@ -606,6 +606,24 @@ mod tests {
     }
 
     #[test]
+    fn indexed_projection_does_not_open_an_incomplete_tree() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("file"), b"data").unwrap();
+        let snapshot = NativeSnapshotProvider.open(root.path()).unwrap();
+        let mut app = MapApp::new(
+            &snapshot,
+            Options::default(),
+            TerminalMapSource::new(TerminalPalette {
+                theme: PaletteTheme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+        );
+        app.mark_indexed_page();
+        event(&mut app, KeyCode::F(2));
+        assert!(!app.panels.visible(Pane::Tree));
+    }
+
+    #[test]
     fn configured_root_switch_restores_each_tree_and_keeps_marks_scoped() {
         let fixture = tempfile::tempdir().unwrap();
         let roots: Vec<_> = ["first", "second"]

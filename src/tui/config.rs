@@ -93,6 +93,10 @@ impl ConfigView {
         view
     }
 
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.palette.theme = theme;
+    }
+
     pub(super) fn vim(&self) -> bool {
         self.input.vim()
     }

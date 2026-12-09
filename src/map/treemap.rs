@@ -142,7 +142,19 @@ impl<'a> Tree<'a> {
         let mut ages = HashMap::new();
         for entry in order.into_iter().rev() {
             let mut summary = AgeSummary::for_entry(entry, reference, age_source);
-            if entry.kind == EntryKind::Directory {
+            if let Some(age) = snapshot.indexed_age(entry.id) {
+                // The index stores timestamp extrema. A projected page has no
+                // per-file completeness evidence or byte-by-age distribution.
+                summary.mark_incomplete();
+                summary.observe(
+                    match age_source {
+                        AgeSource::Modification => age.modified,
+                        AgeSource::Birth => age.created,
+                    },
+                    reference,
+                    age_source,
+                );
+            } else if entry.kind == EntryKind::Directory {
                 for child in snapshot.children(entry.id) {
                     if age_source == AgeSource::Birth
                         || matches!(child.kind, EntryKind::File | EntryKind::Directory)

@@ -12,7 +12,10 @@ use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
     api::{Client, Error, Progress, RefreshPhase, RefreshReply, SnapshotResponse, StreamEvent},
-    index::{Commit, CompletedScan, CompletedSubtreeScan, EntryDelta, Revision, RootDelta},
+    index::{
+        Commit, CompletedScan, CompletedSubtreeScan, EntryDelta, MAX_SNAPSHOT_ENTRIES, Revision,
+        RootDelta,
+    },
     snapshot::{ByteAttribution, Coverage, Entry, EntryId, EntryKind, Snapshot, SnapshotTimes},
     telemetry::{self, Context, Outcome},
 };
@@ -28,6 +31,7 @@ const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
 #[derive(Clone, Default)]
 pub(super) struct LiveView {
     pub snapshot: Option<Arc<Snapshot>>,
+    pub snapshot_limit: bool,
     pub revision: Option<Revision>,
     pub progress: Option<Progress>,
     pub connected: bool,
@@ -106,6 +110,12 @@ async fn follow(
             let response = fetch_snapshot(&client, &mut root, &canonical)
                 .with_context(operation.context().clone())
                 .await;
+            if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
+                operation.finish_result(&response);
+                state.snapshot_limit = true;
+                updates.send_replace(state);
+                return std::future::pending().await;
+            }
             let result = response
                 .map_err(FrameError::from)
                 .and_then(|response| replica.reset(&root, response));
@@ -234,6 +244,11 @@ async fn follow(
                         (time::Instant::now(), entries)
                     });
                     let result = replica.apply(&root, commit);
+                    if replica.entries.len() > MAX_SNAPSHOT_ENTRIES as usize {
+                        state.snapshot_limit = true;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
+                    }
                     if let Some((started, entries)) = measurement {
                         metrics::applied(entries, started.elapsed(), result.is_ok());
                     }

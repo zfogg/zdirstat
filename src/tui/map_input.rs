@@ -211,6 +211,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.input.clear();
             }
             _ if self.list.is_some() => return Ok(self.list_action(action, area)),
+            Action::ToggleTree if self.indexed_page => return Ok(Outcome::Wait),
             Action::ToggleTree => {
                 self.panels.toggle(Pane::Tree);
                 if self.panels.visible(Pane::Tree) {
