@@ -88,7 +88,7 @@ pub struct MapApp<'a, R> {
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
-    remote_types: bool,
+    pub(super) remote_types: bool,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,

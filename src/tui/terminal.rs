@@ -83,6 +83,20 @@ struct Workspace {
     tree_requests: VecDeque<DirectoryFetch>,
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, String>)>>,
     tree_search: Option<TreeSearchJob>,
+    type_job: Option<(
+        TypeLoadKey,
+        Job<Result<crate::file_type::FileTypeIndex, String>>,
+    )>,
+    type_failed: Option<TypeLoadKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TypeLoadKey {
+    source: PathBuf,
+    source_object: Option<crate::snapshot::ObjectId>,
+    browse: crate::snapshot::EntryId,
+    browse_object: Option<crate::snapshot::ObjectId>,
+    revision: Revision,
 }
 
 struct EditRefresh {
@@ -819,6 +833,74 @@ fn event_loop<R: FrameSource>(
                 });
             }
         }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && map.remote_tree.is_some()
+        {
+            if !map.remote_types {
+                map.enable_remote_types();
+            }
+            if let Some((key, job)) = &workspace.type_job
+                && let Some(result) = job.poll()?
+            {
+                let key = key.clone();
+                workspace.type_job = None;
+                match result {
+                    Ok(index) => {
+                        let _ = map.install_remote_types(index);
+                    }
+                    Err(error) => {
+                        workspace.type_failed = Some(key);
+                        workspace.file_message = Some(format!("File types unavailable: {error}"));
+                    }
+                }
+                dirty = true;
+            }
+            let source = map.snapshot.root();
+            let browse = map.snapshot.entry(map.state.browse_root());
+            if map.panels.visible(super::panels::Pane::Types)
+                && workspace.type_job.is_none()
+                && let (Some(browse), Some(revision), Some(client)) =
+                    (browse, map.revision, workspace.client.clone())
+            {
+                let key = TypeLoadKey {
+                    source: source.path.clone(),
+                    source_object: source.object,
+                    browse: browse.id,
+                    browse_object: browse.object,
+                    revision,
+                };
+                let current = map.types.as_ref().is_some_and(|panel| {
+                    let scope = panel.index().scope();
+                    panel.index().is_remote()
+                        && scope.revision == Some(revision)
+                        && scope.root == browse.id
+                        && scope.source == source.path
+                        && scope.source_object == source.object
+                        && scope.browse_path == browse.path
+                        && scope.browse_object == browse.object
+                });
+                if !current && workspace.type_failed.as_ref() != Some(&key) {
+                    let source = source.clone();
+                    let browse = browse.clone();
+                    workspace.type_job = Some((
+                        key,
+                        Job::start(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|error| error.to_string())
+                                .and_then(|runtime| {
+                                    runtime
+                                        .block_on(crate::file_type::FileTypeIndex::fetch_remote(
+                                            &client, &source, &browse, revision,
+                                        ))
+                                        .map_err(|error| error.to_string())
+                                })
+                        })?,
+                    ));
+                }
+            }
+        }
         if let Some(workspace) = &mut workspace {
             if let Some(job) = &workspace.desktop_open
                 && let Some(result) = job.poll()?
@@ -1093,6 +1175,7 @@ fn event_loop<R: FrameSource>(
                 workspace.search_open
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
+                    || workspace.type_job.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
