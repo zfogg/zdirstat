@@ -388,8 +388,9 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-keyboard-more-") as temp:
 
 
 def pick(name):
-    for y, line in enumerate(screen().splitlines(), 1):
-        i = line.find("|" + name)
+    label = "|" + name
+    for y, line in enumerate(expect(label).splitlines(), 1):
+        i = line.find(label)
         if i >= 0:
             x = i + 2
             raw(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
@@ -440,7 +441,7 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-marked-pty-") as temp:
         key("Delete")
         review = expect("[No]")
         assert "3 targets" in review and "3 files" in review
-        assert review.count(str(child)) == 1
+        assert review.count(child.name) == 1
         key("Enter")
         expect("Tab Mark")
         assert len(list(root.rglob("*.txt"))) == 4

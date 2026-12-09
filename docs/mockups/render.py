@@ -277,20 +277,21 @@ def overview(show_help=False):
     tile(s, 30, 21, 43, 1, "tmp", "4.0 GiB", "#EEC08A", "░")
     s.box(74, 7, 30, 16, "panel")
     for row, text, color in (
-        (8, "SELECTED DIRECTORY", "cyan"),
-        (9, "/srv/projects", "fg"),
-        (11, "48.0 GiB allocated", "fg"),
-        (12, "49.8 GiB apparent", "dim"),
-        (13, "642,181 files", "fg"),
-        (14, "19,382 directories", "fg"),
-        (15, "Modified 14 min ago", "dim"),
-        (17, "Largest child", "dim"),
-        (18, "api/target · 18.0 GiB", "fg"),
+        (8, "/srv/projects", "cyan"),
+        (9, "App: 49.8 GiB", "fg"),
+        (10, "Alloc: 48.0 GiB", "fg"),
+        (11, "Items: 642 files, 193 dirs", "fg"),
+        (12, "Coverage: complete", "dim"),
+        (14, "Modified:", "dim"),
+        (15, "2026-12-09 03:03:00", "fg"),
+        (16, "14 minutes ago", "dim"),
+        (17, "Largest child:", "dim"),
+        (18, "api  18.0 GiB", "fg"),
         (20, "Selection", "cyan"),
         (21, "2 files | 1 directory", "fg"),
         (22, "Allocated 3.2 GiB", "fg"),
     ):
-        s.text(75, row, text, color, row in (8, 9))
+        s.text(75, row, text, color, row == 8)
     s.text(
         1,
         23,
