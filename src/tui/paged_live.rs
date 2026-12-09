@@ -93,42 +93,6 @@ impl IssueFragment {
     }
 }
 
-#[cfg(test)]
-mod semantic_fragment_tests {
-    use super::{IssueFragment, valid_fragment_length};
-
-    #[test]
-    fn validates_fragment_offsets_limits_and_split_utf8() {
-        let mut issue = IssueFragment {
-            length: 4,
-            offset: 0,
-            utf8_tail: Vec::new(),
-        };
-        issue.chunk(0, "61e282").unwrap();
-        assert_eq!(issue.utf8_tail, [0xe2, 0x82]);
-        issue.chunk(3, "ac").unwrap();
-        assert_eq!(issue.offset, issue.length);
-        assert!(issue.utf8_tail.is_empty());
-        assert!(issue.chunk(3, "61").is_err());
-        let mut invalid = IssueFragment {
-            length: 2,
-            offset: 0,
-            utf8_tail: Vec::new(),
-        };
-        assert!(invalid.chunk(0, "ff61").is_err());
-        assert!(invalid.chunk(0, &"00".repeat(65537)).is_err());
-    }
-
-    #[test]
-    fn fragment_length_matches_writer_and_protocol_boundaries() {
-        assert!(!valid_fragment_length(64 * 1024));
-        assert!(valid_fragment_length(64 * 1024 + 1));
-        assert!(valid_fragment_length(32 * 1024 * 1024 - 1));
-        assert!(!valid_fragment_length(32 * 1024 * 1024));
-        assert!(!valid_fragment_length(32 * 1024 * 1024 + 1));
-    }
-}
-
 async fn apply_semantic_revision(
     client: &Client,
     stream: &mut Subscription,
@@ -1588,4 +1552,40 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
         Vec::new(),
     )?
     .with_indexed_ages(ages))
+}
+
+#[cfg(test)]
+mod semantic_fragment_tests {
+    use super::{IssueFragment, valid_fragment_length};
+
+    #[test]
+    fn validates_fragment_offsets_limits_and_split_utf8() {
+        let mut issue = IssueFragment {
+            length: 4,
+            offset: 0,
+            utf8_tail: Vec::new(),
+        };
+        issue.chunk(0, "61e282").unwrap();
+        assert_eq!(issue.utf8_tail, [0xe2, 0x82]);
+        issue.chunk(3, "ac").unwrap();
+        assert_eq!(issue.offset, issue.length);
+        assert!(issue.utf8_tail.is_empty());
+        assert!(issue.chunk(3, "61").is_err());
+        let mut invalid = IssueFragment {
+            length: 2,
+            offset: 0,
+            utf8_tail: Vec::new(),
+        };
+        assert!(invalid.chunk(0, "ff61").is_err());
+        assert!(invalid.chunk(0, &"00".repeat(65537)).is_err());
+    }
+
+    #[test]
+    fn fragment_length_matches_writer_and_protocol_boundaries() {
+        assert!(!valid_fragment_length(64 * 1024));
+        assert!(valid_fragment_length(64 * 1024 + 1));
+        assert!(valid_fragment_length(32 * 1024 * 1024 - 1));
+        assert!(!valid_fragment_length(32 * 1024 * 1024));
+        assert!(!valid_fragment_length(32 * 1024 * 1024 + 1));
+    }
 }

@@ -969,7 +969,6 @@ pub fn run_map_configured(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "Compatibility launch settings")]
 pub fn run_map_configured_at(
     snapshots: Vec<Snapshot>,
     options: Options,
