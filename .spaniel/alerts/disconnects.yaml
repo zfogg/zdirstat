@@ -1,0 +1,50 @@
+version: 1
+id: zdirstat-stream-disconnects
+name: zdirstat repeated stream disconnects
+query: |
+  WITH samples AS (
+    SELECT
+      series_key,
+      start_timestamp_ns,
+      timestamp_ns,
+      aggregation_temporality,
+      value,
+      lag(value) OVER (
+        PARTITION BY
+          service_name,
+          series_key,
+          attributes,
+          start_timestamp_ns
+        ORDER BY timestamp_ns
+      ) AS previous
+    FROM metrics
+    WHERE
+      service_name IN ('zdirstat-server', 'zdirstat-tui')
+      AND name = 'zdirstat.stream.disconnects'
+      AND timestamp_ns >= epoch_ns(current_timestamp) - 600000000000
+  )
+  SELECT
+    coalesce(
+      sum(
+        CASE
+          WHEN lower(aggregation_temporality) = 'delta' THEN value
+          WHEN previous IS NOT NULL THEN greatest(value - previous, 0)
+          WHEN start_timestamp_ns >= epoch_ns(current_timestamp) - 300000000000
+          THEN value
+          ELSE 0
+        END
+      ),
+      0
+    ) AS value
+  FROM samples
+  WHERE
+    timestamp_ns >= epoch_ns(current_timestamp) - 300000000000
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 3
+pending_for: 1m
+cooldown: 5m
+severity: warning
+annotations:
+  description: More than three unexpected stream disconnects in five minutes. Normal stream closure is excluded.

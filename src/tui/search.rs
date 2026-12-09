@@ -8,6 +8,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::Event;
@@ -27,6 +28,7 @@ use crate::{
     palette::TerminalPalette,
     query::{self, Backend, Filters, Hit, Page, Query, View},
     snapshot::{EntryId, EntryKind, Snapshot},
+    telemetry::{self, Context as TraceContext},
 };
 
 use super::{
@@ -35,6 +37,8 @@ use super::{
     terminal::run_query,
     widgets::path_header,
 };
+
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 type Result<T> = std::result::Result<T, query::Error>;
 
@@ -90,14 +94,14 @@ enum Reply {
 }
 
 struct Worker {
-    jobs: Sender<Request>,
+    jobs: Option<Sender<(Request, TraceContext)>>,
     results: Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Worker {
     fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
-        let (jobs, next) = mpsc::channel();
+        let (jobs, next) = mpsc::channel::<(Request, TraceContext)>();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -105,7 +109,8 @@ impl Worker {
             .name("zdirstat-query".into())
             .spawn(move || {
                 let cancelled = || stop.load(Ordering::Relaxed);
-                while let Ok(job) = next.recv() {
+                while let Ok((job, context)) = next.recv() {
+                    let _attached = context.attach();
                     let reply = match job {
                         Request::Page(query, limit, cursor) => {
                             Reply::Page(backend.page(&query, limit, cursor.as_deref(), &cancelled))
@@ -124,7 +129,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            jobs,
+            jobs: Some(jobs),
             results,
             cancelled,
         })
@@ -132,7 +137,11 @@ impl Worker {
 
     fn submit(&self, command: Request) -> io::Result<()> {
         self.cancelled.store(false, Ordering::Relaxed);
-        self.jobs.send(command).map_err(io::Error::other)
+        self.jobs
+            .as_ref()
+            .expect("the search worker is open until drop")
+            .send((command, TraceContext::current()))
+            .map_err(io::Error::other)
     }
 
     fn cancel(&self) {
@@ -151,6 +160,21 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel();
+        drop(self.jobs.take());
+        if telemetry::enabled() {
+            // Allow a cancelled query to finish its spans before terminal
+            // teardown and provider shutdown, even when the reply is unused.
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            while Instant::now() < deadline {
+                if self
+                    .results
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
     }
 }
 

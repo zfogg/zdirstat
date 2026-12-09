@@ -31,6 +31,7 @@ use super::{
     live::{LiveFeed, LiveView},
     native_open,
     search::SearchPane,
+    terminal_metrics as metrics,
     volumes::VolumeView,
     widgets::RootHistory,
 };
@@ -39,9 +40,11 @@ use crate::{
     cleanup::{CleanupMode, CleanupSelection, FilesystemMark},
     config::{Config, Scope},
     index::Revision,
+    operation_metrics::measured,
     palette::TerminalPalette,
     query::{self, Query, View},
     snapshot::Snapshot,
+    telemetry::{self, KeyValue},
 };
 
 const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
@@ -269,28 +272,33 @@ pub(super) fn run_volume(
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    with_terminal("the volume inspector", false, |terminal, session| {
-        let workspace = Workspace {
-            volume: Some(volume),
-            volume_open: true,
-            ..Workspace::default()
-        };
-        let options = Options {
-            glyphs,
-            mouse: false,
-            ..Options::default()
-        };
-        event_loop::<TerminalMapSource>(
-            terminal,
-            session,
-            None,
-            options,
-            None,
-            Some((workspace, None, palette)),
-            vim,
-            fps,
-        )
-    })
+    with_terminal(
+        "the volume inspector",
+        "volumes",
+        false,
+        |terminal, session| {
+            let workspace = Workspace {
+                volume: Some(volume),
+                volume_open: true,
+                ..Workspace::default()
+            };
+            let options = Options {
+                glyphs,
+                mouse: false,
+                ..Options::default()
+            };
+            event_loop::<TerminalMapSource>(
+                terminal,
+                session,
+                None,
+                options,
+                None,
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 pub(super) fn run_query(
@@ -301,25 +309,30 @@ pub(super) fn run_query(
     vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
-    with_terminal("indexed search", options.mouse, |terminal, session| {
-        let workspace = Workspace {
-            client,
-            search: Some(search),
-            search_open: true,
-            starts_in_search: true,
-            ..Workspace::default()
-        };
-        event_loop(
-            terminal,
-            session,
-            None,
-            options,
-            None,
-            Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
-            vim,
-            fps,
-        )
-    })
+    with_terminal(
+        "indexed search",
+        "search",
+        options.mouse,
+        |terminal, session| {
+            let workspace = Workspace {
+                client,
+                search: Some(search),
+                search_open: true,
+                starts_in_search: true,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 /// Open an interactive terminal over an existing immutable snapshot.
@@ -338,7 +351,7 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    with_terminal("the disk map", options.mouse, |terminal, session| {
+    with_terminal("the disk map", "map", options.mouse, |terminal, session| {
         let mut app = MapApp::new(snapshot, options, renderer);
         app.set_vim(vim);
         event_loop(
@@ -433,7 +446,7 @@ fn configured_map(
     local: Option<LocalCleanup>,
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    with_terminal("the disk map", options.mouse, |terminal, session| {
+    with_terminal("the disk map", "map", options.mouse, |terminal, session| {
         let mut app = MapApp::shared(Arc::new(snapshot.clone()), options, renderer);
         app.set_vim(vim);
         app.set_config_available(true);
@@ -501,7 +514,7 @@ pub fn run_indexed_with_local_files(
         "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
         client.endpoint()
     );
-    with_terminal(&name, options.mouse, |terminal, session| {
+    with_terminal(&name, "indexed_map", options.mouse, |terminal, session| {
         let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
         let workspace = Workspace {
             client: Some(client),
@@ -524,25 +537,72 @@ pub fn run_indexed_with_local_files(
 
 fn with_terminal(
     view: &str,
+    pane: &'static str,
     mouse: bool,
     run: impl FnOnce(
         &mut Terminal<CrosstermBackend<io::Stdout>>,
         &mut Session,
     ) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
+    let operation =
+        telemetry::operation_with_attributes("tui.session", &[KeyValue::new("tui.pane", pane)]);
+    let attached = operation.attach();
+    let result = (|| {
+        let (mut session, mut terminal) = measured("tui.startup", || {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::other(format!(
+                    "{view} requires an interactive terminal"
+                )));
+            }
+            let mut session = Session::default();
+            #[cfg(windows)]
+            {
+                session.console = Some(super::console_modes::ConsoleModes::capture()?);
+            }
+            session.enter(mouse)?;
+            let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            Ok((session, terminal))
+        })?;
+        let result = run(&mut terminal, &mut session);
+        let restored = session.restore();
+        result.and(restored.map_err(Into::into))
+    })();
+    drop(attached);
+    operation.finish_result(&result);
+    result
+}
+
+fn surface<R: FrameSource>(
+    app: Option<&MapApp<'_, R>>,
+    workspace: Option<&Workspace>,
+    config_open: bool,
+) -> &'static str {
+    if config_open {
+        return "config";
     }
-    let mut session = Session::default();
-    #[cfg(windows)]
-    {
-        session.console = Some(super::console_modes::ConsoleModes::capture()?);
+    if let Some(workspace) = workspace {
+        if workspace.review.is_some() {
+            return "review";
+        }
+        if workspace.volume_open {
+            return "volumes";
+        }
+        if workspace.candidates_open {
+            return "candidates";
+        }
+        if workspace.search_open {
+            return "search";
+        }
     }
-    session.enter(mouse)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run(&mut terminal, &mut session);
-    let restored = session.restore();
-    result.and(restored.map_err(Into::into))
+    app.map_or("map", |map| match map.context() {
+        Context::Entries => "entries",
+        Context::Details => "details",
+        _ => match map.panels.focus() {
+            super::panels::Pane::Map => "map",
+            super::panels::Pane::Tree => "tree",
+            super::panels::Pane::Types => "types",
+        },
+    })
 }
 
 #[expect(
@@ -576,7 +636,10 @@ fn event_loop<R: FrameSource>(
     let mut next_draw = Instant::now();
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
+    let mut previous_pane = None;
+    metrics::viewport(area.width, area.height);
     loop {
+        let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
         if let Some(map) = &mut app {
             dirty |= map.poll_tree_cleanup();
         }
@@ -586,7 +649,7 @@ fn event_loop<R: FrameSource>(
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             live_state = feed.view.borrow_and_update().clone();
-            dirty = true;
+            metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace {
             if let Some(job) = &workspace.desktop_open
@@ -732,6 +795,11 @@ fn event_loop<R: FrameSource>(
                 dirty = true;
             }
         }
+        let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if previous_pane != Some(pane) {
+            metrics::enter(pane);
+            previous_pane = Some(pane);
+        }
         let endpoint = workspace
             .as_ref()
             .and_then(|workspace| workspace.feed.as_ref())
@@ -771,7 +839,8 @@ fn event_loop<R: FrameSource>(
                 }
                 workspace.flags_changed = false;
             }
-            terminal.try_draw(|frame| -> io::Result<()> {
+            metrics::render(pane, || {
+                terminal.try_draw(|frame| -> io::Result<()> {
                 let current = frame.area();
                 if current != area {
                     area = current;
@@ -841,7 +910,11 @@ fn event_loop<R: FrameSource>(
                         Ok(())
                     }
                 }
+            })
             })?;
+            if endpoint.is_some() && !config_open {
+                metrics::displayed(app.as_ref().and_then(|map| map.revision));
+            }
             dirty = false;
             next_draw = now + interval;
         }
@@ -869,7 +942,9 @@ fn event_loop<R: FrameSource>(
             continue;
         }
         let event = event::read()?;
+        let kind = metrics::event_kind(&event);
         if let Event::Resize(width, height) = event {
+            metrics::viewport(width, height);
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
             body = if endpoint.is_some() {
@@ -879,7 +954,7 @@ fn event_loop<R: FrameSource>(
             };
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-            match view.event(event) {
+            match metrics::input(pane, kind, || view.event(event)) {
                 Outcome::Quit => {
                     config_open = false;
                     if let Some(app) = &mut app {
@@ -887,7 +962,7 @@ fn event_loop<R: FrameSource>(
                     }
                     dirty = true;
                 }
-                Outcome::Redraw => dirty = true,
+                Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
                 _ => {}
             }
             vim = view.vim();
@@ -906,35 +981,41 @@ fn event_loop<R: FrameSource>(
         if let Some(workspace) = &mut workspace
             && let Some(review) = &mut workspace.review
         {
-            let outcome = review.event(&event)?;
+            let outcome = metrics::input(pane, kind, || review.event(&event))?;
             if outcome == Outcome::Quit {
                 workspace.review = None;
             }
-            dirty |= outcome != Outcome::Wait;
+            if outcome != Outcome::Wait {
+                metrics::invalidate(&mut dirty, pane);
+            }
             continue;
         }
         if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
-            let outcome = if let Some(volume) = &mut workspace.volume {
-                volume.event(&event)
-            } else if let Event::Key(key) = event {
-                if matches!(
-                    waiting_input.resolve(key, Context::Volumes),
-                    Some(Action::Quit | Action::Escape)
-                ) {
-                    Outcome::Quit
+            let outcome = metrics::input(pane, kind, || {
+                if let Some(volume) = &mut workspace.volume {
+                    volume.event(&event)
+                } else if let Event::Key(key) = event {
+                    if matches!(
+                        waiting_input.resolve(key, Context::Volumes),
+                        Some(Action::Quit | Action::Escape)
+                    ) {
+                        Outcome::Quit
+                    } else {
+                        Outcome::Wait
+                    }
                 } else {
-                    Outcome::Wait
+                    Outcome::Redraw
                 }
-            } else {
-                Outcome::Redraw
-            };
+            });
             if outcome == Outcome::Quit {
                 if app.is_none() {
                     return Ok(());
                 }
                 workspace.volume_open = false;
             }
-            dirty |= outcome != Outcome::Wait;
+            if outcome != Outcome::Wait {
+                metrics::invalidate(&mut dirty, pane);
+            }
             continue;
         }
         if let Some(workspace) = workspace
@@ -942,7 +1023,9 @@ fn event_loop<R: FrameSource>(
             .filter(|workspace| workspace.candidates_open)
         {
             if let Some(candidates) = &mut workspace.candidates {
-                let outcome = candidates.event(&event, &mut workspace.selection)?;
+                let outcome = metrics::input(pane, kind, || {
+                    candidates.event(&event, &mut workspace.selection)
+                })?;
                 workspace.flags_changed |= outcome == Outcome::Flag;
                 match outcome {
                     Outcome::Quit => {
@@ -955,13 +1038,15 @@ fn event_loop<R: FrameSource>(
                     Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
                     _ => {}
                 }
-                dirty |= outcome != Outcome::Wait;
+                if outcome != Outcome::Wait {
+                    metrics::invalidate(&mut dirty, pane);
+                }
             }
             continue;
         }
         if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
             if let Some(search) = &mut workspace.search {
-                match search.event(&event) {
+                match metrics::input(pane, kind, || search.event(&event)) {
                     Outcome::Quit => {
                         if let Some(app) = &mut app {
                             workspace.search_open = false;
@@ -984,19 +1069,23 @@ fn event_loop<R: FrameSource>(
         {
             dirty |= workspace.file_message.take().is_some();
         }
-        let outcome = if let Some(app) = &mut app {
-            app.event(event, body, aspect)?
-        } else if let Some(outcome) = waiting_help.event(&mut waiting_input, &event, Context::Map) {
-            outcome
-        } else if let Event::Key(key) = event {
-            match waiting_input.resolve(key, Context::Map) {
-                Some(Action::Quit | Action::Escape) => Outcome::Quit,
-                Some(Action::Config) => Outcome::Config,
-                _ => Outcome::Wait,
-            }
-        } else {
-            Outcome::Redraw
-        };
+        let outcome = metrics::input(pane, kind, || {
+            Ok::<_, FrameError>(if let Some(app) = &mut app {
+                app.event(event, body, aspect)?
+            } else if let Some(outcome) =
+                waiting_help.event(&mut waiting_input, &event, Context::Map)
+            {
+                outcome
+            } else if let Event::Key(key) = event {
+                match waiting_input.resolve(key, Context::Map) {
+                    Some(Action::Quit | Action::Escape) => Outcome::Quit,
+                    Some(Action::Config) => Outcome::Config,
+                    _ => Outcome::Wait,
+                }
+            } else {
+                Outcome::Redraw
+            })
+        })?;
         match outcome {
             Outcome::Wait => {}
             Outcome::Config => {
@@ -1011,7 +1100,7 @@ fn event_loop<R: FrameSource>(
                     dirty = true;
                 }
             }
-            Outcome::Redraw => dirty = true,
+            Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
             Outcome::Candidates => {
                 if let Some(workspace) = &mut workspace {
                     workspace

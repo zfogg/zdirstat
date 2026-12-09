@@ -1,9 +1,11 @@
 use super::{storage::*, *};
+use crate::operation_metrics::{Count, Level, Size, measured};
+use crate::telemetry::{self, KeyValue};
 use crate::{
     accounting::{incomplete, sum},
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug)]
@@ -100,13 +102,73 @@ impl Refresh {
     }
 }
 
+static COMMITS: Count = Count::new("zdirstat.index.commits", "{commit}");
+static BATCH_SIZE: Size = Size::new("zdirstat.index.batch.size", "{update}");
+static REJECTED: Count = Count::new("zdirstat.index.rejected", "{update}");
+static ROLLBACKS: Count = Count::new("zdirstat.index.rollbacks", "{transaction}");
+static REVISION: Level = Level::new("zdirstat.index.revision", "{revision}");
+
+type CommitResult = Result<(Option<Commit>, Vec<super::RejectedUpdate>), Error>;
+
 pub(super) fn commit<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
-) -> Result<(Option<Commit>, Vec<super::RejectedUpdate>), Error> {
-    let mut connection = connect(database, true, false)?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+) -> CommitResult {
+    measured("sqlite.commit", || {
+        let mut connection = connect(database, true, false)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !telemetry::enabled() {
+            return commit_transaction(tx, updates, isolate_rejections);
+        }
+        let mut count = 0;
+        let result = commit_transaction(
+            tx,
+            updates.into_iter().inspect(|_| count += 1),
+            isolate_rejections,
+        );
+        BATCH_SIZE.record(count, &[]);
+        match &result {
+            Ok((commit, rejected)) => {
+                for rejection in rejected {
+                    record_rejection(&rejection.error);
+                }
+                if !rejected.is_empty() {
+                    ROLLBACKS.add(
+                        rejected.len() as u64,
+                        &[KeyValue::new("rollback.scope", "savepoint")],
+                    );
+                }
+                if let Some(commit) = commit {
+                    COMMITS.add(1, &[]);
+                    REVISION.record(commit.revision.0, &[]);
+                }
+            }
+            Err(error) => {
+                ROLLBACKS.add(1, &[KeyValue::new("rollback.scope", "transaction")]);
+                if error.is_rejected_update() {
+                    record_rejection(error);
+                }
+            }
+        }
+        result
+    })
+}
+
+fn record_rejection(error: &Error) {
+    let reason = match error {
+        Error::Conflict { .. } => "conflict",
+        Error::Stale(_) => "stale",
+        _ => "invalid",
+    };
+    REJECTED.add(1, &[KeyValue::new("index.reason", reason)]);
+}
+
+fn commit_transaction<'a>(
+    tx: Transaction<'_>,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+) -> CommitResult {
     let mut writers = BTreeMap::new();
     let mut rejected = Vec::new();
     for (ticket, update) in updates {

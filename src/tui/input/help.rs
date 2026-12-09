@@ -9,6 +9,9 @@ use ratatui::{
 
 use super::{Action, Context, Direction, Group, Input, Shortcut, TOGGLE_HELP, normalize};
 use crate::tui::Outcome;
+use crate::{operation_metrics::Count, telemetry::KeyValue};
+
+static MODALS: Count = Count::new("zdirstat.tui.modals", "{transition}");
 
 /// A modal layered over the current view. The owner keeps its focus and draft
 /// in place and continues drawing/applying data updates underneath.
@@ -43,6 +46,13 @@ impl ShortcutHelp {
                 && input.resolve(*key, context) == Some(Action::ToggleHelp)
             {
                 self.open = true;
+                MODALS.add(
+                    1,
+                    &[
+                        KeyValue::new("tui.modal", "help"),
+                        KeyValue::new("tui.transition", "open"),
+                    ],
+                );
                 self.scroll = 0;
                 self.area = Rect::default();
                 input.clear();
@@ -74,6 +84,13 @@ impl ShortcutHelp {
         match action {
             Some(Action::ToggleHelp | Action::Escape) => {
                 self.open = false;
+                MODALS.add(
+                    1,
+                    &[
+                        KeyValue::new("tui.modal", "help"),
+                        KeyValue::new("tui.transition", "close"),
+                    ],
+                );
                 input.clear();
                 return Some(Outcome::Redraw);
             }

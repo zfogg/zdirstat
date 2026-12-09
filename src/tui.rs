@@ -18,6 +18,7 @@ mod search;
 mod selection;
 mod state;
 mod terminal;
+mod terminal_metrics;
 pub mod tree;
 mod tree_host;
 pub mod types;

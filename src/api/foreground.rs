@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io,
     num::NonZeroUsize,
     ops::ControlFlow,
@@ -15,22 +15,31 @@ use std::{
 
 use super::{Api, Progress, ReconcileCompletion, Refresh, RefreshPhase, RefreshReply};
 use crate::{
+    daemon::QUEUE_WAIT,
     index::{self, Index, IndexWriter, Submission},
+    operation_metrics::{Count, InFlight},
     scan::ScanEvent,
+    telemetry::{self, Context, KeyValue, Outcome},
 };
 
 const WAIT: Duration = Duration::from_millis(100);
+static ACTIVE: InFlight = InFlight::new("zdirstat.server.refresh.active", "{job}");
+static OBSERVATIONS: Count = Count::new("zdirstat.server.refresh.observations", "{observation}");
+static REFRESH_REQUESTS: Count = Count::new("zdirstat.server.refresh.requests", "{request}");
 
 /// Foreground on-demand scans. The managed runtime implements the same refresh
 /// boundary with watchers, reconciliation and service-owned scheduling.
 pub struct Foreground {
     roots: BTreeSet<PathBuf>,
-    pending: Mutex<BTreeMap<PathBuf, Request>>,
-    requests: mpsc::SyncSender<PathBuf>,
+    pending: Mutex<BTreeSet<PathBuf>>,
+    requests: mpsc::SyncSender<Request>,
     stop: AtomicBool,
 }
 
 struct Request {
+    root: PathBuf,
+    queued_at: Instant,
+    parent: Context,
     path: Option<PathBuf>,
     completion: Option<ReconcileCompletion>,
 }
@@ -40,7 +49,7 @@ impl Foreground {
         let (requests, queue) = mpsc::sync_channel(32);
         let runtime = Arc::new(Self {
             roots: roots.into_iter().collect(),
-            pending: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(BTreeSet::new()),
             requests,
             stop: AtomicBool::new(false),
         });
@@ -79,23 +88,34 @@ impl Foreground {
         completion: Option<ReconcileCompletion>,
     ) -> RefreshReply {
         if self.stop.load(Ordering::Relaxed) || !self.roots.contains(root) {
+            REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "busy")]);
             return RefreshReply::Busy;
         }
         let mut pending = self.pending.lock().expect("refresh queue mutex");
-        if pending.contains_key(root) {
+        if pending.contains(root) {
+            REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "coalesced")]);
             return RefreshReply::AlreadyPending;
         }
-        if self.requests.try_send(root.into()).is_err() {
+        let request = Request {
+            root: root.into(),
+            queued_at: Instant::now(),
+            parent: Context::current(),
+            path,
+            completion,
+        };
+        if self.requests.try_send(request).is_err() {
+            REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "busy")]);
             return RefreshReply::Busy;
         }
-        pending.insert(root.into(), Request { path, completion });
+        pending.insert(root.into());
+        REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "queued")]);
         RefreshReply::Queued
     }
 }
 
 pub struct ForegroundWorker {
     runtime: Arc<Foreground>,
-    queue: mpsc::Receiver<PathBuf>,
+    queue: mpsc::Receiver<Request>,
 }
 
 impl ForegroundWorker {
@@ -103,30 +123,42 @@ impl ForegroundWorker {
         let one = NonZeroUsize::MIN;
         let mut writer = IndexWriter::new(index.clone(), one, one);
         while !self.runtime.stop.load(Ordering::Relaxed) {
-            let root = match self.queue.recv_timeout(WAIT) {
-                Ok(root) => root,
+            let Request {
+                root,
+                queued_at,
+                parent,
+                path,
+                completion,
+            } = match self.queue.recv_timeout(WAIT) {
+                Ok(request) => request,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let path = self
-                .runtime
-                .pending
-                .lock()
-                .expect("refresh queue mutex")
-                .get(&root)
-                .and_then(|request| request.path.clone());
+            QUEUE_WAIT.record(
+                queued_at.elapsed().as_secs_f64(),
+                &[
+                    KeyValue::new("refresh.runtime", "foreground"),
+                    KeyValue::new("refresh.class", "requested"),
+                ],
+            );
+            let _active = ACTIVE.enter();
+            let operation = telemetry::operation_with_parent("server.refresh", &parent);
+            let attached = operation.attach();
             let result = self.refresh(&index, &mut writer, &api, &root, path.as_deref());
-            let completion = self
-                .runtime
+            drop(attached);
+            operation.finish(match &result {
+                Ok(()) => Outcome::Success,
+                Err(index::Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    Outcome::Cancelled
+                }
+                Err(_) => Outcome::Error,
+            });
+            self.runtime
                 .pending
                 .lock()
                 .expect("refresh queue mutex")
                 .remove(&root);
-            if let Some(Request {
-                completion: Some(completion),
-                ..
-            }) = completion
-            {
+            if let Some(completion) = completion {
                 let _ = completion.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
             }
             if let Err(error) = result {
@@ -157,6 +189,14 @@ impl ForegroundWorker {
             RefreshPhase::Failed
         };
         progress.message = result.as_ref().err().map(ToString::to_string);
+        OBSERVATIONS.add(
+            progress.observed,
+            &[KeyValue::new("observation.kind", "observed")],
+        );
+        OBSERVATIONS.add(
+            progress.issues,
+            &[KeyValue::new("observation.kind", "issue")],
+        );
         api.progress(progress);
         result
     }
