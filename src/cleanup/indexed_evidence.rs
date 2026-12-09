@@ -81,7 +81,8 @@ impl IndexedMarks {
             .into_temp_path();
         let connection = Connection::open(&file).map_err(database)?;
         connection.execute_batch(
-            "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL);",
+            "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE type_entries (id BLOB PRIMARY KEY, path BLOB UNIQUE NOT NULL);",
         ).map_err(database)?;
         Ok(Self {
             connection,
@@ -121,7 +122,12 @@ impl IndexedMarks {
                 }
             })
             .collect();
-        self.append(root, page.watermark, &marks)
+        let ids: Vec<_> = page
+            .entries
+            .iter()
+            .map(|member| member.indexed.entry.id)
+            .collect();
+        self.append_inner(root, page.watermark, &marks, Some(&ids))
     }
 
     /// Add one bounded source page atomically.
@@ -131,6 +137,16 @@ impl IndexedMarks {
         watermark: Revision,
         marks: &[SelectionMark],
     ) -> io::Result<()> {
+        self.append_inner(root, watermark, marks, None)
+    }
+
+    fn append_inner(
+        &mut self,
+        root: &Path,
+        watermark: Revision,
+        marks: &[SelectionMark],
+        ids: Option<&[EntryId]>,
+    ) -> io::Result<()> {
         if root != self.root || watermark != self.watermark {
             return Err(error("mark page has a different root or revision"));
         }
@@ -139,7 +155,7 @@ impl IndexedMarks {
         }
         let transaction = self.connection.transaction().map_err(database)?;
         let mut count = self.count;
-        for mark in marks {
+        for (index, mark) in marks.iter().enumerate() {
             if !mark.path.starts_with(root)
                 || mark.path == root
                 || mark
@@ -150,6 +166,40 @@ impl IndexedMarks {
                 return Err(error("mark is outside the selection root"));
             }
             let path = crate::index::native_path_key(&mark.path);
+            if let Some(ids) = ids {
+                let id = key(ids[index]);
+                let previous_path: Option<Vec<u8>> = transaction
+                    .query_row(
+                        "SELECT path FROM type_entries WHERE id = ?1",
+                        [id.as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database)?;
+                let previous_id: Option<Vec<u8>> = transaction
+                    .query_row(
+                        "SELECT id FROM type_entries WHERE path = ?1",
+                        [&path],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database)?;
+                if previous_path
+                    .as_ref()
+                    .is_some_and(|previous| *previous != path)
+                    || previous_id
+                        .as_deref()
+                        .is_some_and(|previous| previous != id)
+                {
+                    return Err(error("type member ID and path are inconsistent"));
+                }
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO type_entries(id, path) VALUES (?1, ?2)",
+                        params![id.as_slice(), &path],
+                    )
+                    .map_err(database)?;
+            }
             let previous: Option<Vec<u8>> = transaction
                 .query_row("SELECT data FROM marks WHERE path = ?1", [&path], |row| {
                     row.get(0)
