@@ -205,6 +205,7 @@ pub(super) async fn tree_search(
 pub(super) struct PagedSnapshot {
     pub snapshot: Snapshot,
     pub page: DirectoryPage,
+    pub request: DirectoryRequest,
 }
 
 #[derive(Clone, Default)]
@@ -411,6 +412,8 @@ pub(super) async fn fetch(
     client: &Client,
     mut request: DirectoryRequest,
 ) -> Result<PagedSnapshot, FrameError> {
+    let mut requested = request.clone();
+    requested.watermark = None;
     // A commit can land between the directory read and its ancestry read.
     // Retry with a fresh watermark without mixing data from the two reads.
     for _ in 0..3 {
@@ -464,7 +467,11 @@ pub(super) async fn fetch(
             result => result?,
         };
         let snapshot = projection(&page, ancestors.entries)?;
-        return Ok(PagedSnapshot { snapshot, page });
+        return Ok(PagedSnapshot {
+            snapshot,
+            page,
+            request: requested,
+        });
     }
     Err("indexed directory changed repeatedly while loading its page".into())
 }

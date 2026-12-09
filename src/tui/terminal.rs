@@ -32,7 +32,8 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
-    native_open, paged_live,
+    native_open,
+    paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
     terminal_metrics as metrics,
     tree::remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchResult},
@@ -61,6 +62,10 @@ mod tests;
 struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
+    paged: Option<PagedFeed>,
+    paged_view: PagedView,
+    page_loading: bool,
+    pending_page: Option<crate::api::DirectoryRequest>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -751,6 +756,37 @@ fn event_loop<R: FrameSource>(
             live_state = feed.view.borrow_and_update().clone();
             metrics::invalidate(&mut dirty, pane);
         }
+        if let Some(workspace) = &mut workspace
+            && let Some(feed) = &mut workspace.paged
+            && feed.view.has_changed().map_err(io::Error::other)?
+        {
+            let next = feed.view.borrow_and_update().clone();
+            let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed_frame
+                && let Some(frame) = &next.frame
+                && workspace
+                    .pending_page
+                    .as_ref()
+                    .is_none_or(|request| request == &frame.request)
+            {
+                live_state.snapshot = Some(Arc::new(frame.snapshot.clone()));
+                live_state.revision = Some(frame.page.watermark);
+                workspace.page_loading = false;
+                workspace.pending_page = None;
+                if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
+                    workspace.file_message = None;
+                }
+            }
+            live_state.connected = next.connected;
+            live_state.catching_up = next.refreshing;
+            live_state.problem = next.problem.clone();
+            workspace.paged_view = next;
+            metrics::invalidate(&mut dirty, pane);
+        }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(tree) = &mut map.remote_tree
         {
@@ -1115,10 +1151,18 @@ fn event_loop<R: FrameSource>(
             metrics::enter(pane);
             previous_pane = Some(pane);
         }
-        let endpoint = workspace
-            .as_ref()
-            .and_then(|workspace| workspace.feed.as_ref())
-            .map(|feed| feed.endpoint.clone());
+        let endpoint = workspace.as_ref().and_then(|workspace| {
+            workspace
+                .feed
+                .as_ref()
+                .map(|feed| feed.endpoint.clone())
+                .or_else(|| {
+                    workspace
+                        .paged
+                        .as_ref()
+                        .and_then(|_| workspace.client.as_ref().map(Client::endpoint))
+                })
+        });
         let now = Instant::now();
         if dirty && now >= next_draw {
             if let Some(snapshot) = live_state.snapshot.clone() {
@@ -1134,6 +1178,29 @@ fn event_loop<R: FrameSource>(
                     map.revision = live_state.revision;
                     map.help = std::mem::take(&mut waiting_help);
                     app = Some(map);
+                }
+            }
+            if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+                && workspace.paged.is_some()
+                && let (Some(revision), Some(browse)) = (
+                    map.revision,
+                    map.snapshot.entry(map.state.browse_root()).cloned(),
+                )
+            {
+                map.input.set_pages_available(true);
+                if let Some(tree) = &mut map.remote_tree {
+                    if tree.revision() != revision {
+                        let _ = tree.reset_revision(browse, revision);
+                        workspace.tree_requests.clear();
+                    }
+                } else if let Ok(tree) = super::tree::remote::RemoteTree::new_in_root(
+                    map.snapshot.root().path.clone(),
+                    browse,
+                    revision,
+                    options.metric,
+                ) {
+                    map.remote_tree = Some(tree);
+                    map.enable_remote_types();
                 }
             }
             if let Some(workspace) = &mut workspace {
@@ -1392,8 +1459,48 @@ fn event_loop<R: FrameSource>(
         if matches!(event, Event::Key(_))
             && let Some(workspace) = &mut workspace
         {
-            dirty |= workspace.file_message.take().is_some();
+            if !workspace.page_loading {
+                dirty |= workspace.file_message.take().is_some();
+            }
         }
+        if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &app, &event)
+            && workspace.paged.is_some()
+            && map.context() == Context::Map
+            && !map.help.is_open()
+            && !workspace.page_loading
+            && let Some(frame) = &workspace.paged_view.frame
+        {
+            let (after, before) = match map.input.map_page_action(*key) {
+                Some(Action::PageDown) => (frame.page.next, None),
+                Some(Action::PageUp) => (None, frame.page.previous),
+                _ => (None, None),
+            };
+            if after.is_some() || before.is_some() {
+                let request = crate::api::DirectoryRequest {
+                    root: frame.snapshot.root().path.clone(),
+                    directory: Some(frame.page.directory.entry.id),
+                    after,
+                    before,
+                    limit: 256,
+                    watermark: None,
+                };
+                workspace.paged.as_ref().unwrap().navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_loading = true;
+                workspace.file_message = Some("Loading indexed directory…".into());
+                dirty = true;
+                continue;
+            }
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.page_loading)
+            && app.as_ref().is_some_and(|map| !map.help.is_open())
+            && matches!(&event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
+        {
+            continue;
+        }
+        let previous_directory = app.as_ref().map(|map| map.state.root());
         let outcome = metrics::input(pane, kind, || {
             Ok::<_, FrameError>(if let Some(app) = &mut app {
                 app.event(event, body, aspect)?
@@ -1411,6 +1518,25 @@ fn event_loop<R: FrameSource>(
                 Outcome::Redraw
             })
         })?;
+        if let (Some(workspace), Some(map)) = (&mut workspace, &app)
+            && let Some(feed) = &workspace.paged
+            && let Some(previous) = previous_directory
+            && previous != map.state.root()
+        {
+            let request = crate::api::DirectoryRequest {
+                root: map.snapshot.root().path.clone(),
+                directory: Some(map.state.root()),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            feed.navigate(request.clone());
+            workspace.pending_page = Some(request);
+            workspace.page_loading = true;
+            workspace.file_message = Some("Loading indexed directory…".into());
+            dirty = true;
+        }
         match outcome {
             Outcome::Wait => {}
             Outcome::Config => {
