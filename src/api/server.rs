@@ -77,6 +77,7 @@ struct Shared {
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
+    selections: super::selection::Sessions,
     #[cfg(test)]
     reconcile_wait: Duration,
     #[cfg(test)]
@@ -100,6 +101,7 @@ impl Api {
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
+                selections: super::selection::Sessions::default(),
                 #[cfg(test)]
                 reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
@@ -157,6 +159,11 @@ impl Api {
             .route("/v1/type-summary", post(type_summary))
             .route("/v1/sorted-directory", post(sorted_directory))
             .route("/v1/scoped-search", post(scoped_search))
+            .route("/v1/selection/start", post(selection_start))
+            .route("/v1/selection/append", post(selection_append))
+            .route("/v1/selection/finish", post(selection_finish))
+            .route("/v1/selection/page", post(selection_page))
+            .route("/v1/selection/close", post(selection_close))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
             .route(
@@ -226,7 +233,11 @@ async fn observe_response(request: Request, next: Next) -> Response {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Failure {
+pub(super) enum Failure {
+    #[error("selection session is unavailable")]
+    MissingSession,
+    #[error("too many selection sessions")]
+    SessionLimit,
     #[error("invalid indexed API request")]
     BadRequest,
     #[error("root is absent from this index")]
@@ -253,6 +264,7 @@ impl From<index::Error> for Failure {
     fn from(error: index::Error) -> Self {
         match error {
             index::Error::Invalid(_) => Self::BadRequest,
+            index::Error::Conflict { .. } => Self::Changed,
             index::Error::LimitExceeded { .. } => Self::IndexLimit(error.to_string()),
             _ => {
                 eprintln!("zdirstat API: {error:?}");
@@ -266,6 +278,8 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::MissingSession => (StatusCode::NOT_FOUND, "missing_selection_session"),
+            Self::SessionLimit => (StatusCode::TOO_MANY_REQUESTS, "selection_sessions_full"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
             Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
             Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
@@ -409,6 +423,91 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn selection_start(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionStart>, JsonRejection>,
+) -> Result<Json<super::SelectionSession>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let directory = api.inner.index.staging_directory().to_path_buf();
+    let stage = api
+        .read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            Ok(index::selection::SelectionStage::new(
+                &directory,
+                request.root,
+                request.root_identity,
+                request.watermark,
+            )?)
+        })
+        .await?;
+    Ok(Json(super::SelectionSession {
+        session: api.inner.selections.insert(stage)?,
+    }))
+}
+async fn selection_append(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionAppend>, JsonRejection>,
+) -> Result<Json<super::SelectionOffset>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.marks.is_empty() || request.marks.len() > MAX_QUERY_PAGE as usize {
+        return Err(Failure::BadRequest);
+    }
+    let stage = api.inner.selections.get(&request.session)?;
+    let next = api
+        .read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            stage.check_revision(&read)?;
+            stage.append(request.offset, &request.marks)?;
+            Ok(stage.count())
+        })
+        .await?;
+    Ok(Json(super::SelectionOffset { next }))
+}
+async fn selection_finish(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionSession>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionResult>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .resolve(&read)
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn selection_page(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionPageRequest>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .page(&read, request.offset, request.limit)
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn selection_close(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionSession>, JsonRejection>,
+) -> Result<Json<bool>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    api.inner.selections.remove(&request.session)?;
+    Ok(Json(true))
 }
 
 async fn scoped_search(

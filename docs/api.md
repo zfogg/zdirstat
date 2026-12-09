@@ -153,3 +153,26 @@ with `Api::progress`. Validate listener settings and bind before reporting readi
 `Client::status` and compare its PID to the process they started. Pass a shutdown future to
 `BoundApi::serve` and drain the managed writer under the runtime's supervision.
 Service install and watcher policy are covered by [#6](https://github.com/zfogg/zdirstat/issues/6).
+
+## Staged indexed selections
+
+A selection session covers one indexed root and a required global watermark. `POST
+/v1/selection/start` takes `root`, `root_identity` and `watermark` and returns an opaque session ID.
+Append frozen `{path, object, kind, created}` marks with `/v1/selection/append`, passing the expected
+`offset`; each request accepts up to 512 marks and commits atomically. Batches are staged in a private
+temporary SQLite file beside the index, so the total number of marks does not need to fit in server memory. Repeating
+an accepted offset is rejected; clients must restart the session if they cannot determine whether an
+append succeeded. Duplicate paths are rejected. Close abandoned or completed sessions with
+`/v1/selection/close`; sessions expire after 30 minutes of inactivity, and the server admits at most
+64 sessions. Expired staging files are removed on subsequent session activity or server shutdown.
+Restarting the server discards sessions.
+
+`/v1/selection/finish` freezes the marks and returns their counts, unresolved count, and the indexed
+apparent and allocated totals. Outermost marked paths contribute once; their existing index attribution
+accounts for hard links. These are indexed usage figures, not reclaim estimates. An unresolved identity
+makes `identities_resolved` false and totals partial. `/v1/selection/page` accepts `session`, `offset`,
+and `limit` and returns bounded pages of marks with the matching indexed entry and its ancestry to the
+root, or an empty entry for an unresolved mark. Every page repeats `identities_resolved`. Do not treat
+partial evidence as an actionable review: even a complete indexed result requires the cleanup workflow
+to independently review and revalidate filesystem identities and scope. Each append, finish and page
+checks the watermark; a changed index returns HTTP 409 and the client must start again.

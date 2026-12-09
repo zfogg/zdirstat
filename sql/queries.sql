@@ -185,3 +185,12 @@ DELETE FROM scan_nodes WHERE position>=:first;
 
 -- name: PageScanNodes :many
 SELECT position,node FROM scan_nodes WHERE position>:after ORDER BY position LIMIT :limit;
+
+-- name: AppendSelectionMark :exec
+INSERT INTO selection_marks(position, path, mark) VALUES (:position, :path, :mark);
+
+-- name: ReadSelectionMark :one
+SELECT mark FROM selection_marks WHERE position = :position;
+
+-- name: FindSelectionMark :one
+SELECT mark FROM selection_marks WHERE path = :path;

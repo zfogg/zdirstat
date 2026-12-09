@@ -1144,6 +1144,156 @@ async fn scoped_search_stays_in_requested_root_and_browse_directory() {
     server.abort();
 }
 
+#[tokio::test]
+async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
+    use zdirstat::{
+        api::{SelectionAppend, SelectionPageRequest, SelectionStart},
+        index::selection::SelectionMark,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..300 {
+        fs::write(root.join(format!("file-{i:03}")), b"a").unwrap();
+    }
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan()]).unwrap();
+    let read = index.read().unwrap();
+    let identity = read.by_path(&root, &root).unwrap().unwrap().entry.object;
+    let rows = read.entries_after(&root, None, 512).unwrap();
+    let marks: Vec<_> = rows
+        .into_iter()
+        .filter(|e| e.entry.path != root)
+        .map(|row| SelectionMark {
+            path: row.entry.path,
+            object: row.entry.object,
+            kind: row.entry.kind,
+            created: row.entry.created_at,
+        })
+        .collect();
+    assert_eq!(marks.len(), 300);
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    for (i, chunk) in marks.chunks(100).enumerate() {
+        let ack = client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: (i * 100) as u64,
+                marks: chunk.to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ack.next, ((i + 1) * 100) as u64);
+    }
+    let summary = client.selection_finish(&session).await.unwrap();
+    assert!(summary.identities_resolved);
+    assert_eq!(summary.marks, 300);
+    assert_eq!(
+        summary.sizes.apparent,
+        zdirstat::snapshot::Bytes::Known(300)
+    );
+    let mut offset = 0;
+    loop {
+        let page = client
+            .selection_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset,
+                limit: 64,
+            })
+            .await
+            .unwrap();
+        for member in &page.members {
+            assert!(member.indexed.is_some());
+            assert_eq!(member.ancestry.last().unwrap().entry.path, root);
+        }
+        match page.next {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(offset, 256);
+    assert!(matches!(
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 300,
+                marks: vec![marks[0].clone()]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let blocked = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let mut invalid = marks[0].clone();
+    invalid.object = None;
+    client
+        .selection_append(&SelectionAppend {
+            session: blocked.session.clone(),
+            offset: 0,
+            marks: vec![invalid, marks[1].clone()],
+        })
+        .await
+        .unwrap();
+    let blocked_summary = client.selection_finish(&blocked).await.unwrap();
+    assert!(!blocked_summary.identities_resolved);
+    assert_eq!(blocked_summary.unresolved, 1);
+    let blocked_page = client
+        .selection_page(&SelectionPageRequest {
+            session: blocked.session.clone(),
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(!blocked_page.identities_resolved);
+    assert!(blocked_page.members[0].indexed.is_none());
+    assert!(blocked_page.members[1].indexed.is_some());
+    client.selection_close(&blocked).await.unwrap();
+    fs::write(root.join("new"), b"new").unwrap();
+    index.commit(&[scan()]).unwrap();
+    assert!(matches!(
+        client
+            .selection_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset: 0,
+                limit: 64
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(client.selection_close(&session).await.unwrap());
+    server.abort();
+}
+
 mod extensive {
     use super::*;
     use futures_util::StreamExt;

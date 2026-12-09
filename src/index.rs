@@ -4,6 +4,7 @@
 mod generated;
 mod queries;
 mod replay;
+pub mod selection;
 pub(crate) mod staging;
 mod storage;
 mod writer;
@@ -339,6 +340,13 @@ impl Index {
     /// Open a committed reader without creating, migrating or writing the index.
     pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
         storage::read(database.as_ref())
+    }
+
+    pub(crate) fn staging_directory(&self) -> &Path {
+        self.database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
     }
 
     pub fn read(&self) -> Result<Read, Error> {

@@ -4006,3 +4006,189 @@ impl<'a> PageScanNodesBuilder<'a, (i64, i64)> {
         PageScanNodes { after, limit }
     }
 }
+pub struct AppendSelectionMark<'a> {
+    position: i64,
+    path: &'a [u8],
+    mark: &'a [u8],
+}
+impl TypedQuery for AppendSelectionMark<'_> {
+    const NAME: &'static str = "AppendSelectionMark";
+    const SQL: &'static str =
+        r#"INSERT INTO selection_marks(position, path, mark) VALUES (:position, :path, :mark)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":path", &self.path),
+            (":mark", &self.mark),
+        ];
+        params
+    }
+}
+impl WriteQuery for AppendSelectionMark<'_> {}
+impl<'a> AppendSelectionMark<'a> {
+    pub const fn builder() -> AppendSelectionMarkBuilder<'a, ((), (), ())> {
+        AppendSelectionMarkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AppendSelectionMarkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Path, Mark> AppendSelectionMarkBuilder<'a, ((), Path, Mark)> {
+    pub fn position(self, position: i64) -> AppendSelectionMarkBuilder<'a, (i64, Path, Mark)> {
+        let ((), path, mark) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Mark> AppendSelectionMarkBuilder<'a, (Position, (), Mark)> {
+    pub fn path(
+        self,
+        path: &'a [u8],
+    ) -> AppendSelectionMarkBuilder<'a, (Position, &'a [u8], Mark)> {
+        let (position, (), mark) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Path> AppendSelectionMarkBuilder<'a, (Position, Path, ())> {
+    pub fn mark(
+        self,
+        mark: &'a [u8],
+    ) -> AppendSelectionMarkBuilder<'a, (Position, Path, &'a [u8])> {
+        let (position, path, ()) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a> AppendSelectionMarkBuilder<'a, (i64, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> AppendSelectionMark<'a> {
+        let (position, path, mark) = self.fields;
+        AppendSelectionMark {
+            position,
+            path,
+            mark,
+        }
+    }
+}
+pub struct ReadSelectionMarkRow {
+    pub mark: Vec<u8>,
+}
+impl ReadSelectionMarkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { mark: row.get(0)? })
+    }
+}
+pub struct ReadSelectionMark {
+    position: i64,
+}
+impl TypedQuery for ReadSelectionMark {
+    const NAME: &'static str = "ReadSelectionMark";
+    const SQL: &'static str = r#"SELECT mark FROM selection_marks WHERE position = :position"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":position", &self.position)];
+        params
+    }
+}
+impl ReadQuery for ReadSelectionMark {
+    type Row = ReadSelectionMarkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadSelectionMarkRow::from_row;
+}
+impl ReadSelectionMark {
+    pub const fn builder() -> ReadSelectionMarkBuilder<'static, ((),)> {
+        ReadSelectionMarkBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadSelectionMarkBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadSelectionMarkBuilder<'a, ((),)> {
+    pub fn position(self, position: i64) -> ReadSelectionMarkBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadSelectionMarkBuilder {
+            fields: (position,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadSelectionMarkBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadSelectionMark {
+        let (position,) = self.fields;
+        ReadSelectionMark { position }
+    }
+}
+pub struct FindSelectionMarkRow {
+    pub mark: Vec<u8>,
+}
+impl FindSelectionMarkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { mark: row.get(0)? })
+    }
+}
+pub struct FindSelectionMark<'a> {
+    path: &'a [u8],
+}
+impl TypedQuery for FindSelectionMark<'_> {
+    const NAME: &'static str = "FindSelectionMark";
+    const SQL: &'static str = r#"SELECT mark FROM selection_marks WHERE path = :path"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
+        params
+    }
+}
+impl ReadQuery for FindSelectionMark<'_> {
+    type Row = FindSelectionMarkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindSelectionMarkRow::from_row;
+}
+impl<'a> FindSelectionMark<'a> {
+    pub const fn builder() -> FindSelectionMarkBuilder<'a, ((),)> {
+        FindSelectionMarkBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindSelectionMarkBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindSelectionMarkBuilder<'a, ((),)> {
+    pub fn path(self, path: &'a [u8]) -> FindSelectionMarkBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindSelectionMarkBuilder {
+            fields: (path,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindSelectionMarkBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindSelectionMark<'a> {
+        let (path,) = self.fields;
+        FindSelectionMark { path }
+    }
+}

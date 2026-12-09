@@ -187,6 +187,34 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn selection_start(
+        &self,
+        request: &super::SelectionStart,
+    ) -> Result<super::SelectionSession, Error> {
+        self.post("/v1/selection/start", request, false).await
+    }
+    pub async fn selection_append(
+        &self,
+        request: &super::SelectionAppend,
+    ) -> Result<super::SelectionOffset, Error> {
+        self.post("/v1/selection/append", request, false).await
+    }
+    pub async fn selection_finish(
+        &self,
+        request: &super::SelectionSession,
+    ) -> Result<crate::index::selection::SelectionResult, Error> {
+        self.post("/v1/selection/finish", request, false).await
+    }
+    pub async fn selection_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionPage, Error> {
+        self.post("/v1/selection/page", request, false).await
+    }
+    pub async fn selection_close(&self, request: &super::SelectionSession) -> Result<bool, Error> {
+        self.post("/v1/selection/close", request, false).await
+    }
+
     pub async fn scoped_search(
         &self,
         request: &super::ScopedSearchRequest,
