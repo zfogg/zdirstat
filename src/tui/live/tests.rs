@@ -403,6 +403,13 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         paged_app.types.as_ref().unwrap().index().scope().revision,
         Some(first.page.watermark)
     );
+    paged_app.remote_types_ready = false;
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    let area = terminal.get_frame().area();
+    paged_app
+        .event(key(KeyCode::Char(' '), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    assert_eq!(paged_app.types.as_ref().unwrap().marked_keys().count(), 0);
     assert!(
         paged_live::selection_summary(&client, source, first.page.watermark, &[mark])
             .await

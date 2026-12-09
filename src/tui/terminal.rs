@@ -932,6 +932,8 @@ fn event_loop<R: FrameSource>(
                     }
                     Err(error) => {
                         workspace.type_failed = Some(key);
+                        map.remote_types_ready = false;
+                        map.remote_types_message = Some(format!("File types unavailable: {error}"));
                         workspace.file_message = Some(format!("File types unavailable: {error}"));
                     }
                 }
@@ -961,7 +963,11 @@ fn event_loop<R: FrameSource>(
                         && scope.browse_path == browse.path
                         && scope.browse_object == browse.object
                 });
+                if !current {
+                    map.remote_types_ready = false;
+                }
                 if !current && workspace.type_failed.as_ref() != Some(&key) {
+                    map.remote_types_message = None;
                     let source = source.clone();
                     let browse = browse.clone();
                     workspace.type_job = Some((

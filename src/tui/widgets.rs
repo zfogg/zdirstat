@@ -89,6 +89,8 @@ pub struct MapApp<'a, R> {
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
     pub(super) remote_types: bool,
+    pub(super) remote_types_ready: bool,
+    pub(super) remote_types_message: Option<String>,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -191,6 +193,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             revision: None,
             types_dirty: true,
             remote_types: false,
+            remote_types_ready: false,
+            remote_types_message: None,
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -444,6 +448,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     pub(super) fn enable_remote_types(&mut self) {
         self.remote_types = true;
+        self.remote_types_ready = false;
+        self.remote_types_message = None;
         self.types = None;
         self.types_dirty = false;
     }
@@ -472,6 +478,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.types = Some(TypePanel::new(index, metric));
         }
         self.remote_types = true;
+        self.remote_types_ready = true;
+        self.remote_types_message = None;
         self.types_dirty = false;
         true
     }
@@ -1008,6 +1016,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         );
         if self.list.is_none()
             && self.overlay.is_none()
+            && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
             panel.draw(
@@ -1020,6 +1029,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     panel: colors.panel,
                     focus: colors.focus,
                 },
+            );
+        } else if self.remote_types && !self.remote_types_ready && !regions.types.is_empty() {
+            frame.render_widget(
+                Paragraph::new(
+                    self.remote_types_message
+                        .as_deref()
+                        .unwrap_or("Loading file types…"),
+                ),
+                regions.types,
             );
         }
         let buf = frame.buffer_mut();
