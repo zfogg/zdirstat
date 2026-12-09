@@ -429,6 +429,15 @@ impl IndexedReview {
     pub fn evidence(&self) -> &IndexedEvidence {
         &self.evidence
     }
+    pub(super) fn source_root(&self) -> Option<&Path> {
+        self.evidence.root.as_ref().map(|root| root.path.as_path())
+    }
+    pub(super) fn resolved_root(&self) -> Option<&Path> {
+        self.resolved_root.as_deref()
+    }
+    pub(super) fn accept_validated(self) -> ConfirmedIndexedReview {
+        ConfirmedIndexedReview(self)
+    }
     pub fn into_evidence(self) -> IndexedEvidence {
         self.evidence
     }
@@ -688,6 +697,13 @@ impl ConfirmedIndexedReview {
     }
     pub fn revalidate(&self, current: Revision) -> io::Result<()> {
         self.0.revalidate(current)
+    }
+    pub(super) fn revalidate_cancellable(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.0.revalidate_cancellable(current, cancelled)
     }
 }
 
@@ -1681,26 +1697,32 @@ impl ConfirmedIndexedReview {
     fn execute_with_cancellable(
         self,
         current: Revision,
-        mut refresh: impl FnMut(&Path) -> Result<(), String>,
-        mut before_target: impl FnMut(&Path),
-        mut before_remove: impl FnMut(&Path),
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        before_target: impl FnMut(&Path),
+        before_remove: impl FnMut(&Path),
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<IndexedCleanupResults> {
+        self.prepare_execution(current, cancelled)?;
+        Ok(self.execute_prepared(refresh, before_target, before_remove, cancelled, false))
+    }
+
+    pub(super) fn prepare_execution(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         self.0.revalidate_cancellable(current, cancelled)?;
         check_cancelled(cancelled)?;
-        let review = self.0;
-        let root = review
+        self.0
             .local_root
             .as_ref()
-            .ok_or_else(|| error("local root is unavailable"))?
-            .clone();
-        let resolved = review
+            .ok_or_else(|| error("local root is unavailable"))?;
+        self.0
             .resolved_root
             .as_ref()
-            .ok_or_else(|| error("local root is unavailable"))?
-            .clone();
-        let evidence = review.evidence;
-        evidence
+            .ok_or_else(|| error("local root is unavailable"))?;
+        self.0
+            .evidence
             .connection
             .execute_batch(
                 "BEGIN IMMEDIATE;
@@ -1708,7 +1730,25 @@ impl ConfirmedIndexedReview {
              INSERT INTO result_names(owner,id,data) SELECT owner,id,data FROM members;
              COMMIT;",
             )
-            .map_err(database)?;
+            .map_err(database)
+    }
+
+    pub(super) fn execute_prepared(
+        self,
+        mut refresh: impl FnMut(&Path) -> Result<(), String>,
+        mut before_target: impl FnMut(&Path),
+        mut before_remove: impl FnMut(&Path),
+        cancelled: &impl Fn() -> bool,
+        defer_refresh: bool,
+    ) -> IndexedCleanupResults {
+        let review = self.0;
+        let root = review.local_root.as_ref().expect("prepared root").clone();
+        let resolved = review
+            .resolved_root
+            .as_ref()
+            .expect("prepared root")
+            .clone();
+        let evidence = review.evidence;
         let mut attempted = false;
         let execution = (|| -> io::Result<()> {
             let mut after = None;
@@ -1835,7 +1875,7 @@ impl ConfirmedIndexedReview {
             }
             Ok(())
         })();
-        let refresh_error = if attempted {
+        let refresh_error = if attempted && !defer_refresh {
             let verified = super::filesystem::verify_review_root(&root, &resolved);
             super::instrumentation::refresh(review.mode, verified.is_ok(), || match verified {
                 Ok(()) => refresh(&root.path).err(),
@@ -1844,12 +1884,12 @@ impl ConfirmedIndexedReview {
         } else {
             None
         };
-        Ok(IndexedCleanupResults {
+        IndexedCleanupResults {
             evidence,
             refresh_error,
             execution_error: execution.err().map(|error| error.to_string()),
             mutation_attempted: attempted,
-        })
+        }
     }
 }
 

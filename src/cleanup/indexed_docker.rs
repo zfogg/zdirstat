@@ -247,7 +247,16 @@ impl MixedIndexedResults {
 }
 
 impl IndexedDockerMarks {
-    fn result_page(&self, offset: u64, limit: u32) -> io::Result<Vec<MixedDockerResult>> {
+    pub(super) fn initialize_results(&self) -> io::Result<()> {
+        self.connection
+            .execute_batch("INSERT INTO results(position,state) SELECT position,0 FROM marks")
+            .map_err(db)
+    }
+    pub(super) fn result_page(
+        &self,
+        offset: u64,
+        limit: u32,
+    ) -> io::Result<Vec<MixedDockerResult>> {
         self.page(offset, limit)?
             .into_iter()
             .map(|mark| {
@@ -327,10 +336,7 @@ impl ConfirmedMixedReview {
     ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
         let Self { filesystem, docker } = self;
         let mode = filesystem.mode();
-        docker
-            .connection
-            .execute_batch("INSERT INTO results(position,state) SELECT position,0 FROM marks")
-            .map_err(db)?;
+        docker.initialize_results()?;
         let filesystem = filesystem
             .execute_cancellable(refresh, cancelled, signal)
             .await?;
@@ -362,7 +368,7 @@ fn apply_docker(
     apply_docker_cancellable(docker, mode, remove, &|| false, false)
 }
 
-fn apply_docker_cancellable(
+pub(super) fn apply_docker_cancellable(
     docker: &IndexedDockerMarks,
     mode: CleanupMode,
     mut remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
