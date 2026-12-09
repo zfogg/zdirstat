@@ -65,6 +65,14 @@ SELECT id,path,parent,data FROM entries WHERE root=:root AND path>=:lower ORDER 
 SELECT id,path,parent,data FROM entries
 WHERE root=:root AND extension=:extension AND id>:after ORDER BY id LIMIT :limit;
 
+-- name: ListRootTypeKeys :many
+SELECT id,extension FROM entries INDEXED BY files_by_extension
+WHERE root=:root AND extension IS NOT NULL LIMIT :limit;
+
+-- name: ListSubtreeTypeKeys :many
+SELECT id,extension FROM entries
+WHERE root=:root AND path>=:lower AND path<:upper AND extension IS NOT NULL LIMIT :limit;
+
 -- name: ReadRootScan :one
 SELECT CAST(coalesce(CASE WHEN length(scan) <= CAST(:max_bytes AS INTEGER) THEN scan END, x'') AS BLOB) AS scan,
        CAST(coalesce(length(scan), -1) AS INTEGER) AS size

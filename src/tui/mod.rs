@@ -16,6 +16,7 @@ mod terminal;
 mod terminal_input;
 pub mod tree;
 mod tree_host;
+pub mod types;
 mod volumes;
 mod widgets;
 

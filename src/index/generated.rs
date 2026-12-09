@@ -1486,6 +1486,188 @@ impl<'a> PageExtensionEntriesBuilder<'a, (&'a [u8], Option<&'a [u8]>, i64, i64)>
         }
     }
 }
+pub struct ListRootTypeKeysRow {
+    pub id: i64,
+    pub extension: Option<Vec<u8>>,
+}
+impl ListRootTypeKeysRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            extension: row.get(1)?,
+        })
+    }
+}
+pub struct ListRootTypeKeys<'a> {
+    root: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for ListRootTypeKeys<'_> {
+    const NAME: &'static str = "ListRootTypeKeys";
+    const SQL: &'static str = r#"SELECT id,extension FROM entries INDEXED BY files_by_extension
+WHERE root=:root AND extension IS NOT NULL LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for ListRootTypeKeys<'_> {
+    type Row = ListRootTypeKeysRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ListRootTypeKeysRow::from_row;
+}
+impl<'a> ListRootTypeKeys<'a> {
+    pub const fn builder() -> ListRootTypeKeysBuilder<'a, ((), ())> {
+        ListRootTypeKeysBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ListRootTypeKeysBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> ListRootTypeKeysBuilder<'a, ((), Limit)> {
+    pub fn root(self, root: &'a [u8]) -> ListRootTypeKeysBuilder<'a, (&'a [u8], Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        ListRootTypeKeysBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> ListRootTypeKeysBuilder<'a, (Root, ())> {
+    pub fn limit(self, limit: i64) -> ListRootTypeKeysBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        ListRootTypeKeysBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> ListRootTypeKeysBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> ListRootTypeKeys<'a> {
+        let (root, limit) = self.fields;
+        ListRootTypeKeys { root, limit }
+    }
+}
+pub struct ListSubtreeTypeKeysRow {
+    pub id: i64,
+    pub extension: Option<Vec<u8>>,
+}
+impl ListSubtreeTypeKeysRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            extension: row.get(1)?,
+        })
+    }
+}
+pub struct ListSubtreeTypeKeys<'a> {
+    root: &'a [u8],
+    lower: &'a [u8],
+    upper: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for ListSubtreeTypeKeys<'_> {
+    const NAME: &'static str = "ListSubtreeTypeKeys";
+    const SQL: &'static str = r#"SELECT id,extension FROM entries
+WHERE root=:root AND path>=:lower AND path<:upper AND extension IS NOT NULL LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":lower", &self.lower),
+            (":upper", &self.upper),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for ListSubtreeTypeKeys<'_> {
+    type Row = ListSubtreeTypeKeysRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ListSubtreeTypeKeysRow::from_row;
+}
+impl<'a> ListSubtreeTypeKeys<'a> {
+    pub const fn builder() -> ListSubtreeTypeKeysBuilder<'a, ((), (), (), ())> {
+        ListSubtreeTypeKeysBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ListSubtreeTypeKeysBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Lower, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, ((), Lower, Upper, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> ListSubtreeTypeKeysBuilder<'a, (&'a [u8], Lower, Upper, Limit)> {
+        let ((), lower, upper, limit) = self.fields;
+        let _phantom = self._phantom;
+        ListSubtreeTypeKeysBuilder {
+            fields: (root, lower, upper, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, (), Upper, Limit)> {
+    pub fn lower(
+        self,
+        lower: &'a [u8],
+    ) -> ListSubtreeTypeKeysBuilder<'a, (Root, &'a [u8], Upper, Limit)> {
+        let (root, (), upper, limit) = self.fields;
+        let _phantom = self._phantom;
+        ListSubtreeTypeKeysBuilder {
+            fields: (root, lower, upper, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Lower, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, (), Limit)> {
+    pub fn upper(
+        self,
+        upper: &'a [u8],
+    ) -> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, &'a [u8], Limit)> {
+        let (root, lower, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        ListSubtreeTypeKeysBuilder {
+            fields: (root, lower, upper, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Lower, Upper> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, Upper, ())> {
+    pub fn limit(self, limit: i64) -> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, Upper, i64)> {
+        let (root, lower, upper, ()) = self.fields;
+        let _phantom = self._phantom;
+        ListSubtreeTypeKeysBuilder {
+            fields: (root, lower, upper, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> ListSubtreeTypeKeysBuilder<'a, (&'a [u8], &'a [u8], &'a [u8], i64)> {
+    pub fn build(self) -> ListSubtreeTypeKeys<'a> {
+        let (root, lower, upper, limit) = self.fields;
+        ListSubtreeTypeKeys {
+            root,
+            lower,
+            upper,
+            limit,
+        }
+    }
+}
 pub struct ReadRootScanRow {
     pub scan: Vec<u8>,
     pub size: i64,

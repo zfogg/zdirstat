@@ -22,6 +22,9 @@ use opentelemetry_proto::tonic::{
 };
 use prost::Message;
 
+#[path = "telemetry/file_types.rs"]
+mod file_types;
+
 type Requests = BTreeMap<String, Vec<Vec<u8>>>;
 
 struct Collector {
