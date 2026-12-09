@@ -96,6 +96,21 @@ fn renderer() -> TerminalMapSource {
 async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     use crate::api::DirectoryRequest;
     use crate::tui::paged_live;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountedFresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountedFresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Fresh
+        }
+    }
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -115,7 +130,15 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap()
         .entry
         .id;
-    let api = Api::new(db.clone(), Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        db.clone(),
+        Arc::new(CountedFresh {
+            root: root.clone(),
+            requests: Arc::clone(&refreshes),
+        }),
+    )
+    .unwrap();
     let bound = ListenerConfig {
         port: 0,
         ..ListenerConfig::default()
@@ -131,6 +154,36 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap();
     let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
     let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut alias_feed = paged_live::PagedFeed::start_with_canonical(
+        client.clone(),
+        DirectoryRequest {
+            root: temp.path().join("unregistered-alias"),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Some(root.clone()),
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.connected
+                && state
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.snapshot.root().path == root)
+            {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
     let mut request = DirectoryRequest {
         root: root.clone(),
         directory: Some(nested),
@@ -259,15 +312,40 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             text: "file-".into(),
             pattern: false,
         },
+        position: crate::tui::tree::remote::SearchPosition::First,
+        limit: 256,
     };
-    let matches = paged_live::tree_search(&client, &search_request)
+    let matches = paged_live::tree_search(&client, &search_request, &|| false)
         .await
         .unwrap();
-    assert_eq!(matches.len(), 257);
+    assert_eq!(matches.chains.len(), 256);
     assert!(
         matches
+            .chains
             .iter()
             .all(|chain| chain.first().unwrap().id == nested)
+    );
+    let mut search_last = search_request.clone();
+    search_last.position = crate::tui::tree::remote::SearchPosition::Last;
+    assert!(
+        paged_live::tree_search(&client, &search_last, &|| true)
+            .await
+            .is_err()
+    );
+    let last_matches = paged_live::tree_search(&client, &search_last, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(last_matches.chains.len(), 1);
+    let mut search_before = search_request.clone();
+    search_before.position =
+        crate::tui::tree::remote::SearchPosition::Before(last_matches.start_cursor.unwrap());
+    assert_eq!(
+        paged_live::tree_search(&client, &search_before, &|| false)
+            .await
+            .unwrap()
+            .chains
+            .len(),
+        256
     );
     request.after = first.page.next;
     request.watermark = Some(first.page.watermark);
@@ -275,6 +353,35 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let last = paged_live::fetch(&client, request.clone()).await.unwrap();
     assert_eq!(last.page.children.len(), 1);
     assert!(last.page.previous.is_some());
+    let last_id = last.page.children[0].entry.id;
+    assert!(matches!(
+        paged_live::seek_child(
+            &client,
+            &root,
+            first.snapshot.root().id,
+            last_id,
+            last.page.watermark
+        )
+        .await
+        .unwrap(),
+        paged_live::SeekResult::Moved
+    ));
+    let paged_live::SeekResult::Found(seek) =
+        paged_live::seek_child(&client, &root, nested, last_id, last.page.watermark)
+            .await
+            .unwrap()
+    else {
+        panic!("saved entry should be found");
+    };
+    assert!(
+        paged_live::fetch(&client, seek)
+            .await
+            .unwrap()
+            .page
+            .children
+            .iter()
+            .any(|item| item.entry.id == last_id)
+    );
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
@@ -305,19 +412,40 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == updated.page.watermark && frame.snapshot.root().path == root
+            }) {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(alias_feed);
     paged_app.revision = Some(updated.page.watermark);
     paged_app.prepare_types();
     assert_eq!(
         paged_app.types.as_ref().unwrap().index().scope().revision,
         Some(first.page.watermark)
     );
+    paged_app.remote_types_ready = false;
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    let area = terminal.get_frame().area();
+    paged_app
+        .event(key(KeyCode::Char(' '), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    assert_eq!(paged_app.types.as_ref().unwrap().marked_keys().count(), 0);
     assert!(
         paged_live::selection_summary(&client, source, first.page.watermark, &[mark])
             .await
             .is_err()
     );
     assert!(
-        paged_live::tree_search(&client, &search_request)
+        paged_live::tree_search(&client, &search_request, &|| false)
             .await
             .is_err()
     );
@@ -387,7 +515,16 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     .unwrap();
     let fallback = paged_live::fetch(&client, last_request).await.unwrap();
     assert_eq!(fallback.page.children.len(), 256);
+    assert!(fallback.request.after.is_some());
+    assert!(fallback.effective_request.after.is_none());
+    assert!(fallback.effective_request.before.is_none());
     assert!(fallback.page.watermark.0 > updated.page.watermark.0);
+    assert!(matches!(
+        paged_live::seek_child(&client, &root, nested, last_id, fallback.page.watermark)
+            .await
+            .unwrap(),
+        paged_live::SeekResult::Missing
+    ));
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {
         fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();
@@ -418,6 +555,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 2);
     drop(feed);
     server.abort();
 }

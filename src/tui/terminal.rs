@@ -1,20 +1,27 @@
+mod input;
+
+use input::MapInput;
+
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, IsTerminal},
     num::NonZeroU16,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 #[cfg(unix)]
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    event::{DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -30,8 +37,10 @@ use super::{
     input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
     native_open,
+    paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
     terminal_metrics as metrics,
+    tree::remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchResult},
     volumes::VolumeView,
     widgets::RootHistory,
 };
@@ -57,6 +66,17 @@ mod tests;
 struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
+    paged: Option<PagedFeed>,
+    paged_view: PagedView,
+    displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
+    page_loading: bool,
+    pending_page: Option<crate::api::DirectoryRequest>,
+    page_history: super::PagedHistory,
+    page_transition: Option<PageTransition>,
+    page_seek: Option<(
+        Arc<paged_live::PagedSnapshot>,
+        Job<Result<paged_live::SeekResult, String>>,
+    )>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -76,11 +96,113 @@ struct Workspace {
     review: Option<Review>,
     search_source: Option<(Revision, Arc<Snapshot>)>,
     maps: HashMap<PathBuf, RootHistory>,
+    tree_requests: VecDeque<DirectoryFetch>,
+    tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
+    tree_search: Option<TreeSearchJob>,
+    type_job: Option<(
+        TypeLoadKey,
+        Job<Result<crate::file_type::FileTypeIndex, TreeWorkError>>,
+    )>,
+    type_failed: Option<TypeLoadKey>,
+    selection_generation: u64,
+    selection_job: Option<SelectionJob>,
+    selection_current: Option<SelectionKey>,
+    selection_failed: Option<SelectionKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TypeLoadKey {
+    source: PathBuf,
+    source_object: Option<crate::snapshot::ObjectId>,
+    browse: crate::snapshot::EntryId,
+    browse_object: Option<crate::snapshot::ObjectId>,
+    revision: Revision,
+}
+
+#[derive(Clone)]
+enum PageTransition {
+    Install {
+        directory: crate::snapshot::EntryId,
+        revision: Revision,
+        promote: bool,
+    },
+    Restore {
+        direction: super::HistoryDirection,
+        target: super::HistoryTarget,
+    },
+}
+
+impl TypeLoadKey {
+    fn matches<R: FrameSource>(&self, map: &MapApp<'_, R>) -> bool {
+        map.revision == Some(self.revision)
+            && map.snapshot.root().path == self.source
+            && map.snapshot.root().object == self.source_object
+            && map.state.browse_root() == self.browse
+            && map
+                .snapshot
+                .entry(self.browse)
+                .is_some_and(|entry| entry.object == self.browse_object)
+    }
 }
 
 struct EditRefresh {
     snapshot: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     message: String,
+}
+
+struct TreeSearchJob {
+    request: SearchFetch,
+    cancel: Arc<AtomicBool>,
+    job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+struct SelectionJob {
+    key: SelectionKey,
+    job: Job<Result<crate::index::selection::SelectionResult, TreeWorkError>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SelectionKey {
+    generation: u64,
+    revision: Revision,
+    root: PathBuf,
+    root_object: Option<crate::snapshot::ObjectId>,
+}
+
+impl SelectionKey {
+    fn matches(
+        &self,
+        generation: u64,
+        revision: Option<Revision>,
+        root: &crate::snapshot::Entry,
+    ) -> bool {
+        self.generation == generation
+            && Some(self.revision) == revision
+            && self.root == root.path
+            && self.root_object == root.object
+    }
+}
+
+enum TreeWorkError {
+    Changed,
+    Other(String),
+}
+
+fn tree_work_error(error: FrameError) -> TreeWorkError {
+    if error
+        .downcast_ref::<crate::api::Error>()
+        .is_some_and(crate::api::Error::watermark_changed)
+    {
+        TreeWorkError::Changed
+    } else {
+        TreeWorkError::Other(error.to_string())
+    }
+}
+
+impl Drop for TreeSearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Workspace {
@@ -194,7 +316,15 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
-        let mut selection = self.selection.clone();
+        if app.as_ref().is_some_and(|map| map.remote_tree.is_some()) {
+            self.file_message = Some("Indexed review requires complete selection evidence".into());
+            return Ok(());
+        }
+        let mut selection = if mode.is_some() {
+            self.selection.filesystem_only()
+        } else {
+            self.selection.clone()
+        };
         let (revision, snapshot) = match app {
             Some(map) => {
                 if map.types.is_some() {
@@ -220,7 +350,6 @@ impl Workspace {
                 if mode.is_some()
                     && !marked_cohort
                     && selection.filesystem().is_empty()
-                    && selection.docker().is_empty()
                     && let Some(entry) = map.active_entry()
                     && entry.id != map.state.browse_root()
                     && let Some(mark) = FilesystemMark::from_snapshot(
@@ -404,6 +533,7 @@ pub fn run_configured_at(
         scope,
         palette,
         fps,
+        false,
         None,
     )
 }
@@ -451,6 +581,7 @@ pub fn run_roots_configured_at(
         scope,
         palette,
         fps,
+        false,
         Some(LocalCleanup { index }),
     )
 }
@@ -481,6 +612,36 @@ pub fn run_local_configured(
         scope,
         palette,
         fps,
+        false,
+        Some(LocalCleanup { index }),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Local launch settings include appearance and reconciliation"
+)]
+pub fn run_local_appearance(
+    snapshots: &[Snapshot],
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    configured_map(
+        snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
         Some(LocalCleanup { index }),
     )
 }
@@ -497,32 +658,39 @@ fn configured_map(
     scope: Scope,
     palette: TerminalPalette,
     fps: NonZeroU16,
+    automatic: bool,
     local: Option<LocalCleanup>,
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    with_terminal("the disk map", "map", options.mouse, |terminal, session| {
-        let mut app = MapApp::from_roots(snapshots, options, renderer)
-            .ok_or("the disk map needs at least one root")?;
-        app.set_vim(vim);
-        app.set_config_available(true);
-        app.input.set_types_available(true);
-        app.input.set_workspace_available(true, false);
-        let workspace = Workspace {
-            local: local.is_some(),
-            reconcile: local.and_then(|local| local.index),
-            ..Workspace::default()
-        };
-        event_loop(
-            terminal,
-            session,
-            Some(app),
-            options,
-            Some((config, scope, palette)),
-            Some((workspace, None, palette)),
-            vim,
-            fps,
-        )
-    })
+    with_terminal_appearance(
+        "the disk map",
+        "map",
+        options.mouse,
+        automatic,
+        |terminal, session| {
+            let mut app = MapApp::from_roots(snapshots, options, renderer)
+                .ok_or("the disk map needs at least one root")?;
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(true, false);
+            let workspace = Workspace {
+                local: local.is_some(),
+                reconcile: local.and_then(|local| local.index),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 #[expect(
@@ -561,6 +729,88 @@ pub fn run_indexed_with_local_files(
     palette: TerminalPalette,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    run_indexed_inner(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch includes local provenance and appearance"
+)]
+pub fn run_indexed_appearance(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    run_indexed_inner(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+    )
+}
+
+fn startup_appearance(
+    options: &mut Options,
+    renderer: &mut impl FrameSource,
+    palette: &mut TerminalPalette,
+    appearance: crate::appearance::Appearance,
+) {
+    #[cfg(windows)]
+    {
+        let theme = appearance.resolve_cli();
+        options.theme = theme.into();
+        renderer.set_theme(theme);
+        palette.theme = theme;
+    }
+    #[cfg(not(windows))]
+    let _ = (options, renderer, palette, appearance);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed terminal launch settings"
+)]
+fn run_indexed_inner(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    automatic: bool,
+) -> Result<(), FrameError> {
     if local_file_root.is_some() && !client.local_endpoint() {
         return Err("local file actions require a loopback indexed endpoint".into());
     }
@@ -569,31 +819,50 @@ pub fn run_indexed_with_local_files(
         "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
         client.endpoint()
     );
-    with_terminal(&name, "indexed_map", options.mouse, |terminal, session| {
-        let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
-        let workspace = Workspace {
-            client: Some(client),
-            feed: Some(feed),
-            local_file_root,
-            ..Workspace::default()
-        };
-        event_loop(
-            terminal,
-            session,
-            None,
-            options,
-            Some((config, scope, palette)),
-            Some((workspace, Some(renderer), palette)),
-            vim,
-            fps,
-        )
-    })
+    with_terminal_appearance(
+        &name,
+        "indexed_map",
+        options.mouse,
+        automatic,
+        |terminal, session| {
+            let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
+            let workspace = Workspace {
+                client: Some(client),
+                feed: Some(feed),
+                local_file_root,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, Some(renderer), palette)),
+                vim,
+                fps,
+            )
+        },
+    )
 }
 
 fn with_terminal(
     view: &str,
     pane: &'static str,
     mouse: bool,
+    run: impl FnOnce(
+        &mut Terminal<CrosstermBackend<io::Stdout>>,
+        &mut Session,
+    ) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
+    with_terminal_appearance(view, pane, mouse, false, run)
+}
+
+fn with_terminal_appearance(
+    view: &str,
+    pane: &'static str,
+    mouse: bool,
+    automatic: bool,
     run: impl FnOnce(
         &mut Terminal<CrosstermBackend<io::Stdout>>,
         &mut Session,
@@ -610,6 +879,7 @@ fn with_terminal(
                 )));
             }
             let mut session = Session::default();
+            session.automatic = automatic;
             #[cfg(windows)]
             {
                 session.console = Some(super::console_modes::ConsoleModes::capture()?);
@@ -667,15 +937,50 @@ fn surface<R: FrameSource>(
 fn event_loop<R: FrameSource>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     session: &mut Session,
-    mut app: Option<MapApp<'_, R>>,
+    app: Option<MapApp<'_, R>>,
     options: Options,
     configuration: Option<(Config, Scope, TerminalPalette)>,
+    workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
+    vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    let mut reader = Some(MapInput::new(session.automatic)?);
+    let result = event_loop_inner(
+        terminal,
+        session,
+        &mut reader,
+        app,
+        options,
+        configuration,
+        workspace,
+        vim,
+        fps,
+    );
+    let finished = if let Some(reader) = &mut reader {
+        reader.finish()
+    } else {
+        Ok(())
+    };
+    result.and(finished.map_err(Into::into))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The session and single reader are shared by every route"
+)]
+fn event_loop_inner<R: FrameSource>(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    session: &mut Session,
+    reader: &mut Option<MapInput>,
+    mut app: Option<MapApp<'_, R>>,
+    options: Options,
+    mut configuration: Option<(Config, Scope, TerminalPalette)>,
     workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
     mut vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     let interval = frame_interval(fps);
-    let (mut workspace, mut live_renderer, palette) = match workspace {
+    let (mut workspace, mut live_renderer, mut palette) = match workspace {
         Some((workspace, renderer, palette)) => (Some(workspace), renderer, Some(palette)),
         None => (None, None, None),
     };
@@ -688,12 +993,14 @@ fn event_loop<R: FrameSource>(
     let mut body = area;
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
+    let mut requested = true;
     let mut next_draw = Instant::now();
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     let mut previous_pane = None;
     metrics::viewport(area.width, area.height);
     loop {
+        requested |= dirty;
         let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
         if let Some(map) = &mut app {
             dirty |= map.poll_tree_cleanup();
@@ -705,6 +1012,499 @@ fn event_loop<R: FrameSource>(
         {
             live_state = feed.view.borrow_and_update().clone();
             metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some(feed) = &mut workspace.paged
+            && feed.view.has_changed().map_err(io::Error::other)?
+        {
+            let next = feed.view.borrow_and_update().clone();
+            let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed_frame
+                && let Some(frame) = &next.frame
+                && workspace.page_seek.is_none()
+                && workspace
+                    .pending_page
+                    .as_ref()
+                    .is_none_or(|request| request == &frame.request)
+            {
+                let snapshot = Arc::new(frame.snapshot.clone());
+                let transition = workspace.page_transition.take();
+                let result = match (transition.clone(), &mut app) {
+                    (Some(transition), Some(map)) => {
+                        let current = map.shared_snapshot();
+                        let result = match transition {
+                            PageTransition::Install {
+                                directory,
+                                revision,
+                                promote: true,
+                            } => workspace.page_history.install_promoted(
+                                &mut map.state,
+                                &current,
+                                &snapshot,
+                                directory,
+                                revision,
+                                frame.page.watermark,
+                            ),
+                            PageTransition::Install {
+                                directory,
+                                revision,
+                                promote: false,
+                            } => workspace.page_history.install(
+                                &mut map.state,
+                                &current,
+                                &snapshot,
+                                directory,
+                                revision,
+                                frame.page.watermark,
+                            ),
+                            PageTransition::Restore { direction, target } => {
+                                workspace.page_history.restore(
+                                    &mut map.state,
+                                    &current,
+                                    &snapshot,
+                                    direction,
+                                    &target,
+                                    frame.page.watermark,
+                                )
+                            }
+                        };
+                        if result.is_ok() {
+                            map.replace_paged_snapshot(Arc::clone(&snapshot));
+                        }
+                        result
+                    }
+                    (None, _) => Ok(()),
+                    (Some(_), None) => Err(super::HistoryError::Empty),
+                };
+                match result {
+                    Ok(()) => {
+                        workspace.page_history.set_cursor(super::HistoryCursor {
+                            after: frame.effective_request.after,
+                            before: frame.effective_request.before,
+                        });
+                        live_state.snapshot = Some(snapshot);
+                        live_state.revision = Some(frame.page.watermark);
+                        workspace.displayed_page = Some(Arc::clone(frame));
+                        workspace.page_loading = false;
+                        workspace.pending_page = None;
+                        if workspace.file_message.as_deref() == Some("Loading indexed directory…")
+                        {
+                            workspace.file_message = None;
+                        }
+                    }
+                    Err(super::HistoryError::MissingEntry(id))
+                        if matches!(&transition, Some(PageTransition::Restore { target, .. }) if target.selection == Some(id))
+                            && let (Some(PageTransition::Restore { target, .. }), Some(client)) =
+                                (&transition, workspace.client.clone()) =>
+                    {
+                        let root = frame.snapshot.root().path.clone();
+                        let directory = target.directory;
+                        let revision = target.revision;
+                        workspace.page_transition = transition;
+                        let candidate = Arc::clone(frame);
+                        workspace.page_seek = Some((
+                            candidate,
+                            Job::start(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|runtime| {
+                                        runtime
+                                            .block_on(paged_live::seek_child(
+                                                &client, &root, directory, id, revision,
+                                            ))
+                                            .map_err(|error| error.to_string())
+                                    })
+                            })?,
+                        ));
+                        workspace.file_message = Some("Locating saved selection…".into());
+                    }
+                    Err(error) => {
+                        workspace.file_message =
+                            Some(format!("Page changed; retry navigation ({error:?})"));
+                        if let (Some(feed), Some(current)) =
+                            (&workspace.paged, &workspace.displayed_page)
+                        {
+                            let request = current.effective_request.clone();
+                            feed.navigate(request.clone());
+                            workspace.pending_page = Some(request);
+                            workspace.page_loading = true;
+                        } else {
+                            workspace.pending_page = None;
+                            workspace.page_loading = false;
+                        }
+                    }
+                }
+            }
+            live_state.connected = next.connected;
+            live_state.catching_up = next.refreshing;
+            live_state.problem = next.problem.clone();
+            live_state.refresh_problem = next.refresh_problem.clone();
+            live_state.progress = next.progress.clone();
+            workspace.paged_view = next;
+            metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some((candidate, job)) = &workspace.page_seek
+            && let Some(result) = job.poll()?
+        {
+            let candidate = Arc::clone(candidate);
+            workspace.page_seek = None;
+            let mut restored = false;
+            if matches!(&result, Ok(paged_live::SeekResult::Missing))
+                && let Some(PageTransition::Restore { direction, target }) =
+                    &workspace.page_transition
+                && let Some(map) = &mut app
+            {
+                let current = map.shared_snapshot();
+                let snapshot = Arc::new(candidate.snapshot.clone());
+                if workspace
+                    .page_history
+                    .restore_without_selection(
+                        &mut map.state,
+                        &current,
+                        &snapshot,
+                        *direction,
+                        target,
+                        candidate.page.watermark,
+                    )
+                    .is_ok()
+                {
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                    workspace.page_history.set_cursor(super::HistoryCursor {
+                        after: candidate.effective_request.after,
+                        before: candidate.effective_request.before,
+                    });
+                    live_state.snapshot = Some(snapshot);
+                    live_state.revision = Some(candidate.page.watermark);
+                    workspace.displayed_page = Some(candidate);
+                    workspace.page_transition = None;
+                    workspace.pending_page = None;
+                    workspace.page_loading = false;
+                    workspace.file_message = Some("Saved selection was removed".into());
+                    restored = true;
+                }
+            }
+            match result {
+                _ if restored => {}
+                Ok(paged_live::SeekResult::Found(request)) => {
+                    if let Some(feed) = &workspace.paged {
+                        feed.navigate(request.clone());
+                    }
+                    workspace.pending_page = Some(request);
+                    workspace.page_loading = true;
+                }
+                result => {
+                    workspace.page_transition = None;
+                    workspace.file_message = Some(match result {
+                        Ok(paged_live::SeekResult::Missing) => {
+                            "Saved selection was removed; history cannot be restored".into()
+                        }
+                        Ok(paged_live::SeekResult::Moved) => {
+                            "Saved selection moved to another directory".into()
+                        }
+                        Err(error) => format!("Cannot locate saved selection: {error}"),
+                        Ok(paged_live::SeekResult::Found(_)) => unreachable!(),
+                    });
+                    if let (Some(feed), Some(current)) =
+                        (&workspace.paged, &workspace.displayed_page)
+                    {
+                        let request = current.effective_request.clone();
+                        feed.navigate(request.clone());
+                        workspace.pending_page = Some(request);
+                        workspace.page_loading = true;
+                    } else {
+                        workspace.pending_page = None;
+                        workspace.page_loading = false;
+                    }
+                }
+            }
+            dirty = true;
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && let Some(tree) = &mut map.remote_tree
+        {
+            if let Some(job) = &workspace.tree_page
+                && let Some((request, result)) = job.poll()?
+            {
+                workspace.tree_page = None;
+                match result {
+                    Ok(page) => {
+                        let _ = tree.accept_page(&request, page);
+                    }
+                    Err(TreeWorkError::Changed) => {
+                        if tree.request_is_current(&request) {
+                            tree.fail_request(&request);
+                            workspace.tree_requests.clear();
+                            if let Some(feed) = &workspace.paged {
+                                feed.refresh();
+                            }
+                            workspace.file_message = Some("Index changed; refreshing tree…".into());
+                        }
+                    }
+                    Err(TreeWorkError::Other(error)) => {
+                        tree.fail_request(&request);
+                        workspace.file_message = Some(format!("Tree page unavailable: {error}"));
+                    }
+                }
+                dirty = true;
+            }
+            workspace.tree_requests.extend(tree.pending_requests());
+            workspace
+                .tree_requests
+                .retain(|request| tree.request_is_current(request));
+            if workspace.tree_page.is_none()
+                && let Some(request) = workspace.tree_requests.pop_front()
+                && let Some(client) = workspace.client.clone()
+            {
+                workspace.tree_page = Some(Job::start(move || {
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| TreeWorkError::Other(error.to_string()))
+                        .and_then(|runtime| {
+                            runtime
+                                .block_on(paged_live::tree_directory(&client, &request))
+                                .map_err(tree_work_error)
+                        });
+                    (request, result)
+                })?);
+            }
+            if let Some(search) = &workspace.tree_search {
+                if tree.pending_search() != Some(&search.request) {
+                    search.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(result) = search.job.poll()? {
+                    let request = search.request.clone();
+                    workspace.tree_search = None;
+                    match result {
+                        Ok(page) => {
+                            let _ = tree.accept_search(&request, page);
+                        }
+                        Err(TreeWorkError::Changed) => {
+                            if tree.pending_search() == Some(&request) {
+                                tree.fail_search(&request);
+                                if let Some(feed) = &workspace.paged {
+                                    feed.refresh();
+                                }
+                                workspace.file_message =
+                                    Some("Index changed; refreshing tree search…".into());
+                            }
+                        }
+                        Err(TreeWorkError::Other(error)) => {
+                            if tree.pending_search() == Some(&request) {
+                                tree.fail_search(&request);
+                                workspace.file_message =
+                                    Some(format!("Tree search unavailable: {error}"));
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if workspace.tree_search.is_none()
+                && let Some(request) = tree.pending_search().cloned()
+                && let Some(client) = workspace.client.clone()
+            {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_request = request.clone();
+                let job = Job::start(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| TreeWorkError::Other(error.to_string()))
+                        .and_then(|runtime| {
+                            runtime
+                                .block_on(paged_live::tree_search(
+                                    &client,
+                                    &worker_request,
+                                    &|| worker_cancel.load(Ordering::Relaxed),
+                                ))
+                                .map_err(tree_work_error)
+                        })
+                })?;
+                workspace.tree_search = Some(TreeSearchJob {
+                    request,
+                    cancel,
+                    job,
+                });
+            }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && map.remote_tree.is_some()
+        {
+            if !map.remote_types {
+                map.enable_remote_types();
+            }
+            if let Some((key, job)) = &workspace.type_job
+                && let Some(result) = job.poll()?
+            {
+                let key = key.clone();
+                workspace.type_job = None;
+                match result {
+                    Ok(index) => {
+                        let _ = map.install_remote_types(index);
+                    }
+                    Err(error) if key.matches(map) => {
+                        workspace.type_failed = Some(key);
+                        map.remote_types_ready = false;
+                        match error {
+                            TreeWorkError::Changed => {
+                                if let Some(feed) = &workspace.paged {
+                                    feed.refresh();
+                                }
+                                map.remote_types_message =
+                                    Some("Index changed; refreshing file types…".into());
+                            }
+                            TreeWorkError::Other(error) => {
+                                map.remote_types_message =
+                                    Some(format!("File types unavailable: {error}"));
+                                workspace.file_message =
+                                    Some(format!("File types unavailable: {error}"));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                dirty = true;
+            }
+            let source = map.snapshot.root();
+            let browse = map.snapshot.entry(map.state.browse_root());
+            if map.panels.visible(super::panels::Pane::Types)
+                && workspace.type_job.is_none()
+                && let (Some(browse), Some(revision), Some(client)) =
+                    (browse, map.revision, workspace.client.clone())
+            {
+                let key = TypeLoadKey {
+                    source: source.path.clone(),
+                    source_object: source.object,
+                    browse: browse.id,
+                    browse_object: browse.object,
+                    revision,
+                };
+                if workspace
+                    .type_failed
+                    .as_ref()
+                    .is_some_and(|failed| failed != &key)
+                {
+                    workspace.type_failed = None;
+                }
+                let current = map.types.as_ref().is_some_and(|panel| {
+                    let scope = panel.index().scope();
+                    panel.index().is_remote()
+                        && scope.revision == Some(revision)
+                        && scope.root == browse.id
+                        && scope.source == source.path
+                        && scope.source_object == source.object
+                        && scope.browse_path == browse.path
+                        && scope.browse_object == browse.object
+                });
+                if !current {
+                    map.remote_types_ready = false;
+                }
+                if !current && workspace.type_failed.as_ref() != Some(&key) {
+                    map.remote_types_message = None;
+                    let source = source.clone();
+                    let browse = browse.clone();
+                    workspace.type_job = Some((
+                        key,
+                        Job::start(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|error| TreeWorkError::Other(error.to_string()))
+                                .and_then(|runtime| {
+                                    runtime
+                                        .block_on(crate::file_type::FileTypeIndex::fetch_remote(
+                                            &client, &source, &browse, revision,
+                                        ))
+                                        .map_err(|error| match error {
+                                            crate::file_type::RemoteTypeError::Changed => {
+                                                TreeWorkError::Changed
+                                            }
+                                            other => TreeWorkError::Other(other.to_string()),
+                                        })
+                                })
+                        })?,
+                    ));
+                }
+            }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && map.remote_tree.is_some()
+        {
+            if let Some(job) = &workspace.selection_job
+                && let Some(result) = job.job.poll()?
+            {
+                let key = job.key.clone();
+                workspace.selection_job = None;
+                if !workspace.flags_changed
+                    && key.matches(
+                        workspace.selection_generation,
+                        map.revision,
+                        map.snapshot.root(),
+                    )
+                {
+                    match result {
+                        Ok(summary) => {
+                            map.install_remote_selection(&summary);
+                            workspace.selection_current = Some(key);
+                        }
+                        Err(TreeWorkError::Changed) => {
+                            workspace.selection_failed = Some(key);
+                            if let Some(feed) = &workspace.paged {
+                                feed.refresh();
+                            }
+                            workspace.file_message =
+                                Some("Index changed; refreshing selection…".into());
+                        }
+                        Err(TreeWorkError::Other(error)) => {
+                            workspace.selection_failed = Some(key);
+                            workspace.file_message =
+                                Some(format!("Selection summary unavailable: {error}"));
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if workspace.selection_job.is_none()
+                && !workspace.flags_changed
+                && !workspace.selection.filesystem().is_empty()
+                && let (Some(revision), Some(client)) = (map.revision, workspace.client.clone())
+            {
+                let key = SelectionKey {
+                    generation: workspace.selection_generation,
+                    revision,
+                    root: map.snapshot.root().path.clone(),
+                    root_object: map.snapshot.root().object,
+                };
+                if workspace.selection_current.as_ref() != Some(&key)
+                    && workspace.selection_failed.as_ref() != Some(&key)
+                {
+                    let root = map.snapshot.root().clone();
+                    let marks = workspace.selection.filesystem().to_vec();
+                    let job = Job::start(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| TreeWorkError::Other(error.to_string()))
+                            .and_then(|runtime| {
+                                runtime
+                                    .block_on(paged_live::selection_summary(
+                                        &client, &root, revision, &marks,
+                                    ))
+                                    .map_err(tree_work_error)
+                            })
+                    })?;
+                    workspace.selection_job = Some(SelectionJob { key, job });
+                }
+            }
         }
         if let Some(workspace) = &mut workspace {
             if let Some(job) = &workspace.desktop_open
@@ -855,10 +1655,18 @@ fn event_loop<R: FrameSource>(
             metrics::enter(pane);
             previous_pane = Some(pane);
         }
-        let endpoint = workspace
-            .as_ref()
-            .and_then(|workspace| workspace.feed.as_ref())
-            .map(|feed| feed.endpoint.clone());
+        let endpoint = workspace.as_ref().and_then(|workspace| {
+            workspace
+                .feed
+                .as_ref()
+                .map(|feed| feed.endpoint.clone())
+                .or_else(|| {
+                    workspace
+                        .paged
+                        .as_ref()
+                        .and_then(|_| workspace.client.as_ref().map(Client::endpoint))
+                })
+        });
         let now = Instant::now();
         if dirty && now >= next_draw {
             if let Some(snapshot) = live_state.snapshot.clone() {
@@ -876,7 +1684,46 @@ fn event_loop<R: FrameSource>(
                     app = Some(map);
                 }
             }
+            if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+                && workspace.paged.is_some()
+                && let (Some(revision), Some(browse)) = (
+                    map.revision,
+                    map.snapshot.entry(map.state.browse_root()).cloned(),
+                )
+            {
+                map.input.set_pages_available(true);
+                if map.remote_types
+                    && map.types.as_ref().is_none_or(|panel| {
+                        let scope = panel.index().scope();
+                        scope.revision != Some(revision)
+                            || scope.root != browse.id
+                            || scope.browse_path != browse.path
+                            || scope.browse_object != browse.object
+                            || scope.source != map.snapshot.root().path
+                            || scope.source_object != map.snapshot.root().object
+                    })
+                {
+                    map.remote_types_ready = false;
+                }
+                if let Some(tree) = &mut map.remote_tree {
+                    if tree.revision() != revision {
+                        let _ = tree.reset_revision(browse, revision);
+                        workspace.tree_requests.clear();
+                    }
+                } else if let Ok(tree) = super::tree::remote::RemoteTree::new_in_root(
+                    map.snapshot.root().path.clone(),
+                    browse,
+                    revision,
+                    options.metric,
+                ) {
+                    map.remote_tree = Some(tree);
+                    map.enable_remote_types();
+                }
+            }
             if let Some(workspace) = &mut workspace {
+                if workspace.flags_changed {
+                    workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+                }
                 if let Some(candidates) = &mut workspace.candidates
                     && (workspace.flags_changed || candidates.flags_dirty)
                 {
@@ -886,6 +1733,9 @@ fn event_loop<R: FrameSource>(
                     && (workspace.flags_changed || map.flags_dirty)
                 {
                     map.sync_selection(&workspace.selection);
+                    if map.remote_tree.is_some() {
+                        workspace.selection_current = None;
+                    }
                 }
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
@@ -972,12 +1822,20 @@ fn event_loop<R: FrameSource>(
             }
             dirty = false;
             next_draw = now + interval;
+            if std::mem::take(&mut requested) {
+                reader.as_mut().expect("reader active").request()?;
+            }
         }
         let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
         let delay = if endpoint.is_some()
             || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
+                    || workspace.tree_page.is_some()
+                    || workspace.tree_search.is_some()
+                    || workspace.type_job.is_some()
+                    || workspace.selection_job.is_some()
+                    || workspace.page_seek.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
@@ -991,12 +1849,29 @@ fn event_loop<R: FrameSource>(
         } else {
             delay
         };
-        if let Some(delay) = delay
-            && !event::poll(delay)?
-        {
-            continue;
+        let deadline = delay.map(|delay| Instant::now() + delay);
+        let (event, theme) = reader.as_mut().expect("reader active").read(deadline)?;
+        if let Some(theme) = theme {
+            if let Some(map) = &mut app {
+                map.set_theme(theme);
+            }
+            if let Some((_, _, palette)) = &mut configuration {
+                palette.theme = theme;
+            }
+            if let Some(palette) = &mut palette {
+                palette.theme = theme;
+            }
+            if let Some(view) = &mut config_view {
+                view.set_theme(theme);
+            }
+            dirty = true;
         }
-        let event = event::read()?;
+        let Some(event) = event else {
+            continue;
+        };
+        if event == Event::FocusGained {
+            reader.as_mut().expect("reader active").request()?;
+        }
         let kind = metrics::event_kind(&event);
         if let Event::Resize(width, height) = event {
             metrics::viewport(width, height);
@@ -1121,9 +1996,86 @@ fn event_loop<R: FrameSource>(
         }
         if matches!(event, Event::Key(_))
             && let Some(workspace) = &mut workspace
+            && !workspace.page_loading
         {
             dirty |= workspace.file_message.take().is_some();
         }
+        if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &app, &event)
+            && workspace.paged.is_some()
+            && map.context() == Context::Map
+            && !map.help.is_open()
+            && !workspace.page_loading
+            && let Some(frame) = &workspace.displayed_page
+        {
+            let direction = match map.input.map_history_action(*key) {
+                Some(Action::Parent | Action::HistoryBack) => Some(super::HistoryDirection::Back),
+                Some(Action::HistoryForward) => Some(super::HistoryDirection::Forward),
+                _ => None,
+            };
+            if let Some(direction) = direction
+                && let Ok(target) = workspace
+                    .page_history
+                    .target(direction, frame.page.watermark)
+            {
+                let request = crate::api::DirectoryRequest {
+                    root: frame.snapshot.root().path.clone(),
+                    directory: Some(target.directory),
+                    after: target.cursor.after,
+                    before: target.cursor.before,
+                    limit: 256,
+                    watermark: None,
+                };
+                workspace.paged.as_ref().unwrap().navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::Restore { direction, target });
+                workspace.page_loading = true;
+                workspace.file_message = Some("Loading indexed directory…".into());
+                dirty = true;
+                continue;
+            }
+            let (after, before) = match map.input.map_page_action(*key) {
+                Some(Action::PageDown) => (frame.page.next, None),
+                Some(Action::PageUp) => (None, frame.page.previous),
+                _ => (None, None),
+            };
+            if after.is_some() || before.is_some() {
+                let request = crate::api::DirectoryRequest {
+                    root: frame.snapshot.root().path.clone(),
+                    directory: Some(frame.page.directory.entry.id),
+                    after,
+                    before,
+                    limit: 256,
+                    watermark: None,
+                };
+                workspace.paged.as_ref().unwrap().navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::Install {
+                    directory: frame.page.directory.entry.id,
+                    revision: frame.page.watermark,
+                    promote: false,
+                });
+                workspace.page_loading = true;
+                workspace.file_message = Some("Loading indexed directory…".into());
+                dirty = true;
+                continue;
+            }
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.page_loading)
+            && app.as_ref().is_some_and(|map| !map.help.is_open())
+            && matches!(&event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
+        {
+            continue;
+        }
+        let previous_state = if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.paged.is_some())
+        {
+            app.as_ref().map(|map| map.state.clone())
+        } else {
+            None
+        };
         let outcome = metrics::input(pane, kind, || {
             Ok::<_, FrameError>(if let Some(app) = &mut app {
                 app.event(event, body, aspect)?
@@ -1141,6 +2093,36 @@ fn event_loop<R: FrameSource>(
                 Outcome::Redraw
             })
         })?;
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && let Some(feed) = &workspace.paged
+            && let Some(previous) = previous_state
+            && previous.root() != map.state.root()
+        {
+            let directory = map.state.root();
+            let promote = previous.browse_root() != map.state.browse_root();
+            let revision = map.revision;
+            map.restore_pending_state(previous);
+            let request = crate::api::DirectoryRequest {
+                root: map.snapshot.root().path.clone(),
+                directory: Some(directory),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            feed.navigate(request.clone());
+            workspace.pending_page = Some(request);
+            if let Some(revision) = revision {
+                workspace.page_transition = Some(PageTransition::Install {
+                    directory,
+                    revision,
+                    promote,
+                });
+            }
+            workspace.page_loading = true;
+            workspace.file_message = Some("Loading indexed directory…".into());
+            dirty = true;
+        }
         match outcome {
             Outcome::Wait => {}
             Outcome::Config => {
@@ -1201,7 +2183,12 @@ fn event_loop<R: FrameSource>(
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
-                    workspace.edit(map, session, options.mouse)?;
+                    if let Some(mut active) = reader.take() {
+                        active.finish()?;
+                    }
+                    let edited = workspace.edit(map, session, options.mouse);
+                    *reader = Some(MapInput::new(session.automatic)?);
+                    edited?;
                     terminal.clear()?;
                     map.reset_input();
                     let size = terminal.size()?;
@@ -1274,6 +2261,7 @@ fn event_loop<R: FrameSource>(
             Outcome::Quit => return Ok(()),
             _ => {}
         }
+        requested |= dirty;
     }
 }
 
@@ -1312,6 +2300,7 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    automatic: bool,
     #[cfg(not(windows))]
     raw: bool,
     #[cfg(windows)]
@@ -1321,9 +2310,9 @@ struct Session {
     #[cfg(unix)]
     paste: bool,
     #[cfg(unix)]
-    keyboard_supported: Option<bool>,
-    #[cfg(unix)]
     keyboard_active: bool,
+    #[cfg(unix)]
+    focus: bool,
 }
 
 impl Session {
@@ -1343,18 +2332,15 @@ impl Session {
         {
             self.paste = true;
             execute!(io::stdout(), EnableBracketedPaste)?;
-            let supported = *self
-                .keyboard_supported
-                .get_or_insert_with(|| terminal::supports_keyboard_enhancement().unwrap_or(false));
-            if supported {
-                self.keyboard_active = true;
-                execute!(
-                    io::stdout(),
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                )?;
+            if self.automatic {
+                self.focus = true;
+                execute!(io::stdout(), EnableFocusChange)?;
             }
+            self.keyboard_active = true;
+            execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
         }
         if mouse {
             self.mouse = true;
@@ -1367,6 +2353,10 @@ impl Session {
         let mut result = Ok(());
         if std::mem::take(&mut self.mouse) {
             result = result.and(execute!(io::stdout(), DisableMouseCapture));
+        }
+        #[cfg(unix)]
+        if std::mem::take(&mut self.focus) {
+            result = result.and(execute!(io::stdout(), DisableFocusChange));
         }
         #[cfg(unix)]
         if std::mem::take(&mut self.keyboard_active) {

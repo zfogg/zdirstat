@@ -7,6 +7,7 @@ mod replay;
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
+pub mod type_stage;
 mod writer;
 
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};

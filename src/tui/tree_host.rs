@@ -223,6 +223,12 @@ impl<R: FrameSource> MapApp<'_, R> {
         let Some(selection) = self.state.selection() else {
             return;
         };
+        if let Some(tree) = &mut self.remote_tree {
+            if let TileId::Entry(id) = selection {
+                tree.action(TreeAction::Reveal(id), page);
+            }
+            return;
+        }
         let root = self.state.browse_root();
         if self.tree.revealed == Some((root, selection)) {
             return;

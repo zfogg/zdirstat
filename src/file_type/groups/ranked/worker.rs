@@ -1,0 +1,278 @@
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+};
+
+use tokio::sync::watch;
+
+use super::{
+    Client, Entry, RankedTypeMarks, RankedTypeSession, RankedTypeWindow, RemoteTypeError, Revision,
+    TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
+};
+
+/// The complete identity and query for one ranked window.
+pub struct RankedTypeRequest {
+    pub source: Entry,
+    pub browse: Entry,
+    pub watermark: Revision,
+    pub spec: TypeRankSpec,
+}
+
+pub struct ResolvedRankedReview {
+    pub scope: TypeScope,
+    pub members: Vec<TypeMember>,
+}
+
+pub struct RankedTypeEvent {
+    pub generation: u64,
+    pub outcome: RankedTypeOutcome,
+}
+
+pub enum RankedTypeOutcome {
+    Window(Result<RankedTypeWindow, RemoteTypeError>),
+    Review(Result<ResolvedRankedReview, RemoteTypeError>),
+    Closed(Result<(), RemoteTypeError>),
+}
+
+#[derive(Clone)]
+enum Work {
+    Window(Arc<RankedTypeRequest>),
+    Review(Arc<RankedTypeMarks>),
+    Close,
+}
+
+#[derive(Clone)]
+enum Command {
+    Idle,
+    Job(u64, Work),
+    Stop,
+}
+
+type ResultSlot = Arc<Mutex<Option<RankedTypeEvent>>>;
+
+/// One runtime and server stage for the host's ranked Types pane. A new
+/// request replaces pending work. The host still validates scope on install.
+pub struct RankedTypeWorker {
+    commands: watch::Sender<Command>,
+    result: ResultSlot,
+    generation: u64,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RankedTypeWorker {
+    pub fn start(client: Client) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (commands, updates) = watch::channel(Command::Idle);
+        let result = ResultSlot::default();
+        let output = result.clone();
+        let join = thread::Builder::new()
+            .name("zdirstat-ranked-types".into())
+            .spawn(move || runtime.block_on(run(client, updates, output)))?;
+        Ok(Self {
+            commands,
+            result,
+            generation: 0,
+            join: Some(join),
+        })
+    }
+
+    pub fn request_window(&mut self, request: RankedTypeRequest) -> u64 {
+        self.submit(Work::Window(Arc::new(request)))
+    }
+
+    /// Resolve the frozen marks through exact lookup and all member pages.
+    pub fn request_review(&mut self, marks: RankedTypeMarks) -> u64 {
+        self.submit(Work::Review(Arc::new(marks)))
+    }
+
+    pub fn close(&mut self) -> u64 {
+        self.submit(Work::Close)
+    }
+
+    /// Poll one complete result for the most recent request without blocking.
+    pub fn try_result(&self) -> Option<RankedTypeEvent> {
+        self.result
+            .try_lock()
+            .ok()?
+            .take()
+            .filter(|event| event.generation == self.generation)
+    }
+
+    fn submit(&mut self, work: Work) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.commands
+            .send_replace(Command::Job(self.generation, work));
+        self.generation
+    }
+}
+
+impl Drop for RankedTypeWorker {
+    fn drop(&mut self) {
+        self.commands.send_replace(Command::Stop);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+async fn run(client: Client, mut updates: watch::Receiver<Command>, result: ResultSlot) {
+    let mut session = None;
+    loop {
+        let command = updates.borrow_and_update().clone();
+        let (generation, work) = match command {
+            Command::Stop => break,
+            Command::Idle => {
+                if updates.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Command::Job(generation, work) => (generation, work),
+        };
+        let outcome = match &work {
+            Work::Window(request) => window(&client, &mut session, &mut updates, request)
+                .await
+                .map(RankedTypeOutcome::Window),
+            Work::Review(marks) => {
+                current_only(&mut updates, review(&client, session.as_ref(), marks))
+                    .await
+                    .map(RankedTypeOutcome::Review)
+            }
+            Work::Close => Some(RankedTypeOutcome::Closed(
+                close(&client, &mut session).await,
+            )),
+        };
+        if let Some(outcome) = outcome {
+            if !updates.has_changed().unwrap_or(true) {
+                *result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RankedTypeEvent {
+                    generation,
+                    outcome,
+                });
+            }
+            if updates.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    // The server close completes while the runtime is still running.
+    let _ = close(&client, &mut session).await;
+}
+
+async fn window(
+    client: &Client,
+    session: &mut Option<RankedTypeSession>,
+    updates: &mut watch::Receiver<Command>,
+    request: &RankedTypeRequest,
+) -> Option<Result<RankedTypeWindow, RemoteTypeError>> {
+    if !session
+        .as_ref()
+        .is_some_and(|session| matches_scope(session.scope(), request))
+    {
+        let _ = close(client, session).await;
+        if updates.has_changed().unwrap_or(true) {
+            return None;
+        }
+        // Starting a stage has a side effect. Keep the response/token even
+        // when a newer command arrives, so we can close a superseded stage.
+        let mut lease = match TypeSessionLease::start(
+            client,
+            &request.source,
+            &request.browse,
+            request.watermark,
+        )
+        .await
+        {
+            Ok(lease) => lease,
+            Err(error) => return Some(Err(error)),
+        };
+        let summary = current_only(
+            updates,
+            build(client, lease.request(), &request.browse, request.watermark),
+        )
+        .await;
+        match summary {
+            Some(Ok(summary)) => {
+                *session = Some(RankedTypeSession::from_ready(
+                    lease,
+                    &request.source,
+                    &request.browse,
+                    request.watermark,
+                    summary,
+                ));
+            }
+            Some(Err(error)) => {
+                let _ = lease.close(client, request.watermark).await;
+                return Some(Err(error));
+            }
+            None => {
+                let _ = lease.close(client, request.watermark).await;
+                return None;
+            }
+        }
+    }
+    let ranked = session.as_mut().expect("scope has a completed session");
+    let result = current_only(updates, ranked.rank(client, request.spec.clone())).await;
+    if matches!(
+        &result,
+        Some(Err(
+            RemoteTypeError::Changed | RemoteTypeError::SessionUnavailable
+        ))
+    ) {
+        let _ = close(client, session).await;
+    }
+    result
+}
+
+async fn review(
+    client: &Client,
+    session: Option<&RankedTypeSession>,
+    marks: &RankedTypeMarks,
+) -> Result<ResolvedRankedReview, RemoteTypeError> {
+    let session = session.ok_or(RemoteTypeError::IncompleteScope)?;
+    let frozen = session.freeze_review(client, marks).await?;
+    let members = frozen.resolve(client).await?;
+    Ok(ResolvedRankedReview {
+        scope: frozen.scope().clone(),
+        members,
+    })
+}
+
+fn matches_scope(scope: &TypeScope, request: &RankedTypeRequest) -> bool {
+    scope.revision == Some(request.watermark)
+        && scope.source == request.source.path
+        && scope.source_object == request.source.object
+        && scope.root == request.browse.id
+        && scope.browse_path == request.browse.path
+        && scope.browse_object == request.browse.object
+}
+
+async fn current_only<T>(
+    updates: &mut watch::Receiver<Command>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = updates.changed() => None,
+        result = work => Some(result),
+    }
+}
+
+async fn close(
+    client: &Client,
+    session: &mut Option<RankedTypeSession>,
+) -> Result<(), RemoteTypeError> {
+    if let Some(session) = session.take() {
+        match session.close(client).await {
+            Err(RemoteTypeError::SessionUnavailable) => Ok(()),
+            result => result,
+        }
+    } else {
+        Ok(())
+    }
+}

@@ -43,6 +43,25 @@ pub struct SearchFetch {
     pub root: PathBuf,
     pub browse: EntryId,
     pub query: TreeQuery,
+    pub position: SearchPosition,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchPosition {
+    First,
+    After(String),
+    Before(String),
+    Last,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub revision: Revision,
+    /// Cursor used to request this page. None identifies the first page.
+    pub start_cursor: Option<String>,
+    pub next: Option<String>,
+    pub chains: Vec<Vec<Entry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +109,7 @@ struct Children {
     previous: Option<EntryId>,
     total: Option<u64>,
     requested: Option<DirectoryFetch>,
+    failed: Option<DirectoryFetch>,
     loaded: bool,
     fetch: Option<WindowDirection>,
     select_on_arrival: bool,
@@ -112,6 +132,9 @@ pub enum RemoteRow<'a> {
     Gap {
         parent: EntryId,
         depth: usize,
+        before: bool,
+    },
+    SearchGap {
         before: bool,
     },
 }
@@ -138,6 +161,12 @@ pub struct RemoteTree {
     search_ready: bool,
     search_matches: BTreeSet<EntryId>,
     search_context: BTreeSet<EntryId>,
+    search_only: BTreeSet<EntryId>,
+    search_start: Option<String>,
+    search_next: Option<String>,
+    search_origin: Option<EntryId>,
+    search_select_match: bool,
+    search_retry: Option<SearchFetch>,
     before_search: Option<(EntryId, BTreeSet<EntryId>)>,
     before_search_restoration: Option<(Vec<Identity>, Vec<Identity>)>,
     recursive: BTreeSet<PathBuf>,
@@ -184,6 +213,12 @@ impl RemoteTree {
             search_ready: true,
             search_matches: BTreeSet::new(),
             search_context: BTreeSet::new(),
+            search_only: BTreeSet::new(),
+            search_start: None,
+            search_next: None,
+            search_origin: None,
+            search_select_match: true,
+            search_retry: None,
             before_search: None,
             before_search_restoration: None,
             recursive: BTreeSet::new(),
@@ -287,6 +322,11 @@ impl RemoteTree {
         self.page_pending = None;
         self.search_matches.clear();
         self.search_context.clear();
+        self.search_only.clear();
+        self.search_start = None;
+        self.search_next = None;
+        self.search_origin = None;
+        self.search_retry = None;
         self.before_search = None;
         self.recursive.clear();
         self.search_ready = self.query.text.is_empty();
@@ -296,6 +336,8 @@ impl RemoteTree {
             root: self.source_root.clone(),
             browse: self.root,
             query: self.query.clone(),
+            position: SearchPosition::First,
+            limit: 256,
         });
         Ok(())
     }
@@ -304,21 +346,71 @@ impl RemoteTree {
         self.search_request.as_ref()
     }
 
-    /// Publish complete search results only after every result's ancestry has
-    /// been fetched and validated at the request's revision.
+    pub fn search_failed(&self) -> bool {
+        self.search_retry.is_some()
+    }
+
+    pub fn fail_search(&mut self, request: &SearchFetch) {
+        if self.search_request.as_ref() == Some(request) {
+            self.search_retry = self.search_request.take();
+        }
+    }
+
+    pub fn retry_search(&mut self) {
+        if self.search_request.is_none() {
+            self.search_request = self.search_retry.take();
+        }
+    }
+
+    fn discard_search_entries(&mut self) {
+        let active: BTreeSet<_> = self
+            .children
+            .values()
+            .flat_map(|state| state.members.iter().copied())
+            .chain([self.root])
+            .collect();
+        for id in std::mem::take(&mut self.search_only) {
+            if !active.contains(&id) {
+                self.entries.remove(&id);
+                self.expanded.remove(&id);
+            }
+        }
+    }
+
+    /// Publish a bounded result page after validating every ancestry chain.
     pub fn accept_search(
         &mut self,
         request: &SearchFetch,
-        revision: Revision,
-        chains: Vec<Vec<Entry>>,
+        page: SearchResult,
     ) -> Result<(), FetchError> {
-        if self.search_request.as_ref() != Some(request) || revision != self.revision {
+        if self.search_request.as_ref() != Some(request) || page.revision != self.revision {
             return Err(FetchError::Stale);
+        }
+        if self.search_origin.is_some_and(|id| id != self.selected) {
+            self.search_request = None;
+            self.search_origin = None;
+            self.page_pending = None;
+            self.end_pending = false;
+            return Err(FetchError::Stale);
+        }
+        if page.chains.len() > request.limit as usize
+            || (page.chains.is_empty() && page.next.is_some())
+            || (page.chains.is_empty() && !matches!(request.position, SearchPosition::First))
+            || page
+                .next
+                .as_ref()
+                .is_some_and(|next| Some(next) == page.start_cursor.as_ref())
+            || matches!(&request.position, SearchPosition::First) && page.start_cursor.is_some()
+            || matches!(&request.position, SearchPosition::After(cursor) if page.start_cursor.as_ref() != Some(cursor))
+            || matches!(&request.position, SearchPosition::Before(cursor) if page.next.as_ref() != Some(cursor))
+            || matches!(&request.position, SearchPosition::Last) && page.next.is_some()
+        {
+            return Err(FetchError::InvalidPage);
         }
         let mut entries: BTreeMap<EntryId, Entry> = BTreeMap::new();
         let mut matches = BTreeSet::new();
         let mut context = BTreeSet::from([self.root]);
-        for chain in chains {
+        for chain in page.chains {
             let Some(first) = chain.first() else {
                 return Err(FetchError::InvalidPage);
             };
@@ -338,7 +430,9 @@ impl RemoteTree {
                     return Err(FetchError::InvalidPage);
                 }
             }
-            matches.insert(chain.last().unwrap().id);
+            if !matches.insert(chain.last().unwrap().id) {
+                return Err(FetchError::InvalidPage);
+            }
             for entry in chain {
                 if entries.get(&entry.id).is_some_and(|prior| prior != &entry)
                     || self.entries.get(&entry.id).is_some_and(|prior| {
@@ -354,6 +448,8 @@ impl RemoteTree {
                 entries.insert(entry.id, entry);
             }
         }
+        self.discard_search_entries();
+        self.search_only = entries.keys().copied().collect();
         self.entries.extend(entries);
         self.search_matches = matches;
         self.search_context = context;
@@ -364,15 +460,39 @@ impl RemoteTree {
                 .filter(|id| self.entries[id].kind == EntryKind::Directory),
         );
         self.search_ready = true;
+        self.search_start = page.start_cursor;
+        self.search_next = page.next;
+        self.search_origin = None;
+        self.search_retry = None;
         self.search_request = None;
-        if let Some(id) = self.visible().iter().find_map(|row| match row {
-            RemoteRow::Entry { entry, .. } if self.search_matches.contains(&entry.id) => {
-                Some(entry.id)
-            }
-            _ => None,
-        }) {
-            self.selected = id;
+        let mut matching: Vec<_> = self
+            .visible()
+            .iter()
+            .filter_map(|row| match row {
+                RemoteRow::Entry { entry, .. }
+                    if if self.search_select_match {
+                        self.search_matches.contains(&entry.id)
+                    } else {
+                        entry.id != self.root
+                    } =>
+                {
+                    Some(entry.id)
+                }
+                _ => None,
+            })
+            .collect();
+        if matches!(
+            request.position,
+            SearchPosition::Before(_) | SearchPosition::Last
+        ) {
+            matching.reverse();
         }
+        if let Some(id) = matching.first().copied() {
+            self.selected = id;
+        } else {
+            self.selected = self.root;
+        }
+        self.complete_navigation(self.root);
         Ok(())
     }
 
@@ -385,7 +505,10 @@ impl RemoteTree {
         }
         for &directory in &self.expanded {
             let state = self.children.entry(directory).or_default();
-            if state.requested.is_none() && (!state.loaded || state.fetch.is_some()) {
+            if state.requested.is_none()
+                && state.failed.is_none()
+                && (!state.loaded || state.fetch.is_some())
+            {
                 let direction = state.fetch.take().unwrap_or_default();
                 if state.loaded && state.navigation_origin.is_none() {
                     state.navigation_origin = Some(self.selected);
@@ -415,12 +538,39 @@ impl RemoteTree {
         requests
     }
 
-    /// Allows the host to retry a failed request without losing completed pages.
+    /// Whether a queued request can still affect the displayed tree.
+    pub fn request_is_current(&self, request: &DirectoryFetch) -> bool {
+        request.generation == self.generation
+            && request.revision == self.revision
+            && request.root == self.source_root
+            && self.query.text.is_empty()
+            && self.expanded.contains(&request.directory)
+            && self.children.get(&request.directory).is_some_and(|state| {
+                state.requested.as_ref() == Some(request)
+                    && state.navigation_origin.is_none_or(|id| id == self.selected)
+            })
+    }
+
+    /// Keep the displayed window and expose a retryable failure.
     pub fn fail_request(&mut self, request: &DirectoryFetch) {
         if let Some(state) = self.children.get_mut(&request.directory)
             && state.requested.as_ref() == Some(request)
         {
             state.requested = None;
+            state.failed = Some(request.clone());
+        }
+    }
+
+    pub fn directory_failed(&self, directory: EntryId) -> bool {
+        self.children
+            .get(&directory)
+            .is_some_and(|state| state.failed.is_some())
+    }
+
+    pub fn retry_directory(&mut self, directory: EntryId) {
+        if let Some(state) = self.children.get_mut(&directory)
+            && let Some(request) = state.failed.take()
+        {
             state.fetch = Some(if request.last {
                 WindowDirection::Last
             } else if let Some(before) = request.before {
@@ -460,6 +610,8 @@ impl RemoteTree {
             state.requested = None;
             state.navigation_origin = None;
             state.select_on_arrival = false;
+            self.page_pending = None;
+            self.end_pending = false;
             return Err(FetchError::Stale);
         }
         let parent = self
@@ -547,6 +699,7 @@ impl RemoteTree {
         state.previous = page.previous;
         state.total = Some(page.total);
         state.requested = None;
+        state.failed = None;
         state.loaded = true;
         state.select_on_arrival = false;
         state.navigation_origin = None;
@@ -602,12 +755,17 @@ impl RemoteTree {
                     Some(WindowDirection::After(next));
             }
         }
+        self.complete_navigation(request.directory);
+        Ok(())
+    }
+
+    fn complete_navigation(&mut self, directory: EntryId) {
         self.fit_viewport(self.viewport_height);
         if self.end_pending {
             self.action(TreeAction::Move(TreeMotion::Last), self.viewport_height);
         }
         if let Some((backwards, remaining, parent, consumed)) = self.page_pending
-            && parent == request.directory
+            && parent == directory
         {
             self.page_pending = None;
             let remaining = remaining.saturating_sub(usize::from(consumed));
@@ -627,7 +785,6 @@ impl RemoteTree {
                 self.fit_viewport(viewport);
             }
         }
-        Ok(())
     }
 
     fn ordered_children(&self, parent: EntryId) -> Vec<&Entry> {
@@ -669,11 +826,16 @@ impl RemoteTree {
         enum Item {
             Entry(EntryId, usize),
             Gap(EntryId, usize, bool),
+            SearchGap(bool),
         }
         let mut rows = Vec::new();
         let mut stack = vec![Item::Entry(self.root, 0)];
         while let Some(item) = stack.pop() {
             let (id, depth) = match item {
+                Item::SearchGap(before) => {
+                    rows.push(RemoteRow::SearchGap { before });
+                    continue;
+                }
                 Item::Gap(parent, depth, before) => {
                     rows.push(RemoteRow::Gap {
                         parent,
@@ -714,6 +876,9 @@ impl RemoteTree {
             {
                 stack.push(Item::Gap(id, depth + 1, false));
             }
+            if id == self.root && !self.query.text.is_empty() && self.search_next.is_some() {
+                stack.push(Item::SearchGap(false));
+            }
             stack.extend(
                 self.ordered_children(id)
                     .into_iter()
@@ -727,6 +892,9 @@ impl RemoteTree {
                     .is_some_and(|state| state.previous.is_some())
             {
                 stack.push(Item::Gap(id, depth + 1, true));
+            }
+            if id == self.root && !self.query.text.is_empty() && self.search_start.is_some() {
+                stack.push(Item::SearchGap(true));
             }
         }
         rows
@@ -758,7 +926,7 @@ impl RemoteTree {
         let Some(state) = self.children.get_mut(&parent) else {
             return;
         };
-        if state.requested.is_some() || state.fetch.is_some() {
+        if state.requested.is_some() || state.fetch.is_some() || state.failed.is_some() {
             return;
         }
         state.fetch = if last {
@@ -770,6 +938,37 @@ impl RemoteTree {
         };
         state.select_on_arrival = state.fetch.is_some();
         state.navigation_origin = state.fetch.map(|_| self.selected);
+    }
+
+    fn request_search_window(&mut self, before: bool, last: bool, select_match: bool) {
+        let position = if last {
+            Some(SearchPosition::Last)
+        } else if before {
+            self.search_start.clone().map(SearchPosition::Before)
+        } else {
+            self.search_next.clone().map(SearchPosition::After)
+        };
+        if let Some(position) = position {
+            self.request_search_position(position, select_match);
+        }
+    }
+
+    fn request_search_position(&mut self, position: SearchPosition, select_match: bool) {
+        if self.search_request.is_some() {
+            return;
+        }
+        self.search_origin = Some(self.selected);
+        self.search_select_match = select_match;
+        self.search_retry = None;
+        self.search_request = Some(SearchFetch {
+            generation: self.generation,
+            revision: self.revision,
+            root: self.source_root.clone(),
+            browse: self.root,
+            query: self.query.clone(),
+            position,
+            limit: 256,
+        });
     }
 
     pub fn action(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
@@ -811,22 +1010,28 @@ impl RemoteTree {
                                 }
                             }
                             RemoteRow::Gap { parent, before, .. } => {
-                                boundary = Some((parent, before, true));
+                                boundary = Some((parent, before, true, false));
+                                break;
+                            }
+                            RemoteRow::SearchGap { before } => {
+                                boundary = Some((self.root, before, true, true));
                                 break;
                             }
                             RemoteRow::Loading { parent, .. } => {
-                                boundary = Some((parent, backwards, false));
+                                boundary = Some((parent, backwards, false, false));
                                 break;
                             }
                         }
                     }
-                    if let Some((parent, before, consumed)) = boundary {
+                    if let Some((parent, before, consumed, search)) = boundary {
                         if let Some(&target) = targets.last() {
                             self.selected = target;
                         }
                         self.page_pending =
                             Some((backwards, height.max(1) - targets.len(), parent, consumed));
-                        if consumed {
+                        if search {
+                            self.request_search_window(before, false, false);
+                        } else if consumed {
                             self.request_gap(parent, before, false);
                         }
                         self.fit_viewport(height);
@@ -850,6 +1055,44 @@ impl RemoteTree {
                     self.request_gap(parent, before, motion == TreeMotion::Last);
                     return None;
                 }
+                if let Some(RemoteRow::SearchGap { before }) = gap {
+                    let before = *before;
+                    if motion == TreeMotion::Last {
+                        self.end_pending = true;
+                    }
+                    self.request_search_window(before, motion == TreeMotion::Last, false);
+                    return None;
+                }
+                if matches!(motion, TreeMotion::NextMatch | TreeMotion::PreviousMatch)
+                    && self.search_matches.contains(&prior)
+                {
+                    let matches: Vec<_> = rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            RemoteRow::Entry { entry, .. }
+                                if self.search_matches.contains(&entry.id) =>
+                            {
+                                Some(entry.id)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let before = motion == TreeMotion::PreviousMatch;
+                    if (before && matches.first() == Some(&prior) && self.search_start.is_some())
+                        || (!before && matches.last() == Some(&prior) && self.search_next.is_some())
+                    {
+                        self.request_search_window(before, false, true);
+                        return None;
+                    }
+                    if before && matches.first() == Some(&prior) && self.search_next.is_some() {
+                        self.request_search_position(SearchPosition::Last, true);
+                        return None;
+                    }
+                    if !before && matches.last() == Some(&prior) && self.search_start.is_some() {
+                        self.request_search_position(SearchPosition::First, true);
+                        return None;
+                    }
+                }
                 if motion == TreeMotion::Last
                     && matches!(rows.last(), Some(RemoteRow::Loading { .. }))
                 {
@@ -863,7 +1106,12 @@ impl RemoteTree {
                 let target = match motion {
                     TreeMotion::Up => (0..index).rev().find_map(entry_at),
                     TreeMotion::Down => (index + 1..rows.len())
-                        .take_while(|&i| !matches!(rows[i], RemoteRow::Loading { .. }))
+                        .take_while(|&i| {
+                            !matches!(
+                                rows[i],
+                                RemoteRow::Loading { .. } | RemoteRow::SearchGap { .. }
+                            )
+                        })
                         .find_map(entry_at),
                     TreeMotion::First => entry_at(0),
                     TreeMotion::Last => (0..rows.len()).rev().find_map(entry_at),
@@ -1011,13 +1259,25 @@ impl RemoteTree {
                 if !query.text.is_empty() && self.query.text.is_empty() {
                     self.before_search = Some((self.selected, self.expanded.clone()));
                 }
+                if query.text.is_empty() {
+                    self.discard_search_entries();
+                }
                 self.generation = self.generation.wrapping_add(1);
                 for state in self.children.values_mut() {
                     state.requested = None;
+                    state.failed = None;
+                    state.fetch = None;
+                    state.navigation_origin = None;
+                    state.select_on_arrival = false;
                 }
                 self.query = query;
                 self.search_matches.clear();
                 self.search_context.clear();
+                self.search_start = None;
+                self.search_next = None;
+                self.search_origin = None;
+                self.search_retry = None;
+                self.search_select_match = true;
                 self.search_ready = self.query.text.is_empty();
                 self.search_request = (!self.search_ready).then(|| SearchFetch {
                     generation: self.generation,
@@ -1025,6 +1285,8 @@ impl RemoteTree {
                     root: self.source_root.clone(),
                     browse: self.root,
                     query: self.query.clone(),
+                    position: SearchPosition::First,
+                    limit: 256,
                 });
                 if self.search_ready
                     && let Some((selected, expanded)) = self.before_search.take()
@@ -1133,8 +1395,12 @@ impl RemoteTreeWidget<'_> {
         };
         let search = if self.state.query.text.is_empty() {
             String::new()
+        } else if self.state.search_failed() {
+            " | Search failed".into()
+        } else if self.state.search_request.is_some() {
+            " | Searching".into()
         } else if self.state.search_ready {
-            format!(" | {} matches", self.state.search_matches.len())
+            format!(" | {} results in window", self.state.search_matches.len())
         } else {
             " | Searching".into()
         };
@@ -1174,8 +1440,16 @@ impl RemoteTreeWidget<'_> {
             } = row
             else {
                 let label = match row {
+                    RemoteRow::Gap { parent, .. } | RemoteRow::Loading { parent, .. }
+                        if self.state.directory_failed(parent) =>
+                    {
+                        "  Load failed"
+                    }
+                    RemoteRow::SearchGap { .. } if self.state.search_failed() => "  Search failed",
                     RemoteRow::Gap { before: true, .. } => "  ... previous entries",
                     RemoteRow::Gap { before: false, .. } => "  ... more entries",
+                    RemoteRow::SearchGap { before: true } => "  ... previous results",
+                    RemoteRow::SearchGap { before: false } => "  ... more results",
                     _ => "  Loading...",
                 };
                 write(buf, name, label, self.base);

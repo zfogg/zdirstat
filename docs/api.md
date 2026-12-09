@@ -196,3 +196,34 @@ or broken ancestry returns HTTP 422 with `selection_incomplete`. On any error di
 inventory and do not construct a review. A terminal `complete` page certifies the indexed inventory was
 traversed, not that filesystem execution is safe: retain evidence in bounded disk-backed storage and
 perform the cleanup workflow's independent review and live filesystem revalidation.
+
+## Ranked file-type sessions
+
+`/v1/type-session/start` takes `root`, `browse_id` and `watermark` and returns a session and the pinned
+watermark. `/v1/type-session/build` takes `session` and an initially null `after` cursor. Follow `next`
+until `complete` is true; a step reads at most 512 index entries and the most recent identical step can
+be retried. No cohort result is exposed until the build completes. The final `summary` contains the
+browse entry, root reference time, observed file total and both age summaries. Cohorts are aggregated in
+a private SQLite file beside the index; resident memory is bounded independently of the number of files
+and distinct extensions. The returned coverage and byte values retain the index's attribution rules.
+
+`/v1/type-session/rank-start` takes `session` and `spec` containing `metric`, `sort` (`type`, `count` or
+`size`), `search`, mutually exclusive `after` and `before` type-key anchors, `last`, and a `limit` of 1 to
+512. It returns a rank token. The type sort is native-key ascending; count is descending; size is
+descending by the selected metric, with known values before equally sized partial values and unknown
+values last. All ties use native-key order. Search uses lowercase matching on the escaped UTF-8 label or
+an unambiguous MIME hint from the pinned MIME database.
+
+Call `/v1/type-session/rank` with `session`, `token` and initially `offset: 0`; follow `next_offset`
+until `result` appears. Intermediate progress does not contain a partial window. The most recent step,
+including its completed result, can be retried unchanged. The result has `cohorts`, `next` and `previous`
+exclusive anchors; `before` and `last` return results in forward display order. Starting another rank
+supersedes the prior token, keeping token state bounded. `/v1/type-session/lookup` takes up to 512 keys
+and returns one `{key, cohort}` row per input key in input order, using null for a missing key. Lookup
+is independent of the visible rank or filter.
+
+All build, rank and lookup requests check the pinned watermark; a changed index returns HTTP 409. An
+expired, closed or unknown session and a superseded rank token return distinct HTTP 404 codes. Sessions
+expire after 30 minutes idle, are capped at 64 concurrent sessions, and are discarded on server restart.
+Close a session with `/v1/type-session/close`. Keep the panel unavailable or pending until the complete
+ranked result has arrived, and discard partial work when the scope or revision changes.

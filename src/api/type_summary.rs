@@ -91,22 +91,27 @@ pub struct TypeMembers {
     pub next: Option<PathBuf>,
 }
 
-fn key(entry: &IndexedEntry) -> TypeKey {
+pub(crate) fn key(entry: &IndexedEntry) -> TypeKey {
     crate::file_type::extension(&entry.entry.path).map_or(TypeKey::NoExtension, TypeKey::Extension)
 }
 
-#[derive(Default)]
-struct AgeAccumulator {
+#[derive(Default, Clone)]
+pub(crate) struct AgeAccumulator {
     recent: u128,
     middle: u128,
     old: u128,
     unknown: u128,
     incomplete: u64,
-    partial: bool,
+    pub(crate) partial: bool,
 }
 
 impl AgeAccumulator {
-    fn observe(&mut self, entry: &IndexedEntry, metric: ByteMetric, reference: SystemTime) {
+    pub(crate) fn observe(
+        &mut self,
+        entry: &IndexedEntry,
+        metric: ByteMetric,
+        reference: SystemTime,
+    ) {
         self.partial |= entry.entry.coverage != Coverage::Complete || entry.entry.stale;
         if entry.entry.kind != EntryKind::File {
             return;
@@ -130,7 +135,7 @@ impl AgeAccumulator {
         *bucket += u128::from(amount);
     }
 
-    fn finish(self, metric: ByteMetric, total: Bytes) -> AgeBuckets {
+    pub(crate) fn finish(self, metric: ByteMetric, total: Bytes) -> AgeBuckets {
         let measured = match total {
             Bytes::Known(value) | Bytes::Partial(value) => value,
             Bytes::Unknown => 0,

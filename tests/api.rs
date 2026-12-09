@@ -1476,6 +1476,376 @@ async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
     server.abort();
 }
 
+#[tokio::test]
+async fn ranked_type_sessions_page_complete_large_cohorts_and_pin_revision() {
+    use zdirstat::{
+        api::{
+            TypeBuildRequest, TypeKey, TypeLookupRequest, TypeRankRequest, TypeRankStart,
+            TypeSessionRef, TypeSessionStart,
+        },
+        index::type_stage::{RankedTypes, TypeRankSort, TypeRankSpec},
+        snapshot::ByteMetric,
+    };
+    async fn ranked(client: &Client, session: &str, spec: TypeRankSpec) -> RankedTypes {
+        let started = client
+            .type_rank_start(&TypeRankStart {
+                session: session.into(),
+                spec,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.watermark, Revision(1));
+        let mut request = TypeRankRequest {
+            session: session.into(),
+            token: started.token,
+            offset: 0,
+        };
+        loop {
+            let page = client.type_rank(&request).await.unwrap();
+            assert_eq!(page.watermark, Revision(1));
+            if let Some(result) = page.result {
+                let replay = client.type_rank(&request).await.unwrap();
+                assert_eq!(
+                    replay
+                        .result
+                        .unwrap()
+                        .cohorts
+                        .iter()
+                        .map(|row| row.key.clone())
+                        .collect::<Vec<_>>(),
+                    result
+                        .cohorts
+                        .iter()
+                        .map(|row| row.key.clone())
+                        .collect::<Vec<_>>()
+                );
+                return result;
+            }
+            let replay = client.type_rank(&request).await.unwrap();
+            assert_eq!(replay.next_offset, page.next_offset);
+            request.offset = page.next_offset.unwrap();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let browse = root.join("browse");
+    fs::create_dir_all(&browse).unwrap();
+    for i in 0..1100 {
+        fs::write(
+            browse.join(format!("item-{i:04}.x{i:04}")),
+            vec![0; i % 5 + 1],
+        )
+        .unwrap();
+    }
+    fs::write(browse.join("one.txt"), vec![0; 11]).unwrap();
+    fs::write(browse.join("two.TXT"), vec![0; 4]).unwrap();
+    fs::write(root.join("outside.txt"), b"outside").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan()]).unwrap();
+    let read = index.read().unwrap();
+    let browse_id = read.by_path(&root, &browse).unwrap().unwrap().entry.id;
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let session = client
+        .type_session_start(&TypeSessionStart {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let mut build = TypeBuildRequest {
+        session: session.session.clone(),
+        after: None,
+    };
+    let first = client.type_session_build(&build).await.unwrap();
+    assert!(!first.complete && first.summary.is_none());
+    assert_eq!(
+        client.type_session_build(&build).await.unwrap().next,
+        first.next
+    );
+    build.after = first.next;
+    let summary = loop {
+        let page = client.type_session_build(&build).await.unwrap();
+        if page.complete {
+            break page.summary.unwrap();
+        }
+        build.after = page.next;
+    };
+    let completed_replay = client.type_session_build(&build).await.unwrap();
+    assert!(completed_replay.complete);
+    assert_eq!(completed_replay.summary.unwrap().files, summary.files);
+    assert_eq!(summary.watermark, Revision(1));
+    assert_eq!(summary.files, 1102);
+    assert_eq!(summary.directory.entry.path, browse);
+    let baseline = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    for (built, expected) in [
+        (summary.apparent_age, baseline.apparent_age),
+        (summary.allocated_age, baseline.allocated_age),
+    ] {
+        assert_eq!(built.total, expected.total);
+        assert_eq!(built.coverage, expected.coverage);
+        assert_eq!(
+            (
+                built.recent,
+                built.middle,
+                built.old,
+                built.unknown_mtime,
+                built.other,
+                built.unattributed
+            ),
+            (
+                expected.recent,
+                expected.middle,
+                expected.old,
+                expected.unknown_mtime,
+                expected.other,
+                expected.unattributed
+            )
+        );
+    }
+
+    let spec = || TypeRankSpec {
+        metric: ByteMetric::Apparent,
+        sort: TypeRankSort::Type,
+        search: String::new(),
+        after: None,
+        before: None,
+        last: false,
+        limit: 256,
+    };
+    let mut request = spec();
+    let mut all = Vec::new();
+    loop {
+        let page = ranked(&client, &session.session, request.clone()).await;
+        all.extend(page.cohorts.iter().map(|row| row.key.clone()));
+        match page.next {
+            Some(next) => request.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(all.len(), 1101);
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_eq!(all, sorted);
+    let mut last_spec = spec();
+    last_spec.last = true;
+    let last = ranked(&client, &session.session, last_spec).await;
+    assert_eq!(
+        last.cohorts
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        all[845..]
+    );
+    let mut before_spec = spec();
+    before_spec.before = last.previous;
+    let before = ranked(&client, &session.session, before_spec).await;
+    assert_eq!(
+        before
+            .cohorts
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        all[589..845]
+    );
+    let mut size_spec = spec();
+    size_spec.sort = TypeRankSort::Size;
+    size_spec.limit = 3;
+    let by_size = ranked(&client, &session.session, size_spec).await;
+    assert_eq!(by_size.cohorts[0].key, TypeKey::Extension("txt".into()));
+    assert_eq!(by_size.cohorts[0].files, 2);
+    let mut count_spec = spec();
+    count_spec.sort = TypeRankSort::Count;
+    count_spec.limit = 1;
+    assert_eq!(
+        ranked(&client, &session.session, count_spec).await.cohorts[0].key,
+        TypeKey::Extension("txt".into())
+    );
+    let mut search = spec();
+    search.search = "TEXT/PLAIN".into();
+    assert!(
+        ranked(&client, &session.session, search)
+            .await
+            .cohorts
+            .iter()
+            .any(|row| row.key == TypeKey::Extension("txt".into()))
+    );
+    let mut label_search = spec();
+    label_search.search = "X1099".into();
+    let label_result = ranked(&client, &session.session, label_search).await;
+    assert_eq!(label_result.cohorts.len(), 1);
+    assert_eq!(
+        label_result.cohorts[0].key,
+        TypeKey::Extension("x1099".into())
+    );
+    let keys = vec![
+        TypeKey::Extension("txt".into()),
+        TypeKey::Extension("missing-xyz".into()),
+        TypeKey::Extension("x1099".into()),
+    ];
+    let found = client
+        .type_lookup(&TypeLookupRequest {
+            session: session.session.clone(),
+            keys: keys.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.watermark, Revision(1));
+    assert_eq!(
+        found
+            .rows
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        keys
+    );
+    assert!(
+        found.rows[0].cohort.is_some()
+            && found.rows[1].cohort.is_none()
+            && found.rows[2].cohort.is_some()
+    );
+    let mut invalid = spec();
+    invalid.after = Some(TypeKey::Extension("not-present-xyz".into()));
+    assert!(matches!(
+        client
+            .type_rank_start(&TypeRankStart {
+                session: session.session.clone(),
+                spec: invalid
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session.clone(),
+                keys: vec![TypeKey::NoExtension; 513]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let pending_build_session = client
+        .type_session_start(&TypeSessionStart {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let pending_build = client
+        .type_session_build(&TypeBuildRequest {
+            session: pending_build_session.session.clone(),
+            after: None,
+        })
+        .await
+        .unwrap();
+    assert!(!pending_build.complete);
+    let obsolete = client
+        .type_rank_start(&TypeRankStart {
+            session: session.session.clone(),
+            spec: spec(),
+        })
+        .await
+        .unwrap();
+    let active = client
+        .type_rank_start(&TypeRankStart {
+            session: session.session.clone(),
+            spec: spec(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .type_rank(&TypeRankRequest {
+                session: session.session.clone(),
+                token: obsolete.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    fs::write(browse.join("new"), b"new").unwrap();
+    index.commit(&[scan()]).unwrap();
+    assert!(matches!(
+        client
+            .type_session_build(&TypeBuildRequest {
+                session: pending_build_session.session.clone(),
+                after: pending_build.next
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .type_rank(&TypeRankRequest {
+                session: session.session.clone(),
+                token: active.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    client
+        .type_session_close(&TypeSessionRef {
+            session: pending_build_session.session,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session.clone(),
+                keys: vec![TypeKey::NoExtension]
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(
+        client
+            .type_session_close(&TypeSessionRef {
+                session: session.session.clone()
+            })
+            .await
+            .unwrap()
+            .closed
+    );
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session,
+                keys: vec![]
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    server.abort();
+}
+
 mod extensive {
     use super::*;
     use futures_util::StreamExt;

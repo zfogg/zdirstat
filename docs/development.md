@@ -31,8 +31,9 @@ tmux 3.2a smoke run also opened the map, showed keyboard help, and exited. ConPT
 the Windows console API. Font rendering in the Windows Terminal application and the wider terminal matrix are tracked
 in the [terminal probe](https://github.com/zfogg/zdirstat/pull/36). That probe verified restoration, resize, keyboard-only
 navigation, and paste through macOS and Pi 5 SSH, including Pi 5 inside tmux. It found that Crossterm can deliver OSC
-reply bytes as keyboard events. The production map uses a single input reader, explicit themes, no background query,
-and a 1:2 fallback when the terminal omits usable pixel dimensions.
+reply bytes as keyboard events. The production map uses a single input reader and a 1:2 fallback when the terminal
+omits usable pixel dimensions. See [terminal appearance](terminal-appearance.md) for the automatic probe, input
+ownership and explicit fallback.
 
 On the disposable tree, ext4 and NTFS totals matched their respective fixtures with sparse allocation and hard-link
 attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a
@@ -148,7 +149,7 @@ mod png_cross_output;
 
 ## Native scanner handoff
 
-`scan::NativeSnapshotProvider` implements `snapshot::LocalSnapshotProvider` for [#27](https://github.com/zfogg/zdirstat/issues/27). Its `scan` method also takes an optional previous snapshot and an event callback. The callback receives provisional observations, path-specific issues, and directory enumeration completion. Observation order reflects worker completion. A single `read_dir` iterator feeds batches of up to 32 paths to at most eight metadata workers. The scanner uses the traversal building block from [the Dust findings in #2](https://github.com/zfogg/zdirstat/issues/2) with its own native metadata adapter and no Cargo dependencies. Dust v1.2.8 at `09f8f43d21d5706baa62375c966fbe33c29a38f1` is the comparison reference. Fixture parity and equivalent cold-traversal benchmarks are pending in #2.
+`scan::NativeSnapshotProvider` implements `snapshot::LocalSnapshotProvider` for [#27](https://github.com/zfogg/zdirstat/issues/27). Its `scan` method also takes an optional previous snapshot and an event callback. The callback receives provisional observations, path-specific issues, and directory enumeration completion. Observation order reflects worker completion. A single `read_dir` iterator feeds batches of up to 32 paths to at most eight metadata workers. The scanner uses the standard-library traversal building block with its own native metadata adapter and no Cargo dependencies. See the [scanner parity report](scan-parity.md) for the Dust reuse decision and the equivalent traversal workload for [#18](https://github.com/zfogg/zdirstat/issues/18).
 
 - Each native path has its own entry ID. The scanner allocates new IDs in native path order so worker completion order cannot change them. A refresh reuses IDs for matching paths in the supplied previous snapshot, including paths whose filesystem object changed. For index consumers in [#4](https://github.com/zfogg/zdirstat/issues/4), the observation also carries the volume-scoped filesystem ID and native hard-link count when available. An object ID can be reused by the filesystem after deletion.
 - Counts include every regular file path and every directory path below the row, including stale paths retained during refresh. Directory, symlink and special-file metadata can be inspected on their own rows. Rollups measure regular-file data. Both byte measures charge each known file object to the first fresh path in native path order, or to the first retained path if every observation is stale. If identity is unavailable, the measured bytes are included as a partial contribution because deduplication is uncertain.
@@ -163,11 +164,12 @@ Run `cargo test --locked --test native_scan` for disposable-tree tests. The scan
 ## Telemetry development
 
 zdirstat owns one provider lifetime per process through gotel's Rust process
-runtime. The enabled features are `process`, `otlp-grpc`, `http-axum`, and
-`db-rusqlite`. Cargo pins the reviewed gotel revision in the manifest and
-lockfile. gotel owns exporter configuration, delivery, and the Axum and
-rusqlite adapters. zdirstat owns route identity, the metric catalog, and
-propagation on its native Hyper and WebSocket client. OpenTelemetry API and SDK
+runtime. The enabled features are `process`, `process-metrics`, `otlp-grpc`,
+`http-axum`, `http-headers`, and `db-rusqlite`. Cargo pins the reviewed gotel revision in the manifest and
+lockfile. gotel owns exporter configuration, delivery, reusable process
+instruments, structured events, W3C propagation, and the Axum and rusqlite
+adapters. zdirstat supplies route identity, metric names and dimensions,
+and the policy for when to start and shut down telemetry. OpenTelemetry API and SDK
 dependencies are aligned with gotel. The rusqlite adapter and the index share
 the same bundled SQLite linkage. The fixed watermark query omits SQL text.
 

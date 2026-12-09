@@ -88,7 +88,9 @@ pub struct MapApp<'a, R> {
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
-    remote_types: bool,
+    pub(super) remote_types: bool,
+    pub(super) remote_types_ready: bool,
+    pub(super) remote_types_message: Option<String>,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -155,6 +157,11 @@ pub(super) enum Overlay {
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.options.theme = theme.into();
+        self.renderer.set_theme(theme);
+    }
+
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
         Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
     }
@@ -191,6 +198,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             revision: None,
             types_dirty: true,
             remote_types: false,
+            remote_types_ready: false,
+            remote_types_message: None,
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -315,6 +324,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn replace_paged_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        let state = self.state.clone();
+        self.replace_snapshot(snapshot);
+        self.state = state;
+    }
+
+    pub(super) fn restore_pending_state(&mut self, state: MapState) {
+        self.state = state;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
+    }
+
     pub(super) fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,
@@ -399,8 +421,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .len()
                 .saturating_sub(self.flags.len()),
         );
-        self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
+        self.selection_summary = if self.remote_tree.is_some() {
+            SelectionSummary::pending(selection)
+        } else {
+            SelectionSummary::new(&self.snapshot, selection, &self.flags)
+        };
         self.flags_dirty = false;
+    }
+
+    pub(super) fn install_remote_selection(
+        &mut self,
+        result: &crate::index::selection::SelectionResult,
+    ) {
+        self.selection_summary = Some(SelectionSummary::indexed(result));
     }
 
     pub(super) fn prepare_types(&mut self) {
@@ -433,6 +466,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     pub(super) fn enable_remote_types(&mut self) {
         self.remote_types = true;
+        self.remote_types_ready = false;
+        self.remote_types_message = None;
         self.types = None;
         self.types_dirty = false;
     }
@@ -461,6 +496,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.types = Some(TypePanel::new(index, metric));
         }
         self.remote_types = true;
+        self.remote_types_ready = true;
+        self.remote_types_message = None;
         self.types_dirty = false;
         true
     }
@@ -997,6 +1034,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         );
         if self.list.is_none()
             && self.overlay.is_none()
+            && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
             panel.draw(
@@ -1009,6 +1047,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     panel: colors.panel,
                     focus: colors.focus,
                 },
+            );
+        } else if self.remote_types && !self.remote_types_ready && !regions.types.is_empty() {
+            frame.render_widget(
+                Paragraph::new(
+                    self.remote_types_message
+                        .as_deref()
+                        .unwrap_or("Loading file types…"),
+                ),
+                regions.types,
             );
         }
         let buf = frame.buffer_mut();
