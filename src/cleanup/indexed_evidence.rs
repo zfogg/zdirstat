@@ -22,6 +22,7 @@ use super::CleanupMode;
 
 /// Root evidence captured by the host for a source it knows was scanned on
 /// this machine. A loopback address alone does not establish local provenance.
+#[derive(Clone)]
 pub struct NativeCleanupRoot {
     path: PathBuf,
     resolved: PathBuf,
@@ -48,6 +49,16 @@ impl NativeCleanupRoot {
             object,
             created: observed.created_at,
         })
+    }
+
+    /// Check that a frozen indexed source still describes this captured root.
+    pub fn matches_indexed(&self, root: &Entry) -> bool {
+        self.path == root.path
+            && Some(self.object) == root.object
+            && self.created == root.created_at
+            && root.parent.is_none()
+            && root.kind == EntryKind::Directory
+            && !root.stale
     }
 }
 
@@ -408,12 +419,7 @@ impl IndexedReview {
         evidence.require_revision(current)?;
         let local_root = local.and_then(|local| {
             let indexed = evidence.root.as_ref()?;
-            (local.path == indexed.path
-                && Some(local.object) == indexed.object
-                && local.created == indexed.created_at
-                && indexed.kind == EntryKind::Directory
-                && !indexed.stale)
-                .then(|| indexed.clone())
+            local.matches_indexed(indexed).then(|| indexed.clone())
         });
         let resolved_root = local_root
             .as_ref()
@@ -1947,6 +1953,40 @@ mod execution_tests {
         selection::{SelectionMark, SelectionStage},
     };
     use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn captured_root_authority_does_not_rebind_to_a_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let native = NativeCleanupRoot::capture(&root).unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let original = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(native.matches_indexed(&original));
+        fs::rename(&root, temp.path().join("old-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let replacement = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(!native.matches_indexed(&replacement));
+    }
 
     #[test]
     fn cancellation_at_first_removal_keeps_name_untouched() {

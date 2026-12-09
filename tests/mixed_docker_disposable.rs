@@ -15,7 +15,9 @@ mod extensive {
     };
     use zdirstat::{
         api::{Api, Client, ListenerConfig, Refresh, RefreshReply},
-        cleanup::{CleanupMode, IndexedMarkWithReasons, IndexedMarks, IndexedScopeMarks},
+        cleanup::{
+            CleanupMode, IndexedMarkWithReasons, IndexedMarks, IndexedScopeMarks, NativeCleanupRoot,
+        },
         docker::{DockerDisposition, DockerEngine, DockerKind},
         index::{Index, selection::SelectionMark},
         tui::{
@@ -172,7 +174,10 @@ mod extensive {
             directory: temp.path().into(),
             client,
             scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(objects),
             expected_docker: 2,
             engine,
