@@ -425,7 +425,7 @@ pub struct Page {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct Key {
+pub(crate) struct Key {
     // Unknown values sort last for numeric sorts. The remaining keys always
     // give an ascending total order, including through overlapping roots.
     unknown: bool,
@@ -436,7 +436,7 @@ struct Key {
 }
 
 impl Key {
-    fn for_hit(hit: &Hit, query: &Query, reference: SystemTime) -> Self {
+    pub(crate) fn for_hit(hit: &Hit, query: &Query, reference: SystemTime) -> Self {
         let value = match query.filters.sort {
             Sort::Match => Some(hit.matched as u128),
             Sort::Path => Some(0),
@@ -750,7 +750,7 @@ pub fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
     }
 }
 
-fn hidden(path: &Path, root: &Path) -> bool {
+pub(crate) fn hidden(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|path| {
         path.iter()
             .any(|part| part.as_encoded_bytes().starts_with(b"."))

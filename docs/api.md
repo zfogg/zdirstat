@@ -227,3 +227,58 @@ expired, closed or unknown session and a superseded rank token return distinct H
 expire after 30 minutes idle, are capped at 64 concurrent sessions, and are discarded on server restart.
 Close a session with `/v1/type-session/close`. Keep the panel unavailable or pending until the complete
 ranked result has arrived, and discard partial work when the scope or revision changes.
+
+## Indexed candidate report sessions
+
+`/v1/candidate-session/start` takes `root`, `watermark`, and optional `rules` with `large_bytes`,
+`temporary_age_secs`, and native-path `exclusions` expressed as `[{path}]`. Discovery evaluates the
+whole source root so that sibling markers, inherited context and hard-link evidence match the local
+report. It stages data beside the index. Scan issues are overlaid in the same order as indexed snapshots;
+missing root scan evidence or legacy issue reports exceeding the index's 32 MiB/4,096-report limits
+return HTTP 422 `candidate_evidence_unavailable`. The session never substitutes an empty issue list.
+Existing report blobs are decoded at session start within those limits; the effective issue paths are
+spilled to disk, and ancestor resolution runs in bounded build steps.
+
+Call `/v1/candidate-session/build` with `session` and `step: 0`, then follow `next_step`. Each step
+processes at most 512 issues or index/stage rows through issue resolution, ingest, top-down rule and
+context evaluation, bottom-up grouping, and candidate emission. No candidate report is exposed before
+completion. The final summary carries the global watermark, root revision, original root entry, reference
+time, actual root coverage, a `has_scan_issues` flag and candidate count. A completed report can still have partial filesystem
+coverage; incomplete branches do not become whole-directory proposals. The most recent identical step,
+including completion, can be retried. A changed watermark returns HTTP 409 and invalidates the session's
+results.
+
+`/v1/candidate-session/rank-start` takes `session` and `spec` with `group`, optional native `scope`,
+mutually exclusive `after` and `before` candidate IDs, `last`, and `limit` from 1 to 512. A null group
+lists top-level candidates; a group ID lists all descendant candidate rows. Scope filters the full-root
+report without changing group ownership. `/v1/candidate-session/rank` takes the returned token and
+`offset: 0`, then follows `next_offset` until `result` is present. Results are in native path order and
+contain `candidates`, `next`, `previous`, and the complete filtered `total`. No partial window is exposed.
+`/v1/candidate-session/lookup` takes up to 512 IDs and optional scope, returning one ordered row per ID
+with a null candidate for a missing or out-of-scope ID. Candidate evidence includes the original indexed
+entry and links, reasons, context, grouping rule and marker, age, candidate coverage and root-wide
+hard-link consistency. Use the candidate coverage field rather than inferring completeness from a page.
+Fetch ancestry with the existing watermark-pinned query endpoint when needed.
+
+`/v1/candidate-session/search-start` accepts a `spec` containing the existing indexed `query`, an
+optional `after` candidate/entry ID and page limit. Follow `/v1/candidate-session/search` progress using
+its token and offset until the result arrives. Category filters and category sorting use the completed
+report's exact candidate membership, including collapsed members; search hits include root ancestry.
+The same query matching, filtering and ranking rules apply as for indexed search. A new search supersedes
+the previous search token, independently from candidate ranking and estimation.
+
+For indexed reclaim estimates, `/v1/candidate-session/estimate-start` creates an estimate token. Append
+selected candidate IDs with `/estimate-append` using sequential `offset` batches of at most 512, then
+call `/estimate` from `step: 0` until `result` is present. Exact repeats of the most recent append and
+step are safe. The server deduplicates overlaps, stages selected hard-link objects on disk, uses all-root
+link-consistency evidence, and returns the same known/partial/unknown allocated-byte semantics as the
+local report. Out-of-root hard links can reduce estimated reclaim to zero. An unknown candidate ID is an
+error. A new estimate supersedes the previous token. Estimates remain observations, not cleanup
+permission; review must independently revalidate the live filesystem. Each estimate is scoped to its
+source root; do not sum estimates across roots without deduplicating overlapping paths and objects.
+
+Build, rank, search, lookup and estimate operations require the original watermark and do not expose
+partial results as complete. Expired sessions and superseded tokens have distinct HTTP 404 codes;
+invalid inputs return 400. Sessions expire after 30 minutes idle, are capped at 64 simultaneous reports,
+and are removed with `/v1/candidate-session/close` or server shutdown. Page requests rescan the staged
+report in bounded steps, so latency grows with report size even though memory does not.

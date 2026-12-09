@@ -1,5 +1,6 @@
 //! Versioned local API and shared foreground/managed listener. See docs/api.md.
 
+mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
 mod foreground;
@@ -25,6 +26,13 @@ pub use type_summary::{
     TypeSummaryRequest,
 };
 
+pub use candidate_sessions::{
+    CandidateBuildRequest, CandidateClosed, CandidateEstimateAppend, CandidateEstimateOffset,
+    CandidateEstimateRequest, CandidateEstimateStart, CandidateEstimateToken, CandidateLookup,
+    CandidateLookupRequest, CandidatePath, CandidateRankRequest, CandidateRankStart,
+    CandidateRankToken, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
+    CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
+};
 pub use client::{Client, Error, Subscription};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};

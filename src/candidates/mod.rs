@@ -1,6 +1,6 @@
 //! Read-only filesystem cleanup evidence shared by reports, search and plan review.
 
-mod rules;
+pub(crate) mod rules;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -543,14 +543,13 @@ impl Report {
     }
 }
 
-/// Resolve the effective issue overlay to its nearest committed ancestors without
-/// materializing index entries. The existing scan report bounds are enforced by
-/// the index reader; callers must treat any limit/error as unavailable evidence.
-pub fn indexed_issue_ancestors(
+/// Return effective issue paths after applying committed subtree scan overlays.
+/// Existing scan report limits are enforced; errors mean evidence is unavailable.
+pub fn effective_index_issue_paths(
     read: &Read,
     root: &Path,
     cancelled: &dyn Fn() -> bool,
-) -> Result<HashSet<PathBuf>, index::Error> {
+) -> Result<Vec<PathBuf>, index::Error> {
     check_cancelled(cancelled)?;
     let mut issues = read
         .completed_scan(root)?
@@ -561,15 +560,23 @@ pub fn indexed_issue_ancestors(
         issues.retain(|issue| !issue.path.starts_with(&scan.path));
         issues.extend(scan.scan.issues);
     }
+    Ok(issues.into_iter().map(|issue| issue.path).collect())
+}
+
+/// Resolve the effective issue overlay to its nearest committed ancestors.
+/// Existing scan report limits are enforced; an error means evidence is unavailable.
+pub fn indexed_issue_ancestors(
+    read: &Read,
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HashSet<PathBuf>, index::Error> {
     let mut known = HashSet::new();
-    for issue in issues {
+    for issue in effective_index_issue_paths(read, root, cancelled)? {
         check_cancelled(cancelled)?;
-        for path in issue.path.ancestors() {
+        for path in issue.ancestors() {
             if !path.starts_with(root) {
                 break;
             }
-            // Observations use canonical absolute paths. Noncanonical issue paths
-            // cannot equal a committed entry, matching Snapshot's exact lookup.
             if !path.is_absolute()
                 || path
                     .components()

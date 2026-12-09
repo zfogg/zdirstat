@@ -243,6 +243,86 @@ impl Client {
         self.post("/v1/sorted-directory", request, false).await
     }
 
+    pub async fn candidate_session_start(
+        &self,
+        request: &super::CandidateSessionStart,
+    ) -> Result<super::CandidateSession, Error> {
+        self.post("/v1/candidate-session/start", request, false)
+            .await
+    }
+    pub async fn candidate_session_build(
+        &self,
+        request: &super::CandidateBuildRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateBuildPage, Error> {
+        self.post("/v1/candidate-session/build", request, false)
+            .await
+    }
+    pub async fn candidate_rank_start(
+        &self,
+        request: &super::CandidateRankStart,
+    ) -> Result<super::CandidateRankToken, Error> {
+        self.post("/v1/candidate-session/rank-start", request, false)
+            .await
+    }
+    pub async fn candidate_rank(
+        &self,
+        request: &super::CandidateRankRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateRankPage, Error> {
+        self.post("/v1/candidate-session/rank", request, false)
+            .await
+    }
+    pub async fn candidate_lookup(
+        &self,
+        request: &super::CandidateLookupRequest,
+    ) -> Result<super::CandidateLookup, Error> {
+        self.post("/v1/candidate-session/lookup", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_start(
+        &self,
+        request: &super::CandidateEstimateStart,
+    ) -> Result<super::CandidateEstimateToken, Error> {
+        self.post("/v1/candidate-session/estimate-start", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_append(
+        &self,
+        request: &super::CandidateEstimateAppend,
+    ) -> Result<super::CandidateEstimateOffset, Error> {
+        self.post("/v1/candidate-session/estimate-append", request, false)
+            .await
+    }
+    pub async fn candidate_estimate(
+        &self,
+        request: &super::CandidateEstimateRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateEstimatePage, Error> {
+        self.post("/v1/candidate-session/estimate", request, false)
+            .await
+    }
+
+    pub async fn candidate_search_start(
+        &self,
+        request: &super::CandidateSearchStart,
+    ) -> Result<super::CandidateSearchToken, Error> {
+        self.post("/v1/candidate-session/search-start", request, false)
+            .await
+    }
+    pub async fn candidate_search(
+        &self,
+        request: &super::CandidateSearchRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateSearchPage, Error> {
+        self.post("/v1/candidate-session/search", request, false)
+            .await
+    }
+
+    pub async fn candidate_session_close(
+        &self,
+        request: &super::CandidateSessionRef,
+    ) -> Result<super::CandidateClosed, Error> {
+        self.post("/v1/candidate-session/close", request, false)
+            .await
+    }
+
     pub async fn type_session_start(
         &self,
         request: &super::TypeSessionStart,
