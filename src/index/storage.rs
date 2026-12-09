@@ -829,7 +829,8 @@ impl Read {
     }
 
     /// Read the committed suffix keys and the attributed snapshot from the same
-    /// transaction. `None` as the browse ID selects the indexed root.
+    /// transaction. `None` as the browse ID selects the indexed root. A nested
+    /// browse limits the suffix query to its native descendant path range.
     pub fn snapshot_with_file_types(
         &self,
         root: &Path,
@@ -842,6 +843,12 @@ impl Read {
             return Ok(None);
         };
         let browse = browse.unwrap_or(snapshot.root().id);
+        let Some(directory) = snapshot
+            .entry(browse)
+            .filter(|entry| entry.kind == EntryKind::Directory)
+        else {
+            return Ok(None);
+        };
         let revision = self.root_revision(root)?;
         if schema_version(&self.connection)? < EXTENSION_SCHEMA_VERSION {
             let types =
@@ -849,17 +856,25 @@ impl Read {
             return Ok(types.map(|types| (snapshot, types)));
         }
         let root = NativePath::new(&normalized(root)?);
-        let mut statement = self.connection.prepare_cached(
+        let bounds = (browse != snapshot.root().id).then(|| descendants_range(&directory.path));
+        let sql = if bounds.is_some() {
+            "SELECT id,extension FROM entries WHERE root=? AND path>=? AND path<? AND extension IS NOT NULL"
+        } else {
             "SELECT id,extension FROM entries INDEXED BY files_by_extension
-             WHERE root=? AND extension IS NOT NULL",
-        )?;
-        let keys = statement
-            .query_map([&root.0], |row| {
-                Ok((
-                    EntryId(row.get::<_, i64>(0)? as u64),
-                    NativePath(row.get(1)?),
-                ))
-            })?
+             WHERE root=? AND extension IS NOT NULL"
+        };
+        let mut statement = self.connection.prepare_cached(sql)?;
+        let read_key = |row: &Row<'_>| {
+            Ok((
+                EntryId(row.get::<_, i64>(0)? as u64),
+                NativePath(row.get(1)?),
+            ))
+        };
+        let rows = match bounds {
+            Some((start, end)) => statement.query_map(params![root.0, start, end], read_key)?,
+            None => statement.query_map([&root.0], read_key)?,
+        };
+        let mut keys = rows
             .map(|row| {
                 let (id, key) = row?;
                 let key = key.decode()?.into_os_string();
@@ -871,18 +886,13 @@ impl Read {
                 Ok((id, key))
             })
             .collect::<Result<HashMap<_, _>, Error>>()?;
-        if snapshot
-            .entries()
-            .any(|entry| entry.kind == EntryKind::File && !keys.contains_key(&entry.id))
-        {
-            return Err(Error::Invalid(
-                "missing committed suffix key for indexed file",
-            ));
-        }
-        Ok(
-            FileTypeIndex::build(&snapshot, browse, Some(revision), |id| keys[&id].clone())
-                .map(|types| (snapshot, types)),
-        )
+        let types = FileTypeIndex::build(&snapshot, browse, Some(revision), |entry| {
+            keys.remove(&entry.id)
+        })
+        .ok_or(Error::Invalid(
+            "missing committed suffix key for indexed file",
+        ))?;
+        Ok(Some((snapshot, types)))
     }
 
     /// The requested entry followed by its parents, nearest first.
@@ -1094,6 +1104,53 @@ impl Read {
 mod tests {
     use super::*;
     use crate::file_type::SuffixRules;
+
+    #[test]
+    fn nested_file_type_reads_only_decode_keys_in_the_browse_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let inside = root.join("nested/inside.PDF");
+        let outside = root.join("nested-other/outside.JPG");
+        for file in [&inside, &outside] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"fixture").unwrap();
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        {
+            let connection = connect(&database, true, false).unwrap();
+            let outside = NativePath::new(&normalized(&outside).unwrap());
+            assert_eq!(
+                connection
+                    .execute("UPDATE entries SET extension=7 WHERE path=?", [&outside.0],)
+                    .unwrap(),
+                1
+            );
+        }
+        let read = index.read().unwrap();
+        let snapshot = read.snapshot(&root).unwrap().unwrap();
+        let nested = snapshot
+            .entries()
+            .find(|entry| entry.path.ends_with("nested"))
+            .unwrap();
+        let (snapshot, types) = read
+            .snapshot_with_file_types(&root, Some(nested.id))
+            .unwrap()
+            .unwrap();
+        let key = SuffixRules.classify(&inside);
+        let members = types.members(&key);
+        assert_eq!(members.len(), 1);
+        assert!(
+            snapshot
+                .entry(members[0])
+                .unwrap()
+                .path
+                .ends_with("nested/inside.PDF")
+        );
+        assert!(read.snapshot_with_file_types(&root, None).is_err());
+    }
 
     #[test]
     fn migrates_v1_extensions_and_replays_existing_commits() {

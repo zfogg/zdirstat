@@ -11,7 +11,9 @@ use crate::{
     accounting,
     index::Revision,
     map::{Glyphs, escape_label},
-    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, ObjectId, Snapshot},
+    snapshot::{
+        ByteMetric, ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot,
+    },
 };
 
 impl TypeKey {
@@ -146,8 +148,8 @@ impl FileTypeIndex {
         revision: Option<Revision>,
         rules: SuffixRules,
     ) -> Option<Self> {
-        Self::build(snapshot, root, revision, |id| {
-            rules.classify(&snapshot.entry(id).expect("snapshot file").path)
+        Self::build(snapshot, root, revision, |entry| {
+            Some(rules.classify(&entry.path))
         })
     }
 
@@ -155,7 +157,7 @@ impl FileTypeIndex {
         snapshot: &Snapshot,
         root: EntryId,
         revision: Option<Revision>,
-        mut classify: impl FnMut(EntryId) -> TypeKey,
+        mut classify: impl FnMut(&Entry) -> Option<TypeKey>,
     ) -> Option<Self> {
         let directory = snapshot
             .entry(root)
@@ -184,7 +186,7 @@ impl FileTypeIndex {
                 match entry.kind {
                     EntryKind::Directory => pending.push(entry.id),
                     EntryKind::File => {
-                        let key = classify(entry.id);
+                        let key = classify(entry)?;
                         let row = index.groups.entry(key.clone()).or_insert_with(|| {
                             let mime_hint = key.mime_hint();
                             FileTypeRow {

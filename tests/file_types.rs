@@ -314,6 +314,61 @@ fn three_independent_marks_resolve_once_with_tree_selections() {
 }
 
 #[test]
+fn nested_browse_marks_reappear_in_their_scope_and_resolve_again_after_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("disk");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("top.aaa"), b"top").unwrap();
+    fs::write(root.join("nested/first.aaa"), b"first").unwrap();
+    let provider = NativeSnapshotProvider;
+    let snapshot = provider.open(&root).unwrap();
+    let browse = snapshot
+        .entries()
+        .find(|entry| entry.path.ends_with("nested"))
+        .unwrap()
+        .id;
+    let panel_index =
+        |snapshot: &Snapshot, browse| FileTypeIndex::new(snapshot, browse, SuffixRules).unwrap();
+    let area = Rect::new(0, 0, 40, 8);
+    let mut panel = TypePanel::new(
+        panel_index(&snapshot, snapshot.root().id),
+        ByteMetric::Apparent,
+    );
+    panel.action(Action::ToggleMark, false, area);
+    let outer_review = panel.review_selection([]).unwrap();
+    assert_eq!(outer_review.entries.len(), 2);
+
+    panel.replace_index(panel_index(&snapshot, browse), ByteMetric::Apparent);
+    assert!(panel.review_selection([]).is_none());
+    panel.action(Action::ToggleMark, false, area);
+    let first_review = panel.review_selection([]).unwrap();
+    assert_eq!(first_review.scope.root, browse);
+    assert_eq!(first_review.entries.len(), 1);
+    panel.replace_index(
+        panel_index(&snapshot, snapshot.root().id),
+        ByteMetric::Apparent,
+    );
+    assert_eq!(panel.review_selection([]), Some(outer_review));
+
+    fs::rename(root.join("nested/first.aaa"), root.join("nested/first.bbb")).unwrap();
+    fs::write(root.join("nested/later.aaa"), b"seven!!").unwrap();
+    let refreshed = provider
+        .scan(&root, Some(&snapshot), |_| ControlFlow::Continue(()))
+        .unwrap();
+    panel.replace_index(panel_index(&refreshed, browse), ByteMetric::Apparent);
+    let second_review = panel.review_selection([]).unwrap();
+    assert_eq!(second_review.scope.root, browse);
+    assert_eq!(second_review.entries.len(), 1);
+    assert_ne!(second_review.entries, first_review.entries);
+    let later = refreshed.entry(second_review.entries[0]).unwrap();
+    assert!(later.path.ends_with("nested/later.aaa"));
+    assert_eq!(
+        panel.index().row(&key("later.aaa")).unwrap().sizes.apparent,
+        Bytes::Known(7)
+    );
+}
+
+#[test]
 fn archive_member_groups_are_read_only() {
     let snapshot = open_archive(Path::new("tests/fixtures/archives/nested.zip"))
         .unwrap()
