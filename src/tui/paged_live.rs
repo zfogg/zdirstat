@@ -451,6 +451,28 @@ pub(super) struct PagedFeed {
 }
 
 impl PagedFeed {
+    #[cfg(test)]
+    pub(super) fn fixture(
+        request: DirectoryRequest,
+    ) -> (
+        Self,
+        watch::Receiver<DirectoryRequest>,
+        watch::Sender<PagedView>,
+    ) {
+        let (request, requests) = watch::channel(request);
+        let (updates, view) = watch::channel(PagedView::default());
+        (
+            Self {
+                view,
+                request,
+                stop: None,
+                worker: None,
+            },
+            requests,
+            updates,
+        )
+    }
+
     pub fn start(
         client: Client,
         request: DirectoryRequest,

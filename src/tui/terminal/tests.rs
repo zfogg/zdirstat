@@ -11,6 +11,344 @@ use crate::{
     tui::Glyphs,
 };
 
+mod paged_host_races {
+    use super::*;
+    use crate::{
+        api::{DirectoryPage, DirectoryRequest},
+        index::IndexedEntry,
+        snapshot::{
+            ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
+            ObjectId, SnapshotTimes,
+        },
+        tui::{HistoryDirection, paged_refresh::PagedRefresh},
+    };
+    use std::{sync::mpsc, time::UNIX_EPOCH};
+
+    fn entry(id: u64, parent: Option<u64>, path: &str, kind: EntryKind) -> Entry {
+        let sizes = ByteSizes {
+            apparent: Bytes::Known(1),
+            allocated: Bytes::Known(1),
+        };
+        Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path: path.into(),
+            kind,
+            object: Some(ObjectId {
+                volume: 1,
+                file: u128::from(id),
+            }),
+            observed_bytes: sizes,
+            subtree_bytes: sizes,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Complete,
+            stale: false,
+        }
+    }
+
+    fn snapshot(include_file: bool) -> Arc<Snapshot> {
+        let root = entry(1, None, "root", EntryKind::Directory);
+        let dir = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let mut entries = vec![root, dir];
+        if include_file {
+            entries.push(entry(3, Some(1), "root/file", EntryKind::File));
+        }
+        Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                entries,
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn request(directory: EntryId) -> DirectoryRequest {
+        DirectoryRequest {
+            root: "root".into(),
+            directory: Some(directory),
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        }
+    }
+
+    fn frame(
+        snapshot: &Arc<Snapshot>,
+        directory: EntryId,
+        revision: u64,
+    ) -> Arc<paged_live::PagedSnapshot> {
+        let value = snapshot.entry(directory).unwrap().clone();
+        let indexed = IndexedEntry {
+            direct_coverage: value.coverage,
+            entry: value,
+            links: None,
+            newest_file_mtime: None,
+            earliest_file_birth: None,
+        };
+        let request = request(directory);
+        Arc::new(paged_live::PagedSnapshot {
+            snapshot: (**snapshot).clone(),
+            page: DirectoryPage {
+                watermark: Revision(revision),
+                reference_at: UNIX_EPOCH,
+                directory: indexed,
+                children: Vec::new(),
+                next: None,
+                previous: None,
+            },
+            effective_request: request.clone(),
+            request,
+        })
+    }
+
+    fn view(frame: Arc<paged_live::PagedSnapshot>) -> PagedView {
+        PagedView {
+            frame: Some(frame),
+            ..PagedView::default()
+        }
+    }
+
+    fn app(snapshot: Arc<Snapshot>) -> MapApp<'static, TerminalMapSource> {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let mut map = MapApp::shared(
+            snapshot,
+            Options::default(),
+            TerminalMapSource::new(palette),
+        );
+        map.revision = Some(Revision(1));
+        map
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    fn draw(map: &mut MapApp<'_, TerminalMapSource>) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        terminal
+            .draw(|frame| map.draw(frame, 2.0).unwrap())
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn explicit_navigation_refetches_a_frame_received_during_refresh_probe() {
+        let old = snapshot(true);
+        let next = snapshot(false);
+        let original = frame(&old, EntryId(1), 1);
+        let displaced = frame(&next, EntryId(1), 2);
+        let destination = frame(&next, EntryId(2), 1);
+        let (feed, mut requests, _updates) = PagedFeed::fixture(request(EntryId(1)));
+        let mut map = Some(app(Arc::clone(&old)));
+        map.as_mut()
+            .unwrap()
+            .state
+            .select(crate::map::TileId::Entry(EntryId(3)));
+        let plan = PagedRefresh::capture(&map.as_ref().unwrap().state, &old, Revision(2)).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let job = Job::start(move || {
+            held.recv().unwrap();
+            Ok(paged_live::RefreshProbe {
+                entry: None,
+                request: None,
+            })
+        })
+        .unwrap();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(Arc::clone(&original)),
+            paged_view: view(original),
+            refresh_probe: Some(RefreshProbeJob {
+                plan,
+                candidate: displaced,
+                job,
+            }),
+            ..Workspace::default()
+        };
+        let target = request(EntryId(2));
+        workspace.paged.as_ref().unwrap().navigate(target.clone());
+        requests.borrow_and_update();
+        workspace.pending_page = Some(target);
+        workspace.page_transition = Some(PageTransition::Install {
+            directory: EntryId(2),
+            revision: Revision(1),
+            promote: false,
+        });
+        workspace.page_loading = true;
+        let mut live = LiveView {
+            snapshot: Some(Arc::clone(&old)),
+            revision: Some(Revision(1)),
+            ..LiveView::default()
+        };
+        let mut dirty = false;
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(destination),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert_eq!(map.as_ref().unwrap().state.root(), EntryId(1));
+        release.send(()).unwrap();
+        wait_until(|| {
+            poll_refresh_probe(&mut workspace, &mut map, &mut live, &mut dirty).unwrap();
+            workspace.refresh_probe.is_none()
+        });
+        assert!(
+            requests.has_changed().unwrap(),
+            "navigation must be refetched"
+        );
+        requests.borrow_and_update();
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(frame(&next, EntryId(2), 1)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert_eq!(map.as_ref().unwrap().state.root(), EntryId(2));
+        assert!(draw(map.as_mut().unwrap()).contains("dir"));
+        assert!(!workspace.page_loading);
+        assert!(workspace.pending_page.is_none());
+    }
+
+    #[test]
+    fn newer_frame_is_refetched_after_history_seek_restores_deleted_selection() {
+        let old = snapshot(true);
+        let missing = snapshot(false);
+        let initial = frame(&missing, EntryId(2), 1);
+        let candidate = frame(&missing, EntryId(1), 1);
+        let newer = frame(&missing, EntryId(1), 2);
+        let (feed, mut requests, _updates) = PagedFeed::fixture(request(EntryId(1)));
+        let mut map = Some(app(Arc::clone(&old)));
+        let mut history = super::super::super::PagedHistory::default();
+        {
+            let state = &mut map.as_mut().unwrap().state;
+            state.select(crate::map::TileId::Entry(EntryId(3)));
+            state.viewport_mut().zoom(true, (0.5, 0.5));
+            history
+                .install(state, &old, &missing, EntryId(2), Revision(1), Revision(1))
+                .unwrap();
+        }
+        map.as_mut()
+            .unwrap()
+            .replace_paged_snapshot(Arc::clone(&missing));
+        let expected_viewport = {
+            let target = history.target(HistoryDirection::Back, Revision(1)).unwrap();
+            assert_eq!(target.selection, Some(EntryId(3)));
+            target
+        };
+        let event = key(KeyCode::Char('?'), KeyModifiers::NONE);
+        let map_ref = map.as_mut().unwrap();
+        map_ref.help.event(&mut map_ref.input, &event, Context::Map);
+        assert!(map_ref.help.is_open());
+        let (release, held) = mpsc::channel::<()>();
+        let job = Job::start(move || {
+            held.recv().unwrap();
+            Ok(paged_live::SeekResult::Missing)
+        })
+        .unwrap();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(Arc::clone(&initial)),
+            paged_view: view(initial),
+            page_history: history,
+            page_transition: Some(PageTransition::Restore {
+                direction: HistoryDirection::Back,
+                target: expected_viewport,
+            }),
+            page_seek: Some(PageSeek { candidate, job }),
+            page_loading: true,
+            ..Workspace::default()
+        };
+        requests.borrow_and_update();
+        let mut live = LiveView {
+            snapshot: Some(Arc::clone(&missing)),
+            revision: Some(Revision(1)),
+            ..LiveView::default()
+        };
+        let mut dirty = false;
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(newer),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        release.send(()).unwrap();
+        wait_until(|| {
+            poll_page_seek(&mut workspace, &mut map, &mut live, &mut dirty).unwrap();
+            workspace.page_seek.is_none()
+        });
+        assert!(
+            requests.has_changed().unwrap(),
+            "newer revision must be refetched"
+        );
+        assert_eq!(map.as_ref().unwrap().state.root(), EntryId(1));
+        assert_eq!(map.as_ref().unwrap().state.selection(), None);
+        assert_eq!(map.as_ref().unwrap().state.viewport().scale(), 1.5);
+        assert!(map.as_ref().unwrap().help.is_open());
+        assert!(
+            workspace
+                .page_history
+                .target(HistoryDirection::Forward, Revision(1))
+                .is_ok()
+        );
+        requests.borrow_and_update();
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(frame(&missing, EntryId(1), 2)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert_eq!(live.revision, Some(Revision(2)));
+        assert_eq!(map.as_ref().unwrap().state.viewport().scale(), 1.5);
+        assert!(map.as_ref().unwrap().help.is_open());
+        assert!(draw(map.as_mut().unwrap()).contains("Help"));
+    }
+}
+
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }
