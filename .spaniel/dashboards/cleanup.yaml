@@ -1,0 +1,49 @@
+version: 1
+id: zdirstat-cleanup
+name: zdirstat reviewed cleanup
+description: Backend execution and affected-root refresh in the active session over the past 30 minutes.
+magic_variables:
+  - name: session_id
+    kind: string
+panels:
+  - title: Cleanup outcomes and backend latency
+    display_type: table
+    position: 0
+    layout: { x: 1, y: 1, w: 12, h: 1 }
+    query: |
+      SELECT
+        service_name AS service,
+        regexp_extract(name, 'cleanup\.(execute|refresh)$', 1) AS phase,
+        json_extract_string(attributes, '$."cleanup.mode"') AS mode,
+        json_extract_string(attributes, '$."cleanup.outcome"') AS outcome,
+        count(*) AS calls,
+        coalesce(
+          sum(
+            try_cast(
+              json_extract_string(attributes, '$."cleanup.failed_targets"') AS BIGINT
+            )
+          ),
+          0
+        ) AS failed_targets,
+        round(quantile_cont(duration_ns, 0.95) / 1000000.0, 2) AS p95_ms
+      FROM spans
+      WHERE
+        session_id = $session_id
+        AND service_name IN ('zdirstat-cli', 'zdirstat-tui')
+        AND name IN (
+          'zdirstat-cli.cleanup.execute',
+          'zdirstat-tui.cleanup.execute',
+          'zdirstat-cli.cleanup.refresh',
+          'zdirstat-tui.cleanup.refresh'
+        )
+        AND start_ns >= epoch_ns(current_timestamp) - 1800000000000
+      GROUP BY
+        service,
+        phase,
+        mode,
+        outcome
+      ORDER BY
+        phase,
+        service,
+        mode,
+        outcome
