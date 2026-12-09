@@ -232,6 +232,44 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .sum::<usize>(),
         257
     );
+    let mut session =
+        crate::file_type::RankedTypeSession::open(&client, source, source, first.page.watermark)
+            .await
+            .unwrap();
+    let window = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: None,
+    };
+    assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    paged_app.panels.set_focus(crate::tui::panels::Pane::Types);
+    paged_app
+        .event(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            Rect::new(0, 0, 120, 40),
+            0.5,
+        )
+        .unwrap();
+    assert_eq!(
+        paged_app.ranked_navigation.take().unwrap().page,
+        crate::tui::types::RankedTypePage::Last
+    );
+    session.close(&client).await.unwrap();
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);
