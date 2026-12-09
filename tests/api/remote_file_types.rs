@@ -563,7 +563,7 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
         panic!("expected the window containing the preserved selection");
     };
     assert_eq!(window.index.scope().revision, Some(newer));
-    assert_eq!(keys(&window.index), [preferred.clone()]);
+    assert_eq!(keys(&window.index), std::slice::from_ref(&preferred));
     assert_eq!(
         window.previous.as_ref(),
         Some(&zdirstat::api::TypeKey::Extension("type1100".into()))
