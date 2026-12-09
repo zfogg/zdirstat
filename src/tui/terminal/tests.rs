@@ -170,8 +170,101 @@ mod paged_host_races {
         assert!(workspace.review.is_none());
         assert_eq!(
             workspace.file_message.as_deref(),
-            Some("Indexed review requires complete selection evidence")
+            Some("Indexed review is unavailable while loading")
         );
+    }
+
+    #[test]
+    fn indexed_capture_rejects_stale_generation_revision_and_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("child")).unwrap();
+        let snapshot = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let source = snapshot.root();
+        let browse = snapshot
+            .entries()
+            .find(|entry| entry.path == root.join("child"))
+            .unwrap();
+        let revision = Revision(7);
+        let scope = crate::file_type::IndexedCaptureScope::new(source, browse, revision).unwrap();
+        let mut capture = IndexedCapture {
+            generation: 3,
+            scope: scope.clone(),
+            docker: Vec::new(),
+            mode: None,
+            input: Input::new(false),
+            help: ShortcutHelp::default(),
+        };
+        assert!(capture.accepts(3, &scope, source, browse, revision));
+        assert!(!capture.accepts(4, &scope, source, browse, revision));
+        assert!(!capture.accepts(3, &scope, source, browse, Revision(8)));
+        assert!(!capture.accepts(3, &scope, source, source, revision));
+        let mut replacement = browse.clone();
+        replacement.object = source.object;
+        assert!(!capture.accepts(3, &scope, source, &replacement, revision));
+        assert_eq!(capture.event(&Event::Resize(30, 10)), CaptureEvent::Redraw);
+        assert_eq!(
+            capture.event(&key(KeyCode::Char('?'), KeyModifiers::NONE)),
+            CaptureEvent::Redraw
+        );
+        assert!(capture.help.is_open());
+        assert_eq!(
+            capture.event(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            CaptureEvent::Redraw
+        );
+        assert!(!capture.help.is_open());
+        assert_eq!(
+            capture.event(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            CaptureEvent::Cancel
+        );
+    }
+
+    #[test]
+    fn capture_start_and_cancel_preserve_explicit_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("marked");
+        fs::write(&file, b"fixture").unwrap();
+        let source = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let id = source
+            .entries()
+            .find(|entry| entry.path == file)
+            .unwrap()
+            .id;
+        let mut map = app(source.clone());
+        let (feed, _, _) = PagedFeed::fixture(request(source.root().id));
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            client: Some(crate::api::Client::new("http://127.0.0.1:1/", None, None).unwrap()),
+            ..Workspace::default()
+        };
+        toggle_path(&mut workspace.selection, &source, id, vec![]);
+        let before = workspace.selection.filesystem()[0].path().to_path_buf();
+        workspace
+            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        let capture = workspace.indexed_capture.as_mut().expect("capture starts");
+        assert_eq!(capture.mode, Some(CleanupMode::Permanent));
+        assert_eq!(
+            capture.event(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            CaptureEvent::Cancel
+        );
+        let generation = capture.generation;
+        workspace
+            .type_worker
+            .as_mut()
+            .unwrap()
+            .cancel_indexed_capture(generation);
+        workspace.indexed_capture = None;
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert_eq!(workspace.selection.filesystem()[0].path(), before);
+        assert!(file.exists());
     }
 
     #[test]

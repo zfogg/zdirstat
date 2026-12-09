@@ -124,6 +124,45 @@ struct IndexedCapture {
     help: ShortcutHelp,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureEvent {
+    Wait,
+    Redraw,
+    Cancel,
+}
+
+impl IndexedCapture {
+    fn accepts(
+        &self,
+        generation: u64,
+        captured: &crate::file_type::IndexedCaptureScope,
+        source: &crate::snapshot::Entry,
+        browse: &crate::snapshot::Entry,
+        revision: Revision,
+    ) -> bool {
+        generation == self.generation
+            && captured.matches(source, browse, revision)
+            && self.scope.matches(source, browse, revision)
+    }
+
+    fn event(&mut self, event: &Event) -> CaptureEvent {
+        if self
+            .help
+            .event(&mut self.input, event, Context::CleanupProgress)
+            .is_some()
+            || matches!(event, Event::Resize(..))
+        {
+            CaptureEvent::Redraw
+        } else if let Event::Key(key) = event
+            && self.input.resolve(*key, Context::CleanupProgress) == Some(Action::Escape)
+        {
+            CaptureEvent::Cancel
+        } else {
+            CaptureEvent::Wait
+        }
+    }
+}
+
 struct IndexedModal {
     host: super::cleanup_review::IndexedReviewHost,
     input: Input,
@@ -1841,14 +1880,13 @@ fn event_loop_inner<R: FrameSource>(
                             map.snapshot
                                 .entry(map.state.browse_root())
                                 .is_some_and(|browse| {
-                                    captured
-                                        .scope
-                                        .matches(map.snapshot.root(), browse, revision)
-                                        && pending.scope.matches(
-                                            map.snapshot.root(),
-                                            browse,
-                                            revision,
-                                        )
+                                    pending.accepts(
+                                        event.generation,
+                                        &captured.scope,
+                                        map.snapshot.root(),
+                                        browse,
+                                        revision,
+                                    )
                                 })
                         }) =>
                     {
@@ -2648,20 +2686,16 @@ fn event_loop_inner<R: FrameSource>(
         if let Some(workspace) = &mut workspace
             && let Some(capture) = &mut workspace.indexed_capture
         {
-            if capture
-                .help
-                .event(&mut capture.input, &event, Context::CleanupProgress)
-                .is_some()
-            {
-                dirty = true;
-            } else if let Event::Key(key) = event
-                && capture.input.resolve(key, Context::CleanupProgress) == Some(Action::Escape)
-            {
-                if let Some(worker) = &mut workspace.type_worker {
-                    worker.cancel_indexed_capture(capture.generation);
+            match capture.event(&event) {
+                CaptureEvent::Redraw => dirty = true,
+                CaptureEvent::Wait => {}
+                CaptureEvent::Cancel => {
+                    if let Some(worker) = &mut workspace.type_worker {
+                        worker.cancel_indexed_capture(capture.generation);
+                    }
+                    workspace.indexed_capture = None;
+                    dirty = true;
                 }
-                workspace.indexed_capture = None;
-                dirty = true;
             }
             continue;
         }
