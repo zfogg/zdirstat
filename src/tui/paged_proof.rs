@@ -17,6 +17,7 @@ enum Phase {
 struct State {
     phase: Phase,
     invalidator: Option<Callback>,
+    in_flight: bool,
 }
 
 pub(super) struct PagedProofGate {
@@ -28,6 +29,7 @@ impl Default for PagedProofGate {
             state: Mutex::new(State {
                 phase: Phase::Unarmed,
                 invalidator: None,
+                in_flight: false,
             }),
         }
     }
@@ -43,12 +45,13 @@ impl PagedProofGate {
             }
         }
         updates.send_replace(view);
+        state.in_flight = false;
     }
 
     /// Register a proof against the exact latest published view.
     pub fn arm(&self, receiver: &watch::Receiver<PagedView>, predicate: Predicate) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !matches!(state.phase, Phase::Unarmed) {
+        if !matches!(state.phase, Phase::Unarmed) || state.in_flight {
             return false;
         }
         if receiver.has_changed().is_err() || !predicate(&receiver.borrow()) {
@@ -75,6 +78,19 @@ impl PagedProofGate {
             invalidate();
         } else {
             state.invalidator = Some(invalidate);
+        }
+    }
+
+    /// A stream event is being applied. An unarmed gate cannot be armed from
+    /// the previously published view until processing publishes its result.
+    pub fn begin_transition(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.in_flight = true;
+        if matches!(state.phase, Phase::Armed(_)) {
+            state.phase = Phase::Invalid;
+            if let Some(invalidate) = &state.invalidator {
+                invalidate();
+            }
         }
     }
 
@@ -110,6 +126,20 @@ impl PagedProofGate {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn cannot_arm_old_view_while_event_is_in_flight() {
+        let initial = PagedView {
+            connected: true,
+            ..PagedView::default()
+        };
+        let (updates, receiver) = watch::channel(initial.clone());
+        let gate = PagedProofGate::default();
+        gate.begin_transition();
+        assert!(!gate.arm(&receiver, Arc::new(|view| view.connected)));
+        gate.publish(&updates, initial);
+        assert!(gate.arm(&receiver, Arc::new(|view| view.connected)));
+    }
+
     #[test]
     fn coalesced_disconnect_irreversibly_invalidates_and_late_attachment_fires() {
         let initial = PagedView {

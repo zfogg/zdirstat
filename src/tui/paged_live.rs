@@ -1007,12 +1007,13 @@ fn fence_received_event(
 ) {
     if matches!(
         event,
-        Ok(StreamEvent::Commit { .. }
+        Ok(StreamEvent::Ready { .. }
+            | StreamEvent::Commit { .. }
             | StreamEvent::CommitPaged { .. }
             | StreamEvent::Resnapshot { .. })
             | Err(_)
     ) {
-        gate.invalidate_if_armed();
+        gate.begin_transition();
     }
 }
 
@@ -1885,9 +1886,11 @@ pub(super) async fn follow(
                     if restart_after_frame { if reconnect_after_frame { admitted_root = None; } break; }
                     continue;
                 }
-                event = stream.recv_deferred() => event,
+                event = stream.recv_deferred() => {
+                    fence_received_event(proof_gate, &event);
+                    event
+                },
             };
-            fence_received_event(proof_gate, &event);
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
                     view.connected = true;
