@@ -274,7 +274,7 @@ impl RemoteTree {
     pub fn invalidate_identities(&mut self, changes: &[IdentityChange]) -> bool {
         for change in changes
             .iter()
-            .filter(|change| change.disappeared || change.replaced)
+            .filter(|change| change.disappeared || change.replaced || change.unresolved)
         {
             if !self.invalidated.contains_key(&change.id) && self.invalidated.len() == MAX_TRACKED {
                 return false;

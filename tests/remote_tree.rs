@@ -914,9 +914,10 @@ fn invalidated_tree_cursor_cannot_be_reselected_until_new_revision() {
     assert_eq!(interests.last().unwrap().id, root.id);
     assert!(tree.invalidate_identities(&[IdentityChange {
         id: target,
-        disappeared: true,
+        disappeared: false,
         replaced: false,
-        moved: false
+        moved: false,
+        unresolved: true,
     }]));
     assert_eq!(tree.cursor(), root.id);
     assert!(
@@ -945,7 +946,8 @@ fn invalidated_browse_root_remains_blocked_until_explicit_rebuild() {
         id: root.id,
         disappeared: true,
         replaced: false,
-        moved: false
+        moved: false,
+        unresolved: false,
     }]));
     assert!(tree.action(TreeAction::ToggleMark, 10).is_none());
     assert_eq!(
