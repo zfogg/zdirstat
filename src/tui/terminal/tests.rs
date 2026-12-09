@@ -955,6 +955,300 @@ mod paged_host_races {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "extensive"]
+    async fn real_live_threshold_quarantines_recreated_mark_before_paged_install() {
+        use crate::{
+            api::{Client, QueryResult, RefreshReply, SnapshotData, SnapshotResponse, StreamEvent},
+            index::{Commit, EntryDelta, Index, MAX_SNAPSHOT_ENTRIES, RootDelta},
+        };
+        use axum::{
+            Json, Router,
+            extract::{WebSocketUpgrade, ws::Message},
+            routing::{get, post},
+        };
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        use tokio::{sync::watch, time};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("selected");
+        fs::write(&path, b"before").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[update]).unwrap();
+        let read = db.read().unwrap();
+        let original = read.snapshot(&root).unwrap().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+        let selected = read.by_path(&root, &path).unwrap().unwrap();
+        drop(read);
+        let id = selected.entry.id;
+        let mut replacement = selected.clone();
+        replacement.entry.object.as_mut().unwrap().file += 1;
+        let initial = SnapshotResponse {
+            watermark: Revision(1),
+            snapshot: Some(SnapshotData {
+                root: original.root().id,
+                entries: original.entries().cloned().collect(),
+                times: original.times(),
+                issues: original.issues().to_vec(),
+                completed_scan: None,
+                subtree_scans: Vec::new(),
+            }),
+        };
+        let (release, gate) = watch::channel(false);
+        let latest = Arc::new(AtomicU64::new(1));
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(move || {
+                    let initial = initial.clone();
+                    async move { Json(initial) }
+                }),
+            )
+            .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+            .route(
+                "/v1/query",
+                post({
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    move || {
+                        let latest = latest.clone();
+                        let root_entry = root_entry.clone();
+                        async move {
+                            Json(QueryResult {
+                                watermark: Revision(latest.load(Ordering::SeqCst)),
+                                entries: vec![root_entry],
+                                next: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/directory",
+                post({
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    let replacement = replacement.clone();
+                    move || {
+                        let latest = latest.clone();
+                        let root_entry = root_entry.clone();
+                        let replacement = replacement.clone();
+                        async move {
+                            Json(DirectoryPage {
+                                watermark: Revision(latest.load(Ordering::SeqCst)),
+                                reference_at: UNIX_EPOCH,
+                                directory: root_entry,
+                                children: vec![replacement],
+                                next: None,
+                                previous: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get({
+                    let latest = latest.clone();
+                    let root = root.clone();
+                    let selected = selected.clone();
+                    let replacement = replacement.clone();
+                    move |ws: WebSocketUpgrade| {
+                        let latest = latest.clone();
+                        let root = root.clone();
+                        let selected = selected.clone();
+                        let replacement = replacement.clone();
+                        let mut gate = gate.clone();
+                        async move {
+                            ws.on_upgrade(move |mut socket| async move {
+                                let start = latest.load(Ordering::SeqCst);
+                                socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&StreamEvent::Ready {
+                                            watermark: Revision(start),
+                                        })
+                                        .unwrap()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                if start > 1 {
+                                    std::future::pending::<()>().await;
+                                    return;
+                                }
+                                gate.wait_for(|ready| *ready).await.unwrap();
+                                let make = |revision, entries| StreamEvent::Commit {
+                                    commit: Commit {
+                                        revision: Revision(revision),
+                                        roots: vec![RootDelta {
+                                            root: root.clone(),
+                                            entries,
+                                            reference_at: UNIX_EPOCH,
+                                            completed_scan: None,
+                                            subtree_scans: Vec::new(),
+                                        }],
+                                    },
+                                };
+                                let mut revision = 2;
+                                for changes in [
+                                    vec![EntryDelta::Remove(id)],
+                                    vec![EntryDelta::Upsert(Box::new(replacement))],
+                                ] {
+                                    socket
+                                        .send(Message::Text(
+                                            serde_json::to_string(&make(revision, changes))
+                                                .unwrap()
+                                                .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                    socket.recv().await.unwrap().unwrap();
+                                    revision += 1;
+                                }
+                                for batch in 0..=(MAX_SNAPSHOT_ENTRIES / 500) {
+                                    let entries = (0..500)
+                                        .map(|item| {
+                                            let number = u64::from(batch) * 500 + item;
+                                            let mut value = selected.clone();
+                                            value.entry.id = EntryId(100_000 + number);
+                                            value.entry.path = root.join(format!("extra-{number}"));
+                                            value.entry.object.as_mut().unwrap().file =
+                                                u128::from(100_000 + number);
+                                            EntryDelta::Upsert(Box::new(value))
+                                        })
+                                        .collect();
+                                    socket
+                                        .send(Message::Text(
+                                            serde_json::to_string(&make(revision, entries))
+                                                .unwrap()
+                                                .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                    latest.store(revision, Ordering::SeqCst);
+                                    if !matches!(socket.recv().await, Some(Ok(_))) {
+                                        return;
+                                    }
+                                    revision += 1;
+                                }
+                                std::future::pending::<()>().await;
+                            })
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let feed = LiveFeed::start(
+            client.clone(),
+            root.clone(),
+            root.clone(),
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let mut updates = feed.view.clone();
+        let initial = time::timeout(Duration::from_secs(30), async {
+            loop {
+                let view = updates.borrow_and_update().clone();
+                if view.snapshot.is_some() {
+                    break view;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let old = initial.snapshot.as_ref().unwrap().clone();
+        let mut map = app(old.clone());
+        map.state.select(crate::map::TileId::Entry(id));
+        map.event(
+            key(KeyCode::Char('?'), KeyModifiers::NONE),
+            Rect::new(0, 0, 80, 24),
+            2.0,
+        )
+        .unwrap();
+        let mut workspace = Workspace {
+            feed: Some(feed),
+            client: Some(client.clone()),
+            ..Workspace::default()
+        };
+        toggle_path(&mut workspace.selection, &old, id, vec![]);
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        release.send(true).unwrap();
+        let mut live = time::timeout(Duration::from_secs(240), async {
+            loop {
+                let view = updates.borrow_and_update().clone();
+                if view.snapshot_limit {
+                    break view;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("live stream did not cross the real snapshot threshold");
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let paged =
+            PagedFeed::start_with_canonical(client, request, Some(root), Duration::from_millis(16))
+                .unwrap();
+        let mut page_updates = paged.view.clone();
+        let mut map = Some(map);
+        let mut dirty = false;
+        install_snapshot_limit_fallback(&mut workspace, &mut map, &mut live, paged, &mut dirty);
+        assert!(workspace.gap_barrier.is_some());
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert!(map.as_ref().unwrap().help.is_open());
+        let fresh = time::timeout(Duration::from_secs(30), async {
+            loop {
+                let view = page_updates.borrow_and_update().clone();
+                if view.frame.is_some() {
+                    break view;
+                }
+                page_updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("paged root did not arrive");
+        accept_paged_view(
+            &mut workspace,
+            &mut map,
+            &mut live,
+            fresh,
+            "map",
+            &mut dirty,
+        )
+        .unwrap();
+        let map = map.as_ref().unwrap();
+        assert_ne!(map.state.selection(), Some(crate::map::TileId::Entry(id)));
+        assert!(map.help.is_open());
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        let current = map.snapshot.entry(id).unwrap();
+        assert!(
+            !workspace.selection.filesystem()[0].matches_in(&map.snapshot, current),
+            "old mark must not authorize the recreated object"
+        );
+        server.abort();
+    }
+
     #[test]
     fn snapshot_limit_fallback_quarantines_old_identity_before_page_arrives() {
         let old = snapshot(true);
