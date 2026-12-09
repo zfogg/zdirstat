@@ -508,6 +508,7 @@ impl Client {
             Ok(Subscription {
                 stream,
                 received: after,
+                pending: None,
                 finished: false,
             })
         })
@@ -708,18 +709,49 @@ fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
 pub struct Subscription {
     stream: WebSocketStream<Socket>,
     received: Revision,
+    pending: Option<Revision>,
     finished: bool,
 }
 
 impl Subscription {
     /// Receive in wire order. The consumer persists its own watermark after applying a commit.
     pub async fn recv(&mut self) -> Result<StreamEvent, Error> {
+        let event = self.recv_deferred().await?;
+        if let StreamEvent::Commit { commit } = &event {
+            self.acknowledge(commit.revision).await?;
+        }
+        Ok(event)
+    }
+
+    /// Receive a revision without acknowledging it. A caller must apply the
+    /// complete commit and acknowledge it before receiving another event.
+    pub async fn recv_deferred(&mut self) -> Result<StreamEvent, Error> {
         if self.finished {
             return Err(Error::Disconnected);
+        }
+        if self.pending.is_some() {
+            return Err(protocol("a committed revision is awaiting acknowledgement"));
         }
         timeout(STREAM_TIMEOUT, self.receive())
             .await
             .map_err(|_| Error::Timeout)?
+    }
+
+    /// Acknowledge exactly the pending revision after successful application.
+    pub async fn acknowledge(&mut self, revision: Revision) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "acknowledgement does not match the pending revision",
+            ));
+        }
+        let ack = serde_json::to_string(&StreamAck { ack: revision }).map_err(protocol)?;
+        timeout(STREAM_TIMEOUT, self.stream.send(Message::Text(ack.into())))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(websocket_error)?;
+        self.received = revision;
+        self.pending = None;
+        Ok(())
     }
 
     async fn receive(&mut self) -> Result<StreamEvent, Error> {
@@ -744,15 +776,7 @@ impl Subscription {
                                     received: commit.revision,
                                 });
                             }
-                            let ack = serde_json::to_string(&StreamAck {
-                                ack: commit.revision,
-                            })
-                            .map_err(protocol)?;
-                            self.stream
-                                .send(Message::Text(ack.into()))
-                                .await
-                                .map_err(websocket_error)?;
-                            self.received = commit.revision;
+                            self.pending = Some(commit.revision);
                         }
                         StreamEvent::Resnapshot { .. } => self.finished = true,
                         _ => {}

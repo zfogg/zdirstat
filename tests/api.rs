@@ -334,6 +334,39 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
 }
 
 #[tokio::test]
+async fn deferred_stream_acknowledges_only_the_applied_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), "contents").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let commit = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv_deferred().await.unwrap() {
+                break commit;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(commit.revision, Revision(1));
+    assert!(stream.recv_deferred().await.is_err());
+    assert!(stream.acknowledge(Revision(2)).await.is_err());
+    stream.acknowledge(commit.revision).await.unwrap();
+    assert!(stream.acknowledge(commit.revision).await.is_err());
+}
+
+#[tokio::test]
 async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("scan");
