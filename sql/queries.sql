@@ -194,3 +194,15 @@ SELECT mark FROM selection_marks WHERE position = :position;
 
 -- name: FindSelectionMark :one
 SELECT mark FROM selection_marks WHERE path = :path;
+
+-- name: InsertTypeStageCohort :exec
+INSERT INTO type_stage_cohorts(position, key, cohort) VALUES (:position, :key, :cohort);
+
+-- name: UpdateTypeStageCohort :exec
+UPDATE type_stage_cohorts SET cohort = :cohort WHERE key = :key;
+
+-- name: FindTypeStageCohort :one
+SELECT cohort FROM type_stage_cohorts WHERE key = :key;
+
+-- name: PageTypeStageCohorts :many
+SELECT position, cohort FROM type_stage_cohorts WHERE position > :after ORDER BY position LIMIT :limit;

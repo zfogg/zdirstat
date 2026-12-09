@@ -4192,3 +4192,259 @@ impl<'a> FindSelectionMarkBuilder<'a, (&'a [u8],)> {
         FindSelectionMark { path }
     }
 }
+pub struct InsertTypeStageCohort<'a> {
+    position: i64,
+    key: &'a [u8],
+    cohort: &'a [u8],
+}
+impl TypedQuery for InsertTypeStageCohort<'_> {
+    const NAME: &'static str = "InsertTypeStageCohort";
+    const SQL: &'static str = r#"INSERT INTO type_stage_cohorts(position, key, cohort) VALUES (:position, :key, :cohort)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":key", &self.key),
+            (":cohort", &self.cohort),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertTypeStageCohort<'_> {}
+impl<'a> InsertTypeStageCohort<'a> {
+    pub const fn builder() -> InsertTypeStageCohortBuilder<'a, ((), (), ())> {
+        InsertTypeStageCohortBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertTypeStageCohortBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Key, Cohort> InsertTypeStageCohortBuilder<'a, ((), Key, Cohort)> {
+    pub fn position(self, position: i64) -> InsertTypeStageCohortBuilder<'a, (i64, Key, Cohort)> {
+        let ((), key, cohort) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Cohort> InsertTypeStageCohortBuilder<'a, (Position, (), Cohort)> {
+    pub fn key(
+        self,
+        key: &'a [u8],
+    ) -> InsertTypeStageCohortBuilder<'a, (Position, &'a [u8], Cohort)> {
+        let (position, (), cohort) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Key> InsertTypeStageCohortBuilder<'a, (Position, Key, ())> {
+    pub fn cohort(
+        self,
+        cohort: &'a [u8],
+    ) -> InsertTypeStageCohortBuilder<'a, (Position, Key, &'a [u8])> {
+        let (position, key, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertTypeStageCohortBuilder<'a, (i64, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> InsertTypeStageCohort<'a> {
+        let (position, key, cohort) = self.fields;
+        InsertTypeStageCohort {
+            position,
+            key,
+            cohort,
+        }
+    }
+}
+pub struct UpdateTypeStageCohort<'a> {
+    cohort: &'a [u8],
+    key: &'a [u8],
+}
+impl TypedQuery for UpdateTypeStageCohort<'_> {
+    const NAME: &'static str = "UpdateTypeStageCohort";
+    const SQL: &'static str = r#"UPDATE type_stage_cohorts SET cohort = :cohort WHERE key = :key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":cohort", &self.cohort), (":key", &self.key)];
+        params
+    }
+}
+impl WriteQuery for UpdateTypeStageCohort<'_> {}
+impl<'a> UpdateTypeStageCohort<'a> {
+    pub const fn builder() -> UpdateTypeStageCohortBuilder<'a, ((), ())> {
+        UpdateTypeStageCohortBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct UpdateTypeStageCohortBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Key> UpdateTypeStageCohortBuilder<'a, ((), Key)> {
+    pub fn cohort(self, cohort: &'a [u8]) -> UpdateTypeStageCohortBuilder<'a, (&'a [u8], Key)> {
+        let ((), key) = self.fields;
+        let _phantom = self._phantom;
+        UpdateTypeStageCohortBuilder {
+            fields: (cohort, key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Cohort> UpdateTypeStageCohortBuilder<'a, (Cohort, ())> {
+    pub fn key(self, key: &'a [u8]) -> UpdateTypeStageCohortBuilder<'a, (Cohort, &'a [u8])> {
+        let (cohort, ()) = self.fields;
+        let _phantom = self._phantom;
+        UpdateTypeStageCohortBuilder {
+            fields: (cohort, key),
+            _phantom,
+        }
+    }
+}
+impl<'a> UpdateTypeStageCohortBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> UpdateTypeStageCohort<'a> {
+        let (cohort, key) = self.fields;
+        UpdateTypeStageCohort { cohort, key }
+    }
+}
+pub struct FindTypeStageCohortRow {
+    pub cohort: Vec<u8>,
+}
+impl FindTypeStageCohortRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            cohort: row.get(0)?,
+        })
+    }
+}
+pub struct FindTypeStageCohort<'a> {
+    key: &'a [u8],
+}
+impl TypedQuery for FindTypeStageCohort<'_> {
+    const NAME: &'static str = "FindTypeStageCohort";
+    const SQL: &'static str = r#"SELECT cohort FROM type_stage_cohorts WHERE key = :key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":key", &self.key)];
+        params
+    }
+}
+impl ReadQuery for FindTypeStageCohort<'_> {
+    type Row = FindTypeStageCohortRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindTypeStageCohortRow::from_row;
+}
+impl<'a> FindTypeStageCohort<'a> {
+    pub const fn builder() -> FindTypeStageCohortBuilder<'a, ((),)> {
+        FindTypeStageCohortBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindTypeStageCohortBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindTypeStageCohortBuilder<'a, ((),)> {
+    pub fn key(self, key: &'a [u8]) -> FindTypeStageCohortBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindTypeStageCohortBuilder {
+            fields: (key,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindTypeStageCohortBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindTypeStageCohort<'a> {
+        let (key,) = self.fields;
+        FindTypeStageCohort { key }
+    }
+}
+pub struct PageTypeStageCohortsRow {
+    pub position: i64,
+    pub cohort: Vec<u8>,
+}
+impl PageTypeStageCohortsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            cohort: row.get(1)?,
+        })
+    }
+}
+pub struct PageTypeStageCohorts {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageTypeStageCohorts {
+    const NAME: &'static str = "PageTypeStageCohorts";
+    const SQL: &'static str = r#"SELECT position, cohort FROM type_stage_cohorts WHERE position > :after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageTypeStageCohorts {
+    type Row = PageTypeStageCohortsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageTypeStageCohortsRow::from_row;
+}
+impl PageTypeStageCohorts {
+    pub const fn builder() -> PageTypeStageCohortsBuilder<'static, ((), ())> {
+        PageTypeStageCohortsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageTypeStageCohortsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageTypeStageCohortsBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> PageTypeStageCohortsBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageTypeStageCohortsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageTypeStageCohortsBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageTypeStageCohortsBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageTypeStageCohortsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageTypeStageCohortsBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> PageTypeStageCohorts {
+        let (after, limit) = self.fields;
+        PageTypeStageCohorts { after, limit }
+    }
+}
