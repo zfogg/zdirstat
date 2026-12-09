@@ -101,7 +101,9 @@ impl TypeReplay {
                 for armed in &gates {
                     armed.invalidate();
                 }
-                return Err(io::Error::other("type proof changed while arming"));
+                return Err(io::Error::other(
+                    "index changed while preparing type proof; retry cleanup review",
+                ));
             }
             gates.push(gate);
         }
@@ -109,7 +111,9 @@ impl TypeReplay {
             for gate in &gates {
                 gate.invalidate();
             }
-            return Err(io::Error::other("type proof changed while arming"));
+            return Err(io::Error::other(
+                "index changed while preparing type proof; retry cleanup review",
+            ));
         }
         Ok(gates)
     }
@@ -160,21 +164,21 @@ impl TypeReplay {
     }
 }
 
+type TypeProofReply = Result<
+    (
+        Vec<crate::cleanup::IndexedScopeMarks>,
+        Vec<crate::tui::types_evidence::TypeReplayMonitor>,
+        Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>,
+    ),
+    String,
+>;
+
 /// Owns dedicated replay feeds after capture. Dropping this handle requests
 /// cancellation; the background thread retains admission until every feed exits.
 pub(super) struct TypeProofWorker {
     cancelled: std::sync::Arc<AtomicBool>,
     alive: std::sync::Arc<AtomicBool>,
-    reply: std::sync::mpsc::Receiver<
-        Result<
-            (
-                Vec<crate::cleanup::IndexedScopeMarks>,
-                Vec<crate::tui::types_evidence::TypeReplayMonitor>,
-                Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>,
-            ),
-            String,
-        >,
-    >,
+    reply: std::sync::mpsc::Receiver<TypeProofReply>,
     monitors: Option<Vec<crate::tui::types_evidence::TypeReplayMonitor>>,
     gates: Option<Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>>,
 }

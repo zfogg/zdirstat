@@ -24,6 +24,7 @@ const MAX_MARK_KEY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 type MarkKey = (PathBuf, PathBuf, TypeKey);
+type BorrowedGroup<'a> = (&'a Arc<PagedSnapshot>, BTreeMap<EntryId, &'a Entry>);
 
 #[allow(
     dead_code,
@@ -320,10 +321,7 @@ impl TypeMarks {
         marks.sort_by_key(|(_, baseline)| baseline.revision);
         // Preflight interest counts and path bytes using borrowed entries;
         // reject before cloning any of the potentially large paths.
-        let mut groups: BTreeMap<
-            (PathBuf, Revision),
-            (&Arc<PagedSnapshot>, BTreeMap<EntryId, &Entry>),
-        > = BTreeMap::new();
+        let mut groups: BTreeMap<(PathBuf, Revision), BorrowedGroup<'_>> = BTreeMap::new();
         let mut interest_count = 0usize;
         let mut interest_bytes = 0usize;
         for ((source, _, _), baseline) in marks.iter().copied() {
