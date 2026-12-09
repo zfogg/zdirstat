@@ -1903,6 +1903,236 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn union_worker_reconciles_both_roots_and_publishes_commits() {
+        exercise_managed_union(false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn union_worker_refuses_unconfigured_index_alias_before_mutation() {
+        exercise_managed_union(true).await;
+    }
+
+    async fn exercise_managed_union(alias: bool) {
+        use crate::{
+            api::StreamEvent,
+            daemon::{RefreshHandle, RefreshRequest, Runtime, Settings},
+        };
+        struct Managed(RefreshHandle);
+        impl Refresh for Managed {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.roots()
+            }
+            fn request(&self, root: &Path) -> RefreshReply {
+                match self.0.request_refresh(root) {
+                    RefreshRequest::Queued => RefreshReply::Queued,
+                    RefreshRequest::AlreadyPending => RefreshReply::AlreadyPending,
+                    RefreshRequest::Fresh => RefreshReply::Fresh,
+                    RefreshRequest::UnknownRoot | RefreshRequest::Stopping => RefreshReply::Busy,
+                }
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                self.0.reconcile_after_mutation(root, completion)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let root = temp.path().join(name);
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("file"), b"disposable").unwrap();
+                if alias {
+                    fs::canonicalize(root).unwrap()
+                } else {
+                    dunce::canonicalize(root).unwrap()
+                }
+            })
+            .collect();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
+        let handle = RefreshHandle::new(roots.clone()).unwrap();
+        let api = Api::new(index.clone(), Arc::new(Managed(handle.clone()))).unwrap();
+        let publish = api.clone();
+        let (progress, events) = std::sync::mpsc::channel();
+        let _daemon = Runtime::start(
+            index.clone(),
+            Settings {
+                roots: roots.clone(),
+                state_directory: Some(fs::canonicalize(temp.path()).unwrap()),
+                ..Settings::default()
+            },
+            handle,
+            move |commits| publish.publish(commits).map_err(Into::into),
+            move |event| {
+                let _ = progress.send(event);
+            },
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut completed = std::collections::BTreeSet::new();
+        while completed.len() < roots.len() {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("initial managed scans");
+            if !event.active && event.error.is_none() && event.last_completed.is_some() {
+                completed.insert(event.root);
+            }
+        }
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let mut scopes = Vec::new();
+        for root in &roots {
+            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+            let entry = read
+                .by_path(root, &root.join("file"))
+                .unwrap()
+                .unwrap()
+                .entry;
+            let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
+            marks
+                .append(
+                    root,
+                    revision,
+                    &[SelectionMark {
+                        path: entry.path,
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                )
+                .unwrap();
+            scopes.push(IndexedScopeMarks {
+                root: root_entry,
+                marks,
+            });
+        }
+        drop(read);
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let mut stream = client.subscribe(revision).await.unwrap();
+        let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes,
+            local: true,
+            docker: MixedDockerInput::Owned(Vec::new()),
+            expected_docker: 0,
+            engine: DockerEngine::default(),
+            refresh: indexed_refresh_callback(client.clone()),
+            test_remove: None,
+            test_sessions: None,
+            test_stage_probe: None,
+        })
+        .unwrap();
+        let mut widget = match next(&worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected review"),
+        };
+        worker.submit(widget.initial_request()).unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected targets"),
+        };
+        widget.set_page(page).unwrap();
+        let mut input = Input::new(false);
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
+            .unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Mode {
+                review_id,
+                request_id,
+                mode,
+                estimate,
+            } => widget
+                .set_mode(review_id, request_id, mode, estimate)
+                .unwrap(),
+            _ => panic!("expected mode"),
+        }
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &key(KeyCode::Char('y')));
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Enter)))
+            .unwrap();
+        if alias {
+            match next(&worker).await {
+                MixedWorkerReply::Failed { error, .. } => {
+                    assert!(error.contains("exact configured refresh scope"))
+                }
+                _ => panic!("expected retained alias refusal"),
+            }
+            assert!(roots.iter().all(|root| root.join("file").exists()));
+            assert!(matches!(
+                next(&worker).await,
+                MixedWorkerReply::Closed { error: None }
+            ));
+            server.abort();
+            return;
+        }
+        match next(&worker).await {
+            MixedWorkerReply::Results {
+                execution_error,
+                refresh_error,
+                docker_error,
+                close_error,
+                ..
+            } => {
+                assert!(
+                    execution_error.is_none()
+                        && refresh_error.is_none()
+                        && docker_error.is_none()
+                        && close_error.is_none(),
+                    "execution={execution_error:?}, refresh={refresh_error:?}, docker={docker_error:?}, close={close_error:?}"
+                );
+            }
+            _ => panic!("expected results"),
+        }
+        assert!(roots.iter().all(|root| !root.join("file").exists()));
+        let read = index.read().unwrap();
+        assert!(
+            roots
+                .iter()
+                .all(|root| read.by_path(root, &root.join("file")).unwrap().is_none())
+        );
+        let refreshed = read.watermark();
+        assert!(refreshed > revision);
+        drop(read);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match stream.recv().await.unwrap() {
+                    StreamEvent::Commit { commit } if commit.revision >= refreshed => break,
+                    StreamEvent::Resnapshot { reason, .. } => {
+                        panic!("unexpected stream gap: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        worker.cancel();
+        assert!(matches!(
+            next(&worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_refresh_callback_uses_forced_reconciliation_inside_runtime() {
         struct ForcedRefresh {
             root: PathBuf,

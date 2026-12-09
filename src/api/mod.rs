@@ -120,6 +120,9 @@ pub struct Progress {
 pub struct RootStatus {
     #[serde(with = "codec::path")]
     pub root: PathBuf,
+    /// True only for a root the service can reconcile, not a retained index alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<bool>,
     pub revision: Revision,
     #[serde(with = "codec::optional_time")]
     pub reference_at: Option<SystemTime>,
@@ -354,4 +357,23 @@ pub enum Gap {
     Missing,
     ReplayLimit,
     OversizedCommit,
+}
+
+#[cfg(test)]
+mod root_status_tests {
+    use super::*;
+
+    #[test]
+    fn older_status_without_configured_evidence_is_not_authorized() {
+        let root = RootStatus {
+            root: PathBuf::from("fixture"),
+            configured: Some(true),
+            revision: Revision(1),
+            reference_at: None,
+        };
+        let mut value = serde_json::to_value(root).unwrap();
+        value.as_object_mut().unwrap().remove("configured");
+        let decoded: RootStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.configured, None);
+    }
 }
