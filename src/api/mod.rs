@@ -484,6 +484,12 @@ mod root_status_tests {
             .reconcile_after_local_mutation(&native)
             .await
             .unwrap();
+        assert!(
+            client
+                .reconcile_after_local_mutation(&native.join("unrelated"))
+                .await
+                .is_err()
+        );
         assert_eq!(*seen.lock().unwrap(), vec![configured]);
         server.abort();
     }
