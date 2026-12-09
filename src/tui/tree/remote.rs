@@ -109,6 +109,7 @@ struct Children {
     previous: Option<EntryId>,
     total: Option<u64>,
     requested: Option<DirectoryFetch>,
+    failed: Option<DirectoryFetch>,
     loaded: bool,
     fetch: Option<WindowDirection>,
     select_on_arrival: bool,
@@ -394,12 +395,15 @@ impl RemoteTree {
         }
         if page.chains.len() > request.limit as usize
             || (page.chains.is_empty() && page.next.is_some())
+            || (page.chains.is_empty() && !matches!(request.position, SearchPosition::First))
             || page
                 .next
                 .as_ref()
                 .is_some_and(|next| Some(next) == page.start_cursor.as_ref())
             || matches!(&request.position, SearchPosition::First) && page.start_cursor.is_some()
             || matches!(&request.position, SearchPosition::After(cursor) if page.start_cursor.as_ref() != Some(cursor))
+            || matches!(&request.position, SearchPosition::Before(cursor) if page.next.as_ref() != Some(cursor))
+            || matches!(&request.position, SearchPosition::Last) && page.next.is_some()
         {
             return Err(FetchError::InvalidPage);
         }
@@ -501,7 +505,10 @@ impl RemoteTree {
         }
         for &directory in &self.expanded {
             let state = self.children.entry(directory).or_default();
-            if state.requested.is_none() && (!state.loaded || state.fetch.is_some()) {
+            if state.requested.is_none()
+                && state.failed.is_none()
+                && (!state.loaded || state.fetch.is_some())
+            {
                 let direction = state.fetch.take().unwrap_or_default();
                 if state.loaded && state.navigation_origin.is_none() {
                     state.navigation_origin = Some(self.selected);
@@ -531,12 +538,26 @@ impl RemoteTree {
         requests
     }
 
-    /// Allows the host to retry a failed request without losing completed pages.
+    /// Keep the displayed window and expose a retryable failure.
     pub fn fail_request(&mut self, request: &DirectoryFetch) {
         if let Some(state) = self.children.get_mut(&request.directory)
             && state.requested.as_ref() == Some(request)
         {
             state.requested = None;
+            state.failed = Some(request.clone());
+        }
+    }
+
+    pub fn directory_failed(&self, directory: EntryId) -> bool {
+        self.children
+            .get(&directory)
+            .is_some_and(|state| state.failed.is_some())
+    }
+
+    pub fn retry_directory(&mut self, directory: EntryId) {
+        if let Some(state) = self.children.get_mut(&directory)
+            && let Some(request) = state.failed.take()
+        {
             state.fetch = Some(if request.last {
                 WindowDirection::Last
             } else if let Some(before) = request.before {
@@ -665,6 +686,7 @@ impl RemoteTree {
         state.previous = page.previous;
         state.total = Some(page.total);
         state.requested = None;
+        state.failed = None;
         state.loaded = true;
         state.select_on_arrival = false;
         state.navigation_origin = None;
@@ -891,7 +913,7 @@ impl RemoteTree {
         let Some(state) = self.children.get_mut(&parent) else {
             return;
         };
-        if state.requested.is_some() || state.fetch.is_some() {
+        if state.requested.is_some() || state.fetch.is_some() || state.failed.is_some() {
             return;
         }
         state.fetch = if last {
@@ -1230,6 +1252,10 @@ impl RemoteTree {
                 self.generation = self.generation.wrapping_add(1);
                 for state in self.children.values_mut() {
                     state.requested = None;
+                    state.failed = None;
+                    state.fetch = None;
+                    state.navigation_origin = None;
+                    state.select_on_arrival = false;
                 }
                 self.query = query;
                 self.search_matches.clear();
@@ -1401,6 +1427,12 @@ impl RemoteTreeWidget<'_> {
             } = row
             else {
                 let label = match row {
+                    RemoteRow::Gap { parent, .. } | RemoteRow::Loading { parent, .. }
+                        if self.state.directory_failed(parent) =>
+                    {
+                        "  Load failed"
+                    }
+                    RemoteRow::SearchGap { .. } if self.state.search_failed() => "  Search failed",
                     RemoteRow::Gap { before: true, .. } => "  ... previous entries",
                     RemoteRow::Gap { before: false, .. } => "  ... more entries",
                     RemoteRow::SearchGap { before: true } => "  ... previous results",

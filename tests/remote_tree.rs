@@ -128,6 +128,9 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
     );
     assert!(matches!(tree.visible()[1], RemoteRow::Loading { .. }));
     tree.fail_request(&request);
+    assert!(tree.directory_failed(request.directory));
+    assert!(tree.pending_requests().is_empty());
+    tree.retry_directory(request.directory);
     assert_eq!(tree.pending_requests(), vec![request]);
 }
 
