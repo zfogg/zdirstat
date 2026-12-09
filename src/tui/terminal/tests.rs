@@ -2371,12 +2371,10 @@ mod paged_host_races {
             let held_view = updates.borrow();
             handoff_release.send(()).unwrap();
             wait(&|state| {
-                !state.capture_open
+                state.multi_handoff_blocked
+                    && state.multi_union_starts == 0
+                    && !state.capture_open
                     && !state.review_open
-                    && state.message.as_deref().is_some_and(|message| {
-                        message.contains("changed before multi-source review")
-                            || message.contains("Index history unavailable")
-                    })
             });
             drop(held_view);
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
@@ -2402,6 +2400,7 @@ mod paged_host_races {
         }
         wait(&|state| {
             state.review_targets == Some(2)
+                && state.multi_union_starts == 1
                 && state.review_docker == Some(1)
                 && state.review_state.is_some_and(|state| state.0)
                 && state.review_reasons.iter().any(|reason| {

@@ -157,6 +157,10 @@ struct Workspace {
         std::sync::mpsc::SyncSender<tokio::sync::watch::Sender<PagedView>>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    #[cfg(test)]
+    multi_handoff_blocked: bool,
+    #[cfg(test)]
+    multi_union_starts: usize,
 }
 
 #[cfg(test)]
@@ -181,6 +185,8 @@ struct LoopObservation {
     types_marked: usize,
     review_reasons: Vec<String>,
     review_docker: Option<u64>,
+    multi_handoff_blocked: bool,
+    multi_union_starts: usize,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -3497,6 +3503,8 @@ where
                     .indexed_review
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_docker_marks()),
+                multi_handoff_blocked: workspace.multi_handoff_blocked,
+                multi_union_starts: workspace.multi_union_starts,
                 search_ready: workspace.search_open
                     && workspace
                         .search
@@ -3821,11 +3829,19 @@ where
                     let _ = release.recv_timeout(Duration::from_secs(10));
                 }
                 if !multi_handoff_ready(workspace, map) {
+                    #[cfg(test)]
+                    {
+                        workspace.multi_handoff_blocked = true;
+                    }
                     workspace.multi_capture = None;
                     workspace.file_message =
                         Some("Index or selection changed before multi-source review".into());
                     dirty = true;
                 } else {
+                    #[cfg(test)]
+                    {
+                        workspace.multi_union_starts += 1;
+                    }
                     let mut pending = workspace
                         .multi_capture
                         .take()

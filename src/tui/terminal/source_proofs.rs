@@ -73,7 +73,7 @@ impl ProofInput {
 #[derive(Default)]
 pub(super) struct ProofInputs {
     values: Vec<ProofInput>,
-    roots: HashSet<PathBuf>,
+    roots: HashSet<(PathBuf, u64)>,
     marks: usize,
 }
 
@@ -86,16 +86,17 @@ impl ProofInputs {
         quarantined: &HashSet<PathBuf>,
     ) -> io::Result<()> {
         let root = &saved.frame.snapshot.root().path;
+        let baseline = (root.clone(), saved.frame.page.watermark.0);
         let count = self
             .marks
             .checked_add(marks.len())
             .filter(|count| *count <= MAX_TRACKED)
             .ok_or_else(|| io::Error::other("too many marked paths"))?;
-        if self.values.len() >= MAX_SOURCES || self.roots.contains(root) {
-            return Err(io::Error::other("too many or duplicate source roots"));
+        if self.values.len() >= MAX_SOURCES || self.roots.contains(&baseline) {
+            return Err(io::Error::other("too many or duplicate source baselines"));
         }
         let input = ProofInput::new(saved, marks, evidence, quarantined)?;
-        self.roots.insert(root.clone());
+        self.roots.insert(baseline);
         self.marks = count;
         self.values.push(input);
         Ok(())
@@ -135,7 +136,10 @@ impl SourceProofs {
         let mut roots = HashSet::new();
         if inputs.iter().any(|input| {
             input.marks.is_empty()
-                || !roots.insert(input.saved.frame.snapshot.root().path.clone())
+                || !roots.insert((
+                    input.saved.frame.snapshot.root().path.clone(),
+                    input.saved.frame.page.watermark.0,
+                ))
                 || input.saved.frame.page.watermark > target
         }) {
             return Err(io::Error::other("source baseline is invalid"));
