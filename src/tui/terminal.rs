@@ -23,12 +23,38 @@ use crate::{
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-static FRAMES: Count = Count::new("zdirstat.tui.frames", "{frame}");
-static RENDER_TIME: Distribution = Distribution::seconds("zdirstat.tui.render.duration");
-static INPUT: Count = Count::new("zdirstat.tui.input.events", "{event}");
-static INPUT_TIME: Distribution = Distribution::seconds("zdirstat.tui.input.duration");
-static COALESCED: Count = Count::new("zdirstat.tui.frames.coalesced", "{frame}");
-static PANES: Count = Count::new("zdirstat.tui.panes", "{transition}");
+static FRAMES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.frames",
+    "{frame}",
+);
+static RENDER_TIME: Distribution = Distribution::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.render.duration",
+    "s",
+)
+.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
+static INPUT: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.input.events",
+    "{event}",
+);
+static INPUT_TIME: Distribution = Distribution::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.input.duration",
+    "s",
+)
+.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
+static COALESCED: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.frames.coalesced",
+    "{frame}",
+);
+static PANES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.tui.panes",
+    "{transition}",
+);
 
 pub(super) fn render<T, E>(
     pane: &'static str,

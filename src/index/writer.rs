@@ -107,11 +107,31 @@ impl Refresh {
     }
 }
 
-static COMMITS: Count = Count::new("zdirstat.index.commits", "{commit}");
-static BATCH_SIZE: Size = Size::new("zdirstat.index.batch.size", "{update}");
-static REJECTED: Count = Count::new("zdirstat.index.rejected", "{update}");
-static ROLLBACKS: Count = Count::new("zdirstat.index.rollbacks", "{transaction}");
-static REVISION: Level = Level::new("zdirstat.index.revision", "{revision}");
+static COMMITS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.index.commits",
+    "{commit}",
+);
+static BATCH_SIZE: Size = Size::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.index.batch.size",
+    "{update}",
+);
+static REJECTED: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.index.rejected",
+    "{update}",
+);
+static ROLLBACKS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.index.rollbacks",
+    "{transaction}",
+);
+static REVISION: Level = Level::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.index.revision",
+    "{revision}",
+);
 
 type CommitResult = Result<(Option<Commit>, Vec<super::RejectedUpdate>), Error>;
 

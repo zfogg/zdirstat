@@ -4,9 +4,10 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::LazyLock,
     time::Instant,
 };
+
+use gotel::process::metrics::{ProcessF64Histogram, ProcessU64Histogram};
 
 use clap_builder::{
     Arg, ArgAction, ArgGroup, ArgMatches, Command,
@@ -23,7 +24,6 @@ use zdirstat::{
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
     tui::{self, FrameError, TerminalMapSource},
-    util::env::Environment,
     volumes,
 };
 
@@ -326,13 +326,11 @@ fn render(
     if let Ok(Some(bytes)) = &result
         && telemetry::enabled()
     {
-        static SIZE: LazyLock<gotel::opentelemetry::metrics::Histogram<u64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .u64_histogram("zdirstat.output.size")
-                    .with_unit("By")
-                    .build()
-            });
+        static SIZE: ProcessU64Histogram = ProcessU64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.output.size",
+            "By",
+        );
         SIZE.record(*bytes, &attributes);
     }
     operation.finish_result(&result);
@@ -550,18 +548,16 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
-    let runtime = telemetry::initialize(mode, &Environment::capture());
+    let runtime = telemetry::initialize(mode);
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
     operation.event(Severity::Info, "command.started", &attributes);
     if telemetry::enabled() {
-        static STARTUP: LazyLock<gotel::opentelemetry::metrics::Histogram<f64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .f64_histogram("zdirstat.startup.duration")
-                    .with_unit("s")
-                    .build()
-            });
+        static STARTUP: ProcessF64Histogram = ProcessF64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.startup.duration",
+            "s",
+        );
         STARTUP.record(started.elapsed().as_secs_f64(), &attributes);
     }
     let exit = {

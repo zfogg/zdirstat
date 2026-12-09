@@ -21,11 +21,31 @@ use crate::snapshot::{
 };
 use crate::telemetry::{self, KeyValue, Outcome, Severity};
 
-static ENTRIES: Count = Count::new("zdirstat.scan.entries", "{entry}");
-static BYTES: Size = Size::new("zdirstat.scan.bytes", "By");
-static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
-static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
-static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
+static ENTRIES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.scan.entries",
+    "{entry}",
+);
+static BYTES: Size = Size::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.scan.bytes",
+    "By",
+);
+static ISSUES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.scan.issues",
+    "{issue}",
+);
+static PARTIAL: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.scan.partial",
+    "{scan}",
+);
+static THROUGHPUT: Distribution = Distribution::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.scan.throughput",
+    "{entry}/s",
+);
 
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;

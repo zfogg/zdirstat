@@ -163,11 +163,12 @@ Run `cargo test --locked --test native_scan` for disposable-tree tests. The scan
 ## Telemetry development
 
 zdirstat owns one provider lifetime per process through gotel's Rust process
-runtime. The enabled features are `process`, `otlp-grpc`, `http-axum`, and
-`db-rusqlite`. Cargo pins the reviewed gotel revision in the manifest and
-lockfile. gotel owns exporter configuration, delivery, and the Axum and
-rusqlite adapters. zdirstat owns route identity, the metric catalog, and
-propagation on its native Hyper and WebSocket client. OpenTelemetry API and SDK
+runtime. The enabled features are `process`, `process-metrics`, `otlp-grpc`,
+`http-axum`, `http-headers`, and `db-rusqlite`. Cargo pins the reviewed gotel revision in the manifest and
+lockfile. gotel owns exporter configuration, delivery, reusable process
+instruments, structured events, W3C propagation, and the Axum and rusqlite
+adapters. zdirstat supplies route identity, metric names and dimensions,
+and the policy for when to start and shut down telemetry. OpenTelemetry API and SDK
 dependencies are aligned with gotel. The rusqlite adapter and the index share
 the same bundled SQLite linkage. The fixed watermark query omits SQL text.
 

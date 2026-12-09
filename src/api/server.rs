@@ -50,16 +50,58 @@ const MAX_CLIENTS: usize = 32;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
-static RESPONSES: Count = Count::new("zdirstat.http.server.responses", "{response}");
-static READER_WAIT: Distribution = Distribution::seconds("zdirstat.http.reader.wait");
-static STREAM_CLIENTS: InFlight = InFlight::new("zdirstat.stream.clients", "{connection}");
-static STREAM_DELIVERIES: Count = Count::new("zdirstat.stream.deliveries", "{message}");
-static STREAM_BYTES: Size = Size::new("zdirstat.stream.message.size", "By");
-static STREAM_LAG: Size = Size::new("zdirstat.stream.lag", "{revision}");
-static CURRENT_LAG: Level = Level::new("zdirstat.stream.lag.current", "{revision}");
-static STREAM_ACK_DELAY: Distribution = Distribution::seconds("zdirstat.stream.ack.duration");
-static STREAM_GAPS: Count = Count::new("zdirstat.stream.resnapshots", "{request}");
-static STREAM_DISCONNECTS: Count = Count::new("zdirstat.stream.disconnects", "{connection}");
+static RESPONSES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.http.server.responses",
+    "{response}",
+);
+static READER_WAIT: Distribution = Distribution::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.http.reader.wait",
+    "s",
+)
+.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
+static STREAM_CLIENTS: InFlight = InFlight::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.clients",
+    "{connection}",
+);
+static STREAM_DELIVERIES: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.deliveries",
+    "{message}",
+);
+static STREAM_BYTES: Size = Size::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.message.size",
+    "By",
+);
+static STREAM_LAG: Size = Size::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.lag",
+    "{revision}",
+);
+static CURRENT_LAG: Level = Level::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.lag.current",
+    "{revision}",
+);
+static STREAM_ACK_DELAY: Distribution = Distribution::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.ack.duration",
+    "s",
+)
+.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
+static STREAM_GAPS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.resnapshots",
+    "{request}",
+);
+static STREAM_DISCONNECTS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.stream.disconnects",
+    "{connection}",
+);
 
 #[derive(Clone)]
 pub struct Api {

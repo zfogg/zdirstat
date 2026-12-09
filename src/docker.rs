@@ -189,8 +189,16 @@ impl DockerEngine {
                 use crate::operation_metrics::Size;
                 use crate::telemetry::KeyValue;
 
-                static OBJECTS: Size = Size::new("zdirstat.docker.objects", "{object}");
-                static WARNINGS: Size = Size::new("zdirstat.docker.inventory.issues", "{issue}");
+                static OBJECTS: Size = Size::new(
+                    crate::telemetry::INSTRUMENTATION_SCOPE,
+                    "zdirstat.docker.objects",
+                    "{object}",
+                );
+                static WARNINGS: Size = Size::new(
+                    crate::telemetry::INSTRUMENTATION_SCOPE,
+                    "zdirstat.docker.inventory.issues",
+                    "{issue}",
+                );
                 OBJECTS.record(
                     inventory.objects.len() as u64,
                     &[KeyValue::new("inventory.kind", "all")],

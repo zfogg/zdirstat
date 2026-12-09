@@ -534,4 +534,22 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         span.name == "zdirstat-server.scan"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
+
+    let metric_units: std::collections::BTreeMap<_, _> = captured["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|batch| batch.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .map(|metric| (metric.name, metric.unit))
+        .collect();
+    assert_eq!(metric_units["zdirstat.process.uptime"], "s");
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        assert_eq!(metric_units["zdirstat.process.cpu.time"], "s");
+        assert_eq!(metric_units["zdirstat.process.memory.peak"], "By");
+    }
 }

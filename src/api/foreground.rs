@@ -23,9 +23,21 @@ use crate::{
 };
 
 const WAIT: Duration = Duration::from_millis(100);
-static ACTIVE: InFlight = InFlight::new("zdirstat.server.refresh.active", "{job}");
-static OBSERVATIONS: Count = Count::new("zdirstat.server.refresh.observations", "{observation}");
-static REFRESH_REQUESTS: Count = Count::new("zdirstat.server.refresh.requests", "{request}");
+static ACTIVE: InFlight = InFlight::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.server.refresh.active",
+    "{job}",
+);
+static OBSERVATIONS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.server.refresh.observations",
+    "{observation}",
+);
+static REFRESH_REQUESTS: Count = Count::new(
+    crate::telemetry::INSTRUMENTATION_SCOPE,
+    "zdirstat.server.refresh.requests",
+    "{request}",
+);
 
 /// Foreground on-demand scans. The managed runtime implements the same refresh
 /// boundary with watchers, reconciliation and service-owned scheduling.
