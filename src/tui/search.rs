@@ -226,6 +226,16 @@ pub(super) struct SearchPane {
 }
 
 impl SearchPane {
+    #[cfg(test)]
+    pub(super) fn test_results_ready(&self) -> bool {
+        !self.view.pending
+            && self
+                .view
+                .page
+                .as_ref()
+                .is_some_and(|page| !page.hits.is_empty())
+    }
+
     pub fn scope(&self) -> Option<&Path> {
         self.view.query.scope.as_deref()
     }

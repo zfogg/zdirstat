@@ -157,6 +157,7 @@ struct LoopObservation {
     quarantined: usize,
     capture_open: bool,
     review_open: bool,
+    search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
     observed_path_present: Option<bool>,
@@ -2948,6 +2949,11 @@ where
                 },
                 capture_open: workspace.indexed_capture.is_some(),
                 review_open: workspace.indexed_review.is_some(),
+                search_ready: workspace.search_open
+                    && workspace
+                        .search
+                        .as_ref()
+                        .is_some_and(SearchPane::test_results_ready),
                 review_closed: workspace
                     .indexed_review
                     .as_ref()
