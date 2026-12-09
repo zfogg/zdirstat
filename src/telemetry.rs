@@ -67,6 +67,7 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
         return None;
     }
     let mut config = ApplicationConfig::new(mode.service());
+    config.span_namespace = Some(INSTRUMENTATION_SCOPE.into());
     if matches!(mode, Mode::Cli)
         && !process::collector_available(
             &config,

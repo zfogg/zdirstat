@@ -204,7 +204,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         {
             assert_service(&batch.resource);
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cli.command" {
+                if span.name == "zdirstat.cli.command" {
                     let outcome = attribute(&span.attributes, "operation.outcome")
                         .unwrap()
                         .to_owned();
@@ -531,7 +531,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
                 .all(|field| field.key != "db.query.text")
     }));
     assert!(spans.iter().any(|span| {
-        span.name == "zdirstat-server.scan"
+        span.name == "zdirstat.scan"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
 
