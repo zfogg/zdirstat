@@ -55,17 +55,25 @@ const PAGE_LIMIT: usize = 512;
 
 /// Disk-backed union of marks from paged sources at one root and revision.
 ///
-/// The caller must ensure that all source pages belong to the same root and
-/// watermark before appending them. Distinct names of the same object stay
-/// distinct; a repeated name with conflicting identity fails the whole batch.
+/// Distinct names of the same object stay distinct; a repeated name with
+/// conflicting identity fails the whole batch.
 pub struct IndexedMarks {
     connection: Connection,
     _file: tempfile::TempPath,
     count: u64,
+    root: PathBuf,
+    watermark: Revision,
 }
 
 impl IndexedMarks {
-    pub fn new(directory: &Path) -> io::Result<Self> {
+    pub fn new(directory: &Path, root: &Path, watermark: Revision) -> io::Result<Self> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(error("selection root must be absolute"));
+        }
         let file = tempfile::Builder::new()
             .prefix("zdirstat-marks-")
             .suffix(".sqlite")
@@ -79,6 +87,8 @@ impl IndexedMarks {
             connection,
             _file: file,
             count: 0,
+            root: root.to_owned(),
+            watermark,
         })
     }
 
@@ -90,13 +100,30 @@ impl IndexedMarks {
     }
 
     /// Add one bounded source page atomically.
-    pub fn append(&mut self, marks: &[SelectionMark]) -> io::Result<()> {
+    pub fn append(
+        &mut self,
+        root: &Path,
+        watermark: Revision,
+        marks: &[SelectionMark],
+    ) -> io::Result<()> {
+        if root != self.root || watermark != self.watermark {
+            return Err(error("mark page has a different root or revision"));
+        }
         if marks.len() > PAGE_LIMIT {
             return Err(error("mark page exceeds the limit"));
         }
         let transaction = self.connection.transaction().map_err(database)?;
         let mut count = self.count;
         for mark in marks {
+            if !mark.path.starts_with(root)
+                || mark.path == root
+                || mark
+                    .path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(error("mark is outside the selection root"));
+            }
             let path = crate::index::native_path_key(&mark.path);
             let previous: Option<Vec<u8>> = transaction
                 .query_row("SELECT data FROM marks WHERE path = ?1", [&path], |row| {
