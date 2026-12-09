@@ -123,6 +123,11 @@ fn accept_export(stream: TcpStream) -> (String, Vec<u8>) {
 
 fn zdirstat() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    clear_otel(&mut command);
+    command
+}
+
+fn clear_otel(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -133,7 +138,6 @@ fn zdirstat() -> Command {
         }
     }
     command.env("NO_PROXY", "*");
-    command
 }
 
 fn cli(root: &Path) -> Command {
@@ -276,6 +280,195 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         }
     }
     assert!(saw_duration && saw_bytes);
+}
+
+#[test]
+fn tree_exports_bounded_actions_viewport_search_and_marks() {
+    const WORKER: &str = "ZDIRSTAT_TEST_TREE_TELEMETRY";
+    const PRIVATE: &str = "local-tree-path-and-query-must-stay-private-41";
+    if std::env::var_os(WORKER).is_some() {
+        exercise_tree_telemetry(PRIVATE);
+        return;
+    }
+
+    let collector = Collector::start();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    clear_otel(&mut child);
+    let output = run(child
+        .args([
+            "--exact",
+            "tree_exports_bounded_actions_viewport_search_and_marks",
+        ])
+        .env(WORKER, "1")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let requests = collector.finish();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+    }
+    let spans: Vec<_> = requests["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    let mut logs = requests["/v1/logs"]
+        .iter()
+        .flat_map(|body| {
+            ExportLogsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_logs
+        })
+        .flat_map(|resource| resource.scope_logs)
+        .flat_map(|scope| scope.log_records);
+    assert!(logs.any(|log| {
+        log.event_name == "tui.tree.query.finished"
+            && spans.iter().any(|span| {
+                span.name == "zdirstat-tui.tui.tree.query"
+                    && span.trace_id == log.trace_id
+                    && span.span_id == log.span_id
+                    && attribute(&span.attributes, "tree.action") == Some("search_literal")
+            })
+    }));
+
+    let metrics: Vec<_> = requests["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|resource| resource.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .collect();
+    let instruments = |suffix: &str| {
+        let name = format!("zdirstat.tui.tree.{suffix}");
+        metrics.iter().filter(move |metric| metric.name == name)
+    };
+    let actions: Vec<_> = instruments("actions")
+        .filter_map(|metric| match &metric.data {
+            Some(metric::Data::Sum(sum)) => Some(&sum.data_points),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for (action, outcome) in [
+        ("boundary", "unchanged"),
+        ("expand_all", "applied"),
+        ("mark", "intent"),
+        ("search_literal", "applied"),
+        ("search_pattern", "invalid"),
+    ] {
+        assert!(
+            actions.iter().any(
+                |point| attribute(&point.attributes, "tree.action") == Some(action)
+                    && attribute(&point.attributes, "tree.outcome") == Some(outcome)
+            ),
+            "{action} {outcome}"
+        );
+    }
+    for (name, unit, sum) in [
+        ("rebuild.duration", "s", None),
+        ("search.duration", "s", None),
+        ("viewport.duration", "s", None),
+        ("rebuild.rows", "{row}", None),
+        ("search.scanned", "{entry}", None),
+        ("search.matches", "{entry}", Some(1.0)),
+        ("viewport.rows", "{row}", Some(2.0)),
+    ] {
+        assert!(
+            instruments(name).any(|metric| metric.unit == unit
+                && matches!(&metric.data, Some(metric::Data::Histogram(histogram))
+                if histogram.data_points.iter().any(|point| point.count > 0
+                    && sum.is_none_or(|sum| point.sum == Some(sum))))),
+            "{name}"
+        );
+    }
+    use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt;
+    assert!(instruments("marks").any(|metric| {
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            return false;
+        };
+        gauge.data_points.iter().any(|point| {
+            point.value == Some(AsInt(0))
+                && attribute(&point.attributes, "tree.mark.state") == Some("resolved")
+        }) && gauge.data_points.iter().any(|point| {
+            point.value == Some(AsInt(1))
+                && attribute(&point.attributes, "tree.mark.state") == Some("unresolved")
+        })
+    }));
+}
+
+fn exercise_tree_telemetry(private: &str) {
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+    use zdirstat::{
+        map::Glyphs,
+        scan::NativeSnapshotProvider,
+        snapshot::{ByteMetric, LocalSnapshotProvider},
+        telemetry::{self, Mode},
+        tui::tree::{
+            Expansion, TreeAction, TreeMotion, TreeQuery, TreeState, TreeWidget, record_mark_state,
+        },
+        util::env::Environment,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let nested = fixture.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join(private), b"tree fixture").unwrap();
+    let snapshot = NativeSnapshotProvider.open(fixture.path()).unwrap();
+    let runtime = telemetry::initialize(Mode::Tui, &Environment::capture());
+    assert!(runtime.is_some());
+    let mut tree = TreeState::new(&snapshot, snapshot.root().id, ByteMetric::Allocated);
+    for action in [
+        TreeAction::Move(TreeMotion::First),
+        TreeAction::SetExpanded(Expansion::ExpandRecursively),
+        TreeAction::Move(TreeMotion::PageDown),
+        TreeAction::ToggleMark,
+        TreeAction::SetQuery(TreeQuery {
+            text: private.into(),
+            pattern: false,
+        }),
+    ] {
+        tree.action(&snapshot, action, 2).unwrap();
+    }
+    let invalid = TreeQuery {
+        text: format!("{private}\\").into(),
+        pattern: true,
+    };
+    assert!(
+        tree.action(&snapshot, TreeAction::SetQuery(invalid), 2)
+            .is_err()
+    );
+    let widget = TreeWidget {
+        state: &tree,
+        snapshot: &snapshot,
+        glyphs: Glyphs::Ascii,
+        focused: true,
+        base: Style::default(),
+        focus: Style::default(),
+        marked: &|_| false,
+        highlighted: &|_| false,
+    };
+    let area = Rect::new(0, 0, 40, 4);
+    widget.render_at(area, &mut Buffer::empty(area), std::time::UNIX_EPOCH);
+    record_mark_state(1, 0);
+    record_mark_state(0, 1);
+    telemetry::shutdown(runtime);
 }
 
 #[test]

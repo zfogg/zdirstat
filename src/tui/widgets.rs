@@ -195,6 +195,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.list = None;
         self.overlay = None;
         self.tree = TreeHost::default();
+        super::tree::record_mark_state(0, 0);
         self.reconcile_group = true;
         self.reset_input();
         match old_snapshot {
