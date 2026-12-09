@@ -2184,18 +2184,58 @@ mod paged_host_races {
         indexed_root_review_case(2).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_root_trusted_cleanup_refreshes_both_roots() {
+        indexed_root_review_case(3).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_root_missing_authority_blocks_cleanup() {
+        indexed_root_review_case(4).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
             index::Index,
         };
-        struct Fresh(Vec<PathBuf>);
+        struct Fresh {
+            roots: Vec<PathBuf>,
+            index: Index,
+            api: std::sync::Mutex<Option<Api>>,
+            refreshed: std::sync::Mutex<Vec<PathBuf>>,
+        }
         impl Refresh for Fresh {
             fn roots(&self) -> Vec<PathBuf> {
-                self.0.clone()
+                self.roots.clone()
             }
             fn request(&self, _: &Path) -> RefreshReply {
                 RefreshReply::Fresh
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                let result = (|| {
+                    let scan = self
+                        .index
+                        .scan(root, |_| ControlFlow::Continue(()))
+                        .map_err(|error| error.to_string())?;
+                    if let Some(commit) = self
+                        .index
+                        .commit(&[scan])
+                        .map_err(|error| error.to_string())?
+                    {
+                        self.api
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .publish(&[commit])
+                            .map_err(|error| error.to_string())?;
+                    }
+                    self.refreshed.lock().unwrap().push(root.to_path_buf());
+                    Ok(())
+                })();
+                let _ = completion.send(result);
+                true
             }
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2213,7 +2253,14 @@ mod paged_host_races {
             let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
             db.commit(&[scan]).unwrap();
         }
-        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let refresh = Arc::new(Fresh {
+            roots: vec![a.clone(), b.clone()],
+            index: db.clone(),
+            api: std::sync::Mutex::new(None),
+            refreshed: std::sync::Mutex::new(Vec::new()),
+        });
+        let api = Api::new(db.clone(), refresh.clone()).unwrap();
+        *refresh.api.lock().unwrap() = Some(api.clone());
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
@@ -2247,7 +2294,7 @@ mod paged_host_races {
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
         let (handoff_release, release_wait) = mpsc::channel();
-        let handoff = (injection != 0).then_some((handoff_entered, release_wait));
+        let handoff = (injection == 1 || injection == 2).then_some((handoff_entered, release_wait));
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
@@ -2257,9 +2304,18 @@ mod paged_host_races {
         };
         let roots = vec![a.clone(), b.clone()];
         let mut selection = CleanupSelection::default();
-        selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
-            "sha256:multi-root-fixture",
-        ));
+        if injection < 3 {
+            selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
+                "sha256:multi-root-fixture",
+            ));
+        }
+        let mut trusted = Vec::new();
+        if injection >= 3 {
+            trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
+            if injection == 3 {
+                trusted.push(crate::cleanup::NativeCleanupRoot::capture(&b).unwrap());
+            }
+        }
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_running = running.clone();
         let ui = std::thread::spawn(move || {
@@ -2269,6 +2325,7 @@ mod paged_host_races {
                 source_roots: roots,
                 source_roots_requested: true,
                 selection,
+                trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
                 before_multi_handoff: handoff,
                 observer: Some(observations),
@@ -2300,7 +2357,7 @@ mod paged_host_races {
                         panic!("waiting for source event: {error}; last {last:?}")
                     });
                 if predicate(&state) {
-                    break;
+                    break state;
                 }
                 last = Some(state);
             }
@@ -2328,6 +2385,13 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.review_open);
+        if injection >= 3 {
+            wait(&|state| {
+                state
+                    .review_state
+                    .is_some_and(|view| view.0 && view.2 == (injection == 4))
+            });
+        }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
         events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -2352,7 +2416,7 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
-        if injection != 0 {
+        if injection == 1 || injection == 2 {
             let updates = handoff_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("multi-source handoff was not reached");
@@ -2394,6 +2458,93 @@ mod paged_host_races {
             })
             .await
             .unwrap();
+            refresh.api.lock().unwrap().take();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if injection >= 3 {
+            wait(&|state| {
+                state.review_targets == Some(2)
+                    && state.review_docker == Some(0)
+                    && state
+                        .review_state
+                        .is_some_and(|state| state.0 && state.2 == (injection == 4))
+            });
+            if injection == 3 {
+                events
+                    .send(key(KeyCode::Char('p'), KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| {
+                    state
+                        .review_state
+                        .is_some_and(|s| s.0 && s.1 == CleanupMode::Permanent)
+                });
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.3));
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| !s.3));
+                assert!(marked.exists() && b.join("other").exists());
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.3));
+                events
+                    .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+                    .unwrap();
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.4));
+                events
+                    .send(Event::Paste("DELETE PERMANENTLY".into()))
+                    .unwrap();
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_results_ready);
+                assert!(!marked.exists() && !b.join("other").exists());
+                let read = db.read().unwrap();
+                assert!(read.by_path(&a, &marked).unwrap().is_none());
+                assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+                drop(read);
+                let refreshed = refresh.refreshed.lock().unwrap();
+                assert!(refreshed.contains(&a) && refreshed.contains(&b));
+            } else {
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                assert!(marked.exists() && b.join("other").exists());
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            let closed = wait(&|state| !state.review_open || state.review_closed);
+            if closed.review_open {
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                wait(&|state| !state.review_open);
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.search_open);
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
             shutdown.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(10), server)
                 .await
@@ -2478,6 +2629,7 @@ mod paged_host_races {
         })
         .await
         .expect("selection workers did not stop");
+        refresh.api.lock().unwrap().take();
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
