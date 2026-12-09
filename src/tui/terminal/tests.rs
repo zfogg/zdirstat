@@ -1743,6 +1743,7 @@ mod paged_host_races {
         mark_evidence.insert(target.clone(), (target_frame.page.watermark, target_entry));
         let mut map = app(Arc::new(first.snapshot.clone()));
         map.revision = Some(first.page.watermark);
+        map.input.set_workspace_available(true, true);
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let query = Query {
             view: View::Search,
