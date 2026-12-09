@@ -29,7 +29,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource,
-    cleanup::{Candidates, Review, toggle_mark, toggle_path},
+    cleanup::{Candidates, RemoteCandidates, Review, toggle_mark, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
     file_editor,
@@ -90,6 +90,7 @@ struct Workspace {
     edit_refresh: Option<Job<EditRefresh>>,
     desktop_open: Option<Job<io::Result<()>>>,
     candidates: Option<Candidates>,
+    remote_candidates: Option<RemoteCandidates>,
     candidates_open: bool,
     volume_open: bool,
     volume: Option<VolumeView>,
@@ -1941,6 +1942,25 @@ fn event_loop_inner<R: FrameSource>(
             }
         }
         if let Some(workspace) = &mut workspace {
+            if workspace.candidates_open
+                && let (Some(candidates), Some(map), Some(revision)) = (
+                    &mut workspace.remote_candidates,
+                    &app,
+                    app.as_ref().and_then(|map| map.revision),
+                )
+                && let Some(browse) = map.snapshot.entry(map.state.browse_root())
+            {
+                match candidates.update(map.snapshot.root(), browse, revision) {
+                    Ok(changed) => dirty |= changed,
+                    Err(error) => {
+                        workspace.file_message =
+                            Some(format!("Indexed candidates unavailable: {error}"));
+                        workspace.candidates_open = false;
+                        workspace.remote_candidates = None;
+                        dirty = true;
+                    }
+                }
+            }
             if let Some(job) = &workspace.desktop_open
                 && let Some(result) = job.poll()?
             {
@@ -2265,7 +2285,9 @@ fn event_loop_inner<R: FrameSource>(
                         }
                         Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.candidates_open) {
-                        if let Some(candidates) = &mut workspace.candidates {
+                        if let Some(candidates) = &mut workspace.remote_candidates {
+                            candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
+                        } else if let Some(candidates) = &mut workspace.candidates {
                             candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
                         }
                         Ok(())
@@ -2432,25 +2454,31 @@ fn event_loop_inner<R: FrameSource>(
             .as_mut()
             .filter(|workspace| workspace.candidates_open)
         {
-            if let Some(candidates) = &mut workspace.candidates {
-                let outcome = metrics::input(pane, kind, || {
+            let outcome = if let Some(candidates) = &mut workspace.remote_candidates {
+                metrics::input(pane, kind, || {
                     candidates.event(&event, &mut workspace.selection)
-                })?;
-                workspace.flags_changed |= outcome == Outcome::Flag;
-                match outcome {
-                    Outcome::Quit => {
-                        workspace.candidates_open = false;
-                        if let Some(map) = &mut app {
-                            map.reset_input();
-                        }
+                })?
+            } else if let Some(candidates) = &mut workspace.candidates {
+                metrics::input(pane, kind, || {
+                    candidates.event(&event, &mut workspace.selection)
+                })?
+            } else {
+                Outcome::Wait
+            };
+            workspace.flags_changed |= outcome == Outcome::Flag;
+            match outcome {
+                Outcome::Quit => {
+                    workspace.candidates_open = false;
+                    if let Some(map) = &mut app {
+                        map.reset_input();
                     }
-                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
-                    Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
-                    _ => {}
                 }
-                if outcome != Outcome::Wait {
-                    metrics::invalidate(&mut dirty, pane);
-                }
+                Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
+                _ => {}
+            }
+            if outcome != Outcome::Wait {
+                metrics::invalidate(&mut dirty, pane);
             }
             continue;
         }
@@ -2616,15 +2644,38 @@ fn event_loop_inner<R: FrameSource>(
             Outcome::Candidates => {
                 if let Some(workspace) = &mut workspace {
                     if workspace.paged.is_some() {
-                        workspace.file_message =
-                            Some("Indexed candidates are not yet available".into());
-                        dirty = true;
-                        continue;
+                        if workspace.remote_candidates.is_some() {
+                            workspace.candidates_open = true;
+                        } else if let (Some(client), Some(map), Some(revision)) = (
+                            &workspace.client,
+                            &app,
+                            app.as_ref().and_then(|map| map.revision),
+                        ) && let Some(browse) =
+                            map.snapshot.entry(map.state.browse_root())
+                        {
+                            match RemoteCandidates::new(
+                                client.clone(),
+                                map.snapshot.root(),
+                                browse,
+                                revision,
+                                vim,
+                            ) {
+                                Ok(candidates) => {
+                                    workspace.remote_candidates = Some(candidates);
+                                    workspace.candidates_open = true;
+                                }
+                                Err(error) => {
+                                    workspace.file_message =
+                                        Some(format!("Indexed candidates unavailable: {error}"))
+                                }
+                            }
+                        }
+                    } else {
+                        workspace
+                            .candidates
+                            .get_or_insert_with(|| Candidates::new(vim));
+                        workspace.candidates_open = true;
                     }
-                    workspace
-                        .candidates
-                        .get_or_insert_with(|| Candidates::new(vim));
-                    workspace.candidates_open = true;
                     if let Some(map) = &mut app {
                         map.reset_input();
                     }

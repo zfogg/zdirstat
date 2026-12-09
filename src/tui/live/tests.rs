@@ -56,6 +56,73 @@ fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     (temp, root, db, snapshot)
 }
 
+#[tokio::test]
+async fn remote_candidates_toggle_the_shared_filesystem_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+    fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let snapshot = db.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let api = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut pane = crate::tui::cleanup::RemoteCandidates::new(
+        client,
+        snapshot.root(),
+        snapshot.root(),
+        Revision(1),
+        false,
+    )
+    .unwrap();
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem().len(), 1);
+    assert!(
+        selection.filesystem()[0]
+            .path()
+            .starts_with(root.join(".pytest_cache"))
+    );
+    assert_eq!(
+        pane.event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+            .unwrap(),
+        crate::tui::Outcome::Flag
+    );
+    assert!(selection.filesystem().is_empty());
+    server.abort();
+}
+
 fn response(snapshot: &Snapshot, revision: u64) -> SnapshotResponse {
     SnapshotResponse {
         watermark: Revision(revision),

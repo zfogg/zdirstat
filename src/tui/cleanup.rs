@@ -111,6 +111,183 @@ pub(super) struct Candidates {
     show_docker: bool,
 }
 
+/// Indexed Candidates are loaded in bounded windows while the host owns marks.
+pub(super) struct RemoteCandidates {
+    pane: super::candidates::CandidatePane,
+    worker: super::candidates::CandidateWorker,
+    scope: super::candidates::CandidateScope,
+    input: Input,
+    help: ShortcutHelp,
+    docker: Candidates,
+    show_docker: bool,
+    group_depth: usize,
+}
+
+impl RemoteCandidates {
+    pub fn new(
+        client: Client,
+        source: &crate::snapshot::Entry,
+        browse: &crate::snapshot::Entry,
+        revision: Revision,
+        vim: bool,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let scope = super::candidates::CandidateScope::new(source, browse, revision)?;
+        let mut worker = super::candidates::CandidateWorker::start(client)?;
+        let mut pane = super::candidates::CandidatePane::default();
+        let generation = worker.request_window(super::candidates::CandidateWindowRequest {
+            scope: scope.clone(),
+            rules: Default::default(),
+            rank: super::candidates::CandidatePane::first_window(),
+        });
+        pane.begin(generation, &scope);
+        let mut input = Input::new(vim);
+        input.set_workspace_available(true, true);
+        Ok(Self {
+            pane,
+            worker,
+            scope,
+            input,
+            help: ShortcutHelp::default(),
+            docker: Candidates::new(vim),
+            show_docker: false,
+            group_depth: 0,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        source: &crate::snapshot::Entry,
+        browse: &crate::snapshot::Entry,
+        revision: Revision,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let next = super::candidates::CandidateScope::new(source, browse, revision)?;
+        let mut changed = false;
+        if !self.scope.matches(&next) {
+            self.scope = next;
+            self.group_depth = 0;
+            self.request(super::candidates::CandidatePane::first_window());
+            changed = true;
+        }
+        if let Some(event) = self.worker.try_result() {
+            changed |= self.pane.apply(event);
+        }
+        if self.show_docker {
+            changed |= self.docker.update(None, None)?;
+        }
+        Ok(changed)
+    }
+
+    fn request(&mut self, rank: crate::index::candidate_stage::CandidateRankSpec) {
+        let generation = self
+            .worker
+            .request_window(super::candidates::CandidateWindowRequest {
+                scope: self.scope.clone(),
+                rules: Default::default(),
+                rank,
+            });
+        self.pane.begin(generation, &self.scope);
+    }
+
+    pub fn event(
+        &mut self,
+        event: &Event,
+        selection: &mut CleanupSelection,
+    ) -> io::Result<Outcome> {
+        if self.show_docker {
+            let outcome = self.docker.event(event, selection)?;
+            self.show_docker = self.docker.show_docker;
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self.help.event(&mut self.input, event, Context::Cleanup) {
+            return Ok(outcome);
+        }
+        let Event::Key(key) = event else {
+            if matches!(event, Event::FocusLost | Event::Paste(_)) {
+                self.input.clear();
+            }
+            return Ok(if matches!(event, Event::Resize(..)) {
+                Outcome::Redraw
+            } else {
+                Outcome::Wait
+            });
+        };
+        use super::candidates::CandidateNavigation as Nav;
+        let navigation = match self.input.resolve(*key, Context::Cleanup) {
+            Some(Action::Quit) => return Ok(Outcome::Quit),
+            Some(Action::Escape) if self.group_depth == 0 => return Ok(Outcome::Quit),
+            Some(Action::Escape) => Some(Nav::Back),
+            Some(Action::Move(Direction::Up)) => Some(Nav::Up),
+            Some(Action::Move(Direction::Down)) => Some(Nav::Down),
+            Some(Action::PageUp) => Some(Nav::Previous),
+            Some(Action::PageDown) => Some(Nav::Next),
+            Some(Action::First) => Some(Nav::First),
+            Some(Action::Last) => Some(Nav::Last),
+            Some(Action::Activate) => Some(Nav::OpenGroup),
+            Some(Action::ToggleMark) => {
+                if let Ok(Some(intent)) = self.pane.toggle_mark() {
+                    toggle_mark(selection, intent.mark);
+                    return Ok(Outcome::Flag);
+                }
+                return Ok(Outcome::Wait);
+            }
+            Some(Action::ReviewCleanup) => return Ok(Outcome::Review),
+            Some(Action::OpenVolumes) => return Ok(Outcome::Volumes),
+            Some(Action::SwitchCandidates) => {
+                self.docker.show_docker = true;
+                self.docker.open_docker()?;
+                self.show_docker = true;
+                return Ok(Outcome::Redraw);
+            }
+            _ => return Ok(Outcome::Wait),
+        };
+        if let Some(navigation) = navigation {
+            if let Some(rank) = self.pane.navigate(navigation) {
+                if navigation == Nav::OpenGroup {
+                    self.group_depth += 1;
+                } else if navigation == Nav::Back {
+                    self.group_depth = self.group_depth.saturating_sub(1);
+                }
+                self.request(rank);
+            }
+            return Ok(Outcome::Redraw);
+        }
+        Ok(Outcome::Wait)
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        palette: TerminalPalette,
+        glyphs: Glyphs,
+        selection: &CleanupSelection,
+    ) {
+        if self.show_docker {
+            self.docker.draw(frame, area, palette, glyphs, selection);
+            return;
+        }
+        self.pane
+            .draw(frame, area, palette, glyphs, true, |scope, entry| {
+                selection.filesystem().iter().any(|mark| {
+                    mark.indexed_evidence(scope.source())
+                        .is_some_and(|evidence| {
+                            evidence.path == entry.path
+                                && evidence.object == entry.object
+                                && evidence.kind == entry.kind
+                                && evidence.created == entry.created_at
+                        })
+                })
+            });
+        self.help.draw(
+            area,
+            frame.buffer_mut(),
+            palette.ratatui(StyleRole::Panel),
+            &self.input,
+            Context::Cleanup,
+        );
+    }
+}
+
 impl Candidates {
     pub fn new(vim: bool) -> Self {
         let mut input = Input::new(vim);
