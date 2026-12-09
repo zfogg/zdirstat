@@ -27,7 +27,33 @@ use std::{
 use tokio::sync::watch;
 
 const LIMIT: u32 = 128;
-type RefreshCallback = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
+pub type RefreshCallback = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
+
+/// Reconcile a locally mutated indexed root through the API writer.
+///
+/// The review worker already owns a Tokio runtime, so the synchronous cleanup
+/// callback uses a separate thread and runtime instead of nesting `block_on`.
+/// A still-running reconciliation remains an error for the caller to surface.
+pub fn indexed_refresh_callback(client: Client) -> RefreshCallback {
+    Box::new(move |root| {
+        let client = client.clone();
+        let root = root.to_owned();
+        thread::Builder::new()
+            .name("zdirstat-cleanup-refresh".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .block_on(client.reconcile_after_mutation(&root))
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| "cleanup refresh thread panicked".to_owned())?
+    })
+}
 #[cfg(test)]
 type TestRemove =
     Box<dyn FnMut(&crate::docker::DockerObjectRef) -> crate::cleanup::CleanupOutcome + Send>;
@@ -878,6 +904,53 @@ mod tests {
     }
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn indexed_refresh_callback_uses_forced_reconciliation_inside_runtime() {
+        struct ForcedRefresh {
+            root: PathBuf,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Refresh for ForcedRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                panic!("cleanup must not use the cached refresh route")
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                assert_eq!(root, self.root);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                completion.send(Ok(())).unwrap();
+                true
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let api = Api::new(
+            index,
+            Arc::new(ForcedRefresh {
+                root: root.clone(),
+                calls: calls.clone(),
+            }),
+        )
+        .unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let mut refresh = indexed_refresh_callback(client);
+        refresh(&root).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]
