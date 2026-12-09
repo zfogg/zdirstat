@@ -30,6 +30,8 @@ Cleanup refuses scan roots, volume boundaries, archive members, symlinks, repars
 
 Native Trash accepts a pathname. It provides no atomic compare-and-move for an object or directory manifest. The executor rechecks the manifest immediately before invoking it, and reports platform failures without a permanent fallback. Concurrent edits during the OS call can affect which content moves. Unix name removal and Docker volume deletion also lack an atomic compare-and-delete for the leaf identity. Docker enforces its own current dependency checks when it receives the request.
 
+On macOS, Trash uses NSFileManager so it also works in SSH sessions. Finder can restore an item by moving it out of Trash.
+
 ## Disposable checks
 
 Run `cargo test --locked --test cleanup` for selection, revalidation, and CLI coverage and `cargo test --locked --test api confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers` for live refresh. The native Trash smoke test is `cargo test --locked --test cleanup -- --ignored`. For Docker, set `ZDIRSTAT_TEST_DOCKER_CONTEXT` to a disposable engine and provide a local shell image via `ZDIRSTAT_TEST_DOCKER_IMAGE` if BusyBox 1.37 is unavailable. Run `cargo test --locked --test docker_inventory -- --ignored`.
