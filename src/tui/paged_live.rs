@@ -4,7 +4,7 @@ use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
     api::{Client, DirectoryPage, DirectoryRequest, Query, QueryRequest, StreamEvent},
-    index::IndexedEntry,
+    index::{IndexedEntry, Revision},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
 };
 
@@ -19,6 +19,8 @@ pub(super) struct PagedSnapshot {
 #[derive(Clone, Default)]
 pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
+    /// Last ordered stream revision received; the displayed frame may lag.
+    pub observed: Option<Revision>,
     pub connected: bool,
     pub refreshing: bool,
     pub problem: Option<String>,
@@ -111,6 +113,7 @@ pub(super) async fn follow(
         };
         let revision = frame.page.watermark;
         view.frame = Some(frame);
+        view.observed = Some(revision);
         view.refreshing = false;
         view.problem = None;
         updates.send_replace(view.clone());
@@ -125,23 +128,79 @@ pub(super) async fn follow(
                 continue;
             }
         };
+        let mut observed = revision;
+        let mut dirty = false;
+        let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
         loop {
             let event = tokio::select! {
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
+                    if let Some(task) = loading.take() { task.abort(); }
                     break;
+                }
+                _ = time::sleep_until(next_load), if dirty && loading.is_none() => {
+                    let mut request = requests.borrow().clone();
+                    request.watermark = None;
+                    let client = client.clone();
+                    loading = Some(tokio::spawn(async move { fetch(&client, request).await }));
+                    continue;
+                }
+                result = async {
+                    match &mut loading {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    loading = None;
+                    // A newer navigation always wins over an in-flight result.
+                    if requests.has_changed().unwrap_or(true) { break; }
+                    match result.expect("a loading task produced the result") {
+                        Ok(Ok(frame)) => {
+                            let displayed = frame.page.watermark;
+                            view.frame = Some(Arc::new(frame));
+                            dirty = displayed.0 < observed.0;
+                            view.refreshing = displayed != observed;
+                            view.problem = None;
+                            next_load = time::Instant::now() + interval;
+                        }
+                        Ok(Err(error)) => {
+                            view.refreshing = true;
+                            view.problem = Some(error.to_string());
+                            next_load = time::Instant::now() + Duration::from_millis(500);
+                        }
+                        Err(error) => {
+                            view.refreshing = true;
+                            view.problem = Some(error.to_string());
+                            next_load = time::Instant::now() + Duration::from_millis(500);
+                        }
+                    }
+                    updates.send_replace(view.clone());
+                    continue;
                 }
                 event = stream.recv() => event,
             };
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
                     view.connected = true;
-                    view.refreshing = watermark.0 > revision.0;
+                    view.refreshing = watermark.0 > observed.0;
                     view.problem = None;
                     updates.send_replace(view.clone());
                 }
                 Ok(StreamEvent::Progress { .. }) => {}
-                Ok(StreamEvent::Commit { .. } | StreamEvent::Resnapshot { .. }) => break,
+                Ok(StreamEvent::Commit { commit }) => {
+                    observed = commit.revision;
+                    view.observed = Some(observed);
+                    dirty = view
+                        .frame
+                        .as_ref()
+                        .is_none_or(|frame| frame.page.watermark.0 < observed.0);
+                    view.refreshing = view
+                        .frame
+                        .as_ref()
+                        .is_none_or(|frame| frame.page.watermark != observed);
+                    updates.send_replace(view.clone());
+                }
+                Ok(StreamEvent::Resnapshot { .. }) => break,
                 Err(error) => {
                     view.connected = false;
                     view.problem = Some(error.to_string());
@@ -150,6 +209,9 @@ pub(super) async fn follow(
                     break;
                 }
             }
+        }
+        if let Some(task) = loading {
+            task.abort();
         }
     }
 }

@@ -241,6 +241,36 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let fallback = paged_live::fetch(&client, last_request).await.unwrap();
     assert_eq!(fallback.page.children.len(), 256);
     assert!(fallback.page.watermark.0 > updated.page.watermark.0);
+    let mut final_revision = fallback.page.watermark;
+    for number in 0..4 {
+        fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();
+        let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commits = db
+            .commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        final_revision = commits.last().unwrap().revision;
+        api.publish(&commits).unwrap();
+    }
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            let state = view.borrow_and_update().clone();
+            if state.observed == Some(final_revision)
+                && state
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.watermark == final_revision)
+                && !state.refreshing
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
     drop(feed);
     server.abort();
 }
