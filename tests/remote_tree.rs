@@ -892,3 +892,64 @@ fn search_page_down_continues_after_loading_the_next_result_window() {
     .unwrap();
     assert_eq!(tree.cursor(), children[257].id);
 }
+
+#[test]
+fn invalidated_tree_cursor_cannot_be_reselected_until_new_revision() {
+    use zdirstat::tui::{paged_projection::IdentityChange, tree::TreeMotion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let children: Vec<_> = snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(root.id))
+        .cloned()
+        .collect();
+    let target = children[0].id;
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, children.clone(), None);
+    tree.action(TreeAction::Reveal(target), 10);
+    assert_eq!(tree.cursor(), target);
+    let interests = tree.cursor_interests().unwrap();
+    assert_eq!(interests.first().unwrap().id, target);
+    assert_eq!(interests.last().unwrap().id, root.id);
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: target,
+        disappeared: true,
+        replaced: false,
+        moved: false
+    }]));
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        tree.visible()
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Entry { entry, .. } if entry.id == target))
+    );
+    assert_eq!(tree.action(TreeAction::Reveal(target), 10), None);
+    assert_ne!(tree.cursor(), target);
+    tree.action(TreeAction::Move(TreeMotion::Down), 10);
+    assert_ne!(tree.cursor(), target);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, children, None);
+    tree.action(TreeAction::Reveal(target), 10);
+    assert_eq!(tree.cursor(), target);
+}
+
+#[test]
+fn invalidated_browse_root_remains_blocked_until_explicit_rebuild() {
+    use zdirstat::tui::paged_projection::IdentityChange;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    assert!(!tree.invalidate_identities(&[IdentityChange {
+        id: root.id,
+        disappeared: true,
+        replaced: false,
+        moved: false
+    }]));
+    assert!(tree.action(TreeAction::ToggleMark, 10).is_none());
+    assert_eq!(
+        tree.reset_revision(root, Revision(8)),
+        Err(FetchError::InvalidPage)
+    );
+}
