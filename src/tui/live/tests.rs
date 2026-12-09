@@ -535,6 +535,30 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .await
             .is_err()
     );
+    let stale_client = client.clone();
+    let stale_root = root.clone();
+    let stale_revision = last.page.watermark;
+    let stale_search = tokio::task::spawn_blocking(move || {
+        let backend =
+            paged_live::PagedSearchBackend::new(stale_client, stale_root, nested, stale_revision)
+                .unwrap();
+        crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::Search,
+                text: "file-".into(),
+                scope: None,
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: Default::default(),
+            },
+            50,
+            None,
+            &|| false,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(stale_search, Err(crate::query::Error::Restart)));
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
