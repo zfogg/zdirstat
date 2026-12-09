@@ -49,6 +49,7 @@ pub struct PagedProjection {
     revision: Revision,
     tracked: BTreeMap<EntryId, Tracked>,
     page_dirty: bool,
+    metadata_dirty: bool,
     seen: Connection,
     _seen_file: tempfile::TempPath,
 }
@@ -99,6 +100,7 @@ impl PagedProjection {
             revision,
             tracked,
             page_dirty: false,
+            metadata_dirty: false,
             seen,
             _seen_file: file,
         })
@@ -109,6 +111,11 @@ impl PagedProjection {
     }
     pub fn page_dirty(&self) -> bool {
         self.page_dirty
+    }
+    /// The host must refresh reference time, scan results, issues and coverage
+    /// at the committed revision before presenting them as current.
+    pub fn metadata_dirty(&self) -> bool {
+        self.metadata_dirty
     }
     /// The host must abort and replay an in-flight revision before changing
     /// interests to an ID outside this set.
@@ -143,12 +150,18 @@ impl PagedProjection {
             })
             .collect()
     }
-    pub fn acknowledge_identity_changes(&mut self) {
+    /// Clear only after the terminal has observed the latest committed epoch.
+    /// A stale acknowledgement must not erase transitions from a later commit.
+    pub fn acknowledge_identity_changes_at(&mut self, revision: Revision) -> bool {
+        if revision != self.revision {
+            return false;
+        }
         for item in self.tracked.values_mut() {
             item.disappeared = false;
             item.replaced = false;
             item.moved = false;
         }
+        true
     }
 
     pub fn begin(&mut self, revision: Revision) -> io::Result<ProjectionTransaction<'_>> {
@@ -160,11 +173,13 @@ impl PagedProjection {
             .map_err(database)?;
         let tracked = self.tracked.clone();
         let dirty = self.page_dirty;
+        let metadata_dirty = self.metadata_dirty;
         Ok(ProjectionTransaction {
             owner: self,
             revision,
             tracked,
             dirty,
+            metadata_dirty,
             root: None,
             poisoned: false,
             committed: false,
@@ -210,12 +225,16 @@ pub struct ProjectionTransaction<'a> {
     revision: Revision,
     tracked: BTreeMap<EntryId, Tracked>,
     dirty: bool,
+    metadata_dirty: bool,
     root: Option<PathBuf>,
     poisoned: bool,
     committed: bool,
 }
 
 impl ProjectionTransaction<'_> {
+    /// Each root boundary carries a reference time and can carry completed
+    /// root or subtree scan metadata. Even without entries, conservatively
+    /// invalidate metadata (including issues and coverage) for this root.
     pub fn begin_root(&mut self, root: &Path) -> io::Result<()> {
         let result = self.begin_root_inner(root);
         if result.is_err() {
@@ -238,6 +257,10 @@ impl ProjectionTransaction<'_> {
             .seen
             .execute("INSERT INTO roots(path) VALUES (?1)", [key])
             .map_err(database)?;
+        if root == self.owner.root {
+            self.metadata_dirty = true;
+            self.dirty = true;
+        }
         self.root = Some(root.to_path_buf());
         Ok(())
     }
@@ -322,6 +345,7 @@ impl ProjectionTransaction<'_> {
         self.owner.revision = self.revision;
         self.owner.tracked = std::mem::take(&mut self.tracked);
         self.owner.page_dirty = self.dirty;
+        self.owner.metadata_dirty = self.metadata_dirty;
         self.committed = true;
         Ok(())
     }
