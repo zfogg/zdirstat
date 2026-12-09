@@ -134,6 +134,8 @@ struct Workspace {
     type_failed: Option<TypeLoadKey>,
     type_retry: Option<TypeLoadKey>,
     indexed_capture: Option<IndexedCapture>,
+    multi_capture: Option<MultiCapture>,
+    proof_admission: source_proofs::ProofAdmission,
     indexed_review: Option<IndexedModal>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
@@ -195,6 +197,34 @@ struct IndexedCapture {
     mode: Option<CleanupMode>,
     input: Input,
     help: ShortcutHelp,
+}
+
+struct MultiCapture {
+    worker: source_proofs::ProofWorker,
+    fence: source_proofs::ProofFence,
+    scope: crate::file_type::IndexedCaptureScope,
+    docker: Vec<crate::docker::DockerObject>,
+    input: Input,
+    help: ShortcutHelp,
+}
+
+impl MultiCapture {
+    fn event(&mut self, event: &Event) -> CaptureEvent {
+        if self
+            .help
+            .event(&mut self.input, event, Context::CleanupProgress)
+            .is_some()
+            || matches!(event, Event::Resize(..))
+        {
+            CaptureEvent::Redraw
+        } else if let Event::Key(key) = event
+            && self.input.resolve(*key, Context::CleanupProgress) == Some(Action::Escape)
+        {
+            CaptureEvent::Cancel
+        } else {
+            CaptureEvent::Wait
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -663,9 +693,7 @@ impl Workspace {
                 .iter()
                 .any(|mark| mark.source_root() != source_path)
         {
-            self.file_message = Some(
-                "Marks span indexed sources; review each source separately with Delete".into(),
-            );
+            self.start_multi_capture(map, vim)?;
             return Ok(());
         }
         if self.quarantine_all_marks
@@ -760,6 +788,163 @@ impl Workspace {
             scope,
             docker,
             mode,
+            input: Input::new(vim),
+            help: ShortcutHelp::default(),
+        });
+        self.file_message = None;
+        map.reset_input();
+        Ok(())
+    }
+
+    fn start_multi_capture<R: FrameSource>(
+        &mut self,
+        map: &mut MapApp<'_, R>,
+        vim: bool,
+    ) -> Result<(), FrameError> {
+        if self.multi_capture.is_some() || self.indexed_capture.is_some() {
+            self.file_message = Some("A cleanup review is already being prepared".into());
+            return Ok(());
+        }
+        if self.quarantine_all_marks
+            || !self.quarantined_marks.is_empty()
+            || self.flags_changed
+            || self.interest_blocked
+            || self.gap_barrier.is_some()
+            || self.page_loading
+            || self.source_jump.is_some()
+        {
+            self.file_message =
+                Some("Marked paths have unresolved history; wait or unmark before review".into());
+            return Ok(());
+        }
+        if map
+            .types
+            .as_ref()
+            .is_some_and(|panel| panel.marked_keys().next().is_some())
+        {
+            self.file_message =
+                Some("Multi-source review with marked file types is not available yet".into());
+            return Ok(());
+        }
+        let Some((client, frame, revision, browse)) = self
+            .client
+            .clone()
+            .zip(self.displayed_page.clone())
+            .zip(map.revision)
+            .and_then(|((client, frame), revision)| {
+                map.snapshot
+                    .entry(map.state.browse_root())
+                    .cloned()
+                    .map(|browse| (client, frame, revision, browse))
+            })
+        else {
+            self.file_message = Some("Indexed review is unavailable while loading".into());
+            return Ok(());
+        };
+        let Some(feed) = &self.paged else {
+            return Ok(());
+        };
+        let latest = feed.view.borrow().clone();
+        if frame.page.watermark != revision
+            || latest.observed != Some(revision)
+            || !feed.interest_ready(&latest)
+        {
+            self.file_message = Some("Wait for the index to catch up before review".into());
+            return Ok(());
+        }
+        let Some(scope) =
+            crate::file_type::IndexedCaptureScope::new(map.snapshot.root(), &browse, revision).ok()
+        else {
+            self.file_message = Some("Indexed review scope is unavailable".into());
+            return Ok(());
+        };
+        let marks = self.selection.filesystem();
+        if marks.len() > super::paged_projection::MAX_TRACKED {
+            self.file_message = Some("Too many marked paths to prove safely".into());
+            return Ok(());
+        }
+        let mut grouped: std::collections::BTreeMap<PathBuf, Vec<FilesystemMark>> =
+            std::collections::BTreeMap::new();
+        for mark in marks {
+            grouped
+                .entry(mark.source_root().to_path_buf())
+                .or_default()
+                .push(mark.clone());
+        }
+        if grouped.len() > 16 {
+            self.file_message = Some("Too many marked source roots".into());
+            return Ok(());
+        }
+        let mut inputs = source_proofs::ProofInputs::default();
+        for (root, marks) in grouped {
+            let active = root == map.snapshot.root().path;
+            let active_saved = if active {
+                let extras: Vec<_> = marks
+                    .iter()
+                    .filter_map(|mark| {
+                        self.mark_evidence
+                            .get(mark.path())
+                            .filter(|(at, _)| *at == revision)
+                            .map(|(_, entry)| entry.clone())
+                    })
+                    .collect();
+                Some(saved_sources::SavedSource::capture(
+                    frame.clone(),
+                    map.state.clone(),
+                    super::PagedHistory::default(),
+                    revision,
+                    extras.clone(),
+                    marks.len().saturating_sub(extras.len()),
+                    true,
+                ))
+            } else {
+                None
+            };
+            let saved = match active_saved.as_ref() {
+                Some(saved) => Some(saved),
+                None => self.saved_sources.get_mut(&root).ok().map(|saved| &*saved),
+            };
+            let Some(saved) = saved else {
+                self.file_message =
+                    Some("Saved source evidence is unavailable; visit the source and retry".into());
+                return Ok(());
+            };
+            if inputs
+                .add(saved, &marks, &self.mark_evidence, &self.quarantined_marks)
+                .is_err()
+            {
+                self.file_message = Some("Marked source evidence exceeds the safe limit".into());
+                return Ok(());
+            }
+        }
+        let fence = source_proofs::ProofFence {
+            generation: self.selection_generation,
+            revision,
+            source: map.snapshot.root().path.clone(),
+            source_object: map.snapshot.root().object,
+            browse: browse.id,
+            browse_object: browse.object,
+        };
+        let worker = match source_proofs::ProofWorker::start(
+            client,
+            inputs,
+            fence.clone(),
+            &self.proof_admission,
+            std::env::temp_dir(),
+            BACKGROUND_POLL,
+            Duration::from_secs(30),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.file_message = Some(format!("Cannot prepare multi-source review: {error}"));
+                return Ok(());
+            }
+        };
+        self.multi_capture = Some(MultiCapture {
+            worker,
+            fence,
+            scope,
+            docker: self.selection.docker().to_vec(),
             input: Input::new(vim),
             help: ShortcutHelp::default(),
         });
@@ -1569,6 +1754,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         {
             worker.cancel_indexed_capture(capture.generation);
         }
+        workspace.multi_capture = None;
         workspace.type_worker = None;
         if let Some(modal) = &mut workspace.indexed_review {
             modal.host.invalidate_scope(&mut modal.input);
@@ -3090,7 +3276,8 @@ where
                     .page_history
                     .target(super::HistoryDirection::Forward, Revision(0))
                     .is_ok(),
-                capture_open: workspace.indexed_capture.is_some(),
+                capture_open: workspace.indexed_capture.is_some()
+                    || workspace.multi_capture.is_some(),
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
@@ -3275,6 +3462,97 @@ where
                     cancel,
                     job,
                 });
+            }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && let Some(capture) = workspace.multi_capture.as_ref()
+        {
+            let browse = map.snapshot.entry(map.state.browse_root());
+            let latest = workspace
+                .paged
+                .as_ref()
+                .map(|feed| feed.view.borrow().clone());
+            let current = browse.map(|browse| source_proofs::ProofFence {
+                generation: workspace.selection_generation,
+                revision: map.revision.unwrap_or(Revision(u64::MAX)),
+                source: map.snapshot.root().path.clone(),
+                source_object: map.snapshot.root().object,
+                browse: browse.id,
+                browse_object: browse.object,
+            });
+            let allowed = !workspace.flags_changed
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && workspace.source_jump.is_none()
+                && !workspace.interest_blocked
+                && browse.is_some_and(|browse| {
+                    capture
+                        .scope
+                        .matches(map.snapshot.root(), browse, capture.fence.revision)
+                });
+            let result = if allowed {
+                current
+                    .as_ref()
+                    .zip(latest.as_ref())
+                    .and_then(|(current, latest)| {
+                        latest.observed.map(|received| {
+                            capture.worker.poll(
+                                current,
+                                map.revision.unwrap_or(Revision(u64::MAX)),
+                                received,
+                            )
+                        })
+                    })
+            } else {
+                Some(Err(io::Error::other("cleanup selection or scope changed")))
+            };
+            match result {
+                Some(Ok(Some(Ok(scopes)))) => {
+                    let pending = workspace
+                        .multi_capture
+                        .take()
+                        .expect("multi capture pending");
+                    let client = workspace.client.clone().expect("capture client");
+                    let expected_docker = pending.docker.len() as u64;
+                    let worker = super::cleanup_review::MixedReviewWorker::start_from_scopes(
+                        super::cleanup_review::UnstagedUnionWorkerConfig {
+                            directory: std::env::temp_dir(),
+                            client: client.clone(),
+                            scopes,
+                            local: false,
+                            docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
+                            expected_docker,
+                            engine: crate::docker::DockerEngine::default(),
+                            refresh: super::cleanup_review::indexed_refresh_callback(client),
+                            #[cfg(test)]
+                            test_remove: None,
+                            #[cfg(test)]
+                            test_sessions: None,
+                            #[cfg(test)]
+                            test_stage_probe: None,
+                        },
+                    )?;
+                    workspace.indexed_review = Some(IndexedModal {
+                        host: super::cleanup_review::IndexedReviewHost::new(worker),
+                        scope: pending.scope,
+                        input: pending.input,
+                        help: pending.help,
+                    });
+                    dirty = true;
+                }
+                Some(Ok(Some(Err(error)))) => {
+                    workspace.multi_capture = None;
+                    workspace.file_message =
+                        Some(format!("Multi-source review unavailable: {error}"));
+                    dirty = true;
+                }
+                Some(Err(error)) => {
+                    workspace.multi_capture = None;
+                    workspace.file_message =
+                        Some(format!("Multi-source review cancelled: {error}"));
+                    dirty = true;
+                }
+                _ => {}
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
@@ -4013,6 +4291,11 @@ where
                         modal.host.draw(body, frame.buffer_mut(), style, options.glyphs);
                         modal.help.draw(body, frame.buffer_mut(), style, &modal.input, modal.host.context());
                         Ok(())
+                    } else if let Some(capture) = workspace.as_mut().and_then(|workspace| workspace.multi_capture.as_mut()) {
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        frame.render_widget(Paragraph::new("Preparing multi-source review…  Esc Cancel").style(style), body);
+                        capture.help.draw(body, frame.buffer_mut(), style, &capture.input, Context::CleanupProgress);
+                        Ok(())
                     } else if let Some(capture) = workspace.as_mut().and_then(|workspace| workspace.indexed_capture.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
                         frame.render_widget(Paragraph::new("Preparing indexed review…  Esc Cancel").style(style), body);
@@ -4161,6 +4444,19 @@ where
                 .and_then(|workspace| workspace.search.as_mut())
             {
                 search.set_vim(vim);
+            }
+            continue;
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some(capture) = &mut workspace.multi_capture
+        {
+            match capture.event(&event) {
+                CaptureEvent::Redraw => dirty = true,
+                CaptureEvent::Wait => {}
+                CaptureEvent::Cancel => {
+                    workspace.multi_capture = None;
+                    dirty = true;
+                }
             }
             continue;
         }
