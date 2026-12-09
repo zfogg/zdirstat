@@ -158,6 +158,9 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         renderer(),
     );
     paged_app.revision = Some(first.page.watermark);
+    paged_app.enable_remote_types();
+    paged_app.prepare_types();
+    assert!(paged_app.types.is_none());
     assert!(paged_app.install_remote_types(type_index));
     paged_app.prepare_types();
     assert!(paged_app.types.as_ref().unwrap().index().is_remote());

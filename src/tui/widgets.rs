@@ -421,6 +421,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.types_dirty = false;
     }
 
+    pub(super) fn enable_remote_types(&mut self) {
+        self.remote_types = true;
+        self.types = None;
+        self.types_dirty = false;
+    }
+
     pub(super) fn install_remote_types(&mut self, index: FileTypeIndex) -> bool {
         let scope = index.scope();
         let root = self.state.browse_root();
