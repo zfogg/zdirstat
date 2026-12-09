@@ -127,6 +127,11 @@ native `path`, `kind` and `message_bytes`, followed by `scan_issue_chunk` events
 zero-based byte `offset` and hexadecimal `data_hex` (at most 64 KiB decoded), then
 `scan_issue_end`. Messages up to 64 KiB remain `scan_issue` events. Validate scan nesting, contiguous
 offsets, exact total length and UTF-8 across chunk boundaries before applying the revision.
+The writer limits the entire encoded scan report to 32 MiB (33,554,432 bytes), including all
+issues and metadata, so a valid individual `message_bytes` is strictly less than that number;
+v2 rejects larger declarations before reading the message. Consumers should enforce the same
+bound rather than allocating from an untrusted declaration. The Rust client limits both v1 and
+v2 semantic replay HTTP response bodies to one MiB before JSON decoding.
 The server also validates UTF-8 incrementally and reports corrupt journal data as an error.
 If replay fails, discard the unfinished revision without acknowledging it and resnapshot or
 report the view unavailable. A cursor is authenticated, bound to its revision, endpoint version

@@ -24,6 +24,57 @@ use zdirstat::{
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn semantic_replay_v2_rejects_oversized_chunked_response_before_json_parsing() {
+    use axum::{Router, body::Body, response::Response, routing::post};
+    use hyper::body::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::api::SemanticReplayRequest;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().route(
+        "/v2/semantic-replay",
+        post({
+            let calls = Arc::clone(&calls);
+            move || {
+                let over = calls.fetch_add(1, Ordering::SeqCst) != 0;
+                async move {
+                    let prefix = br#"{"revision":0,"ordinal":0,"events":[],"next":null}"#;
+                    let total = 1024 * 1024 + usize::from(over);
+                    let mut parts = vec![Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                        prefix,
+                    ))];
+                    let mut left = total - prefix.len();
+                    while left != 0 {
+                        let count = left.min(8192);
+                        parts.push(Ok(Bytes::from(vec![b' '; count])));
+                        left -= count;
+                    }
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(futures_util::stream::iter(parts)))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let request = SemanticReplayRequest {
+        revision: Revision(0),
+        ordinal: 0,
+        cursor: None,
+    };
+    assert!(client.semantic_replay_v2(&request).await.is_ok());
+    assert!(matches!(client.semantic_replay_v2(&request).await,
+        Err(Error::Protocol(ref message)) if message.contains("length limit")));
+    server.abort();
+}
+
+#[tokio::test]
 async fn semantic_replay_pages_preserve_commit_and_validate_cursors() {
     use zdirstat::{api::SemanticReplayRequest, index::SemanticEvent};
     let temp = tempfile::tempdir().unwrap();

@@ -46,6 +46,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RESPONSE: usize = 512 * 1024 * 1024;
+const MAX_SEMANTIC_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -636,7 +637,11 @@ impl Client {
             let result = async {
                 let response = sender.send_request(request).await.map_err(http_error)?;
                 let status = response.status();
-                let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+                let response_limit = match path {
+                    "/v1/semantic-replay" | "/v2/semantic-replay" => MAX_SEMANTIC_RESPONSE,
+                    _ => MAX_RESPONSE,
+                };
+                let bytes = Limited::new(response.into_body(), response_limit)
                     .collect()
                     .await
                     .map_err(protocol)?

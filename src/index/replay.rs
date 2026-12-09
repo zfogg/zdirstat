@@ -394,6 +394,13 @@ impl SemanticCursor {
                     let path: NativePath = item(&mut reader)?;
                     let kind: String = item(&mut reader)?;
                     let message_bytes: u64 = item(&mut reader)?;
+                    if message_bytes >= u64::from(MAX_PAYLOAD_BYTES) {
+                        return Err(Error::limit(
+                            "scan issue message",
+                            MAX_PAYLOAD_BYTES,
+                            "encoded bytes",
+                        ));
+                    }
                     if message_bytes > reader.remaining as u64 {
                         return Err(Error::Invalid("truncated scan issue message"));
                     }
@@ -1102,6 +1109,54 @@ mod tests {
             }
             assert_eq!(reconstructed, message.as_bytes());
             server.abort();
+        }
+    }
+
+    #[test]
+    fn fragmented_issue_rejects_declared_message_at_writer_report_limit() {
+        for (length, exceeds) in [
+            (u64::from(MAX_PAYLOAD_BYTES) - 1, false),
+            (u64::from(MAX_PAYLOAD_BYTES), true),
+        ] {
+            let bytes = bincode::serialize(&(
+                NativePath::new(std::path::Path::new("issue")),
+                "Other".to_owned(),
+                length,
+            ))
+            .unwrap();
+            let connection = Connection::open_in_memory().unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE commit_chunks (revision INTEGER, ordinal INTEGER, data BLOB);",
+                )
+                .unwrap();
+            connection
+                .execute("INSERT INTO commit_chunks VALUES (1, 0, ?1)", [&bytes])
+                .unwrap();
+            let cache = ChunkCache::default();
+            let mut cursor = SemanticCursor {
+                offset: 0,
+                roots: 1,
+                phase: Phase::Issues {
+                    remaining: 1,
+                    subtrees: None,
+                },
+            };
+            let result = cursor.step(&connection, &cache, 1, bytes.len(), 1, true);
+            if exceeds {
+                assert!(matches!(
+                    result,
+                    Err(Error::LimitExceeded {
+                        operation: "scan issue message",
+                        ..
+                    })
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid("truncated scan issue message"))
+                ));
+            }
         }
     }
 
