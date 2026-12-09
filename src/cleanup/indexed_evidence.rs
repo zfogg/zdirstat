@@ -1286,6 +1286,8 @@ pub struct IndexedCleanupName {
 /// Results remain in the private review database and are read in bounded pages.
 pub struct IndexedCleanupResults {
     evidence: IndexedEvidence,
+    refresh_root: Entry,
+    refresh_resolved: PathBuf,
     pub refresh_error: Option<String>,
     pub execution_error: Option<String>,
     pub(super) mutation_attempted: bool,
@@ -1298,6 +1300,22 @@ pub(super) struct IndexedTelemetryTotals {
 }
 
 impl IndexedCleanupResults {
+    pub(super) fn refresh_deferred(
+        &mut self,
+        mode: CleanupMode,
+        refresh: &mut impl FnMut(&Path) -> Result<(), String>,
+    ) {
+        if !self.mutation_attempted {
+            return;
+        }
+        let verified =
+            super::filesystem::verify_review_root(&self.refresh_root, &self.refresh_resolved);
+        self.refresh_error =
+            super::instrumentation::refresh(mode, verified.is_ok(), || match verified {
+                Ok(()) => refresh(&self.refresh_root.path).err(),
+                Err(outcome) => Some(format!("{outcome:?}")),
+            });
+    }
     pub fn target_count(&self) -> io::Result<u64> {
         self.evidence.target_count()
     }
@@ -1886,6 +1904,8 @@ impl ConfirmedIndexedReview {
         };
         IndexedCleanupResults {
             evidence,
+            refresh_root: root,
+            refresh_resolved: resolved,
             refresh_error,
             execution_error: execution.err().map(|error| error.to_string()),
             mutation_attempted: attempted,
@@ -2020,7 +2040,7 @@ mod execution_tests {
         let cancelled = AtomicBool::new(false);
         let mut calls = 0;
         let mut refreshed = 0;
-        let results = ConfirmedIndexedReview(review)
+        let mut results = ConfirmedIndexedReview(review)
             .execute_with_cancellable(
                 summary.watermark,
                 |_| {
@@ -2048,6 +2068,15 @@ mod execution_tests {
                 .iter()
                 .all(|name| name.state == IndexedNameState::Changed)
         );
+        fs::rename(&root, temp.path().join("old-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let mut refresh_replacement = 0;
+        results.refresh_deferred(CleanupMode::Permanent, &mut |_| {
+            refresh_replacement += 1;
+            Ok(())
+        });
+        assert_eq!(refresh_replacement, 0);
+        assert!(results.refresh_error.is_some());
     }
 
     #[test]
