@@ -1671,6 +1671,50 @@ mod paged_host_races {
     }
 
     #[test]
+    fn offered_source_baseline_requires_exact_source_page_and_watermark() {
+        use crate::tui::paged_interest::{InterestFence, InterestSnapshot};
+        let source = snapshot(true);
+        let retained = frame(&source, EntryId(1), 7);
+        let mut interest = InterestSnapshot {
+            source: source.root().path.clone(),
+            displayed: Revision(7),
+            page: retained.request.clone(),
+            token: InterestFence::default().token(),
+            entries: Vec::new(),
+            unresolved_marks: 0,
+            unresolved_quarantined: false,
+        };
+        let mut baselines = VecDeque::new();
+        assert!(paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        assert_eq!(baselines.len(), 1);
+        interest.displayed = Revision(8);
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        interest.displayed = Revision(7);
+        interest.page.after = Some(EntryId(99));
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        interest.page = retained.request.clone();
+        interest.source = "another-root".into();
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained),
+            &interest
+        ));
+        assert_eq!(baselines.len(), 1);
+    }
+
+    #[test]
     fn snapshot_limit_fallback_quarantines_old_identity_before_page_arrives() {
         let old = snapshot(true);
         let initial = frame(&old, EntryId(1), 1);

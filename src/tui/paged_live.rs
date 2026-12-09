@@ -934,11 +934,33 @@ fn remember_baseline(baselines: &mut VecDeque<Arc<PagedSnapshot>>, frame: Arc<Pa
     }
 }
 
+/// Accept an offered host-held frame only for the exact captured source,
+/// request and watermark. A failed offer is never substituted with latest data.
+pub(super) fn retain_offered_baseline(
+    baselines: &mut VecDeque<Arc<PagedSnapshot>>,
+    offered: Option<Arc<PagedSnapshot>>,
+    interest: &InterestSnapshot,
+) -> bool {
+    let Some(frame) = offered else {
+        return false;
+    };
+    if frame.snapshot.root().path != interest.source
+        || frame.page.watermark != interest.displayed
+        || frame.request != interest.page
+        || projection_reducer(&frame).is_err()
+    {
+        return false;
+    }
+    remember_baseline(baselines, frame);
+    true
+}
+
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     request: watch::Sender<DirectoryRequest>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
+    baseline_offer: watch::Sender<Option<Arc<PagedSnapshot>>>,
     fence: InterestFence,
     stages: StageReceiver,
     stop: Option<watch::Sender<()>>,
@@ -1032,6 +1054,7 @@ impl PagedFeed {
         let (request, requests) = watch::channel(request);
         let (identity_ack, _) = watch::channel(None);
         let (interest, _) = watch::channel(None);
+        let (baseline_offer, _) = watch::channel(None);
         let (_, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
         (
@@ -1040,6 +1063,7 @@ impl PagedFeed {
                 request,
                 identity_ack,
                 interest,
+                baseline_offer,
                 fence: InterestFence::default(),
                 stages,
                 stop: None,
@@ -1068,6 +1092,7 @@ impl PagedFeed {
         let (request, requests) = watch::channel(request);
         let (identity_ack, acknowledgements) = watch::channel(None);
         let (interest, interests) = watch::channel(None);
+        let (baseline_offer, baseline_offers) = watch::channel(None);
         let fence = InterestFence::default();
         let worker_fence = fence.clone();
         let (stage_sender, stages) = stage_channel();
@@ -1083,7 +1108,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, worker_fence, stage_sender, updates, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, canonical, interval) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1095,6 +1120,7 @@ impl PagedFeed {
             request,
             identity_ack,
             interest,
+            baseline_offer,
             fence,
             stages,
             stop: Some(stop),
@@ -1149,6 +1175,38 @@ impl PagedFeed {
         let Some(token) = self.fence.advance() else {
             return false;
         };
+        self.interest.send_replace(Some(InterestSnapshot {
+            source,
+            displayed,
+            page,
+            token,
+            entries,
+            unresolved_marks,
+            unresolved_quarantined,
+        }));
+        true
+    }
+
+    /// Offer the exact host-retained page and its captured interests together.
+    /// The worker validates the baseline and otherwise enters unresolved recovery.
+    #[expect(
+        dead_code,
+        reason = "Source switching remains disabled until the host return path is wired"
+    )]
+    pub fn offer_saved_baseline(
+        &self,
+        frame: Arc<PagedSnapshot>,
+        entries: Vec<crate::snapshot::Entry>,
+        unresolved_marks: usize,
+        unresolved_quarantined: bool,
+    ) -> bool {
+        let Some(token) = self.fence.advance() else {
+            return false;
+        };
+        let source = frame.snapshot.root().path.clone();
+        let displayed = frame.page.watermark;
+        let page = frame.request.clone();
+        self.baseline_offer.send_replace(Some(frame));
         self.interest.send_replace(Some(InterestSnapshot {
             source,
             displayed,
@@ -1256,6 +1314,7 @@ pub(super) async fn follow(
     mut requests: watch::Receiver<DirectoryRequest>,
     mut acknowledgements: watch::Receiver<Option<(Revision, u64)>>,
     mut interests: watch::Receiver<Option<InterestSnapshot>>,
+    baseline_offers: watch::Receiver<Option<Arc<PagedSnapshot>>>,
     fence: InterestFence,
     stages: StageSender,
     updates: watch::Sender<PagedView>,
@@ -1364,6 +1423,11 @@ pub(super) async fn follow(
         // an older cursor.
         let interest = loop {
             let current = interests.borrow_and_update().clone();
+            if let Some(ref current) = current
+                && fence.current(current.token)
+            {
+                retain_offered_baseline(&mut baselines, baseline_offers.borrow().clone(), current);
+            }
             if let Some(current) = current
                 && fence.current(current.token)
                 && (current.unresolved_marks == 0 || current.unresolved_quarantined)
@@ -1759,6 +1823,11 @@ pub(super) async fn follow(
         }
         if replay_interests {
             let current = interests.borrow_and_update().clone();
+            if let Some(ref current) = current
+                && fence.current(current.token)
+            {
+                retain_offered_baseline(&mut baselines, baseline_offers.borrow().clone(), current);
+            }
             if let Some(current) = current
                 && let Some(frame) = baselines.iter().find(|frame| {
                     current.source == frame.snapshot.root().path
