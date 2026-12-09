@@ -279,7 +279,7 @@ impl IndexedCleanupReview {
             plan.docker().len(),
             filesystem.evidence().target_count()?,
         )?;
-        review.mixed = true;
+        review.mixed = !plan.docker().is_empty();
         Ok(review)
     }
 

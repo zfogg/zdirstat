@@ -106,6 +106,8 @@ pub struct MixedReviewWorker {
     cancel: watch::Sender<bool>,
 }
 impl MixedReviewWorker {
+    /// A nonempty filesystem union is required. Docker-only selections use the
+    /// existing provider review; no filesystem provenance is inferred for them.
     pub fn start_from_marks(config: UnstagedMixedWorkerConfig) -> io::Result<Self> {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
@@ -1383,6 +1385,128 @@ mod tests {
             close_session(&client, &session).await.as_deref(),
             Some("selection close was not confirmed")
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn filesystem_only_plan_executes_and_empty_union_requires_provider_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("single-file");
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        let revision = read.watermark();
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        marks
+            .append(
+                &root,
+                revision,
+                &[SelectionMark {
+                    path: entry.path,
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        drop(read);
+        let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let config = |marks, docker, expected_docker| UnstagedMixedWorkerConfig {
+            directory: temp.path().into(),
+            client: client.clone(),
+            marks,
+            root_identity: root_entry.object,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker: MixedDockerInput::Owned(docker),
+            expected_docker,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: Some(Box::new(|_| panic!("no Docker action expected"))),
+            test_probe: None,
+        };
+        let empty = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        let docker_only = MixedReviewWorker::start_from_marks(config(
+            empty,
+            vec![DockerObject::dangling_test_image("fixture")],
+            1,
+        ))
+        .unwrap();
+        match next(&docker_only).await {
+            MixedWorkerReply::Failed { error, .. } => {
+                assert!(error.contains("filesystem selection is empty"))
+            }
+            _ => panic!("Docker-only selection must use provider review"),
+        }
+        assert!(file.exists());
+        let worker = MixedReviewWorker::start_from_marks(config(marks, vec![], 0)).unwrap();
+        let mut widget = match next(&worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected filesystem review"),
+        };
+        worker.submit(widget.initial_request()).unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected filesystem page"),
+        };
+        widget.set_page(page).unwrap();
+        let mut input = Input::new(false);
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
+            .unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Mode {
+                review_id,
+                request_id,
+                mode,
+                estimate,
+            } => widget
+                .set_mode(review_id, request_id, mode, estimate)
+                .unwrap(),
+            _ => panic!("expected mode"),
+        }
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &key(KeyCode::Enter));
+        assert!(file.exists(), "default No must preserve the file");
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &key(KeyCode::Char('y')));
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Enter)))
+            .unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Results {
+                execution_error: None,
+                refresh_error: None,
+                docker_error: None,
+                close_error: None,
+                ..
+            } => (),
+            _ => panic!("expected successful filesystem-only cleanup"),
+        }
+        assert!(!file.exists());
+        worker.cancel();
+        assert!(matches!(
+            next(&worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
         server.abort();
     }
 }
