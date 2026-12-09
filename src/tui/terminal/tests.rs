@@ -2204,6 +2204,11 @@ mod paged_host_races {
         indexed_root_review_case(4).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switched_root_only_uses_its_explicit_authority() {
+        indexed_root_review_case(5).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2321,8 +2326,10 @@ mod paged_host_races {
         }
         let mut trusted = Vec::new();
         if injection >= 3 {
-            trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
-            if injection == 3 {
+            if injection != 5 {
+                trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
+            }
+            if injection == 3 || injection == 5 {
                 trusted.push(crate::cleanup::NativeCleanupRoot::capture(&b).unwrap());
             }
         }
@@ -2401,6 +2408,67 @@ mod paged_host_races {
                     .review_state
                     .is_some_and(|view| view.0 && view.2 == (injection == 4))
             });
+        }
+        if injection == 5 {
+            wait(&|state| state.review_targets == Some(1));
+            events
+                .send(key(KeyCode::Char('p'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state
+                    .review_state
+                    .is_some_and(|s| s.0 && s.1 == CleanupMode::Permanent)
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|s| s.3));
+            events
+                .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|s| s.4));
+            events
+                .send(Event::Paste("DELETE PERMANENTLY".into()))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_results_ready);
+            assert!(marked.exists() && !b.join("other").exists());
+            let read = db.read().unwrap();
+            assert!(read.by_path(&a, &marked).unwrap().is_some());
+            assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+            drop(read);
+            assert!(refresh.refreshed.lock().unwrap().contains(&b));
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            let closed = wait(&|state| !state.review_open || state.review_closed);
+            if closed.review_open {
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                wait(&|state| !state.review_open);
+            }
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
         }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
