@@ -116,6 +116,8 @@ pub struct UnstagedUnionWorkerConfig {
     pub test_sessions: Option<std::sync::Arc<std::sync::Mutex<Vec<SelectionSession>>>>,
     #[cfg(test)]
     pub test_stage_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub test_execution_probe: Option<std::sync::Arc<dyn Fn(Option<usize>) + Send + Sync>>,
 }
 
 pub enum MixedWorkerReply {
@@ -299,6 +301,13 @@ impl MixedReviewWorker {
         let _ = self.cancel.send(true);
         let _ = self.jobs.send(IndexedReviewEvent::Close);
     }
+
+    /// Invalidate pending destructive work while retaining any started
+    /// operation's results for paging until the user explicitly closes them.
+    pub fn invalidate(&self) {
+        let _ = self.cancel.send(true);
+        let _ = self.jobs.send(IndexedReviewEvent::Redraw);
+    }
 }
 impl Drop for MixedReviewWorker {
     fn drop(&mut self) {
@@ -407,7 +416,7 @@ async fn run(
     let mut last_request = None;
     let mut session_open = true;
     while let Ok(request) = requests.recv() {
-        if *cancelled.borrow() {
+        if *cancelled.borrow() && results.is_none() {
             break;
         }
         let identity = match request {
@@ -987,6 +996,8 @@ async fn run_union(
         test_sessions,
         #[cfg(test)]
         test_stage_probe,
+        #[cfg(test)]
+        test_execution_probe,
     } = config;
     if local && !client.local_endpoint() {
         let _ = replies.send(MixedWorkerReply::Failed {
@@ -1210,7 +1221,7 @@ async fn run_union(
     let mut cursor = None;
     let mut last_request = None;
     while let Ok(request) = requests.recv() {
-        if *cancelled.borrow() {
+        if *cancelled.borrow() && results.is_none() {
             break;
         }
         let identity = match request {
@@ -1311,27 +1322,26 @@ async fn run_union(
                     }
                     Ok(confirmed) => {
                         #[cfg(test)]
-                        let executed = match test_remove.as_mut() {
-                            Some(remove) => {
-                                confirmed
-                                    .execute_with_cancellable(
-                                        &mut refresh,
-                                        remove,
-                                        &is_cancelled,
-                                        &mut cancelled,
-                                    )
-                                    .await
+                        let executed = {
+                            if let Some(probe) = &test_execution_probe {
+                                probe(None);
                             }
-                            None => {
-                                confirmed
-                                    .execute_cancellable(
-                                        &engine,
-                                        &mut refresh,
-                                        &is_cancelled,
-                                        &mut cancelled,
-                                    )
-                                    .await
-                            }
+                            confirmed
+                                .execute_with_cancellable(
+                                    &mut refresh,
+                                    |object| match test_remove.as_mut() {
+                                        Some(remove) => remove(object),
+                                        None => engine.remove_for_cleanup(object),
+                                    },
+                                    &is_cancelled,
+                                    &mut cancelled,
+                                    |scope| {
+                                        if let Some(probe) = &test_execution_probe {
+                                            probe(Some(scope));
+                                        }
+                                    },
+                                )
+                                .await
                         };
                         #[cfg(not(test))]
                         let executed = confirmed
@@ -1593,6 +1603,202 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_revision_gap_before_mutation_cancels_confirmed_union() {
+        exercise_gap(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gap_after_first_root_keeps_results_pageable() {
+        exercise_gap(true).await;
+    }
+
+    async fn exercise_gap(after_first_root: bool) {
+        use crate::tui::cleanup_review::{IndexedReviewHost, IndexedReviewHostEvent};
+        struct Roots(Vec<PathBuf>);
+        impl Refresh for Roots {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let root = temp.path().join(name);
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("file"), b"disposable").unwrap();
+                fs::canonicalize(root).unwrap()
+            })
+            .collect();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let mut scopes = Vec::new();
+        for root in &roots {
+            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+            let entry = read
+                .by_path(root, &root.join("file"))
+                .unwrap()
+                .unwrap()
+                .entry;
+            let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
+            marks
+                .append(
+                    root,
+                    revision,
+                    &[SelectionMark {
+                        path: entry.path,
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                )
+                .unwrap();
+            scopes.push(IndexedScopeMarks {
+                root: root_entry,
+                marks,
+            });
+        }
+        drop(read);
+        let api = Api::new(index, Arc::new(Roots(roots.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered_probe = entered.clone();
+        let barrier_probe = barrier.clone();
+        let refreshes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refresh_capture = refreshes.clone();
+        let docker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let docker_capture = docker_calls.clone();
+        let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes,
+            local: true,
+            docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image("gap-fixture")]),
+            expected_docker: 1,
+            engine: DockerEngine::default(),
+            refresh: Box::new(move |root| {
+                refresh_capture.lock().unwrap().push(root.to_owned());
+                Ok(())
+            }),
+            test_remove: Some(Box::new(move |_| {
+                docker_capture.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::cleanup::CleanupOutcome::Removed
+            })),
+            test_sessions: Some(sessions.clone()),
+            test_stage_probe: None,
+            test_execution_probe: Some(Arc::new(move |scope| {
+                if (!after_first_root && scope.is_none()) || (after_first_root && scope == Some(1))
+                {
+                    entered_probe.notify_one();
+                    barrier_probe.wait();
+                }
+            })),
+        })
+        .unwrap();
+        let mut host = IndexedReviewHost::with_initial_mode(worker, Some(CleanupMode::Permanent));
+        let mut input = Input::new(false);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                host.poll();
+                if host
+                    .terminal_test_state()
+                    .is_some_and(|state| state.0 && state.1 == CleanupMode::Permanent && !state.2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for event in [
+            key(KeyCode::Enter),
+            key(KeyCode::Char('y')),
+            key(KeyCode::Enter),
+            Event::Paste("DELETE PERMANENTLY".into()),
+            key(KeyCode::Enter),
+        ] {
+            host.event(&mut input, &event);
+        }
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert!(host.invalidate_scope(&mut input));
+        barrier.wait();
+        if after_first_root {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    host.poll();
+                    if host.terminal_test_results_ready() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("started results remain pageable");
+            assert!(!roots[0].join("file").exists());
+            assert!(roots[1].join("file").exists());
+            assert_eq!(*refreshes.lock().unwrap(), vec![roots[0].clone()]);
+            assert_eq!(
+                host.event(&mut input, &key(KeyCode::Esc)),
+                IndexedReviewHostEvent::Redraw
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    host.poll();
+                    if host.terminal_test_closed() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("invalidated preflight closes");
+            assert!(roots.iter().all(|root| root.join("file").exists()));
+            assert!(refreshes.lock().unwrap().is_empty());
+        }
+        assert_eq!(docker_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                host.poll();
+                if host.terminal_test_closed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let recorded = sessions.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for session in recorded {
+            assert!(client.selection_close(&session).await.is_err());
+        }
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn union_worker_reviews_confirms_executes_and_closes_all_sessions() {
         struct Roots(Vec<PathBuf>);
         impl Refresh for Roots {
@@ -1687,6 +1893,7 @@ mod tests {
                 entered_probe.notify_one();
                 barrier_probe.wait();
             })),
+            test_execution_probe: None,
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(10), entered.notified())
@@ -1715,6 +1922,7 @@ mod tests {
             test_remove: None,
             test_sessions: Some(denied_sessions.clone()),
             test_stage_probe: None,
+            test_execution_probe: None,
         })
         .unwrap();
         let denied_widget = match next(&denied_worker).await {
@@ -1776,6 +1984,7 @@ mod tests {
             })),
             test_sessions: Some(sessions.clone()),
             test_stage_probe: None,
+            test_execution_probe: None,
         })
         .unwrap();
         let mut widget = match next(&worker).await {
@@ -1877,6 +2086,7 @@ mod tests {
                     barrier_probe.wait();
                 }
             })),
+            test_execution_probe: None,
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(10), failure_entered.notified())
@@ -2034,6 +2244,7 @@ mod tests {
             test_remove: None,
             test_sessions: None,
             test_stage_probe: None,
+            test_execution_probe: None,
         })
         .unwrap();
         let mut widget = match next(&worker).await {

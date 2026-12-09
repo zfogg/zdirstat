@@ -535,9 +535,10 @@ impl ConfirmedIndexedUnion {
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
         cancelled: &impl Fn() -> bool,
         signal: &mut tokio::sync::watch::Receiver<bool>,
+        before_scope: impl FnMut(usize),
     ) -> Result<IndexedUnionResults, IndexedEvidenceError> {
         let preflighted = self.preflight_cancellable(cancelled, signal).await?;
-        Ok(preflighted.execute_with(refresh, remove, cancelled)?)
+        Ok(preflighted.execute_with_hooks(refresh, remove, cancelled, before_scope, |_, _| {})?)
     }
     pub async fn execute_cancellable(
         self,

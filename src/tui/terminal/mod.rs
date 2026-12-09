@@ -3737,6 +3737,8 @@ where
                         test_sessions: None,
                         #[cfg(test)]
                         test_stage_probe: None,
+                        #[cfg(test)]
+                        test_execution_probe: None,
                     },
                 )?;
                 workspace.indexed_review = Some(IndexedModal {

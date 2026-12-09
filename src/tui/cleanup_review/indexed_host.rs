@@ -17,6 +17,7 @@ trait Worker {
     fn submit(&self, event: IndexedReviewEvent) -> io::Result<()>;
     fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>>;
     fn cancel(&self);
+    fn invalidate(&self);
 }
 
 impl Worker for MixedReviewWorker {
@@ -28,6 +29,9 @@ impl Worker for MixedReviewWorker {
     }
     fn cancel(&self) {
         self.cancel();
+    }
+    fn invalidate(&self) {
+        self.invalidate();
     }
 }
 
@@ -51,6 +55,10 @@ impl Worker for TerminalTestWorker {
         }
     }
     fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn invalidate(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -172,6 +180,7 @@ impl IndexedReviewHost {
         }
         self.scope_invalid = true;
         if self.review.is_some() {
+            self.worker.invalidate();
             self.fail("Index changed; this review remains frozen".into());
             input.clear();
         } else if !self.closing && !self.closed {
@@ -190,6 +199,7 @@ impl IndexedReviewHost {
             .as_mut()
             .is_some_and(|review| review.invalidate_revision(revision));
         if changed {
+            self.worker.invalidate();
             input.clear();
         }
         changed
@@ -432,6 +442,7 @@ mod tests {
         replies: VecDeque<MixedWorkerReply>,
         requests: Vec<IndexedReviewEvent>,
         cancelled: bool,
+        invalidated: bool,
     }
     struct Fake(Rc<RefCell<State>>);
     impl Worker for Fake {
@@ -444,6 +455,9 @@ mod tests {
         }
         fn cancel(&self) {
             self.0.borrow_mut().cancelled = true;
+        }
+        fn invalidate(&self) {
+            self.0.borrow_mut().invalidated = true;
         }
     }
     fn key(code: KeyCode) -> Event {
