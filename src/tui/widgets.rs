@@ -1350,7 +1350,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             return (self.selection_path(entry), Details { summary, fields });
         }
         let listed = self.listed_entry();
-        let selection = listed.map(TileId::Entry).or(self.state.selection());
+        let selection = listed
+            .map(TileId::Entry)
+            .or(self.state.selection())
+            .or_else(|| self.state.group().map(|(id, _)| id));
         let evidence = self.detail_cache.as_ref();
         if let Some(TileId::Group(id)) = selection
             && let Some(group) = evidence

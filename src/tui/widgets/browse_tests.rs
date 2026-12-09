@@ -133,7 +133,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     let rendering = screen(&mut app);
     assert!(rendering[0].starts_with(&format!(
         "Root {}",
-        escape_label(nested.as_os_str(), app.options.glyphs)
+        display_path(&nested, app.options.glyphs)
     )));
     assert_eq!(rendering[1].trim_end(), "> next");
     assert!(!rendering[2].contains("middle"));
@@ -152,7 +152,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_eq!(app.state().root(), child_id);
     assert!(screen(&mut app)[0].starts_with(&format!(
         "Root {}",
-        escape_label(child.as_os_str(), app.options.glyphs)
+        display_path(&child, app.options.glyphs)
     )));
     let (_, first_history) = app.switch_root(second.clone(), None).unwrap();
     app.select(TileId::Entry(id(&second, &other.join("folder"))));
@@ -161,7 +161,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_ne!(app.state().root(), second.root().id);
     assert!(screen(&mut app)[0].starts_with(&format!(
         "Root {}",
-        escape_label(other.join("folder").as_os_str(), app.options.glyphs)
+        display_path(&other.join("folder"), app.options.glyphs)
     )));
     app.switch_root(source.clone(), Some(first_history))
         .unwrap();
