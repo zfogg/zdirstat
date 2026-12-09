@@ -3200,11 +3200,11 @@ mod paged_host_races {
         assert!(!saved.observe(&feed, &pending));
         pending.interest_ready = Some(token);
         assert!(saved.observe(&feed, &pending));
-        assert!(multi_feed_ready(&feed, &pending, Revision(7)));
+        assert!(multi_feed_ready(&feed, &pending, Revision(7), &page));
         let mut transition = pending.clone();
         transition.transition_revision = Some(Revision(7));
         assert!(
-            !multi_feed_ready(&feed, &transition, Revision(7)),
+            !multi_feed_ready(&feed, &transition, Revision(7), &page),
             "same-revision pending transitions must block multi-source handoff"
         );
         pending.identity_changes.push(IdentityChange {
@@ -3215,7 +3215,7 @@ mod paged_host_races {
             unresolved: false,
         });
         assert!(
-            !multi_feed_ready(&feed, &pending, Revision(7)),
+            !multi_feed_ready(&feed, &pending, Revision(7), &page),
             "unresolved identity evidence must block multi-source handoff"
         );
         assert!(!saved.observe(&feed, &pending));
@@ -3635,7 +3635,7 @@ mod paged_host_races {
                     workspace
                         .file_message
                         .as_deref()
-                        .is_some_and(|message| message.contains("marked file types"))
+                        .is_some_and(|message| message.contains("Unresolved file-type marks"))
                 );
             }
         }
@@ -4145,6 +4145,7 @@ mod paged_host_races {
             let mut modal = IndexedModal {
                 host,
                 scope,
+                multi_fence: None,
                 input: Input::new(false),
                 help: ShortcutHelp::default(),
             };
@@ -4174,6 +4175,81 @@ mod paged_host_races {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn multi_review_rechecks_latest_stream_before_accepting_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let mut page = Arc::try_unwrap(frame(&source, source.root().id, 1))
+            .ok()
+            .unwrap();
+        page.request.root = root.clone();
+        page.effective_request = page.request.clone();
+        let page = Arc::new(page);
+        let (feed, _, updates) = PagedFeed::fixture(page.request.clone());
+        let mut saved = saved_sources::SavedSource::capture(
+            page.clone(),
+            crate::tui::MapState::new(&source),
+            crate::tui::PagedHistory::default(),
+            Revision(1),
+            Vec::new(),
+            0,
+            false,
+        );
+        let token = saved.offer(&feed).unwrap();
+        let mut current = view(page.clone());
+        current.observed = Some(Revision(1));
+        current.interest_ready = Some(token);
+        updates.send_replace(current.clone());
+        let map = app(source.clone());
+        let scope =
+            crate::file_type::IndexedCaptureScope::new(source.root(), source.root(), Revision(1))
+                .unwrap();
+        let fence = source_proofs::ProofFence {
+            generation: 0,
+            revision: Revision(1),
+            source: root,
+            source_object: source.root().object,
+            browse: source.root().id,
+            browse_object: source.root().object,
+        };
+        let (host, replies, requests, cancelled) =
+            super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(page),
+            indexed_review: Some(IndexedModal {
+                host,
+                scope,
+                multi_fence: Some(fence),
+                input: Input::new(false),
+                help: ShortcutHelp::default(),
+            }),
+            ..Workspace::default()
+        };
+        assert!(!invalidate_unready_multi_modal(&mut workspace, Some(&map)));
+        replies
+            .send(super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture_ready())
+            .unwrap();
+        // A same-watermark transition arrives after the previous host check,
+        // before the worker's Ready reply is accepted.
+        current.transition_revision = Some(Revision(1));
+        updates.send_replace(current);
+        assert!(invalidate_unready_multi_modal(&mut workspace, Some(&map)));
+        assert!(cancelled.load(Ordering::Acquire));
+        let modal = workspace.indexed_review.as_mut().unwrap();
+        poll_indexed_modal(modal, Some(&map));
+        assert!(
+            requests.try_recv().is_err(),
+            "unverified union must not request a review page"
+        );
+        assert!(modal.host.error().is_some());
     }
 
     #[test]
