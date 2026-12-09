@@ -173,8 +173,8 @@ pub struct MixedIndexedReview {
 
 impl MixedIndexedReview {
     pub fn new(filesystem: IndexedReview, docker: IndexedDockerMarks) -> io::Result<Self> {
-        if !docker.is_frozen() || docker.is_empty() {
-            return Err(invalid("Docker selection is incomplete or empty"));
+        if !docker.is_frozen() {
+            return Err(invalid("Docker selection is incomplete"));
         }
         Ok(Self { filesystem, docker })
     }
