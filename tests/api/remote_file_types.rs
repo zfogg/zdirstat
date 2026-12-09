@@ -236,3 +236,80 @@ async fn remote_types_freeze_full_cohorts_and_refuse_partial_resolution() {
     ));
     server.abort();
 }
+
+#[tokio::test]
+async fn remote_type_budget_accepts_exact_fill_and_refuses_a_fifth_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    for number in 0..1024 {
+        fs::write(root.join(format!("file.type{number:04}")), b"x").unwrap();
+    }
+    let index = Index::open(temp.path().join("budget.sqlite")).unwrap();
+    let scan = || {
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        (root_entry, read.watermark())
+    };
+    let (source, watermark) = scan();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let upstream = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (client, proxy) = fixture_routes(Router::new().route(
+        "/v1/type-summary",
+        post({
+            let requests = requests.clone();
+            let upstream = upstream.clone();
+            move |Json(request): Json<TypeSummaryRequest>| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                let upstream = upstream.clone();
+                async move {
+                    assert_eq!(request.limit, 256);
+                    Json(upstream.type_summary(&request).await.unwrap())
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let view = FileTypeIndex::fetch_remote(&client, &source, &source, watermark)
+        .await
+        .unwrap();
+    assert_eq!(view.rows(ByteMetric::Apparent, TypeSort::Count).len(), 1024);
+    assert_eq!(requests.swap(0, Ordering::Relaxed), 4);
+    let mut panel = TypePanel::new(view, ByteMetric::Apparent);
+    mark(&mut panel, ".type0000");
+    let frozen = panel.freeze_remote_review().unwrap().unwrap();
+    assert_eq!(frozen.resolve(&upstream).await.unwrap().len(), 1);
+
+    fs::write(root.join("file.type1024"), b"y").unwrap();
+    let (source, newer) = scan();
+    let error = FileTypeIndex::fetch_remote(&client, &source, &source, newer)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RemoteTypeError::CohortLimit { limit: 1024 }
+    ));
+    assert_eq!(requests.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        frozen.resolve(&upstream).await,
+        Err(RemoteTypeError::Changed)
+    ));
+    proxy.abort();
+    server.abort();
+}

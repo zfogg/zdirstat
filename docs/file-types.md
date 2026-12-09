@@ -10,6 +10,8 @@ The version 1 rules in `src/file_type.rs` are shared with the persistent extensi
 
 The pinned SQLite adapter reads the snapshot and suffix keys in one transaction. For a nested browse, it loads the whole snapshot to preserve the map's existing attribution and limits suffix-key decoding to the native descendant range. A version 1 database uses the shared classifier against its pinned snapshot. The pane paints cached rows and does no database work.
 
+Remote indexed sessions load up to 1,024 distinct file type groups for the active browse scope at one revision. If the scope has more groups, File Types is unavailable there. Sorting, filtering, and cohort cleanup review require a complete cohort list.
+
 The final suffix is used for other names, including unfamiliar extensions such as `.custom`. A lone leading dot, a trailing dot, and a wholly numeric ASCII suffix leave a path in No extension. For example, `.profile`, `log.`, and `report.v1.2` have no extension. `.config.toml` belongs to `.toml`. Extension keys preserve native spelling apart from ASCII case folding. Escaping a label for display never changes group membership.
 
 Add a registered compound rule to `COMPOUND_SUFFIXES` and cover the added rule, a shorter overlapping suffix, and a false match in the classifier tests. Changes to cohort boundaries require a rule version change and an index migration to rebuild existing keys.

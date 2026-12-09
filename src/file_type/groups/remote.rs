@@ -8,11 +8,14 @@ use crate::{
 use super::*;
 
 const PAGE_SIZE: u32 = 256;
+const REMOTE_COHORT_LIMIT: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteTypeError {
     #[error("the indexed view changed while reading file types")]
     Changed,
+    #[error("file types unavailable for this browse scope: more than {limit} file type groups")]
+    CohortLimit { limit: usize },
     #[error("the indexed browse scope is incomplete or its identity is unavailable")]
     IncompleteScope,
     #[error("the remote file type response was incomplete or inconsistent")]
@@ -43,7 +46,8 @@ pub struct RemoteTypeReview {
 
 impl FileTypeIndex {
     /// Read all summary pages at a single watermark. These rows describe the
-    /// whole scope, independently of the visible directory page.
+    /// whole scope, independently of the visible directory page. A scope over
+    /// the cohort budget returns an error without creating a partial index.
     pub async fn fetch_remote(
         client: &Client,
         source: &Entry,
@@ -91,7 +95,7 @@ impl FileTypeIndex {
             browse_id: browse.id,
             watermark,
             after: None,
-            limit: PAGE_SIZE,
+            limit: PAGE_SIZE.min(REMOTE_COHORT_LIMIT as u32),
         };
         let mut groups = BTreeMap::new();
         let mut reference = None;
@@ -103,13 +107,18 @@ impl FileTypeIndex {
                 return Err(RemoteTypeError::Inconsistent);
             }
             if reference.get_or_insert(page.reference_at) != &page.reference_at
-                || page.cohorts.len() > PAGE_SIZE as usize
+                || page.cohorts.len() > request.limit as usize
                 || page.next.as_ref().is_some_and(|cursor| {
-                    page.cohorts.len() != PAGE_SIZE as usize
+                    page.cohorts.len() != request.limit as usize
                         || page.cohorts.last().is_none_or(|row| &row.key != cursor)
                 })
             {
                 return Err(RemoteTypeError::Inconsistent);
+            }
+            if page.next.is_some() && groups.len() + page.cohorts.len() == REMOTE_COHORT_LIMIT {
+                return Err(RemoteTypeError::CohortLimit {
+                    limit: REMOTE_COHORT_LIMIT,
+                });
             }
             let mut previous = request.after;
             for cohort in page.cohorts {
@@ -145,6 +154,7 @@ impl FileTypeIndex {
                 break page.reference_at;
             };
             request.after = Some(next);
+            request.limit = (REMOTE_COHORT_LIMIT - groups.len()).min(PAGE_SIZE as usize) as u32;
         };
         if files != browse.descendants.files {
             return Err(RemoteTypeError::Inconsistent);
