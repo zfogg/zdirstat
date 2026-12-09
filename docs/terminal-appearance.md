@@ -20,7 +20,7 @@ The read-only map supports automatic appearance on eligible terminals. Use `--co
 | tmux and other multiplexers               | The Unix TUI checks whether the pane replies. The controlled PTY replay covers a pane that replies. If a pane does not answer, the timeout keeps the dark fallback and ends probing for that session.                                                                                                               |
 | Other or absent terminal identification   | An arbitrary terminal name works when it answers OSC 11. The Unix TUI also tries with no terminal name. The library owns platform-specific preflight and can decline a one-shot probe, including when Unix TERM is missing.                                                                                         |
 
-The native Windows Terminal and Apple Terminal GUI paths have the baseline evidence linked above. The automated appearance checks use PTY/ConPTY fixtures with controlled replies. A full GUI replay of the new path remains unverified.
+Native Windows Terminal replay verified automatic light and dark appearance, opening Config with native keyboard input, and restoring the original console modes on exit. The automated appearance checks use PTY/ConPTY fixtures with controlled replies. Apple Terminal has the baseline evidence linked above, and a full Apple Terminal GUI replay of the current path remains unverified.
 
 Run the controlled Unix replay against the production binary:
 
