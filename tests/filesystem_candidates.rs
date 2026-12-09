@@ -454,6 +454,7 @@ fn cli_failure_paths_create_no_index_or_flags_and_render_no_candidate_rows() {
         ),
         (&archive, vec![], "require a filesystem directory"),
         (root, vec!["--tui"], "cannot be used with"),
+        (root, vec!["--indexed"], "cannot be used with"),
     ] {
         let output = cli(path, &options);
         assert!(

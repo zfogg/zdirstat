@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** The read-only disk map works with a foreground scan of a local directory. The index, background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
+**Project status.** The read-only disk map works with a direct scan or a committed snapshot from the foreground server. The managed background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 
@@ -45,9 +45,9 @@ Docker images, containers, and volumes should have enough context to tell whethe
 
 ## Open it while the disk is busy
 
-Once the managed service and index land, selecting an indexed source will open its committed snapshot and ask the service to catch up. The local path command will continue to scan on demand.
+Install the managed service or run `zdirstat server --root ~/src` in a terminal. Use `zdirstat --indexed PATH` or `zdirstat --tui --indexed PATH` to open the committed map and request a catch-up refresh. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
 
-Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
+The daemon processes watcher changes in batches. The API streams committed revisions over WebSocket and supports replay after reconnect. Database writes and stream publication each have a ceiling of 60 batches per second. Live application of incoming revisions to the open TUI is tracked in [#14](https://github.com/zfogg/zdirstat/issues/14).
 
 ## A terminal interface you can leave open
 

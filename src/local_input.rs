@@ -87,6 +87,20 @@ pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError> {
+    let expanded = expand_home(requested)?;
+    let path =
+        fs::canonicalize(&expanded).map_err(|error| path_error("resolve", &expanded, error))?;
+    let metadata = fs::metadata(&path).map_err(|error| path_error("inspect", &path, error))?;
+    if !metadata.is_dir() {
+        return Err(format!("expected a directory for refresh root {path:?}").into());
+    }
+    let volume_root = platform::is_volume_root(&path, &metadata)
+        .map_err(|error| path_error("check filesystem root for", &path, error))?;
+    check_root_access(&path, volume_root, platform::is_elevated)?;
+    Ok(path)
+}
+
 fn check_root_access(
     path: &Path,
     volume_root: bool,

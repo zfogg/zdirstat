@@ -1,6 +1,8 @@
+pub mod api;
 pub mod archive;
 pub mod candidates;
 pub mod config;
+pub mod daemon;
 pub mod docker;
 pub mod file_type;
 pub mod index;

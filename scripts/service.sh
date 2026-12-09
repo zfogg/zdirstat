@@ -1,0 +1,309 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: service.sh --install=system|user [--binary=PATH] [--config=PATH] [--run-as=USER]
+       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user]
+       service.sh --install=system|user --stage=DIR [install options]
+
+Lifecycle operations default to user scope. Use --name=NAME for separate instances
+(default: zdirstat). Install copies the binary and seeds an editable config.
+--stage writes an inspectable definition without registering it or requiring root.
+--remove unregisters the service and preserves its config and index.
+EOF
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+set_action() {
+    [ -z "$action" ] || die "Choose one lifecycle operation. See --help."
+    action=$1
+}
+
+action= scope= install_scope= binary= source_config= stage= run_as= name=zdirstat
+for arg in "$@"; do
+    case "$arg" in
+        --help|-h) usage; exit 0 ;;
+        --install=*) set_action install; install_scope=${arg#*=} ;;
+        --start|--stop|--restart|--status|--remove) set_action "${arg#--}" ;;
+        --scope=*) scope=${arg#*=} ;;
+        --name=*) name=${arg#*=} ;;
+        --binary=*) binary=${arg#*=} ;;
+        --config=*) source_config=${arg#*=} ;;
+        --stage=*) stage=${arg#*=} ;;
+        --run-as=*) run_as=${arg#*=} ;;
+        *) die "Unknown option: $arg. See --help." ;;
+    esac
+done
+[ -n "$action" ] || { usage >&2; exit 2; }
+case "$name" in ''|*[!a-z0-9-]*|-*|*-) die "Invalid instance name: $name" ;; esac
+[ "${#name}" -le 40 ] || die "Instance names can contain at most 40 characters."
+if [ "$action" = install ]; then
+    [ -z "$scope" ] || [ "$scope" = "$install_scope" ] || die "--scope disagrees with --install."
+    scope=$install_scope
+    [ -n "$scope" ] || die "Choose --install=user or --install=system."
+else
+    [ -z "$binary$source_config$stage$run_as" ] || die "Install options require --install."
+    scope=${scope:-user}
+fi
+case "$scope" in system|user) ;; *) die "Invalid service scope: $scope" ;; esac
+uid=$(id -u)
+if [ "$scope" = user ]; then
+    [ -z "$run_as" ] || die "--run-as applies to system installations."
+    [ "$uid" -ne 0 ] || [ -n "$stage" ] || die "Run user lifecycle operations from the intended user account."
+    identity=$(id -un)
+else
+    if [ -z "$stage" ] && [ "$uid" -ne 0 ] && [ "$action" != status ]; then
+        self=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+        die "System scope requires elevation. Rerun your command with sudo, for example: sudo \"$self\" --install=system"
+    fi
+    identity=${run_as:-nobody}
+    case "$identity" in ''|*[!a-zA-Z0-9_.-]*|-*) die "Invalid service identity: $identity" ;; esac
+    if [ "$action" = install ] && [ -z "$stage" ]; then
+        group=$(id -gn "$identity") || die "Create the service account or choose an existing account with --run-as."
+        [ "$(id -u "$identity")" -ne 0 ] || die "Choose a non-root service identity."
+    fi
+fi
+
+case "$(uname -s)" in
+    Linux)
+        backend=systemd
+        unit=$name.service
+        if [ "$scope" = system ]; then
+            program=/usr/local/lib/zdirstat/$name
+            config_dir=/etc/zdirstat/$name
+            data=/var/lib/zdirstat/$name
+            definition=/etc/systemd/system/$unit
+        else
+            program=${XDG_DATA_HOME:-$HOME/.local/share}/zdirstat/$name/bin
+            config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/zdirstat/$name
+            data=${XDG_STATE_HOME:-$HOME/.local/state}/zdirstat/$name
+            definition=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
+        fi
+        journal_scope=; [ "$scope" = system ] || journal_scope="--user "
+        logs="journalctl ${journal_scope}-u $unit"
+        ;;
+    Darwin)
+        backend=launchctl
+        label=com.zfogg.zdirstat.$name
+        if [ "$scope" = system ]; then
+            program="/Library/Application Support/zdirstat/system/$name/bin"
+            config_dir="/Library/Application Support/zdirstat/system/$name/config"
+            data="/Library/Application Support/zdirstat/system/$name/state"
+            definition=/Library/LaunchDaemons/$label.plist
+            domain=system
+        else
+            program="$HOME/Library/Application Support/zdirstat/$name/bin"
+            config_dir="$HOME/Library/Application Support/zdirstat/$name/config"
+            data="$HOME/Library/Application Support/zdirstat/$name/state"
+            definition="$HOME/Library/LaunchAgents/$label.plist"
+            domain=gui/$uid
+        fi
+        logs="$data/daemon.log"
+        ;;
+    *) die "Supported service managers are systemd and launchctl. Use service.ps1 on Windows." ;;
+esac
+
+absolute() {
+    case "$1" in /*) ;; *) die "Expected an absolute path: $1" ;; esac
+    case "$1" in *[[:cntrl:]]*) die 'Service paths cannot contain control characters.' ;; esac
+}
+if [ -n "$stage" ]; then
+    absolute "$stage"
+    program="$stage/bin"
+    config_dir="$stage/config"
+    data="$stage/state"
+    definition="$stage/$(basename -- "$definition")"
+    if [ "$backend" = launchctl ]; then logs="$data/daemon.log"; fi
+fi
+config=$config_dir/config.toml
+executable=$program/zdirstat
+for path in "$program" "$config_dir" "$data" "$definition"; do absolute "$path"; done
+
+printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
+    "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
+
+systemctl_for_scope() {
+    if [ "$scope" = user ]; then
+        systemctl --user "$@"
+    else
+        systemctl "$@"
+    fi
+}
+
+systemd_path() { printf '%s' "$1" | sed 's/%/%%/g'; }
+systemd_quote() { printf '"%s"' "$(systemd_path "$1" | sed 's/[\\"]/\\&/g')"; }
+xml() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+xml_string() { printf '<string>%s</string>\n' "$(xml "$1")"; }
+
+write_definition() {
+    set -- "$executable" daemon --service-manager "$backend" --service-scope "$scope" \
+        --service-name "$name" --config "$config" --data-dir "$data"
+    if [ "$backend" = systemd ]; then
+        printf '[Unit]\nDescription=zdirstat index service (%s)\nAfter=local-fs.target\n\n' "$name"
+        printf '[Service]\nType=exec\n'
+        if [ "$scope" = system ]; then
+            printf 'User=%s\nCPUQuota=50%%\nIOWeight=25\n' "$identity"
+        fi
+        printf 'WorkingDirectory=%s\nExecStart=:' "$(systemd_path "$data")"
+        for argument in "$@"; do systemd_quote "$argument"; printf ' '; done
+        printf '\nRestart=on-failure\nRestartSec=3s\nTimeoutStopSec=45s\nNice=10\nIOSchedulingClass=idle\nNoNewPrivileges=yes\nUMask=0077\n'
+        if [ "$scope" = system ]; then
+            printf '\n[Install]\nWantedBy=multi-user.target\n'
+        else
+            printf '\n[Install]\nWantedBy=default.target\n'
+        fi
+    else
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$label</string>
+<key>RunAtLoad</key><true/>
+<key>LowPriorityIO</key><true/>
+<key>Nice</key><integer>10</integer>
+<key>Umask</key><integer>63</integer>
+<key>ExitTimeOut</key><integer>45</integer>
+EOF
+        if [ "$scope" = system ]; then printf '<key>UserName</key>'; xml_string "$identity"; fi
+        printf '<key>WorkingDirectory</key>'; xml_string "$data"
+        printf '<key>StandardOutPath</key>'; xml_string "$logs"
+        printf '<key>StandardErrorPath</key>'; xml_string "$logs"
+        printf '<key>ProgramArguments</key><array>\n'
+        for argument in "$@"; do xml_string "$argument"; done
+        printf '</array></dict></plist>\n'
+    fi
+}
+
+install_files() {
+    if [ -z "$binary" ]; then
+        binary=$(command -v zdirstat) || die "Install or build zdirstat first, then supply --binary=/absolute/path/to/zdirstat."
+    fi
+    absolute "$binary"
+    [ -x "$binary" ] && [ -f "$binary" ] || die "Executable unavailable: $binary"
+    if [ -n "$source_config" ]; then
+        absolute "$source_config"
+        [ -f "$source_config" ] || die "Config file unavailable: $source_config"
+    fi
+    umask 022
+    mkdir -p "$program" "$config_dir" "$(dirname -- "$definition")"
+    mkdir -m 700 -p "$data"
+    if [ "$scope" = system ] && [ -z "$stage" ]; then
+        chown "$identity:$group" "$data"
+        chmod 700 "$data"
+    fi
+    tmp=$(mktemp "$program/.install.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    cp -- "$binary" "$tmp"
+    chmod 755 "$tmp"
+    mv -f -- "$tmp" "$executable"
+    if [ ! -e "$config" ]; then
+        tmp=$(mktemp "$config_dir/.config.XXXXXXXX")
+        if [ -n "$source_config" ]; then
+            cat -- "$source_config" > "$tmp"
+        else
+            printf '[daemon]\nroots = []\n\n[api]\nport = 8118\n' > "$tmp"
+        fi
+        if [ "$scope" = system ] && [ -z "$stage" ]; then
+            chgrp "$group" "$tmp"
+            chmod 640 "$tmp"
+        fi
+        mv -f -- "$tmp" "$config"
+    fi
+    tmp=$(mktemp "$(dirname -- "$definition")/.zdirstat.XXXXXXXX")
+    write_definition > "$tmp"
+    [ "$backend" != launchctl ] || plutil -lint "$tmp" >/dev/null
+    chmod 644 "$tmp"
+    mv -f -- "$tmp" "$definition"
+    trap - EXIT
+}
+
+require_install() {
+    [ -f "$definition" ] && [ -x "$executable" ] ||
+        die "No $scope installation for $name. Run --install=$scope with --name=$name."
+}
+
+wait_stopped() {
+    attempt=0
+    while ! "$executable" daemon stopped --data-dir "$data" 2>/dev/null; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to release its index. See $logs."
+        sleep 1
+    done
+}
+
+wait_ready() {
+    attempt=0
+    while :; do
+        if report=$("$executable" daemon probe --data-dir "$data" --config "$config" 2>&1); then
+            printf '%s\n' "$report"
+            return
+        fi
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 30 ] || die "API unavailable for $scope instance $name. $report See $logs. If the other scope owns the port, change [api].port in $config."
+        sleep 1
+    done
+}
+
+start() {
+    if [ "$backend" = systemd ]; then
+        systemctl_for_scope start "$unit"
+    else
+        launchctl enable "$domain/$label"
+        if launchctl print "$domain/$label" >/dev/null 2>&1; then
+            launchctl kickstart "$domain/$label"
+        else
+            launchctl bootstrap "$domain" "$definition"
+        fi
+    fi
+    wait_ready
+}
+
+stop() {
+    if [ "$backend" = systemd ]; then
+        systemctl_for_scope stop "$unit"
+    else
+        launchctl disable "$domain/$label"
+        if launchctl print "$domain/$label" >/dev/null 2>&1; then
+            launchctl bootout "$domain/$label"
+        fi
+    fi
+    wait_stopped
+}
+
+case "$action" in
+    install)
+        install_files
+        printf 'Identity %s\n' "$identity"
+        if [ -n "$stage" ]; then
+            printf 'State staged\n'
+            exit 0
+        fi
+        if [ "$backend" = systemd ]; then
+            systemctl_for_scope daemon-reload
+            systemctl_for_scope enable "$unit"
+        else
+            launchctl enable "$domain/$label"
+        fi
+        printf 'State installed\n'
+        ;;
+    start) require_install; start ;;
+    stop) require_install; stop; printf 'State stopped\n' ;;
+    restart) require_install; stop; start ;;
+    status)
+        require_install
+        if [ "$backend" = systemd ]; then
+            systemctl_for_scope show "$unit" --property=LoadState,ActiveState,SubState,ExecMainStatus,User,MainPID
+        elif ! launchctl print "$domain/$label"; then
+            printf 'State not loaded in %s\n' "$domain"
+        fi
+        ;;
+    remove)
+        require_install
+        stop
+        if [ "$backend" = systemd ]; then systemctl_for_scope disable "$unit"; fi
+        rm -- "$definition"
+        if [ "$backend" = systemd ]; then systemctl_for_scope daemon-reload; fi
+        printf 'State removed. Config and data retained.\n'
+        ;;
+esac
