@@ -193,6 +193,10 @@ impl CleanupPlan {
         &self.rows
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Change the operation and required confirmation. The reviewed paths,
     /// exact directory members, and identities stay frozen.
     pub fn with_mode(mut self, mode: CleanupMode) -> Self {

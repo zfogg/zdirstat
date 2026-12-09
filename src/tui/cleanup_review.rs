@@ -344,13 +344,16 @@ impl CleanupReview {
             }
         } else if let Some(plan) = self.plan() {
             header = format!("{title} | {} targets | Esc Cancel", plan.rows().len());
+            if plan.is_read_only() {
+                lines.push("Read-only preview; execution unavailable".into());
+            }
             lines.push(format!(
                 "Estimated reclaim {} B",
                 bytes(plan.filesystem_estimate())
             ));
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
-            } else if self.choice.is_none() {
+            } else if self.choice.is_none() && !plan.is_read_only() {
                 lines.push("Enter Confirm | p Permanent deletion | t Trash".into());
             }
             for row in plan.rows() {
