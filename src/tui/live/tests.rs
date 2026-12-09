@@ -1235,9 +1235,9 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
             Json(if n == 0 { first } else { last })
         }))
         .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
-        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
-                let after = params["after"];
+                let after: u64 = params["after"].parse().unwrap();
                 observe.send(format!("after={after}")).unwrap();
                 let ready = serde_json::to_string(&StreamEvent::Ready { watermark: Revision(after) }).unwrap();
                 socket.send(Message::Text(ready.into())).await.unwrap();
@@ -1337,9 +1337,9 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
             }}
         }))
         .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
-        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
-                let after = params["after"];
+                let after: u64 = params["after"].parse().unwrap();
                 observe.send(format!("after={after}")).unwrap();
                 socket.send(Message::Text(serde_json::to_string(&StreamEvent::Ready { watermark: Revision(after) }).unwrap().into())).await.unwrap();
                 if after == 1 {
@@ -1688,7 +1688,7 @@ async fn paged_reconnect_replays_before_navigation_and_blocks_on_history_gap() {
         .route(
             "/v1/stream",
             get(
-                move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| {
+                move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| {
                     let starts = starts.clone();
                     let acks = acks.clone();
                     let latest = latest.clone();
@@ -1698,7 +1698,7 @@ async fn paged_reconnect_replays_before_navigation_and_blocks_on_history_gap() {
                     let c3 = c3.clone();
                     async move {
                         ws.on_upgrade(move |mut socket| async move {
-                            let after = params["after"];
+                            let after: u64 = params["after"].parse().unwrap();
                             starts.send(after).unwrap();
                             socket
                                 .send(Message::Text(
@@ -1902,9 +1902,9 @@ async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
             }
         }))
         .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
-        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
-                let after = params["after"];
+                let after: u64 = params["after"].parse().unwrap();
                 observations.send(after).unwrap();
                 let event = if after == 1 {
                     StreamEvent::Resnapshot { watermark: Revision(2050), reason: crate::api::Gap::ReplayLimit }

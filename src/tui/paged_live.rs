@@ -60,14 +60,34 @@ async fn apply_semantic_revision(
     stream: &mut Subscription,
     reducer: &mut super::paged_projection::PagedProjection,
     revision: Revision,
-) -> Result<(), String> {
+) -> Result<(), (bool, String)> {
     use crate::index::SemanticEvent;
-    let mut transaction = reducer.begin(revision).map_err(|error| error.to_string())?;
+    let invalid = |message: &str| (false, message.to_owned());
+    let retry = |error: crate::api::Error| {
+        let retryable = matches!(
+            error,
+            crate::api::Error::Transport(_)
+                | crate::api::Error::Timeout
+                | crate::api::Error::Disconnected
+                | crate::api::Error::Response {
+                    status: 400 | 500..=599,
+                    ..
+                }
+        );
+        (retryable, error.to_string())
+    };
+    let mut transaction = reducer
+        .begin(revision)
+        .map_err(|error| (false, error.to_string()))?;
     let mut ordinal = 0u64;
     let mut cursor = None;
     let mut in_root = false;
     let mut in_scan = false;
+    let mut reference = false;
+    let mut root_scan = false;
+    let mut subtree_scan = false;
     loop {
+        let previous_cursor = cursor.clone();
         let page = client
             .semantic_replay(&SemanticReplayRequest {
                 revision,
@@ -75,51 +95,74 @@ async fn apply_semantic_revision(
                 cursor,
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(retry)?;
         if page.revision != revision || page.ordinal != ordinal {
-            return Err("Invalid semantic replay page".into());
+            return Err(invalid("Invalid semantic replay page"));
         }
         let mut ended = false;
         for event in page.events {
             if ended {
-                return Err("Events after semantic revision end".into());
+                return Err(invalid("Events after semantic revision end"));
             }
             match event {
                 SemanticEvent::Root { path } if !in_root && !in_scan => {
                     transaction
                         .begin_root(&path)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| (false, error.to_string()))?;
                     in_root = true;
+                    reference = false;
+                    root_scan = false;
+                    subtree_scan = false;
                 }
-                SemanticEvent::Entry(delta) if in_root && !in_scan => transaction
+                SemanticEvent::Entry(delta) if in_root && !reference => transaction
                     .push(&delta)
-                    .map_err(|error| error.to_string())?,
-                SemanticEvent::Reference { .. } if in_root && !in_scan => {}
-                SemanticEvent::ScanBegin { .. } if in_root && !in_scan => in_scan = true,
+                    .map_err(|error| (false, error.to_string()))?,
+                SemanticEvent::Reference { .. } if in_root && !reference => reference = true,
+                SemanticEvent::ScanBegin { subtree, .. } if in_root && reference && !in_scan => {
+                    if subtree.is_none() {
+                        if root_scan || subtree_scan {
+                            return Err(invalid("Invalid root scan order"));
+                        }
+                        root_scan = true;
+                    } else {
+                        subtree_scan = true;
+                    }
+                    in_scan = true;
+                }
                 SemanticEvent::ScanIssue(_) if in_root && in_scan => {}
                 SemanticEvent::ScanEnd if in_root && in_scan => in_scan = false,
-                SemanticEvent::RootEnd if in_root && !in_scan => {
-                    transaction.end_root().map_err(|error| error.to_string())?;
+                SemanticEvent::RootEnd if in_root && reference && !in_scan => {
+                    transaction
+                        .end_root()
+                        .map_err(|error| (false, error.to_string()))?;
                     in_root = false;
                 }
                 SemanticEvent::End if !in_root && !in_scan => ended = true,
-                _ => return Err("Invalid semantic replay event order".into()),
+                _ => return Err(invalid("Invalid semantic replay event order")),
             }
         }
         if ended {
             if page.next.is_some() {
-                return Err("Semantic revision ended before final page".into());
+                return Err(invalid("Semantic revision ended before final page"));
             }
-            return transaction.finish().map_err(|error| error.to_string());
+            return transaction
+                .finish()
+                .map_err(|error| (false, error.to_string()));
         }
-        cursor = Some(page.next.ok_or("Semantic revision missing end event")?);
+        cursor = Some(
+            page.next
+                .ok_or_else(|| invalid("Semantic revision missing end event"))?,
+        );
+        if cursor == previous_cursor {
+            return Err(invalid("Semantic replay cursor did not advance"));
+        }
         ordinal = ordinal
             .checked_add(1)
-            .ok_or("Semantic replay ordinal overflow")?;
+            .ok_or_else(|| invalid("Semantic replay ordinal overflow"))?;
         stream
             .replay_progress(revision, ordinal)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(retry)?;
     }
 }
 
@@ -1130,7 +1173,7 @@ pub(super) async fn follow(
                         StreamEvent::Commit { commit } => {
                             let revision = commit.revision;
                             let applied = validate_paged_commit(observed, &refresh_root, &commit)
-                                .map_err(str::to_owned)
+                                .map_err(|error| (false, error.to_owned()))
                                 .and_then(|()| {
                                     (|| -> io::Result<()> {
                                         let mut transaction = reducer.begin(revision)?;
@@ -1143,33 +1186,33 @@ pub(super) async fn follow(
                                         }
                                         transaction.finish()
                                     })()
-                                    .map_err(|error| error.to_string())
+                                    .map_err(|error| (false, error.to_string()))
                                 });
                             (revision, applied)
                         }
                         StreamEvent::CommitPaged { revision } => {
                             let applied = if observed.0.checked_add(1) == Some(revision.0) {
-                                apply_semantic_revision(
-                                    &client,
-                                    &mut stream,
-                                    &mut reducer,
-                                    revision,
-                                )
-                                .await
+                                tokio::select! {
+                                    result = apply_semantic_revision(&client, &mut stream, &mut reducer, revision) => result,
+                                    changed = requests.changed() => {
+                                        if changed.is_err() { return; }
+                                        Err((true, "Navigation changed during replay".into()))
+                                    }
+                                }
                             } else {
-                                Err("Nonconsecutive index revision".into())
+                                Err((false, "Nonconsecutive index revision".into()))
                             };
                             (revision, applied)
                         }
                         _ => unreachable!(),
                     };
-                    if let Err(error) = applied {
+                    if let Err((retryable, error)) = applied {
                         admitted_root = None;
                         view.connected = false;
                         view.refreshing = true;
                         view.problem = Some(format!("Could not apply index revision: {error}"));
                         updates.send_replace(view.clone());
-                        resnapshot_required = true;
+                        resnapshot_required = !retryable;
                         break;
                     }
                     observed = revision;
