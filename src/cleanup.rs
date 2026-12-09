@@ -36,7 +36,7 @@ pub enum CleanupTarget {
     Docker(Box<DockerObjectRef>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CleanupSelection {
     filesystem: Vec<FilesystemMark>,
     docker: Vec<DockerObject>,
