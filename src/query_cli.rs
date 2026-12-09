@@ -13,7 +13,7 @@ use zdirstat::{
     map::{Glyphs, escape_label},
     palette::TerminalPalette,
     query::{self, Backend, Filters, Hit, Page, Query, View},
-    snapshot::{ByteMetric, EntryKind},
+    snapshot::EntryKind,
     tui::{self, FrameError, Options},
 };
 
@@ -78,8 +78,7 @@ pub fn args() -> [Arg; 7] {
 
 pub fn run(
     args: &ArgMatches,
-    metric: ByteMetric,
-    glyphs: Glyphs,
+    map_options: Options,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
     let view = match args.get_one::<String>("view").map(String::as_str) {
@@ -108,7 +107,7 @@ pub fn run(
                 query::absolute_scope(&expanded)
             })
             .transpose()?,
-        metric,
+        metric: map_options.metric,
         filters: Filters::parse(&filter_text)?,
     };
     let limit = args.get_one::<u32>("limit").copied().unwrap_or(50);
@@ -133,12 +132,7 @@ pub fn run(
             query,
             filter_text,
             limit,
-            Options {
-                metric,
-                glyphs,
-                mouse: !args.get_flag("no-mouse"),
-                ..Options::default()
-            },
+            map_options,
             palette,
             vim,
         );
@@ -154,7 +148,7 @@ pub fn run(
     let result = match args.get_one::<String>("results").map(String::as_str) {
         Some("json") => write_json(&mut out, &page),
         Some("paths0") => write_paths(&mut out, &page),
-        _ => write_table(&mut out, &page, glyphs),
+        _ => write_table(&mut out, &page, map_options.glyphs),
     }
     .and_then(|()| out.flush().map_err(Into::into));
     if result.as_ref().is_err_and(|error| {

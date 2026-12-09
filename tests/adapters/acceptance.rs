@@ -146,10 +146,10 @@ fn production_ages_and_area_follow_the_shared_snapshot() {
     }
     let age = |seed: &Snapshot| TileDetails::for_entry(seed, scenarios::MIXED).unwrap().age;
     assert_eq!(
-        age(&seed).age.modified_at,
+        age(&seed).age.timestamp,
         seed.entry(scenarios::NEWEST).unwrap().modified_at
     );
-    assert_eq!(age(&revised).age.modified_at, Some(snapshot::days_ago(45)));
+    assert_eq!(age(&revised).age.timestamp, Some(snapshot::days_ago(45)));
     assert_eq!(age(&revised).age.band, AgeBand::Old);
     assert!(age(&revised).incomplete_scan);
     let missing = TileDetails::for_entry(&seed, scenarios::MISSING_TIME).unwrap();

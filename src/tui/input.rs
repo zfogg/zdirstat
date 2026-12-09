@@ -47,6 +47,7 @@ pub enum Action {
     Quit,
     ToggleHelp,
     ToggleEntries,
+    ToggleAge,
     Details,
     Parent,
     Pan(Direction),
@@ -188,6 +189,7 @@ const MAP: &[Binding] = &[
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
     binding!(Parent, "Parent directory", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     DETAILS,
     ENTRIES,
 ];

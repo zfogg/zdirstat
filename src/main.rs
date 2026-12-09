@@ -13,8 +13,8 @@ use clap_builder::{
 };
 use zdirstat::{
     map::{
-        CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame, TerminalMetrics,
-        TerminalText, TerminalViewport, Treemap,
+        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
+        TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
     png_export::{PngOptions, write_png_file},
@@ -64,7 +64,7 @@ fn command() -> Command {
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
-                .conflicts_with_all(["path", "scan", "output-file", "format", "width", "height", "metric"])
+                .conflicts_with_all(["path", "scan", "output-file", "format", "width", "height", "metric", "age"])
                 .help("Inspect mounted filesystems and disk images"),
             Arg::new("disk-image")
                 .long("disk-image")
@@ -106,6 +106,7 @@ fn command() -> Command {
                 .conflicts_with("tui")
                 .help("PNG height in pixels [default: 1000]"),
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
+            choices("age", ["mtime", "birth"], "mtime", "Timestamp used for the tile texture"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
             choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
             Arg::new("color")
@@ -294,12 +295,13 @@ fn render(
     snapshot: &Snapshot,
     output: Output<'_>,
     metric: ByteMetric,
+    age_source: AgeSource,
     glyphs: Glyphs,
     appearance: Appearance,
 ) -> Result<(), FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
-        let layout = Treemap::default().layout(
+        let layout = Treemap::default().with_age_source(age_source).layout(
             snapshot,
             LayoutRequest {
                 root,
@@ -339,7 +341,7 @@ fn render(
         right: width,
         bottom: height,
     };
-    let layout = metrics.treemap().layout(
+    let layout = metrics.treemap().with_age_source(age_source).layout(
         snapshot,
         LayoutRequest {
             root,
@@ -476,13 +478,24 @@ fn main() -> ExitCode {
         Some("apparent") => ByteMetric::Apparent,
         _ => ByteMetric::Allocated,
     };
+    let age_source = match options.get_one::<String>("age").map(String::as_str) {
+        Some("birth") => AgeSource::Birth,
+        _ => AgeSource::Modification,
+    };
     let glyphs = match options.get_one::<String>("glyphs").map(String::as_str) {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    let map_options = tui::Options {
+        metric,
+        age_source,
+        glyphs,
+        mouse: !options.get_flag("no-mouse"),
+        ..tui::Options::default()
+    };
     if options.contains_id("view") {
         return finish(
-            query_cli::run(options, metric, glyphs, output_palette),
+            query_cli::run(options, map_options, output_palette),
             appearance,
         );
     }
@@ -548,16 +561,11 @@ fn main() -> ExitCode {
             }
             report_scan(&snapshot, appearance);
             if let Some(output) = output {
-                render(&snapshot, output, metric, glyphs, appearance)
+                render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
                 tui::run_configured(
                     &snapshot,
-                    tui::Options {
-                        metric,
-                        glyphs,
-                        mouse: !options.get_flag("no-mouse"),
-                        ..tui::Options::default()
-                    },
+                    map_options,
                     TerminalMapSource::new(output_palette),
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),

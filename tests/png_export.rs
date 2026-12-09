@@ -182,6 +182,10 @@ fn decodes_both_themes_with_shared_geometry_metadata_and_age_patterns() {
         assert_eq!(image.text["Coverage"], "Coverage: partial");
         assert_eq!(image.text["Snapshot time"], "2027-01-15T08:00:00Z");
         assert_eq!(
+            image.text["Directory age source"],
+            "Newest indexed file modification"
+        );
+        assert_eq!(
             image.text["Modification age"],
             "Under 24h, 24h to 30d, Over 30d, Unknown"
         );
@@ -223,6 +227,14 @@ fn decodes_both_themes_with_shared_geometry_metadata_and_age_patterns() {
         image.assert_text(43, 183, 2, "40 B", docs.ink, docs.fill);
         image.assert_text(1425, 159, 2, "Other: 2", grouped.ink, grouped.fill);
         image.assert_text(32, 92, 2, "Coverage: partial", muted, canvas.fill);
+        image.assert_text(
+            32,
+            856,
+            2,
+            "Newest indexed file modification",
+            canvas.ink,
+            canvas.fill,
+        );
         image.assert_text(868, 914, 2, "Unknown", canvas.ink, canvas.fill);
         image.assert_text(32, 948, 2, &image.text["Summary"], muted, canvas.fill);
         for x in 0..48 {

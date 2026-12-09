@@ -424,6 +424,16 @@ fn scan_refresh_matches_native_and_keeps_completed_coverage_while_scanning() {
     let reopened = Index::open(&f.database).unwrap();
     let read = reopened.read().unwrap();
     let persisted = read.snapshot(&f.root).unwrap().unwrap();
+    for metric in [
+        zdirstat::snapshot::ByteMetric::Apparent,
+        zdirstat::snapshot::ByteMetric::Allocated,
+    ] {
+        use zdirstat::map::ModificationBytes;
+        assert_eq!(
+            ModificationBytes::for_directory(&native, native.root().id, metric),
+            ModificationBytes::for_directory(&persisted, persisted.root().id, metric),
+        );
+    }
     for entry in native.entries() {
         let indexed = read.by_path(&f.root, &entry.path).unwrap().unwrap();
         assert_eq!(
