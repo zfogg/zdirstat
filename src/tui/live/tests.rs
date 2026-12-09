@@ -1296,7 +1296,7 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
 }
 
 #[tokio::test]
-async fn acknowledged_invalid_paged_batch_reloads_without_changing_visible_state() {
+async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidation() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let (_temp, root, db, snapshot) = indexed_tree();
     let read = db.read().unwrap();
@@ -1399,6 +1399,17 @@ async fn acknowledged_invalid_paged_batch_reloads_without_changing_visible_state
     let fresh = time::timeout(WAIT, async {
         loop {
             let view = feed.view.borrow_and_update().clone();
+            if let Some(revision) = view.transition_revision {
+                assert!(view.identity_changes.iter().all(|change| change.unresolved));
+                if view
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == selected)
+                {
+                    app.state.clear_selection();
+                }
+                feed.acknowledge_identities(revision, view.transition_epoch);
+            }
             if let Some(frame) = view
                 .frame
                 .filter(|frame| frame.page.watermark == Revision(2))
@@ -1412,18 +1423,18 @@ async fn acknowledged_invalid_paged_batch_reloads_without_changing_visible_state
     .unwrap();
     app.replace_snapshot(Arc::new(fresh.snapshot.clone()));
     assert!(app.help.is_open());
-    assert_eq!(app.state().selection(), Some(TileId::Entry(selected)));
+    assert_eq!(app.state().selection(), None);
     assert_eq!(app.state().viewport(), viewport);
     let trace = time::timeout(WAIT, async {
         let mut messages = Vec::new();
-        while messages.len() < 3 {
+        while messages.len() < 2 {
             messages.push(seen.recv().await.unwrap());
         }
         messages
     })
     .await
     .unwrap();
-    assert_eq!(trace, ["after=1", "{\"ack\":2}", "after=2"]);
+    assert_eq!(trace, ["after=1", "after=2"]);
     server.abort();
 }
 

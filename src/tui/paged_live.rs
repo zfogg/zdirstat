@@ -650,6 +650,7 @@ pub(super) struct PagedView {
     /// Last ordered stream revision received; the displayed frame may lag.
     pub observed: Option<Revision>,
     pub transition_revision: Option<Revision>,
+    pub transition_epoch: u64,
     pub identity_changes: Vec<super::paged_projection::IdentityChange>,
     pub connected: bool,
     pub refreshing: bool,
@@ -699,7 +700,7 @@ fn projection_reducer(
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     request: watch::Sender<DirectoryRequest>,
-    identity_ack: watch::Sender<Option<Revision>>,
+    identity_ack: watch::Sender<Option<(Revision, u64)>>,
     stop: Option<watch::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -782,8 +783,8 @@ impl PagedFeed {
         self.request.send_modify(|_| {});
     }
 
-    pub fn acknowledge_identities(&self, revision: Revision) {
-        self.identity_ack.send_replace(Some(revision));
+    pub fn acknowledge_identities(&self, revision: Revision, epoch: u64) {
+        self.identity_ack.send_replace(Some((revision, epoch)));
     }
 }
 
@@ -799,7 +800,7 @@ impl Drop for PagedFeed {
 pub(super) async fn follow(
     client: Client,
     mut requests: watch::Receiver<DirectoryRequest>,
-    mut acknowledgements: watch::Receiver<Option<Revision>>,
+    mut acknowledgements: watch::Receiver<Option<(Revision, u64)>>,
     updates: watch::Sender<PagedView>,
     canonical: Option<PathBuf>,
     interval: Duration,
@@ -808,6 +809,7 @@ pub(super) async fn follow(
     let mut next_load = time::Instant::now();
     let mut canonical_alias = None::<(PathBuf, PathBuf)>;
     let mut admitted_root = None::<PathBuf>;
+    let mut retained = None::<(super::paged_projection::PagedProjection, Revision, PathBuf)>;
     loop {
         let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
@@ -818,33 +820,39 @@ pub(super) async fn follow(
         request.watermark = None;
         view.refreshing = true;
         updates.send_replace(view.clone());
-        let result = tokio::select! {
-            changed = requests.changed() => {
-                if changed.is_err() { return; }
-                continue;
-            }
-            result = async {
-                time::sleep_until(next_load).await;
-                match fetch(&client, request.clone()).await {
-                    Err(error) if request.directory.is_none()
-                        && error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "invalid_request"))
-                        && canonical.as_ref().is_some_and(|path| path != &request.root) => {
-                            let mut fallback = request.clone();
-                            fallback.root = canonical.clone().unwrap();
-                            fetch(&client, fallback).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
-                        }
-                    result => result.map(|frame| (frame, None)),
+        let saved = retained.take();
+        let result = if saved.is_none() {
+            Some(tokio::select! {
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
                 }
-            } => result,
+                result = async {
+                    time::sleep_until(next_load).await;
+                    match fetch(&client, request.clone()).await {
+                        Err(error) if request.directory.is_none()
+                            && error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "invalid_request"))
+                            && canonical.as_ref().is_some_and(|path| path != &request.root) => {
+                                let mut fallback = request.clone();
+                                fallback.root = canonical.clone().unwrap();
+                                fetch(&client, fallback).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
+                            }
+                        result => result.map(|frame| (frame, None)),
+                    }
+                } => result,
+            })
+        } else {
+            None
         };
         let frame = match result {
-            Ok((frame, alias)) => {
+            None => None,
+            Some(Ok((frame, alias))) => {
                 if alias.is_some() {
                     canonical_alias = alias;
                 }
-                Arc::new(frame)
+                Some(Arc::new(frame))
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 view.connected = false;
                 view.problem = Some(error.to_string());
                 updates.send_replace(view.clone());
@@ -855,42 +863,51 @@ pub(super) async fn follow(
                 continue;
             }
         };
-        let revision = frame.page.watermark;
-        let refresh_root = frame.snapshot.root().path.clone();
-        let mut reducer = match projection_reducer(&frame) {
-            Ok(reducer) => reducer,
-            Err(error) => {
-                view.problem = Some(format!(
-                    "Could not initialize paged revision state: {error}"
-                ));
-                view.connected = false;
-                updates.send_replace(view.clone());
-                time::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
+        let (mut reducer, revision, mut refresh_root) = if let Some(saved) = saved {
+            saved
+        } else {
+            let frame = frame.expect("initial frame");
+            let revision = frame.page.watermark;
+            let refresh_root = frame.snapshot.root().path.clone();
+            let reducer = match projection_reducer(&frame) {
+                Ok(reducer) => reducer,
+                Err(error) => {
+                    view.problem = Some(format!(
+                        "Could not initialize paged revision state: {error}"
+                    ));
+                    view.connected = false;
+                    updates.send_replace(view.clone());
+                    time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            view.frame = Some(frame);
+            view.observed = Some(revision);
+            view.connected = false;
+            view.refreshing = true;
+            view.problem = None;
+            updates.send_replace(view.clone());
+            next_load = time::Instant::now() + interval;
+            (reducer, revision, refresh_root)
         };
-        view.frame = Some(frame);
-        view.observed = Some(revision);
-        view.connected = false;
-        view.refreshing = true;
-        view.problem = None;
-        updates.send_replace(view.clone());
-        next_load = time::Instant::now() + interval;
         let mut stream = match client.subscribe(revision).await {
             Ok(stream) => stream,
             Err(error) => {
                 view.connected = false;
                 view.problem = Some(error.to_string());
                 updates.send_replace(view.clone());
+                retained = Some((reducer, revision, refresh_root));
                 time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
         };
         let mut observed = revision;
         let mut replay_to = revision;
-        let refresh = async {
+        let refresh_client = client.clone();
+        let refresh_target = refresh_root.clone();
+        let refresh = async move {
             loop {
-                match client.refresh(&refresh_root).await? {
+                match refresh_client.refresh(&refresh_target).await? {
                     RefreshReply::Busy => time::sleep(Duration::from_millis(500)).await,
                     _ => return Ok::<(), crate::api::Error>(()),
                 }
@@ -898,22 +915,26 @@ pub(super) async fn follow(
         };
         tokio::pin!(refresh);
         let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
-        let mut dirty = false;
+        let mut dirty = view.frame.as_ref().is_none_or(|frame| {
+            frame.request != *requests.borrow() || frame.page.watermark.0 < revision.0
+        });
+        let mut resnapshot_required = false;
         let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
         let mut future_frame = None::<PagedSnapshot>;
+        let mut reconnect_after_frame = false;
         loop {
             let event = tokio::select! {
                 changed = acknowledgements.changed() => {
                     if changed.is_err() { return; }
                     let acknowledged = *acknowledgements.borrow_and_update();
-                    if acknowledged == view.transition_revision {
+                    if acknowledged == view.transition_revision.map(|revision| (revision, view.transition_epoch)) {
                         view.identity_changes.clear();
-                        if let Some(revision) = acknowledged { reducer.acknowledge_identity_changes_at(revision); }
+                        if let Some((revision, _)) = acknowledged { reducer.acknowledge_identity_changes_at(revision); }
                         view.transition_revision = None;
                         if let Some(frame) = future_frame.take() {
                             if frame.page.watermark == observed {
                                 match projection_reducer(&frame) {
-                                    Ok(next) => { reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if frame.page.watermark.0 > observed.0 {
@@ -922,6 +943,7 @@ pub(super) async fn follow(
                         }
                         update_catchup(&mut view, observed, replay_to, admitted);
                         updates.send_replace(view.clone());
+                        if reconnect_after_frame { admitted_root = None; break; }
                     }
                     continue;
                 }
@@ -936,7 +958,10 @@ pub(super) async fn follow(
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     if let Some(task) = loading.take() { task.abort(); }
-                    break;
+                    future_frame = None;
+                    dirty = true;
+                    next_load = time::Instant::now();
+                    continue;
                 }
                 _ = time::sleep_until(next_load), if dirty && loading.is_none() && future_frame.is_none() => {
                     let mut request = requests.borrow().clone();
@@ -957,13 +982,14 @@ pub(super) async fn follow(
                 } => {
                     loading = None;
                     // A newer navigation always wins over an in-flight result.
-                    if requests.has_changed().unwrap_or(true) { break; }
+                    if requests.has_changed().unwrap_or(true) { continue; }
                     match result.expect("a loading task produced the result") {
                         Ok(Ok(frame)) => {
                             let displayed = frame.page.watermark;
+                            view.problem = None;
                             if displayed == observed && view.identity_changes.is_empty() {
                                 match projection_reducer(&frame) {
-                                    Ok(next) => { reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if displayed == observed {
@@ -979,7 +1005,6 @@ pub(super) async fn follow(
                                 dirty = true;
                             }
                             update_catchup(&mut view, observed, replay_to, admitted);
-                            view.problem = None;
                             next_load = time::Instant::now() + interval;
                         }
                         Ok(Err(error)) => {
@@ -994,6 +1019,7 @@ pub(super) async fn follow(
                         }
                     }
                     updates.send_replace(view.clone());
+                    if reconnect_after_frame { admitted_root = None; break; }
                     continue;
                 }
                 event = stream.recv_deferred() => event,
@@ -1019,6 +1045,7 @@ pub(super) async fn follow(
                         view.refreshing = true;
                         view.problem = Some(error.into());
                         updates.send_replace(view.clone());
+                        resnapshot_required = true;
                         break;
                     }
                     let applied = (|| -> io::Result<()> {
@@ -1038,6 +1065,7 @@ pub(super) async fn follow(
                         view.refreshing = true;
                         view.problem = Some(format!("Could not apply index revision: {error}"));
                         updates.send_replace(view.clone());
+                        resnapshot_required = true;
                         break;
                     }
                     observed = commit.revision;
@@ -1051,16 +1079,17 @@ pub(super) async fn follow(
                             existing.disappeared |= change.disappeared;
                             existing.replaced |= change.replaced;
                             existing.moved |= change.moved;
+                            existing.unresolved |= change.unresolved;
                         } else {
                             view.identity_changes.push(change);
                         }
                     }
                     if !view.identity_changes.is_empty() {
                         view.transition_revision = Some(observed);
+                        view.transition_epoch = view.transition_epoch.wrapping_add(1);
                     }
                     updates.send_replace(view.clone());
                     if let Err(error) = stream.acknowledge(observed).await {
-                        admitted_root = None;
                         view.connected = false;
                         view.refreshing = true;
                         view.problem =
@@ -1072,6 +1101,9 @@ pub(super) async fn follow(
                         if frame.page.watermark == observed && view.identity_changes.is_empty() {
                             match projection_reducer(&frame) {
                                 Ok(next) => {
+                                    let root = frame.snapshot.root().path.clone();
+                                    reconnect_after_frame = root != refresh_root;
+                                    refresh_root = root;
                                     reducer = next;
                                     view.frame = Some(Arc::new(frame));
                                 }
@@ -1079,9 +1111,7 @@ pub(super) async fn follow(
                                     view.problem = Some(error.to_string());
                                 }
                             }
-                        } else if frame.page.watermark == observed {
-                            future_frame = Some(frame);
-                        } else if frame.page.watermark.0 > observed.0 {
+                        } else if frame.page.watermark.0 >= observed.0 {
                             future_frame = Some(frame);
                         }
                     }
@@ -1091,13 +1121,17 @@ pub(super) async fn follow(
                         .is_none_or(|frame| frame.page.watermark.0 < observed.0);
                     update_catchup(&mut view, observed, replay_to, admitted);
                     updates.send_replace(view.clone());
+                    if reconnect_after_frame {
+                        admitted_root = None;
+                        break;
+                    }
                 }
                 Ok(StreamEvent::Resnapshot { .. }) => {
                     admitted_root = None;
+                    resnapshot_required = true;
                     break;
                 }
                 Err(error) => {
-                    admitted_root = None;
                     view.connected = false;
                     view.problem = Some(error.to_string());
                     updates.send_replace(view.clone());
@@ -1109,6 +1143,46 @@ pub(super) async fn follow(
         if let Some(task) = loading {
             task.abort();
         }
+        if resnapshot_required {
+            view.connected = false;
+            view.refreshing = true;
+            view.problem = Some(
+                "Index history requires resnapshot; retained identities are unresolved".into(),
+            );
+            reducer.invalidate_all();
+            for change in reducer.identity_changes() {
+                if let Some(existing) = view
+                    .identity_changes
+                    .iter_mut()
+                    .find(|old| old.id == change.id)
+                {
+                    existing.disappeared |= change.disappeared;
+                    existing.replaced |= change.replaced;
+                    existing.moved |= change.moved;
+                    existing.unresolved |= change.unresolved;
+                } else {
+                    view.identity_changes.push(change);
+                }
+            }
+            view.transition_revision = Some(observed);
+            view.transition_epoch = view.transition_epoch.wrapping_add(1);
+            updates.send_replace(view.clone());
+            // The terminal must first discard or block stale identity state;
+            // no missing revision is silently treated as applied.
+            loop {
+                if acknowledgements.changed().await.is_err() {
+                    return;
+                }
+                if *acknowledgements.borrow_and_update() == Some((observed, view.transition_epoch))
+                {
+                    break;
+                }
+            }
+            view.identity_changes.clear();
+            view.transition_revision = None;
+            continue;
+        }
+        retained = Some((reducer, observed, refresh_root));
     }
 }
 

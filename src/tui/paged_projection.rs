@@ -29,6 +29,7 @@ struct Tracked {
     disappeared: bool,
     replaced: bool,
     moved: bool,
+    unresolved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub struct IdentityChange {
     pub disappeared: bool,
     pub replaced: bool,
     pub moved: bool,
+    pub unresolved: bool,
 }
 
 /// A page plus a bounded set of ancestor and focused identities.
@@ -131,6 +133,7 @@ impl PagedProjection {
         let current = tracked.current.as_ref()?;
         (!tracked.disappeared
             && !tracked.replaced
+            && !tracked.unresolved
             && same_object(&tracked.identity, &current.entry))
         .then_some(current)
     }
@@ -141,12 +144,15 @@ impl PagedProjection {
         self.tracked
             .iter()
             .filter_map(|(&id, item)| {
-                (item.disappeared || item.replaced || item.moved).then_some(IdentityChange {
-                    id,
-                    disappeared: item.disappeared,
-                    replaced: item.replaced,
-                    moved: item.moved,
-                })
+                (item.disappeared || item.replaced || item.moved || item.unresolved).then_some(
+                    IdentityChange {
+                        id,
+                        disappeared: item.disappeared,
+                        replaced: item.replaced,
+                        moved: item.moved,
+                        unresolved: item.unresolved,
+                    },
+                )
             })
             .collect()
     }
@@ -160,8 +166,18 @@ impl PagedProjection {
             item.disappeared = false;
             item.replaced = false;
             item.moved = false;
+            item.unresolved = false;
         }
         true
+    }
+
+    /// An irrecoverable history gap cannot prove that any tracked identity
+    /// survived the missing revisions. Preserve the old frame as unresolved.
+    pub fn invalidate_all(&mut self) {
+        for item in self.tracked.values_mut() {
+            item.unresolved = true;
+        }
+        self.page_dirty = true;
     }
 
     pub fn begin(&mut self, revision: Revision) -> io::Result<ProjectionTransaction<'_>> {
@@ -221,6 +237,7 @@ fn insert_initial(
             disappeared: false,
             replaced: false,
             moved: false,
+            unresolved: false,
         },
     );
     Ok(())

@@ -1261,20 +1261,20 @@ fn accept_paged_view<R: FrameSource>(
         workspace.invalidated_page_ids.extend(
             next.identity_changes
                 .iter()
-                .filter(|change| change.disappeared || change.replaced)
+                .filter(|change| change.disappeared || change.replaced || change.unresolved)
                 .map(|change| change.id),
         );
         if let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
-            && next
-                .identity_changes
-                .iter()
-                .any(|change| change.id == selected && (change.disappeared || change.replaced))
+            && next.identity_changes.iter().any(|change| {
+                change.id == selected
+                    && (change.disappeared || change.replaced || change.unresolved)
+            })
         {
             map.state.clear_selection();
             *dirty = true;
         }
         if let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision) {
-            feed.acknowledge_identities(revision);
+            feed.acknowledge_identities(revision, next.transition_epoch);
         }
     }
     let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
