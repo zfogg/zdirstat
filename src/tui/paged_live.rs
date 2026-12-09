@@ -274,6 +274,59 @@ async fn apply_semantic_revision(
 
 /// Search result pages use the shared backend, while jumps resolve only the
 /// selected directory page at the result's original watermark.
+/// Global managed search keeps the shared search API but resolves map jumps
+/// through a bounded, revision-pinned directory page.
+pub(super) struct GlobalPagedSearchBackend {
+    managed: crate::query::Managed,
+    client: Client,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl GlobalPagedSearchBackend {
+    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
+        let managed = crate::query::Managed::new(client.clone())?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
+        Ok(Self {
+            managed,
+            client,
+            runtime,
+        })
+    }
+}
+
+impl crate::query::Backend for GlobalPagedSearchBackend {
+    fn page(
+        &self,
+        query: &crate::query::Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::query::Page, crate::query::Error> {
+        crate::query::Backend::page(&self.managed, query, limit, cursor, cancel)
+    }
+
+    fn jump(
+        &self,
+        hit: &crate::query::Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, crate::query::Error> {
+        if cancel() {
+            return Err(crate::query::Error::Cancelled);
+        }
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = async { while !cancel() { time::sleep(Duration::from_millis(12)).await; } } => Err(crate::query::Error::Cancelled),
+                result = paged_search_jump(&self.client, hit, revision) => result,
+            }
+        })
+    }
+}
+
 pub(super) struct PagedSearchBackend {
     client: Client,
     runtime: tokio::runtime::Runtime,
