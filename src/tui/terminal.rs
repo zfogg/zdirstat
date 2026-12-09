@@ -1,21 +1,30 @@
+mod input;
+
+use input::MapInput;
+
 use std::{
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
 
 #[cfg(unix)]
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 
-use super::{FrameError, FrameSource, MapApp, Options, Outcome, config::ConfigView};
+use super::{
+    FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource, config::ConfigView,
+};
 use crate::{
     api::{DirectoryPage, DirectoryRequest, Error as ApiError},
+    appearance::Appearance,
     config::{Config, Scope},
     operation_metrics::{Count, Distribution, measured},
     palette::TerminalPalette,
@@ -104,7 +113,14 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    run_app(std::slice::from_ref(snapshot), options, renderer, vim, None)
+    run_app(
+        std::slice::from_ref(snapshot),
+        options,
+        renderer,
+        vim,
+        None,
+        false,
+    )
 }
 
 /// Open the local map and enable the Config route with the launch settings.
@@ -141,6 +157,37 @@ pub fn run_roots_configured(
         renderer,
         vim,
         Some((config, scope, palette)),
+        false,
+    )
+}
+
+/// Open the production map, resolving appearance before Windows native input, or
+/// alongside the sole Unix input reader.
+pub fn run_map_configured(
+    snapshots: &[Snapshot],
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    #[cfg(windows)]
+    let appearance = Appearance {
+        theme: Some(appearance.resolve_cli()),
+        ..appearance
+    };
+    let palette = appearance.palette(&io::stdout());
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
+    };
+    run_app(
+        snapshots,
+        options,
+        TerminalMapSource::new(palette),
+        vim,
+        Some((config, scope, palette)),
+        appearance.eligible(),
     )
 }
 
@@ -150,73 +197,146 @@ fn run_app(
     renderer: impl FrameSource,
     vim: bool,
     configuration: Option<(Config, Scope, TerminalPalette)>,
+    automatic: bool,
 ) -> Result<(), FrameError> {
-    with_terminal("the disk map", "map", options.mouse, |terminal| {
-        let mut app = MapApp::from_roots(snapshots, options, renderer)
-            .ok_or("the disk map needs at least one root")?;
-        app.set_vim(vim);
-        app.set_config_available(configuration.is_some());
-        event_loop(terminal, app, configuration, vim, None).map(|_| ())
-    })
+    with_session(
+        "the disk map",
+        "map",
+        options.mouse,
+        automatic,
+        |terminal| {
+            let mut input = MapInput::new(automatic)?;
+            let mut app = MapApp::from_roots(snapshots, options, renderer)
+                .ok_or("the disk map needs at least one root")?;
+            app.set_vim(vim);
+            app.set_config_available(configuration.is_some());
+            let result = event_loop(terminal, &mut input, app, configuration, vim, None);
+            result.and(input.finish().map_err(Into::into)).map(|_| ())
+        },
+    )
 }
 
 /// Browse a single page of the indexed directory map at a time.
 pub fn run_indexed_directory(
     root: std::path::PathBuf,
-    mut page: DirectoryPage,
+    page: DirectoryPage,
     options: Options,
     config: Config,
     scope: Scope,
     palette: TerminalPalette,
+    fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
+) -> Result<(), FrameError> {
+    run_indexed_directory_inner(root, page, options, config, scope, palette, false, fetch)
+}
+
+/// Browse an indexed map using the same automatic appearance policy as the local map.
+pub fn run_indexed_directory_appearance(
+    root: std::path::PathBuf,
+    page: DirectoryPage,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: Appearance,
+    fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
+) -> Result<(), FrameError> {
+    #[cfg(windows)]
+    let appearance = Appearance {
+        theme: Some(appearance.resolve_cli()),
+        ..appearance
+    };
+    let palette = appearance.palette(&io::stdout());
+    run_indexed_directory_inner(
+        root,
+        page,
+        options,
+        config,
+        scope,
+        palette,
+        appearance.eligible(),
+        fetch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_indexed_directory_inner(
+    root: std::path::PathBuf,
+    mut page: DirectoryPage,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    automatic: bool,
     mut fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
 ) -> Result<(), FrameError> {
-    with_terminal("the indexed disk map", "map", options.mouse, |terminal| {
-        loop {
-            let edges = PageEdges {
-                root: page.directory.entry.id,
-                parent: page.directory.entry.parent,
-                next: page.next,
-                previous: page.previous,
-            };
-            let watermark = page.watermark;
-            let snapshot = directory_projection(page)?;
-            let vim = config.open(scope.clone())?.vim_bindings()?;
-            let mut app = MapApp::new(&snapshot, options, super::TerminalMapSource::new(palette));
-            app.set_vim(vim);
-            app.set_config_available(true);
-            app.mark_indexed_page();
-            let movement = event_loop(
-                terminal,
-                app,
-                Some((config.clone(), scope.clone(), palette)),
-                vim,
-                Some(edges),
-            )?;
-            let (directory, after, before) = match movement {
-                MapExit::Quit => return Ok(()),
-                MapExit::Directory(id) => (id, None, None),
-                MapExit::Next(cursor) => (edges.root, Some(cursor), None),
-                MapExit::Previous(cursor) => (edges.root, None, Some(cursor)),
-            };
-            let mut request = DirectoryRequest {
-                root: root.clone(),
-                directory: Some(directory),
-                after,
-                before,
-                limit: INDEXED_MAP_PAGE_SIZE,
-                watermark: Some(watermark),
-            };
-            page = match fetch(&request) {
-                Err(error) if error.watermark_changed() => {
-                    request.watermark = None;
-                    request.after = None;
-                    request.before = None;
-                    fetch(&request)?
+    with_session(
+        "the indexed disk map",
+        "map",
+        options.mouse,
+        automatic,
+        |terminal| {
+            let mut input = MapInput::new(automatic)?;
+            let result = (|| -> Result<(), FrameError> {
+                loop {
+                    let edges = PageEdges {
+                        root: page.directory.entry.id,
+                        parent: page.directory.entry.parent,
+                        next: page.next,
+                        previous: page.previous,
+                    };
+                    let watermark = page.watermark;
+                    let snapshot = directory_projection(page)?;
+                    let vim = config.open(scope.clone())?.vim_bindings()?;
+                    let page_options = Options {
+                        theme: super::Theme::from(palette.theme),
+                        ..options
+                    };
+                    let mut app = MapApp::new(
+                        &snapshot,
+                        page_options,
+                        super::TerminalMapSource::new(palette),
+                    );
+                    app.set_vim(vim);
+                    app.set_config_available(true);
+                    app.mark_indexed_page();
+                    let movement = event_loop(
+                        terminal,
+                        &mut input,
+                        app,
+                        Some((config.clone(), scope.clone(), palette)),
+                        vim,
+                        Some(edges),
+                    )?;
+                    if let Some(theme) = input.theme() {
+                        palette.theme = theme;
+                    }
+                    let (directory, after, before) = match movement {
+                        MapExit::Quit => return Ok(()),
+                        MapExit::Directory(id) => (id, None, None),
+                        MapExit::Next(cursor) => (edges.root, Some(cursor), None),
+                        MapExit::Previous(cursor) => (edges.root, None, Some(cursor)),
+                    };
+                    let mut request = DirectoryRequest {
+                        root: root.clone(),
+                        directory: Some(directory),
+                        after,
+                        before,
+                        limit: INDEXED_MAP_PAGE_SIZE,
+                        watermark: Some(watermark),
+                    };
+                    page = match fetch(&request) {
+                        Err(error) if error.watermark_changed() => {
+                            request.watermark = None;
+                            request.after = None;
+                            request.before = None;
+                            fetch(&request)?
+                        }
+                        result => result?,
+                    };
                 }
-                result => result?,
-            };
-        }
-    })
+            })();
+            result.and(input.finish().map_err(Into::into))
+        },
+    )
 }
 
 pub const INDEXED_MAP_PAGE_SIZE: u32 = 256;
@@ -274,6 +394,16 @@ pub(super) fn with_terminal(
     mouse: bool,
     run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
+    with_session(view, pane, mouse, false, run)
+}
+
+fn with_session(
+    view: &str,
+    pane: &'static str,
+    mouse: bool,
+    report_focus: bool,
+    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
     let operation =
         telemetry::operation_with_attributes("tui.session", &[KeyValue::new("tui.pane", pane)]);
     let attached = operation.attach();
@@ -285,7 +415,7 @@ pub(super) fn with_terminal(
                 )));
             }
             let mut session = Session::default();
-            session.enter(mouse)?;
+            session.enter(mouse, report_focus)?;
             Ok((session, Terminal::new(CrosstermBackend::new(io::stdout()))?))
         })?;
         enter_pane(pane);
@@ -300,8 +430,9 @@ pub(super) fn with_terminal(
 
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    reader: &mut MapInput,
     mut app: MapApp<'_, impl FrameSource>,
-    configuration: Option<(Config, Scope, TerminalPalette)>,
+    mut configuration: Option<(Config, Scope, TerminalPalette)>,
     vim: bool,
     edges: Option<PageEdges>,
 ) -> Result<MapExit, FrameError> {
@@ -309,6 +440,7 @@ fn event_loop(
     let mut area = Rect::new(0, 0, size.width, size.height);
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
+    let mut requested = true;
     let mut next_draw = Instant::now();
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
@@ -333,11 +465,25 @@ fn event_loop(
             })?;
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
+            if std::mem::take(&mut requested) {
+                reader.request()?;
+            }
         }
-        if dirty && !event::poll(next_draw.saturating_duration_since(Instant::now()))? {
-            continue;
+        let (event, theme) = reader.read(dirty.then_some(next_draw))?;
+        if let Some(theme) = theme {
+            app.set_theme(theme);
+            if let Some((_, _, palette)) = configuration.as_mut() {
+                palette.theme = theme;
+            }
+            if let Some(view) = config_view.as_mut() {
+                view.set_theme(theme);
+            }
+            dirty = true;
         }
-        let event = event::read()?;
+        let Some(event) = event else { continue };
+        if event == Event::FocusGained {
+            reader.request()?;
+        }
         let kind = event_kind(&event);
         if let Event::Resize(width, height) = event {
             area = Rect::new(0, 0, width, height);
@@ -355,6 +501,7 @@ fn event_loop(
                 _ => {}
             }
             app.set_vim(view.vim());
+            requested |= dirty;
             continue;
         }
         if let Some(edges) = edges
@@ -396,6 +543,7 @@ fn event_loop(
         {
             return Ok(MapExit::Directory(app.state.root()));
         }
+        requested |= dirty;
     }
 }
 
@@ -420,23 +568,39 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    #[cfg(unix)]
     raw: bool,
+    #[cfg(windows)]
+    console: Option<super::console_modes::ConsoleModes>,
     screen: bool,
     mouse: bool,
     #[cfg(unix)]
     paste: bool,
+    #[cfg(unix)]
+    focus: bool,
 }
 
 impl Session {
-    fn enter(&mut self, mouse: bool) -> io::Result<()> {
+    fn enter(&mut self, mouse: bool, _report_focus: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.console = Some(super::console_modes::ConsoleModes::capture()?);
+        }
         terminal::enable_raw_mode()?;
-        self.raw = true;
+        #[cfg(unix)]
+        {
+            self.raw = true;
+        }
         self.screen = true;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
         #[cfg(unix)]
         {
             self.paste = true;
             execute!(io::stdout(), EnableBracketedPaste)?;
+            if _report_focus {
+                self.focus = true;
+                execute!(io::stdout(), EnableFocusChange)?;
+            }
         }
         if mouse {
             self.mouse = true;
@@ -451,6 +615,10 @@ impl Session {
             result = result.and(execute!(io::stdout(), DisableMouseCapture));
         }
         #[cfg(unix)]
+        if std::mem::take(&mut self.focus) {
+            result = result.and(execute!(io::stdout(), DisableFocusChange));
+        }
+        #[cfg(unix)]
         if std::mem::take(&mut self.paste) {
             result = result.and(execute!(io::stdout(), DisableBracketedPaste));
         }
@@ -458,8 +626,13 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
+        #[cfg(unix)]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
+        }
+        #[cfg(windows)]
+        if let Some(console) = self.console.take() {
+            result = result.and(console.restore());
         }
         result
     }

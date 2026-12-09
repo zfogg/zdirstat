@@ -327,7 +327,7 @@ pub(super) fn open_directory_view(
     requested: &Path,
     options: zdirstat::tui::Options,
     scope: zdirstat::config::Scope,
-    palette: zdirstat::palette::TerminalPalette,
+    appearance: zdirstat::appearance::Appearance,
 ) -> Result<(), FrameError> {
     let client = client(&config, args)?;
     let path = crate::local_input::expand_home(requested)?;
@@ -380,13 +380,13 @@ pub(super) fn open_directory_view(
         }
         Err(error) => return Err(connect_error(&client, error).into()),
     };
-    let result = zdirstat::tui::run_indexed_directory(
+    let result = zdirstat::tui::run_indexed_directory_appearance(
         request.root,
         page,
         options,
         config,
         scope,
-        palette,
+        appearance,
         |request| runtime.block_on(client.directory(request)),
     );
     if let Some(catch_up) = catch_up {

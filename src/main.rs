@@ -14,15 +14,16 @@ use clap_builder::{
     error::ContextValue,
 };
 use zdirstat::{
+    appearance::Appearance,
     map::{
         AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
         TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
-    palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
+    palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
-    tui::{self, FrameError, TerminalMapSource},
+    tui::{self, FrameError},
     util::env::Environment,
     volumes,
 };
@@ -120,7 +121,10 @@ fn command() -> Command {
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
             choices("age", ["mtime", "birth"], "mtime", "Timestamp used for the tile texture"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
-            choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
+            Arg::new("colorscheme")
+                .long("colorscheme")
+                .value_parser(PossibleValuesParser::new(["dark", "light"]))
+                .help("Override automatic map colors (dark fallback)"),
             Arg::new("color")
                 .long("color")
                 .value_parser(["auto", "always", "never"])
@@ -158,21 +162,6 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Appearance {
-    theme: Theme,
-    color: ColorChoice,
-}
-
-impl Appearance {
-    fn palette(self, stream: &impl IsTerminal) -> TerminalPalette {
-        TerminalPalette {
-            theme: self.theme,
-            depth: ColorDepth::for_stream(self.color, stream),
-        }
-    }
-}
-
 // Clap can display help or an error before returning matches. Read just the
 // presentation flags first so that those early exits use the requested style.
 fn appearance(args: &[OsString]) -> Appearance {
@@ -189,8 +178,8 @@ fn appearance(args: &[OsString]) -> Appearance {
         if matches!(flag, "--color" | "--colorscheme") {
             let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
             match (flag, value) {
-                ("--colorscheme", Some("light")) => appearance.theme = Theme::Light,
-                ("--colorscheme", Some("dark")) => appearance.theme = Theme::Dark,
+                ("--colorscheme", Some("light")) => appearance.theme = Some(Theme::Light),
+                ("--colorscheme", Some("dark")) => appearance.theme = Some(Theme::Dark),
                 ("--color", Some("auto")) => appearance.color = ColorChoice::Auto,
                 ("--color", Some("always")) => appearance.color = ColorChoice::Always,
                 ("--color", Some("never")) => appearance.color = ColorChoice::Never,
@@ -360,7 +349,7 @@ fn render_inner(
                 },
             )?;
         write_png_file(path, snapshot, &layout, options, |role| {
-            let style = appearance.theme.png_style(role);
+            let style = appearance.theme.unwrap_or_default().png_style(role);
             if appearance.color == ColorChoice::Never {
                 let gray = |[r, g, b]: [u8; 3]| {
                     [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
@@ -649,13 +638,12 @@ fn dispatch(
                     snapshots.push(snapshot);
                 }
             }
-            tui::run_roots_configured(
+            tui::run_map_configured(
                 &snapshots,
                 map_options,
-                TerminalMapSource::new(output_palette),
                 config,
                 config_cli::scope(options),
-                output_palette,
+                appearance,
             )
         })();
         return finish(result, appearance);
@@ -720,7 +708,7 @@ fn dispatch(
                 root,
                 map_options,
                 config_cli::scope(options),
-                output_palette,
+                appearance,
             ),
             appearance,
         );
@@ -739,17 +727,24 @@ fn dispatch(
             {
                 return Err(format!("output path {path:?} refers to the input archive").into());
             }
+            let appearance = if matches!(output, Some(Output::Stdout)) {
+                Appearance {
+                    theme: Some(appearance.resolve_cli()),
+                    ..appearance
+                }
+            } else {
+                appearance
+            };
             report_scan(&snapshot, appearance);
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_configured(
-                    &snapshot,
+                tui::run_map_configured(
+                    std::slice::from_ref(&snapshot),
                     map_options,
-                    TerminalMapSource::new(output_palette),
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),
-                    output_palette,
+                    appearance,
                 )
             }
         };

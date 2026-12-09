@@ -76,6 +76,7 @@ ssh2-config = "0.10.0"
 subtle = "2.6"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
+terminal-colorsaurus = "1.0.3"
 thiserror = "2.0.21"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros", "signal", "sync"] }
@@ -89,6 +90,10 @@ zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event"] }
+signal-hook = "0.3"
+termina = "0.4.0"
+xterm-color = "1.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 arboard = { version = "3.7", default-features = false }
