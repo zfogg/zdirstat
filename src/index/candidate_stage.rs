@@ -307,8 +307,49 @@ fn decode<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T, Error> {
 fn entry_id(id: EntryId) -> Result<i64, Error> {
     i64::try_from(id.0).map_err(|_| Error::Invalid("candidate entry ID overflow"))
 }
+impl CandidatePhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Ingest => "ingest",
+            Self::Classify => "classify",
+            Self::Reduce => "reduce",
+            Self::Emit => "emit",
+            Self::Complete => "complete",
+        }
+    }
+}
+impl CandidateEstimatePhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Selecting => "selecting",
+            Self::Scanning => "scanning",
+            Self::Folding => "folding",
+            Self::Complete => "complete",
+        }
+    }
+}
 impl CandidateStage {
     pub fn new(
+        directory: &Path,
+        read: &Read,
+        root: PathBuf,
+        rules: Rules,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, Error> {
+        candidates::metrics::measure(
+            "candidates.session.start",
+            "start",
+            "initial",
+            || Self::new_inner(directory, read, root, rules, stop),
+            |result| match result {
+                Ok(Some(_)) => ("success", crate::telemetry::Outcome::Success),
+                Ok(None) => ("missing", crate::telemetry::Outcome::Error),
+                Err(error) => candidates::metrics::error(error),
+            },
+        )
+    }
+    fn new_inner(
         directory: &Path,
         read: &Read,
         root: PathBuf,
@@ -331,13 +372,17 @@ impl CandidateStage {
             .suffix(".bin")
             .tempfile_in(directory)?;
         let (mut issue_file, issue_path) = issue_temp.into_parts();
-        for issue in issues {
-            cancel(stop)?;
-            let bytes = super::native_path_key(&issue);
-            let length = u32::try_from(bytes.len())
-                .map_err(|_| Error::Invalid("candidate issue path is too large"))?;
-            issue_file.write_all(&length.to_le_bytes())?;
-            issue_file.write_all(&bytes)?;
+        {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut issue_file);
+            for issue in issues {
+                cancel(stop)?;
+                let bytes = super::native_path_key(&issue);
+                let length = u32::try_from(bytes.len())
+                    .map_err(|_| Error::Invalid("candidate issue path is too large"))?;
+                writer.write_all(&length.to_le_bytes())?;
+                writer.write_all(&bytes)?;
+            }
+            writer.flush()?;
         }
         issue_file.seek(SeekFrom::Start(0))?;
         let exclusions = rules
@@ -440,7 +485,7 @@ impl CandidateStage {
     }
     fn rows(&self, reverse: bool, position: i64) -> Result<Vec<(i64, Node)>, Error> {
         let decode_row = |position, data: Vec<u8>| Ok((position, decode(&data)?));
-        if reverse {
+        let result = if reverse {
             ReverseCandidateStageNodes::builder()
                 .before(position)
                 .limit(512)
@@ -452,7 +497,11 @@ impl CandidateStage {
                 .limit(512)
                 .build()
                 .map_bounded(&self.db, 512, |row| decode_row(row.position, row.data))
+        };
+        if let Ok(rows) = &result {
+            candidates::metrics::items("stage", "fetched", rows.len());
         }
+        result
     }
     fn issue_batch(
         &mut self,
@@ -461,22 +510,24 @@ impl CandidateStage {
         stop: &dyn Fn() -> bool,
     ) -> Result<(u64, bool, bool), Error> {
         self.issue_file.seek(SeekFrom::Start(offset))?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, &mut self.issue_file);
         let mut position = offset;
         let mut found = false;
-        for _ in 0..512 {
+        for processed in 0..512 {
             cancel(stop)?;
             let mut length = [0u8; 4];
-            let read_bytes = self.issue_file.read(&mut length[..1])?;
+            let read_bytes = reader.read(&mut length[..1])?;
             if read_bytes == 0 {
+                candidates::metrics::items("build", "issues_fetched", processed);
                 return Ok((position, false, found));
             }
-            self.issue_file.read_exact(&mut length[1..])?;
+            reader.read_exact(&mut length[1..])?;
             let length = u32::from_le_bytes(length) as usize;
             if length > super::storage::MAX_PAYLOAD_BYTES as usize {
                 return Err(Error::Invalid("candidate issue path is too large"));
             }
             let mut bytes = vec![0u8; length];
-            self.issue_file.read_exact(&mut bytes)?;
+            reader.read_exact(&mut bytes)?;
             position = position
                 .checked_add(4 + length as u64)
                 .ok_or(Error::Invalid("candidate issue offset overflow"))?;
@@ -507,6 +558,7 @@ impl CandidateStage {
                 }
             }
         }
+        candidates::metrics::items("build", "issues_fetched", 512);
         Ok((position, true, found))
     }
     fn ingest(
@@ -530,6 +582,7 @@ impl CandidateStage {
                 ControlFlow::Continue(())
             })
         })?;
+        candidates::metrics::items("build", "entries_fetched", rows.len());
         let more = rows.len() == 512;
         let next = rows
             .last()
@@ -798,21 +851,31 @@ impl CandidateStage {
         Ok(candidate)
     }
     fn included(
+        &self,
         candidate: &CandidateEvidence,
         spec: &CandidateRankSpec,
         group_path: Option<&Path>,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let path = &candidate.indexed.entry.path;
         if spec
             .scope
             .as_ref()
             .is_some_and(|scope| !path.starts_with(scope))
         {
-            return false;
+            return Ok(false);
         }
-        match group_path {
-            None => candidate.group.is_none(),
-            Some(group) => path != group && path.starts_with(group),
+        if let Some(group) = group_path {
+            return Ok(path != group && path.starts_with(group));
+        }
+        match (candidate.group, spec.scope.as_deref()) {
+            (None, _) => Ok(true),
+            (Some(_), None) => Ok(false),
+            (Some(group), Some(scope)) => {
+                let owner = self
+                    .get(group)?
+                    .ok_or(Error::Invalid("candidate group is missing"))?;
+                Ok(!owner.indexed.entry.path.starts_with(scope))
+            }
         }
     }
     fn normalize_scope(
@@ -836,6 +899,230 @@ impl CandidateStage {
         Ok(Some(scope))
     }
     pub fn lookup(
+        &self,
+        read: &Read,
+        entries: Vec<EntryId>,
+        scope: Option<PathBuf>,
+    ) -> Result<Vec<CandidateLookupRow>, Error> {
+        candidates::metrics::items("lookup", "requested", entries.len());
+        candidates::metrics::measure(
+            "candidates.session.lookup",
+            "lookup",
+            "complete",
+            || {
+                let result = self.lookup_inner(read, entries, scope);
+                if let Ok(rows) = &result {
+                    candidates::metrics::items("lookup", "returned", rows.len());
+                }
+                result
+            },
+            |result| {
+                result
+                    .as_ref()
+                    .map_or_else(candidates::metrics::error, |_| {
+                        ("success", crate::telemetry::Outcome::Success)
+                    })
+            },
+        )
+    }
+    pub fn rank_start(&mut self, read: &Read, spec: CandidateRankSpec) -> Result<u64, Error> {
+        candidates::metrics::measure(
+            "candidates.session.rank_start",
+            "rank_start",
+            "complete",
+            || self.rank_start_inner(read, spec),
+            |result| {
+                result
+                    .as_ref()
+                    .map_or_else(candidates::metrics::error, |_| {
+                        ("success", crate::telemetry::Outcome::Success)
+                    })
+            },
+        )
+    }
+    pub fn rank_step(
+        &mut self,
+        read: &Read,
+        token: u64,
+        offset: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CandidateRankPage, Error> {
+        candidates::metrics::measure(
+            "candidates.session.rank",
+            "rank",
+            "complete",
+            || {
+                let result = self.rank_step_inner(read, token, offset, stop);
+                if let Ok(page) = &result
+                    && let Some(done) = &page.result
+                {
+                    candidates::metrics::items("rank", "returned", done.candidates.len());
+                }
+                result
+            },
+            |result| match result {
+                Ok(page) if page.result.is_none() => {
+                    ("progress", crate::telemetry::Outcome::Deferred)
+                }
+                Ok(_) => ("success", crate::telemetry::Outcome::Success),
+                Err(error) => candidates::metrics::error(error),
+            },
+        )
+    }
+    pub fn search_start(
+        &mut self,
+        read: &Read,
+        spec: CandidateSearchSpec,
+    ) -> Result<u64, CandidateSearchError> {
+        candidates::metrics::measure(
+            "candidates.session.search_start",
+            "search_start",
+            "complete",
+            || self.search_start_inner(read, spec),
+            |result| {
+                result
+                    .as_ref()
+                    .map_or_else(candidates::metrics::search_error, |_| {
+                        ("success", crate::telemetry::Outcome::Success)
+                    })
+            },
+        )
+    }
+    pub fn search_step(
+        &mut self,
+        read: &Read,
+        token: u64,
+        offset: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CandidateSearchPage, CandidateSearchError> {
+        candidates::metrics::measure(
+            "candidates.session.search",
+            "search",
+            "complete",
+            || {
+                let result = self.search_step_inner(read, token, offset, stop);
+                if let Ok(page) = &result
+                    && let Some(done) = &page.result
+                {
+                    candidates::metrics::items("search", "returned", done.hits.len());
+                }
+                result
+            },
+            |result| match result {
+                Ok(page) if page.result.is_none() => {
+                    ("progress", crate::telemetry::Outcome::Deferred)
+                }
+                Ok(_) => ("success", crate::telemetry::Outcome::Success),
+                Err(error) => candidates::metrics::search_error(error),
+            },
+        )
+    }
+    pub fn estimate_start(&mut self, read: &Read) -> Result<u64, Error> {
+        candidates::metrics::measure(
+            "candidates.session.estimate_start",
+            "estimate_start",
+            "complete",
+            || self.estimate_start_inner(read),
+            |result| {
+                result
+                    .as_ref()
+                    .map_or_else(candidates::metrics::error, |_| {
+                        ("success", crate::telemetry::Outcome::Success)
+                    })
+            },
+        )
+    }
+    pub fn estimate_append(
+        &mut self,
+        read: &Read,
+        token: u64,
+        offset: u64,
+        entries: Vec<EntryId>,
+    ) -> Result<u64, Error> {
+        candidates::metrics::items("estimate_append", "requested", entries.len());
+        candidates::metrics::measure(
+            "candidates.session.estimate_append",
+            "estimate_append",
+            "selecting",
+            || self.estimate_append_inner(read, token, offset, entries),
+            |result| {
+                result
+                    .as_ref()
+                    .map_or_else(candidates::metrics::error, |_| {
+                        ("success", crate::telemetry::Outcome::Success)
+                    })
+            },
+        )
+    }
+    pub fn estimate_step(
+        &mut self,
+        read: &Read,
+        token: u64,
+        step: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CandidateEstimatePage, Error> {
+        let phase = self
+            .estimate
+            .as_ref()
+            .filter(|value| value.token == token)
+            .map_or("missing", |value| value.phase.label());
+        candidates::metrics::measure(
+            "candidates.session.estimate",
+            "estimate",
+            phase,
+            || {
+                let result = self.estimate_step_inner(read, token, step, stop);
+                if let Ok(page) = &result
+                    && page.phase.label() != phase
+                {
+                    candidates::metrics::phase(page.phase.label());
+                }
+                result
+            },
+            |result| match result {
+                Ok(page) if page.result.is_none() => {
+                    ("progress", crate::telemetry::Outcome::Deferred)
+                }
+                Ok(_) => ("success", crate::telemetry::Outcome::Success),
+                Err(error) => candidates::metrics::error(error),
+            },
+        )
+    }
+    pub fn build(
+        &mut self,
+        read: &Read,
+        step: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CandidateBuildPage, Error> {
+        let phase = self.phase;
+        candidates::metrics::measure(
+            "candidates.session.build",
+            "build",
+            phase.label(),
+            || {
+                let result = self.build_inner(read, step, stop);
+                if let Ok(page) = &result {
+                    if page.phase != phase {
+                        candidates::metrics::phase(page.phase.label());
+                    }
+                    if let Some(summary) = &page.summary {
+                        candidates::metrics::items(
+                            "build",
+                            "candidates",
+                            usize::try_from(summary.candidates).unwrap_or(usize::MAX),
+                        );
+                    }
+                }
+                result
+            },
+            |result| match result {
+                Ok(page) if !page.complete => ("progress", crate::telemetry::Outcome::Deferred),
+                Ok(_) => ("success", crate::telemetry::Outcome::Success),
+                Err(error) => candidates::metrics::error(error),
+            },
+        )
+    }
+    fn lookup_inner(
         &self,
         read: &Read,
         entries: Vec<EntryId>,
@@ -865,7 +1152,7 @@ impl CandidateStage {
             })
             .collect()
     }
-    pub fn rank_start(&mut self, read: &Read, mut spec: CandidateRankSpec) -> Result<u64, Error> {
+    fn rank_start_inner(&mut self, read: &Read, mut spec: CandidateRankSpec) -> Result<u64, Error> {
         self.check(read)?;
         if self.phase != CandidatePhase::Complete
             || !(1..=512).contains(&spec.limit)
@@ -892,8 +1179,10 @@ impl CandidateStage {
                 let candidate = self
                     .get(id)?
                     .and_then(|node| node.candidate)
-                    .filter(|row| Self::included(row, &spec, group_path.as_deref()))
                     .ok_or(Error::Invalid("invalid candidate page cursor"))?;
+                if !self.included(&candidate, &spec, group_path.as_deref())? {
+                    return Err(Error::Invalid("invalid candidate page cursor"));
+                }
                 Some((candidate.indexed.entry.path.clone(), id))
             }
             None => None,
@@ -922,7 +1211,7 @@ impl CandidateStage {
     pub fn has_rank(&self, token: u64) -> bool {
         self.rank.as_ref().is_some_and(|rank| rank.token == token)
     }
-    pub fn rank_step(
+    fn rank_step_inner(
         &mut self,
         read: &Read,
         token: u64,
@@ -954,7 +1243,7 @@ impl CandidateStage {
             let Some(candidate) = &node.candidate else {
                 continue;
             };
-            if !Self::included(candidate, &state.spec, state.group_path.as_deref()) {
+            if !self.included(candidate, &state.spec, state.group_path.as_deref())? {
                 continue;
             }
             total = total
@@ -1079,7 +1368,7 @@ impl CandidateStage {
             .includes(&hit, spec.query.metric, self.reference)
             .then_some(hit)
     }
-    pub fn search_start(
+    fn search_start_inner(
         &mut self,
         read: &Read,
         spec: CandidateSearchSpec,
@@ -1153,7 +1442,7 @@ impl CandidateStage {
             .as_ref()
             .is_some_and(|search| search.token == token)
     }
-    pub fn search_step(
+    fn search_step_inner(
         &mut self,
         read: &Read,
         token: u64,
@@ -1255,7 +1544,7 @@ impl CandidateStage {
         }
         Ok(page)
     }
-    pub fn estimate_start(&mut self, read: &Read) -> Result<u64, Error> {
+    fn estimate_start_inner(&mut self, read: &Read) -> Result<u64, Error> {
         self.check(read)?;
         if self.phase != CandidatePhase::Complete {
             return Err(Error::Invalid("candidate report is not ready"));
@@ -1302,7 +1591,7 @@ impl CandidateStage {
             .as_ref()
             .is_some_and(|estimate| estimate.token == token)
     }
-    pub fn estimate_append(
+    fn estimate_append_inner(
         &mut self,
         read: &Read,
         token: u64,
@@ -1505,6 +1794,7 @@ impl CandidateStage {
                         .map_bounded(&estimate.db, 512, |row| {
                             Ok((row.position, decode::<EstimateObject>(&row.data)?))
                         })?;
+                    candidates::metrics::items("estimate", "objects_fetched", rows.len());
                     for (pos, object) in &rows {
                         cancel(stop)?;
                         position = *pos;
@@ -1549,7 +1839,7 @@ impl CandidateStage {
             result: complete.then_some(total.unwrap_or(Bytes::Known(0))),
         })
     }
-    pub fn estimate_step(
+    fn estimate_step_inner(
         &mut self,
         read: &Read,
         token: u64,
@@ -1583,7 +1873,7 @@ impl CandidateStage {
         self.estimate = Some(estimate);
         result
     }
-    pub fn build(
+    fn build_inner(
         &mut self,
         read: &Read,
         step: u64,

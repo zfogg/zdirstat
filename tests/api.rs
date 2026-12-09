@@ -1891,6 +1891,11 @@ async fn candidate_sessions_group_search_and_estimate_from_complete_pinned_repor
     }
     fs::hard_link(cache.join("item-0000.pyc"), root.join("alias.pyc")).unwrap();
     fs::hard_link(cache.join("item-0001.pyc"), temp.path().join("outside.pyc")).unwrap();
+    let scoped_dir = cache.join("subdir");
+    fs::create_dir_all(scoped_dir.join(".next")).unwrap();
+    fs::write(scoped_dir.join("inside.pyc"), b"cache").unwrap();
+    fs::write(scoped_dir.join(".next/child.js"), b"build").unwrap();
+
     fs::write(root.join("ordinary.txt"), b"outside").unwrap();
     let index = Index::open(temp.path().join("db")).unwrap();
     let scan = || {
@@ -1913,6 +1918,24 @@ async fn candidate_sessions_group_search_and_estimate_from_complete_pinned_repor
         .candidates()
         .iter()
         .find(|row| row.path == root.join("alias.pyc"))
+        .unwrap()
+        .id;
+    let inside = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join("inside.pyc"))
+        .unwrap()
+        .id;
+    let nested_group = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join(".next"))
+        .unwrap()
+        .id;
+    let nested_child = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join(".next/child.js"))
         .unwrap()
         .id;
     let group_members: Vec<_> = baseline.members(group).iter().map(|row| row.id).collect();
@@ -2011,6 +2034,50 @@ async fn candidate_sessions_group_search_and_estimate_from_complete_pinned_repor
         top.candidates
             .iter()
             .any(|row| row.indexed.entry.id == group)
+    );
+    let mut scoped_spec = spec(None);
+    scoped_spec.scope = Some(scoped_dir.clone());
+    let promoted = ranked(&client, &session.session, scoped_spec.clone()).await;
+    let promoted_ids = promoted
+        .candidates
+        .iter()
+        .map(|row| row.indexed.entry.id)
+        .collect::<Vec<_>>();
+    assert_eq!(promoted_ids.len(), 2);
+    assert!(promoted_ids.contains(&inside) && promoted_ids.contains(&nested_group));
+    assert!(!promoted_ids.contains(&nested_child));
+    assert!(
+        promoted
+            .candidates
+            .iter()
+            .all(|row| row.group == Some(group))
+    );
+    scoped_spec.limit = 1;
+    let first_scoped = ranked(&client, &session.session, scoped_spec.clone()).await;
+    assert_eq!(first_scoped.total, 2);
+    let mut next_scoped = scoped_spec.clone();
+    next_scoped.after = first_scoped.next;
+    let second_scoped = ranked(&client, &session.session, next_scoped).await;
+    assert_eq!(
+        [
+            first_scoped.candidates[0].indexed.entry.id,
+            second_scoped.candidates[0].indexed.entry.id
+        ],
+        promoted_ids.as_slice()
+    );
+    let mut last_scoped = scoped_spec.clone();
+    last_scoped.last = true;
+    let last_scoped = ranked(&client, &session.session, last_scoped).await;
+    let mut before_scoped = scoped_spec;
+    before_scoped.before = last_scoped.previous;
+    assert_eq!(
+        ranked(&client, &session.session, before_scoped)
+            .await
+            .candidates[0]
+            .indexed
+            .entry
+            .id,
+        promoted_ids[0]
     );
     let mut members = Vec::new();
     let mut request = spec(Some(group));

@@ -22,14 +22,21 @@ struct Session {
     watermark: Revision,
     touched: Instant,
     stage: Arc<Mutex<CandidateStage>>,
+    _active: crate::operation_metrics::Active<'static>,
 }
 #[derive(Default)]
 pub(super) struct Sessions(Mutex<HashMap<String, Session>>);
 impl Sessions {
     pub fn insert(&self, stage: CandidateStage, watermark: Revision) -> Result<String, Failure> {
         let mut sessions = self.0.lock().map_err(|_| Failure::Internal)?;
+        let before = sessions.len();
         sessions.retain(|_, s| s.touched.elapsed() < TTL || Arc::strong_count(&s.stage) > 1);
+        let expired = before - sessions.len();
+        if expired > 0 {
+            crate::candidates::metrics::session_event("expired", expired as u64);
+        }
         if sessions.len() >= MAX_SESSIONS {
+            crate::candidates::metrics::session_event("capacity", 1);
             return Err(Failure::CandidateSessionLimit);
         }
         let id = loop {
@@ -49,30 +56,33 @@ impl Sessions {
                 watermark,
                 touched: Instant::now(),
                 stage: Arc::new(Mutex::new(stage)),
+                _active: crate::candidates::metrics::session(),
             },
         );
+        crate::candidates::metrics::session_event("opened", 1);
         Ok(id)
     }
     pub fn get(&self, id: &str) -> Result<Arc<Mutex<CandidateStage>>, Failure> {
         let mut sessions = self.0.lock().map_err(|_| Failure::Internal)?;
-        let session = sessions
-            .get_mut(id)
-            .ok_or(Failure::MissingCandidateSession)?;
+        let Some(session) = sessions.get_mut(id) else {
+            crate::candidates::metrics::session_event("missing", 1);
+            return Err(Failure::MissingCandidateSession);
+        };
         if session.touched.elapsed() >= TTL && Arc::strong_count(&session.stage) == 1 {
             sessions.remove(id);
+            crate::candidates::metrics::session_event("expired", 1);
             return Err(Failure::MissingCandidateSession);
         }
         session.touched = Instant::now();
         Ok(Arc::clone(&session.stage))
     }
     pub fn remove(&self, id: &str) -> Result<Revision, Failure> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| Failure::Internal)?
-            .remove(id)
-            .ok_or(Failure::MissingCandidateSession)?
-            .watermark)
+        let Some(session) = self.0.lock().map_err(|_| Failure::Internal)?.remove(id) else {
+            crate::candidates::metrics::session_event("missing", 1);
+            return Err(Failure::MissingCandidateSession);
+        };
+        crate::candidates::metrics::session_event("closed", 1);
+        Ok(session.watermark)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

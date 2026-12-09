@@ -236,8 +236,11 @@ whole source root so that sibling markers, inherited context and hard-link evide
 report. It stages data beside the index. Scan issues are overlaid in the same order as indexed snapshots;
 missing root scan evidence or legacy issue reports exceeding the index's 32 MiB/4,096-report limits
 return HTTP 422 `candidate_evidence_unavailable`. The session never substitutes an empty issue list.
-Existing report blobs are decoded at session start within those limits; the effective issue paths are
-spilled to disk, and ancestor resolution runs in bounded build steps.
+Existing report blobs are decoded at session start within those limits; two starts can decode at once.
+Cancellation is checked between reports, issues and ancestor checks; decoding an individual bounded
+blob is not interruptible. Overlay replacement uses ancestor lookups instead of repeatedly scanning all
+prior issues. Effective issue paths are spilled to disk, and ancestor resolution runs in bounded build
+steps.
 
 Call `/v1/candidate-session/build` with `session` and `step: 0`, then follow `next_step`. Each step
 processes at most 512 issues or index/stage rows through issue resolution, ingest, top-down rule and
@@ -251,7 +254,8 @@ results.
 `/v1/candidate-session/rank-start` takes `session` and `spec` with `group`, optional native `scope`,
 mutually exclusive `after` and `before` candidate IDs, `last`, and `limit` from 1 to 512. A null group
 lists top-level candidates; a group ID lists all descendant candidate rows. Scope filters the full-root
-report without changing group ownership. `/v1/candidate-session/rank` takes the returned token and
+report without changing group ownership. At the scoped top level, a candidate whose full-root group lies
+outside the scope is displayed; descendants of an in-scope group remain under that group. `/v1/candidate-session/rank` takes the returned token and
 `offset: 0`, then follows `next_offset` until `result` is present. Results are in native path order and
 contain `candidates`, `next`, `previous`, and the complete filtered `total`. No partial window is exposed.
 `/v1/candidate-session/lookup` takes up to 512 IDs and optional scope, returning one ordered row per ID
