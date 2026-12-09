@@ -13,6 +13,7 @@ pub mod input;
 mod live;
 mod map_input;
 mod native_open;
+pub mod paged_interest;
 mod paged_live;
 pub mod paged_projection;
 pub mod paged_refresh;
