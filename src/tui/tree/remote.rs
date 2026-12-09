@@ -37,6 +37,7 @@ pub struct SearchFetch {
     pub generation: u64,
     pub revision: Revision,
     pub root: PathBuf,
+    pub browse: EntryId,
     pub query: TreeQuery,
 }
 
@@ -93,6 +94,7 @@ pub enum RemoteRow<'a> {
 }
 
 pub struct RemoteTree {
+    source_root: PathBuf,
     root_path: PathBuf,
     revision: Revision,
     generation: u64,
@@ -117,8 +119,23 @@ pub struct RemoteTree {
 
 impl RemoteTree {
     pub fn new(root: Entry, revision: Revision, metric: ByteMetric) -> Self {
+        Self::new_in_root(root.path.clone(), root, revision, metric)
+            .expect("the indexed root is its own browse root")
+    }
+
+    /// The indexed source root can contain a more deeply nested browse root.
+    pub fn new_in_root(
+        source_root: PathBuf,
+        root: Entry,
+        revision: Revision,
+        metric: ByteMetric,
+    ) -> Result<Self, FetchError> {
+        if root.kind != EntryKind::Directory || !root.path.starts_with(&source_root) {
+            return Err(FetchError::InvalidPage);
+        }
         let root_id = root.id;
-        Self {
+        Ok(Self {
+            source_root,
             root_path: root.path.clone(),
             revision,
             generation: 0,
@@ -139,7 +156,7 @@ impl RemoteTree {
             recursive: BTreeSet::new(),
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
-        }
+        })
     }
 
     pub fn revision(&self) -> Revision {
@@ -207,7 +224,8 @@ impl RemoteTree {
         self.search_request = (!self.search_ready).then(|| SearchFetch {
             generation: self.generation,
             revision,
-            root: self.root_path.clone(),
+            root: self.source_root.clone(),
+            browse: self.root,
             query: self.query.clone(),
         });
         Ok(())
@@ -299,7 +317,7 @@ impl RemoteTree {
                 let request = DirectoryFetch {
                     generation: self.generation,
                     revision: self.revision,
-                    root: self.root_path.clone(),
+                    root: self.source_root.clone(),
                     directory,
                     after: state.next,
                     sort: self.sort,
@@ -329,7 +347,7 @@ impl RemoteTree {
     ) -> Result<(), FetchError> {
         if request.generation != self.generation
             || request.revision != self.revision
-            || request.root != self.root_path
+            || request.root != self.source_root
             || page.revision != self.revision
         {
             return Err(FetchError::Stale);
@@ -675,7 +693,8 @@ impl RemoteTree {
                 self.search_request = (!self.search_ready).then(|| SearchFetch {
                     generation: self.generation,
                     revision: self.revision,
-                    root: self.root_path.clone(),
+                    root: self.source_root.clone(),
+                    browse: self.root,
                     query: self.query.clone(),
                 });
                 if self.search_ready
