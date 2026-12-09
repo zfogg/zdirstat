@@ -67,6 +67,7 @@ mod tests;
 
 mod saved_sources;
 mod source_proofs;
+mod type_marks;
 
 #[derive(Default)]
 struct Workspace {
@@ -128,6 +129,7 @@ struct Workspace {
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
     tree_search: Option<TreeSearchJob>,
     tree_rebuild_after: Option<Revision>,
+    type_marks: type_marks::TypeMarks,
     type_worker: Option<crate::file_type::RankedTypeWorker>,
     type_pending: Option<TypePending>,
     type_cursors: Option<(Option<crate::api::TypeKey>, Option<crate::api::TypeKey>)>,
@@ -183,6 +185,7 @@ struct LoopObservation {
     review_targets: Option<u64>,
     types_ready: bool,
     types_marked: usize,
+    type_mark_revisions: Vec<Option<Revision>>,
     review_reasons: Vec<String>,
     review_docker: Option<u64>,
     multi_handoff_blocked: bool,
@@ -3550,6 +3553,7 @@ where
                     .as_ref()
                     .and_then(|map| map.types.as_ref())
                     .map_or(0, |types| types.marked_keys().count()),
+                type_mark_revisions: workspace.type_marks.revisions(),
                 review_reasons: workspace
                     .indexed_review
                     .as_ref()
@@ -5097,6 +5101,17 @@ where
         } else {
             None
         };
+        let previous_type_marks = app.as_ref().and_then(|map| {
+            let panel = map.types.as_ref()?;
+            Some((
+                panel.mark_generation(),
+                panel.index().scope().clone(),
+                panel
+                    .marked_keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            ))
+        });
         let outcome = metrics::input(pane, kind, || {
             Ok::<_, FrameError>(if let Some(app) = &mut app {
                 app.event(event, body, aspect)?
@@ -5114,6 +5129,35 @@ where
                 Outcome::Redraw
             })
         })?;
+        if let (Some(workspace), Some(map), Some((generation, scope, before))) =
+            (&mut workspace, &app, previous_type_marks)
+            && let Some(panel) = map.types.as_ref()
+            && panel.mark_generation() != generation
+            && panel.index().scope() == &scope
+        {
+            let after = panel.marked_keys().cloned().collect();
+            let frame = workspace.displayed_page.as_ref().filter(|frame| {
+                map.revision == Some(frame.page.watermark)
+                    && scope.revision == map.revision
+                    && frame.snapshot.root().path == scope.source
+                    && frame.snapshot.root().object == scope.source_object
+                    && frame.snapshot.entry(scope.root).is_some_and(|browse| {
+                        browse.path == scope.browse_path && browse.object == scope.browse_object
+                    })
+                    && workspace.paged.as_ref().is_some_and(|feed| {
+                        let view = feed.view.borrow();
+                        multi_feed_ready(feed, &view, frame.page.watermark, frame)
+                    })
+            });
+            workspace.type_marks.update(
+                &scope.source,
+                &scope.browse_path,
+                &before,
+                &after,
+                frame,
+                scope.root,
+            );
+        }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(feed) = &workspace.paged
             && let Some(previous) = previous_state
