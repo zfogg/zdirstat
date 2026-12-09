@@ -1829,6 +1829,7 @@ mod paged_host_races {
                 .is_some_and(|message| message.contains("unresolved history"))
                 && !state.capture_open
         });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
