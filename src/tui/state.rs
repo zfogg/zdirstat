@@ -269,6 +269,36 @@ impl PagedHistory {
         Ok(entries.into_values().collect())
     }
 
+    /// Add the visible directory, selection, groups, and promoted roots to
+    /// same-watermark history evidence without treating absent entries as gone.
+    pub fn view_interests_at(
+        &self,
+        state: &MapState,
+        snapshot: &Snapshot,
+        revision: Revision,
+    ) -> Result<Vec<Entry>, HistoryError> {
+        let mut entries: std::collections::BTreeMap<_, _> = self
+            .interests_at(revision)?
+            .into_iter()
+            .map(|entry| (entry.id, entry))
+            .collect();
+        let visible = Self::capture(state, snapshot, self.cursor, revision)?;
+        for identity in visible.identities {
+            if identity.object.is_none() {
+                return Err(HistoryError::UnresolvedEntry(identity.id));
+            }
+            if let Some(old) = entries.insert(identity.id, identity.entry.clone())
+                && old != identity.entry
+            {
+                return Err(HistoryError::ReplacedEntry(identity.id));
+            }
+            if entries.len() > super::paged_projection::MAX_TRACKED {
+                return Err(HistoryError::TooManyInterests);
+            }
+        }
+        Ok(entries.into_values().collect())
+    }
+
     /// Set the cursor from the request associated with the displayed frame.
     pub fn set_cursor(&mut self, cursor: HistoryCursor) {
         self.cursor = cursor;
@@ -1099,7 +1129,9 @@ mod paged_history_tests {
         let mut history = PagedHistory::default();
         history.record(&state, &snapshot, Revision(7)).unwrap();
         history.record(&state, &snapshot, Revision(7)).unwrap();
-        let entries = history.interests_at(Revision(7)).unwrap();
+        let entries = history
+            .view_interests_at(&state, &snapshot, Revision(7))
+            .unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.contains(&file));
         assert_eq!(
