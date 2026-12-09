@@ -827,7 +827,7 @@ mod tests {
         .unwrap();
         let address = listener
             .addresses()
-            .into_iter()
+            .iter()
             .find(|address| address.is_ipv4())
             .unwrap();
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
