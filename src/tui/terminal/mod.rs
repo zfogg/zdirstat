@@ -1025,6 +1025,431 @@ fn event_loop<R: FrameSource>(
     result.and(finished.map_err(Into::into))
 }
 
+fn accept_paged_view<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    next: PagedView,
+    pane: &'static str,
+    dirty: &mut bool,
+) -> Result<bool, FrameError> {
+    let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
+        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed_frame
+        && let Some(frame) = &next.frame
+        && workspace.page_seek.is_none()
+        && workspace.refresh_probe.is_none()
+        && workspace
+            .pending_page
+            .as_ref()
+            .is_none_or(|request| request == &frame.request)
+    {
+        let snapshot = Arc::new(frame.snapshot.clone());
+        let transition = workspace.page_transition.take();
+        if transition.is_some() {
+            workspace.refresh_page = None;
+            workspace.refresh_blocked = None;
+        }
+        if transition.is_none()
+            && let Some(map) = &mut *app
+            && map.revision != Some(frame.page.watermark)
+        {
+            use super::paged_refresh::{PagedRefresh, RefreshDecision, SelectionEvidence};
+            let pending = workspace.refresh_page.take();
+            let plan = pending.as_ref().map(|pending| &pending.plan);
+            let owned_plan = if plan.is_none() {
+                PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark)
+            } else {
+                None
+            };
+            let plan = plan.or(owned_plan.as_ref());
+            let evidence = pending
+                .as_ref()
+                .map_or(SelectionEvidence::Unchecked, |pending| {
+                    SelectionEvidence::Found {
+                        revision: frame.page.watermark,
+                        entry: &pending.entry,
+                    }
+                });
+            let decision = plan
+                .filter(|plan| plan.still_matches(&map.state, &map.snapshot))
+                .map(|plan| plan.decide(&snapshot, frame.page.watermark, evidence));
+            match decision {
+                Some(RefreshDecision::Apply) => {
+                    workspace.refresh_blocked = None;
+                    map.replace_paged_snapshot(Arc::clone(&snapshot))
+                }
+                Some(RefreshDecision::ApplyWithoutSelection) => {
+                    workspace.refresh_blocked = None;
+                    map.state.clear_selection();
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                }
+                Some(RefreshDecision::Seek {
+                    directory,
+                    selection,
+                }) if pending.is_none() => {
+                    if let (Some(plan), Some(client)) = (owned_plan, workspace.client.clone()) {
+                        let root = frame.snapshot.root().path.clone();
+                        let revision = frame.page.watermark;
+                        workspace.refresh_probe = Some(RefreshProbeJob {
+                            plan,
+                            candidate: Arc::clone(frame),
+                            job: Job::start(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|runtime| {
+                                        runtime
+                                            .block_on(paged_live::refresh_probe(
+                                                &client, &root, directory, selection, revision,
+                                            ))
+                                            .map_err(|error| error.to_string())
+                                    })
+                            })?,
+                        });
+                        workspace.file_message = Some("Locating the selected path…".into());
+                    }
+                    workspace.paged_view = next;
+                    *dirty = true;
+                    return Ok(true);
+                }
+                Some(RefreshDecision::Unavailable) => {
+                    workspace.file_message =
+                        Some("Indexed view cannot yet restore this group or root".into());
+                    workspace.refresh_blocked = pending.map(|pending| pending.plan).or(owned_plan);
+                    workspace.pending_page = None;
+                    workspace.paged_view = next;
+                    *dirty = true;
+                    return Ok(true);
+                }
+                _ => {
+                    workspace.file_message =
+                        Some("Indexed view changed; refreshing selection…".into());
+                    if let Some(feed) = &workspace.paged {
+                        feed.refresh();
+                    }
+                    workspace.paged_view = next;
+                    *dirty = true;
+                    return Ok(true);
+                }
+            }
+        }
+        let result = match (transition.clone(), &mut *app) {
+            (Some(transition), Some(map)) => {
+                let current = map.shared_snapshot();
+                let result = match transition.clone() {
+                    PageTransition::Install {
+                        directory,
+                        revision,
+                        promote: true,
+                    } => workspace.page_history.install_promoted(
+                        &mut map.state,
+                        &current,
+                        &snapshot,
+                        directory,
+                        revision,
+                        frame.page.watermark,
+                    ),
+                    PageTransition::Install {
+                        directory,
+                        revision,
+                        promote: false,
+                    } => workspace.page_history.install(
+                        &mut map.state,
+                        &current,
+                        &snapshot,
+                        directory,
+                        revision,
+                        frame.page.watermark,
+                    ),
+                    PageTransition::Restore { direction, target } => {
+                        workspace.page_history.restore(
+                            &mut map.state,
+                            &current,
+                            &snapshot,
+                            direction,
+                            &target,
+                            frame.page.watermark,
+                        )
+                    }
+                    PageTransition::Search {
+                        revision,
+                        ref entry,
+                    } => {
+                        if frame.page.watermark != revision {
+                            Err(super::HistoryError::StaleRevision)
+                        } else if !snapshot.entry(entry.id).is_some_and(|candidate| {
+                            candidate.path == entry.path
+                                && candidate.kind == entry.kind
+                                && candidate.object == entry.object
+                                && candidate.created_at == entry.created_at
+                        }) {
+                            Err(super::HistoryError::MissingEntry(entry.id))
+                        } else {
+                            workspace.page_history.install(
+                                &mut map.state,
+                                &current,
+                                &snapshot,
+                                entry.parent.unwrap_or(entry.id),
+                                revision,
+                                frame.page.watermark,
+                            )
+                        }
+                    }
+                };
+                if result.is_ok() {
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                    if let PageTransition::Search { entry, .. } = transition {
+                        map.jump(entry.id);
+                    }
+                }
+                result
+            }
+            (None, _) => Ok(()),
+            (Some(_), None) => Err(super::HistoryError::Empty),
+        };
+        match result {
+            Ok(()) => {
+                workspace.page_history.set_cursor(super::HistoryCursor {
+                    after: frame.effective_request.after,
+                    before: frame.effective_request.before,
+                });
+                live_state.snapshot = Some(snapshot);
+                live_state.revision = Some(frame.page.watermark);
+                workspace.displayed_page = Some(Arc::clone(frame));
+                workspace.page_loading = false;
+                workspace.pending_page = None;
+                if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
+                    workspace.file_message = None;
+                }
+            }
+            Err(super::HistoryError::MissingEntry(id))
+                if matches!(&transition, Some(PageTransition::Restore { target, .. }) if target.selection == Some(id))
+                    && let (Some(PageTransition::Restore { target, .. }), Some(client)) =
+                        (&transition, workspace.client.clone()) =>
+            {
+                let root = frame.snapshot.root().path.clone();
+                let directory = target.directory;
+                let revision = target.revision;
+                workspace.page_transition = transition;
+                let candidate = Arc::clone(frame);
+                workspace.page_seek = Some(PageSeek {
+                    candidate,
+                    job: Job::start(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())
+                            .and_then(|runtime| {
+                                runtime
+                                    .block_on(paged_live::seek_child(
+                                        &client, &root, directory, id, revision,
+                                    ))
+                                    .map_err(|error| error.to_string())
+                            })
+                    })?,
+                });
+                workspace.file_message = Some("Locating saved selection…".into());
+            }
+            Err(error) => {
+                workspace.file_message =
+                    Some(format!("Page changed; retry navigation ({error:?})"));
+                if let (Some(feed), Some(current)) = (&workspace.paged, &workspace.displayed_page) {
+                    let request = current.effective_request.clone();
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_loading = true;
+                } else {
+                    workspace.pending_page = None;
+                    workspace.page_loading = false;
+                }
+            }
+        }
+    }
+    live_state.connected = next.connected;
+    live_state.catching_up = next.refreshing;
+    live_state.problem = next.problem.clone();
+    live_state.refresh_problem = next.refresh_problem.clone();
+    live_state.progress = next.progress.clone();
+    workspace.paged_view = next;
+    metrics::invalidate(dirty, pane);
+    Ok(false)
+}
+
+fn poll_refresh_probe<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    dirty: &mut bool,
+) -> Result<(), FrameError> {
+    if let Some(probe) = &workspace.refresh_probe
+        && let Some(result) = probe.job.poll()?
+    {
+        let probe = workspace
+            .refresh_probe
+            .take()
+            .expect("polled refresh probe");
+        if workspace.page_transition.is_some() {
+            // Its frame may have arrived while the probe was pending.
+            if let Some(feed) = &workspace.paged {
+                feed.refresh();
+            }
+        } else if let Some(map) = &mut *app
+            && probe.plan.still_matches(&map.state, &map.snapshot)
+            && let Ok(resolved) = result
+        {
+            use super::paged_refresh::{RefreshDecision, SelectionEvidence};
+            let revision = probe.candidate.page.watermark;
+            let evidence = resolved
+                .entry
+                .as_ref()
+                .map_or(SelectionEvidence::Missing { revision }, |entry| {
+                    SelectionEvidence::Found { revision, entry }
+                });
+            match probe
+                .plan
+                .decide(&probe.candidate.snapshot, revision, evidence)
+            {
+                RefreshDecision::ApplyWithoutSelection => {
+                    map.state.clear_selection();
+                    let snapshot = Arc::new(probe.candidate.snapshot.clone());
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                    live_state.snapshot = Some(snapshot);
+                    live_state.revision = Some(revision);
+                    workspace.page_history.set_cursor(super::HistoryCursor {
+                        after: probe.candidate.effective_request.after,
+                        before: probe.candidate.effective_request.before,
+                    });
+                    workspace.displayed_page = Some(probe.candidate);
+                    workspace.file_message = None;
+                    if workspace
+                        .paged_view
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.page.watermark.0 > revision.0)
+                        && let Some(feed) = &workspace.paged
+                    {
+                        feed.refresh();
+                    }
+                }
+                RefreshDecision::Seek { .. } => {
+                    if let (Some(entry), Some(request), Some(feed)) =
+                        (resolved.entry, resolved.request, &workspace.paged)
+                    {
+                        feed.navigate(request.clone());
+                        workspace.pending_page = Some(request);
+                        workspace.refresh_page = Some(RefreshPage {
+                            plan: probe.plan,
+                            entry,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(feed) = &workspace.paged {
+            feed.refresh();
+        }
+        *dirty = true;
+    }
+    Ok(())
+}
+
+fn poll_page_seek<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    dirty: &mut bool,
+) -> Result<(), FrameError> {
+    if let Some(seek) = &workspace.page_seek
+        && let Some(result) = seek.job.poll()?
+    {
+        let candidate = Arc::clone(&seek.candidate);
+        workspace.page_seek = None;
+        let mut restored = false;
+        if matches!(&result, Ok(paged_live::SeekResult::Missing))
+            && let Some(PageTransition::Restore { direction, target }) = &workspace.page_transition
+            && let Some(map) = &mut *app
+        {
+            let current = map.shared_snapshot();
+            let snapshot = Arc::new(candidate.snapshot.clone());
+            if workspace
+                .page_history
+                .restore_without_selection(
+                    &mut map.state,
+                    &current,
+                    &snapshot,
+                    *direction,
+                    target,
+                    candidate.page.watermark,
+                )
+                .is_ok()
+            {
+                map.replace_paged_snapshot(Arc::clone(&snapshot));
+                workspace.page_history.set_cursor(super::HistoryCursor {
+                    after: candidate.effective_request.after,
+                    before: candidate.effective_request.before,
+                });
+                live_state.snapshot = Some(snapshot);
+                live_state.revision = Some(candidate.page.watermark);
+                let restored_revision = candidate.page.watermark;
+                workspace.displayed_page = Some(candidate);
+                workspace.page_transition = None;
+                workspace.pending_page = None;
+                workspace.page_loading = false;
+                workspace.file_message = Some("Saved selection was removed".into());
+                if workspace
+                    .paged_view
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.watermark.0 > restored_revision.0)
+                    && let Some(feed) = &workspace.paged
+                {
+                    feed.refresh();
+                }
+                restored = true;
+            }
+        }
+        match result {
+            _ if restored => {}
+            Ok(paged_live::SeekResult::Found(request)) => {
+                if let Some(feed) = &workspace.paged {
+                    feed.navigate(request.clone());
+                }
+                workspace.pending_page = Some(request);
+                workspace.page_loading = true;
+            }
+            result => {
+                workspace.page_transition = None;
+                workspace.file_message = Some(match result {
+                    Ok(paged_live::SeekResult::Missing) => {
+                        "Saved selection was removed; history cannot be restored".into()
+                    }
+                    Ok(paged_live::SeekResult::Moved) => {
+                        "Saved selection moved to another directory".into()
+                    }
+                    Err(error) => format!("Cannot locate saved selection: {error}"),
+                    Ok(paged_live::SeekResult::Found(_)) => unreachable!(),
+                });
+                if let (Some(feed), Some(current)) = (&workspace.paged, &workspace.displayed_page) {
+                    let request = current.effective_request.clone();
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_loading = true;
+                } else {
+                    workspace.pending_page = None;
+                    workspace.page_loading = false;
+                }
+            }
+        }
+        *dirty = true;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The session and single reader are shared by every route"
@@ -1079,258 +1504,9 @@ fn event_loop_inner<R: FrameSource>(
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             let next = feed.view.borrow_and_update().clone();
-            let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
-                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-                (None, None) => false,
-                _ => true,
-            };
-            if changed_frame
-                && let Some(frame) = &next.frame
-                && workspace.page_seek.is_none()
-                && workspace.refresh_probe.is_none()
-                && workspace
-                    .pending_page
-                    .as_ref()
-                    .is_none_or(|request| request == &frame.request)
-            {
-                let snapshot = Arc::new(frame.snapshot.clone());
-                let transition = workspace.page_transition.take();
-                if transition.is_some() {
-                    workspace.refresh_page = None;
-                    workspace.refresh_blocked = None;
-                }
-                if transition.is_none()
-                    && let Some(map) = &mut app
-                    && map.revision != Some(frame.page.watermark)
-                {
-                    use super::paged_refresh::{PagedRefresh, RefreshDecision, SelectionEvidence};
-                    let pending = workspace.refresh_page.take();
-                    let plan = pending.as_ref().map(|pending| &pending.plan);
-                    let owned_plan = if plan.is_none() {
-                        PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark)
-                    } else {
-                        None
-                    };
-                    let plan = plan.or(owned_plan.as_ref());
-                    let evidence =
-                        pending
-                            .as_ref()
-                            .map_or(SelectionEvidence::Unchecked, |pending| {
-                                SelectionEvidence::Found {
-                                    revision: frame.page.watermark,
-                                    entry: &pending.entry,
-                                }
-                            });
-                    let decision = plan
-                        .filter(|plan| plan.still_matches(&map.state, &map.snapshot))
-                        .map(|plan| plan.decide(&snapshot, frame.page.watermark, evidence));
-                    match decision {
-                        Some(RefreshDecision::Apply) => {
-                            workspace.refresh_blocked = None;
-                            map.replace_paged_snapshot(Arc::clone(&snapshot))
-                        }
-                        Some(RefreshDecision::ApplyWithoutSelection) => {
-                            workspace.refresh_blocked = None;
-                            map.state.clear_selection();
-                            map.replace_paged_snapshot(Arc::clone(&snapshot));
-                        }
-                        Some(RefreshDecision::Seek {
-                            directory,
-                            selection,
-                        }) if pending.is_none() => {
-                            if let (Some(plan), Some(client)) =
-                                (owned_plan, workspace.client.clone())
-                            {
-                                let root = frame.snapshot.root().path.clone();
-                                let revision = frame.page.watermark;
-                                workspace.refresh_probe = Some(RefreshProbeJob {
-                                    plan,
-                                    candidate: Arc::clone(frame),
-                                    job: Job::start(move || {
-                                        tokio::runtime::Builder::new_current_thread()
-                                            .enable_all()
-                                            .build()
-                                            .map_err(|error| error.to_string())
-                                            .and_then(|runtime| {
-                                                runtime
-                                                    .block_on(paged_live::refresh_probe(
-                                                        &client, &root, directory, selection,
-                                                        revision,
-                                                    ))
-                                                    .map_err(|error| error.to_string())
-                                            })
-                                    })?,
-                                });
-                                workspace.file_message = Some("Locating the selected path…".into());
-                            }
-                            workspace.paged_view = next;
-                            dirty = true;
-                            continue;
-                        }
-                        Some(RefreshDecision::Unavailable) => {
-                            workspace.file_message =
-                                Some("Indexed view cannot yet restore this group or root".into());
-                            workspace.refresh_blocked =
-                                pending.map(|pending| pending.plan).or(owned_plan);
-                            workspace.pending_page = None;
-                            workspace.paged_view = next;
-                            dirty = true;
-                            continue;
-                        }
-                        _ => {
-                            workspace.file_message =
-                                Some("Indexed view changed; refreshing selection…".into());
-                            if let Some(feed) = &workspace.paged {
-                                feed.refresh();
-                            }
-                            workspace.paged_view = next;
-                            dirty = true;
-                            continue;
-                        }
-                    }
-                }
-                let result = match (transition.clone(), &mut app) {
-                    (Some(transition), Some(map)) => {
-                        let current = map.shared_snapshot();
-                        let result = match transition.clone() {
-                            PageTransition::Install {
-                                directory,
-                                revision,
-                                promote: true,
-                            } => workspace.page_history.install_promoted(
-                                &mut map.state,
-                                &current,
-                                &snapshot,
-                                directory,
-                                revision,
-                                frame.page.watermark,
-                            ),
-                            PageTransition::Install {
-                                directory,
-                                revision,
-                                promote: false,
-                            } => workspace.page_history.install(
-                                &mut map.state,
-                                &current,
-                                &snapshot,
-                                directory,
-                                revision,
-                                frame.page.watermark,
-                            ),
-                            PageTransition::Restore { direction, target } => {
-                                workspace.page_history.restore(
-                                    &mut map.state,
-                                    &current,
-                                    &snapshot,
-                                    direction,
-                                    &target,
-                                    frame.page.watermark,
-                                )
-                            }
-                            PageTransition::Search {
-                                revision,
-                                ref entry,
-                            } => {
-                                if frame.page.watermark != revision {
-                                    Err(super::HistoryError::StaleRevision)
-                                } else if !snapshot.entry(entry.id).is_some_and(|candidate| {
-                                    candidate.path == entry.path
-                                        && candidate.kind == entry.kind
-                                        && candidate.object == entry.object
-                                        && candidate.created_at == entry.created_at
-                                }) {
-                                    Err(super::HistoryError::MissingEntry(entry.id))
-                                } else {
-                                    workspace.page_history.install(
-                                        &mut map.state,
-                                        &current,
-                                        &snapshot,
-                                        entry.parent.unwrap_or(entry.id),
-                                        revision,
-                                        frame.page.watermark,
-                                    )
-                                }
-                            }
-                        };
-                        if result.is_ok() {
-                            map.replace_paged_snapshot(Arc::clone(&snapshot));
-                            if let PageTransition::Search { entry, .. } = transition {
-                                map.jump(entry.id);
-                            }
-                        }
-                        result
-                    }
-                    (None, _) => Ok(()),
-                    (Some(_), None) => Err(super::HistoryError::Empty),
-                };
-                match result {
-                    Ok(()) => {
-                        workspace.page_history.set_cursor(super::HistoryCursor {
-                            after: frame.effective_request.after,
-                            before: frame.effective_request.before,
-                        });
-                        live_state.snapshot = Some(snapshot);
-                        live_state.revision = Some(frame.page.watermark);
-                        workspace.displayed_page = Some(Arc::clone(frame));
-                        workspace.page_loading = false;
-                        workspace.pending_page = None;
-                        if workspace.file_message.as_deref() == Some("Loading indexed directory…")
-                        {
-                            workspace.file_message = None;
-                        }
-                    }
-                    Err(super::HistoryError::MissingEntry(id))
-                        if matches!(&transition, Some(PageTransition::Restore { target, .. }) if target.selection == Some(id))
-                            && let (Some(PageTransition::Restore { target, .. }), Some(client)) =
-                                (&transition, workspace.client.clone()) =>
-                    {
-                        let root = frame.snapshot.root().path.clone();
-                        let directory = target.directory;
-                        let revision = target.revision;
-                        workspace.page_transition = transition;
-                        let candidate = Arc::clone(frame);
-                        workspace.page_seek = Some(PageSeek {
-                            candidate,
-                            job: Job::start(move || {
-                                tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|runtime| {
-                                        runtime
-                                            .block_on(paged_live::seek_child(
-                                                &client, &root, directory, id, revision,
-                                            ))
-                                            .map_err(|error| error.to_string())
-                                    })
-                            })?,
-                        });
-                        workspace.file_message = Some("Locating saved selection…".into());
-                    }
-                    Err(error) => {
-                        workspace.file_message =
-                            Some(format!("Page changed; retry navigation ({error:?})"));
-                        if let (Some(feed), Some(current)) =
-                            (&workspace.paged, &workspace.displayed_page)
-                        {
-                            let request = current.effective_request.clone();
-                            feed.navigate(request.clone());
-                            workspace.pending_page = Some(request);
-                            workspace.page_loading = true;
-                        } else {
-                            workspace.pending_page = None;
-                            workspace.page_loading = false;
-                        }
-                    }
-                }
+            if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
+                continue;
             }
-            live_state.connected = next.connected;
-            live_state.catching_up = next.refreshing;
-            live_state.problem = next.problem.clone();
-            live_state.refresh_problem = next.refresh_problem.clone();
-            live_state.progress = next.progress.clone();
-            workspace.paged_view = next;
-            metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace
             && let Some(seek) = &workspace.search_seek
@@ -1359,162 +1535,11 @@ fn event_loop_inner<R: FrameSource>(
             }
             dirty = true;
         }
-        if let Some(workspace) = &mut workspace
-            && let Some(probe) = &workspace.refresh_probe
-            && let Some(result) = probe.job.poll()?
-        {
-            let probe = workspace
-                .refresh_probe
-                .take()
-                .expect("polled refresh probe");
-            if workspace.page_transition.is_some() {
-                // Its frame may have arrived while the probe was pending.
-                if let Some(feed) = &workspace.paged {
-                    feed.refresh();
-                }
-            } else if let Some(map) = &mut app
-                && probe.plan.still_matches(&map.state, &map.snapshot)
-                && let Ok(resolved) = result
-            {
-                use super::paged_refresh::{RefreshDecision, SelectionEvidence};
-                let revision = probe.candidate.page.watermark;
-                let evidence = resolved
-                    .entry
-                    .as_ref()
-                    .map_or(SelectionEvidence::Missing { revision }, |entry| {
-                        SelectionEvidence::Found { revision, entry }
-                    });
-                match probe
-                    .plan
-                    .decide(&probe.candidate.snapshot, revision, evidence)
-                {
-                    RefreshDecision::ApplyWithoutSelection => {
-                        map.state.clear_selection();
-                        let snapshot = Arc::new(probe.candidate.snapshot.clone());
-                        map.replace_paged_snapshot(Arc::clone(&snapshot));
-                        live_state.snapshot = Some(snapshot);
-                        live_state.revision = Some(revision);
-                        workspace.page_history.set_cursor(super::HistoryCursor {
-                            after: probe.candidate.effective_request.after,
-                            before: probe.candidate.effective_request.before,
-                        });
-                        workspace.displayed_page = Some(probe.candidate);
-                        workspace.file_message = None;
-                        if workspace
-                            .paged_view
-                            .frame
-                            .as_ref()
-                            .is_some_and(|frame| frame.page.watermark.0 > revision.0)
-                            && let Some(feed) = &workspace.paged
-                        {
-                            feed.refresh();
-                        }
-                    }
-                    RefreshDecision::Seek { .. } => {
-                        if let (Some(entry), Some(request), Some(feed)) =
-                            (resolved.entry, resolved.request, &workspace.paged)
-                        {
-                            feed.navigate(request.clone());
-                            workspace.pending_page = Some(request);
-                            workspace.refresh_page = Some(RefreshPage {
-                                plan: probe.plan,
-                                entry,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            } else if let Some(feed) = &workspace.paged {
-                feed.refresh();
-            }
-            dirty = true;
+        if let Some(workspace) = &mut workspace {
+            poll_refresh_probe(workspace, &mut app, &mut live_state, &mut dirty)?;
         }
-        if let Some(workspace) = &mut workspace
-            && let Some(seek) = &workspace.page_seek
-            && let Some(result) = seek.job.poll()?
-        {
-            let candidate = Arc::clone(&seek.candidate);
-            workspace.page_seek = None;
-            let mut restored = false;
-            if matches!(&result, Ok(paged_live::SeekResult::Missing))
-                && let Some(PageTransition::Restore { direction, target }) =
-                    &workspace.page_transition
-                && let Some(map) = &mut app
-            {
-                let current = map.shared_snapshot();
-                let snapshot = Arc::new(candidate.snapshot.clone());
-                if workspace
-                    .page_history
-                    .restore_without_selection(
-                        &mut map.state,
-                        &current,
-                        &snapshot,
-                        *direction,
-                        target,
-                        candidate.page.watermark,
-                    )
-                    .is_ok()
-                {
-                    map.replace_paged_snapshot(Arc::clone(&snapshot));
-                    workspace.page_history.set_cursor(super::HistoryCursor {
-                        after: candidate.effective_request.after,
-                        before: candidate.effective_request.before,
-                    });
-                    live_state.snapshot = Some(snapshot);
-                    live_state.revision = Some(candidate.page.watermark);
-                    let restored_revision = candidate.page.watermark;
-                    workspace.displayed_page = Some(candidate);
-                    workspace.page_transition = None;
-                    workspace.pending_page = None;
-                    workspace.page_loading = false;
-                    workspace.file_message = Some("Saved selection was removed".into());
-                    if workspace
-                        .paged_view
-                        .frame
-                        .as_ref()
-                        .is_some_and(|frame| frame.page.watermark.0 > restored_revision.0)
-                        && let Some(feed) = &workspace.paged
-                    {
-                        feed.refresh();
-                    }
-                    restored = true;
-                }
-            }
-            match result {
-                _ if restored => {}
-                Ok(paged_live::SeekResult::Found(request)) => {
-                    if let Some(feed) = &workspace.paged {
-                        feed.navigate(request.clone());
-                    }
-                    workspace.pending_page = Some(request);
-                    workspace.page_loading = true;
-                }
-                result => {
-                    workspace.page_transition = None;
-                    workspace.file_message = Some(match result {
-                        Ok(paged_live::SeekResult::Missing) => {
-                            "Saved selection was removed; history cannot be restored".into()
-                        }
-                        Ok(paged_live::SeekResult::Moved) => {
-                            "Saved selection moved to another directory".into()
-                        }
-                        Err(error) => format!("Cannot locate saved selection: {error}"),
-                        Ok(paged_live::SeekResult::Found(_)) => unreachable!(),
-                    });
-                    if let (Some(feed), Some(current)) =
-                        (&workspace.paged, &workspace.displayed_page)
-                    {
-                        let request = current.effective_request.clone();
-                        feed.navigate(request.clone());
-                        workspace.pending_page = Some(request);
-                        workspace.page_loading = true;
-                    } else {
-                        workspace.pending_page = None;
-                        workspace.page_loading = false;
-                    }
-                }
-            }
-            dirty = true;
+        if let Some(workspace) = &mut workspace {
+            poll_page_seek(workspace, &mut app, &mut live_state, &mut dirty)?;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(tree) = &mut map.remote_tree
