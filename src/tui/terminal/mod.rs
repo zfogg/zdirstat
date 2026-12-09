@@ -3755,12 +3755,8 @@ where
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
-                    if let Some(mut active) = reader.take() {
-                        active.finish()?;
-                    }
-                    let edited = workspace.edit(map, session, options.mouse);
-                    *reader = Some(MapInput::new(session.automatic)?);
-                    edited?;
+                    reader.as_mut().expect("reader active").before_handoff()?;
+                    workspace.edit(map, session, options.mouse)?;
                     terminal.clear()?;
                     map.reset_input();
                     let size = terminal.size()?;
