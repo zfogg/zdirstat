@@ -397,7 +397,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if self.panels.focus() == Pane::Tree
             && let Some(tree) = &self.remote_tree
         {
-            return Some(tree.focused_entry());
+            return tree.trusted_focused_entry();
         }
         let id = if self.list.is_some() {
             self.listed_entry()

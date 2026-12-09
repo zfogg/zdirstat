@@ -367,6 +367,166 @@ mod paged_host_races {
     }
 
     #[test]
+    fn untrusted_tree_cursor_cannot_authorize_global_actions() {
+        use crate::tui::{
+            paged_projection::IdentityChange,
+            panels::Pane,
+            tree::{
+                TreeAction,
+                remote::{DirectoryResult, RemoteTree},
+            },
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let file = root.join("file.txt");
+        fs::write(&file, b"unchanged").unwrap();
+        let snapshot = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let root_entry = snapshot.root().clone();
+        let file_entry = snapshot
+            .entries()
+            .find(|entry| entry.path == file)
+            .unwrap()
+            .clone();
+        let mut tree = RemoteTree::new(root_entry.clone(), Revision(1), ByteMetric::Allocated);
+        let fetch = tree.pending_requests().pop().unwrap();
+        tree.accept_page(
+            &fetch,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: root_entry.clone(),
+                previous: None,
+                next: None,
+                total: 1,
+                children: vec![file_entry.clone()],
+            },
+        )
+        .unwrap();
+        tree.action(TreeAction::Reveal(file_entry.id), 10);
+        assert!(!tree.invalidate_identities(&[IdentityChange {
+            id: EntryId(u64::MAX),
+            disappeared: true,
+            replaced: false,
+            moved: false,
+            unresolved: false,
+        }]));
+        let mut map = app(snapshot.clone());
+        map.panels.toggle(Pane::Tree);
+        map.remote_tree = Some(tree);
+        map.input.set_workspace_available(true, true);
+        assert!(map.active_entry().is_none());
+        map.panels.set_focus(Pane::Map);
+        map.state.select(crate::map::TileId::Entry(file_entry.id));
+        assert_eq!(
+            map.active_entry().map(|entry| entry.id),
+            Some(file_entry.id)
+        );
+        map.panels.set_focus(Pane::Tree);
+        let initial = frame(&snapshot, root_entry.id, 1);
+        let mut req = request(root_entry.id);
+        req.root = root.clone();
+        let (feed, _, _updates) = PagedFeed::fixture(req);
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(Client::new("http://127.0.0.1:1/", None, None).unwrap()),
+                paged: Some(feed),
+                displayed_page: Some(initial.clone()),
+                paged_view: view(initial),
+                local: true,
+                tree_rebuild_after: Some(Revision(2)),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                Some(map),
+                Options::default(),
+                None,
+                Some((workspace, None, palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("tree action observation: {error}; last {last:?}")
+                    });
+                if predicate(&state) {
+                    break state;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| state.active.is_none() && state.revision == Some(Revision(1)));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("Choose a local regular file"))
+                && state.marks == 0
+        });
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "native-open input failed: {error}; loop: {:?}",
+                    done.try_recv()
+                )
+            });
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("Select a verified local file"))
+                && state.marks == 0
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::SHIFT))
+            .unwrap();
+        let state = wait(&|state| {
+            state.directory.as_ref() == Some(&root) && !state.capture_open && !state.review_open
+        });
+        assert_eq!(state.marks, 0);
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        ui.join().unwrap();
+    }
+
+    #[test]
     fn event_loop_fences_a_mark_before_installing_an_already_published_page() {
         let source = snapshot(true);
         let initial = frame(&source, EntryId(1), 1);

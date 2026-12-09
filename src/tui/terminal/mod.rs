@@ -3806,6 +3806,14 @@ where
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    if !workspace.verified_native_root(&map.snapshot)
+                        || workspace.file_target(map).is_none()
+                    {
+                        // No editor will run, so keep the existing input reader.
+                        workspace.edit(map, session, options.mouse)?;
+                        dirty = true;
+                        continue;
+                    }
                     if let Some(mut active) = reader.take() {
                         active.finish()?;
                     }

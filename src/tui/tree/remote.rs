@@ -254,6 +254,14 @@ impl RemoteTree {
     pub fn focused_entry(&self) -> &Entry {
         &self.entries[&self.selected]
     }
+
+    /// A stale tree remains drawable while its replacement is loading, but
+    /// its cursor must not authorize file actions or cleanup selection.
+    pub fn trusted_focused_entry(&self) -> Option<&Entry> {
+        self.entries
+            .get(&self.selected)
+            .filter(|_| !self.invalid_entry(self.root) && !self.invalid_entry(self.selected))
+    }
     /// Cached cursor ancestry to include in the reducer's bounded interests.
     pub fn cursor_interests(&self) -> Result<Vec<Entry>, FetchError> {
         let mut entries = Vec::new();
