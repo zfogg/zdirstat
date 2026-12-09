@@ -107,6 +107,58 @@ impl MapState {
         self.current().selected = Some(id);
     }
 
+    pub(super) fn reconcile(&mut self, before: &Snapshot, after: &Snapshot) {
+        let mut root = Some(self.root);
+        self.root = loop {
+            let Some(id) = root else {
+                break after.root().id;
+            };
+            if after
+                .entry(id)
+                .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            {
+                break id;
+            }
+            root = before.entry(id).and_then(|entry| entry.parent);
+        };
+        self.views.retain(|id, view| {
+            let Some(directory) = after
+                .entry(*id)
+                .filter(|entry| entry.kind == EntryKind::Directory)
+            else {
+                return false;
+            };
+            if let Some(TileId::Entry(selected)) = view.selected {
+                view.selected =
+                    std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
+                        .find(|candidate| {
+                            after.entry(*candidate).is_some_and(|entry| {
+                                entry.id != *id && entry.path.starts_with(&directory.path)
+                            })
+                        })
+                        .or_else(|| {
+                            let children = after.children(*id);
+                            if let Some(old) = before.entry(selected) {
+                                children
+                                    .min_by_key(|entry| (entry.path < old.path, &entry.path))
+                                    .map(|entry| entry.id)
+                            } else {
+                                children
+                                    .min_by_key(|entry| &entry.path)
+                                    .map(|entry| entry.id)
+                            }
+                        })
+                        .map(TileId::Entry);
+            }
+            true
+        });
+        self.views.entry(self.root).or_default();
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.current().selected = None;
+    }
+
     pub fn move_focus(&mut self, direction: Direction, visible: &VisibleTiles) {
         if let Some(next) = visible.next(self.selection(), direction) {
             self.select(next);

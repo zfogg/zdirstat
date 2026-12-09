@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
     ffi::OsStr,
+    ops::Deref,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -23,19 +25,21 @@ use crate::{
         TileDetails, TileId, effective_metric, escape_label,
     },
     snapshot::{
-        ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot,
+        ARCHIVE_METRIC_LABEL, ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId,
+        EntryKind, Snapshot,
     },
     tui::{MapState, VisibleTiles},
 };
 
 pub struct MapApp<'a, R> {
-    pub(super) snapshot: &'a Snapshot,
+    pub(super) snapshot: MapSnapshot<'a>,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
     cached: Option<(FrameRequest, MapFrame, VisibleTiles)>,
     groups: HashMap<TileId, Tile>,
-    detail_cache: Option<DetailCache<'a>>,
+    detail_cache: Option<DetailCache>,
+    reconcile_group: bool,
     pub(super) painted: Painted,
     pub(super) list: Option<EntryList>,
     pub(super) overlay: Option<Overlay>,
@@ -44,10 +48,29 @@ pub struct MapApp<'a, R> {
     pub(super) drag: Option<super::map_input::Drag>,
 }
 
-struct DetailCache<'a> {
+pub(super) enum MapSnapshot<'a> {
+    Borrowed(&'a Snapshot),
+    Shared(Arc<Snapshot>),
+}
+
+impl Deref for MapSnapshot<'_> {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        match self {
+            Self::Borrowed(snapshot) => snapshot,
+            Self::Shared(snapshot) => snapshot,
+        }
+    }
+}
+
+struct DetailCache {
     id: TileId,
     members: Vec<EntryId>,
-    details: TileDetails<'a>,
+    entry: Option<EntryId>,
+    age: AgeEvidence,
+    attributed: ByteSizes,
+    counts: Counts,
     source: AgeSource,
     metric: ByteMetric,
     modification: Option<ModificationBytes>,
@@ -77,14 +100,23 @@ pub(super) enum Overlay {
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
+        Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
+    }
+
+    pub(super) fn shared(snapshot: Arc<Snapshot>, options: Options, renderer: R) -> Self {
+        Self::new_snapshot(MapSnapshot::Shared(snapshot), options, renderer)
+    }
+
+    fn new_snapshot(snapshot: MapSnapshot<'a>, options: Options, renderer: R) -> Self {
         Self {
+            state: MapState::new(&snapshot),
             snapshot,
-            state: MapState::new(snapshot),
             options,
             renderer,
             cached: None,
             groups: HashMap::new(),
             detail_cache: None,
+            reconcile_group: false,
             painted: Painted::default(),
             list: None,
             overlay: None,
@@ -94,8 +126,92 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn replace_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        if matches!(&self.snapshot, MapSnapshot::Shared(current) if Arc::ptr_eq(current, &snapshot))
+        {
+            return;
+        }
+        let listed = self.listed_entry();
+        let old_root = self.state.root();
+        self.state.reconcile(&self.snapshot, &snapshot);
+        self.snapshot = MapSnapshot::Shared(snapshot);
+        self.cached = None;
+        self.detail_cache = None;
+        self.reconcile_group = matches!(self.state.selection(), Some(TileId::Group(_)));
+        if old_root != self.state.root() {
+            self.drag = None;
+        }
+        if let Some(list) = &mut self.list {
+            if list.title == "Entries" {
+                list.entries = self
+                    .snapshot
+                    .children(self.state.root())
+                    .map(|entry| entry.id)
+                    .collect();
+                list.entries
+                    .sort_unstable_by_key(|id| &self.snapshot.entry(*id).unwrap().path);
+            } else {
+                let directory = &self.snapshot.entry(self.state.root()).unwrap().path;
+                list.entries.retain(|id| {
+                    self.snapshot
+                        .entry(*id)
+                        .is_some_and(|entry| entry.path.starts_with(directory))
+                });
+            }
+            list.focus = list
+                .entries
+                .iter()
+                .position(|id| Some(*id) == listed)
+                .unwrap_or_else(|| list.focus.min(list.entries.len().saturating_sub(1)));
+        }
+    }
+
+    pub(super) fn switch_root(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        history: Option<(MapState, Arc<Snapshot>)>,
+    ) -> Option<(std::path::PathBuf, MapState, Arc<Snapshot>)> {
+        let (mut state, previous_snapshot) = history.map_or_else(
+            || (MapState::new(&snapshot), None),
+            |(state, snapshot)| (state, Some(snapshot)),
+        );
+        if let Some(previous) = previous_snapshot {
+            state.reconcile(&previous, &snapshot);
+        }
+        let old_state = std::mem::replace(&mut self.state, state);
+        let old_snapshot = std::mem::replace(&mut self.snapshot, MapSnapshot::Shared(snapshot));
+        self.cached = None;
+        self.detail_cache = None;
+        self.groups.clear();
+        self.list = None;
+        self.overlay = None;
+        self.reconcile_group = true;
+        self.reset_input();
+        match old_snapshot {
+            MapSnapshot::Shared(snapshot) => {
+                Some((snapshot.root().path.clone(), old_state, snapshot))
+            }
+            MapSnapshot::Borrowed(_) => None,
+        }
+    }
+
     pub fn state(&self) -> &MapState {
         &self.state
+    }
+
+    pub(super) fn active_entry(&self) -> Option<&Entry> {
+        self.listed_entry()
+            .or_else(|| match self.state.selection() {
+                Some(TileId::Entry(id)) => Some(id),
+                _ => None,
+            })
+            .and_then(|id| self.snapshot.entry(id))
+    }
+
+    pub(super) fn jump(&mut self, id: EntryId) {
+        self.state.jump(&self.snapshot, id);
+        self.list = None;
+        self.reset_input();
     }
 
     pub(super) fn show_entries(&mut self) {
@@ -164,8 +280,42 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .as_ref()
             .is_none_or(|(previous, _, _)| *previous != request)
         {
-            let frame = self.renderer.frame(self.snapshot, request)?;
+            let frame = self.renderer.frame(&self.snapshot, request)?;
             let visible = VisibleTiles::new(&frame.cells, request.pane);
+            if self.reconcile_group
+                && let Some(id @ TileId::Group(_)) = self.state.selection()
+            {
+                let members = self.groups.get(&id).map(|tile| tile.members.as_slice());
+                let retained = frame
+                    .layout
+                    .tiles
+                    .iter()
+                    .any(|tile| tile.id == id && Some(tile.members.as_slice()) == members);
+                if !retained {
+                    let replacement = members
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|member| {
+                            frame.layout.tiles.iter().find(|tile| {
+                                tile.id == TileId::Entry(*member) || tile.members.contains(member)
+                            })
+                        })
+                        .find(|tile| visible.rect(tile.id).is_some())
+                        .or_else(|| {
+                            frame
+                                .layout
+                                .tiles
+                                .iter()
+                                .find(|tile| visible.rect(tile.id).is_some())
+                        });
+                    if let Some(tile) = replacement {
+                        self.state.select(tile.id);
+                    } else {
+                        self.state.clear_selection();
+                    }
+                }
+                self.reconcile_group = false;
+            }
             self.cached = Some((request, frame, visible));
             self.remember_group();
         }
@@ -173,7 +323,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, cell_aspect: f64) -> Result<(), FrameError> {
-        let area = frame.area();
+        self.draw_in(frame, frame.area(), cell_aspect)
+    }
+
+    pub(super) fn draw_in(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        cell_aspect: f64,
+    ) -> Result<(), FrameError> {
         if self.painted.area != Some(area) {
             self.invalidate_pointer_targets();
         }
@@ -294,7 +452,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 buf,
                 regions.body,
                 list,
-                self.snapshot,
+                &self.snapshot,
                 |entry| self.entry_name(entry),
                 colors,
                 &mut painted,
@@ -564,9 +722,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 && cache.metric == metric
         }) {
             let details = match id {
-                TileId::Entry(id) => TileDetails::for_entry_with_age(self.snapshot, id, source),
+                TileId::Entry(id) => TileDetails::for_entry_with_age(&self.snapshot, id, source),
                 TileId::Group(_) => {
-                    group.and_then(|tile| tile.details_with_age(self.snapshot, source))
+                    group.and_then(|tile| tile.details_with_age(&self.snapshot, source))
                 }
             };
             self.detail_cache = details.map(|details| DetailCache {
@@ -575,22 +733,25 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 source,
                 metric,
                 modification: None,
-                details,
+                entry: details.entry.map(|entry| entry.id),
+                age: details.age,
+                attributed: details.attributed,
+                counts: details.counts,
             });
         }
         if self.overlay.is_some()
             && let Some(cache) = self.detail_cache.as_mut()
             && cache.modification.is_none()
-            && let Some(entry) = cache.details.entry
+            && let Some(entry) = cache.entry
         {
-            cache.modification = ModificationBytes::for_directory(self.snapshot, entry.id, metric);
+            cache.modification = ModificationBytes::for_directory(&self.snapshot, entry, metric);
         }
     }
 
     fn details(&self) -> (String, Vec<String>) {
         let listed = self.listed_entry();
         let selection = listed.map(TileId::Entry).or(self.state.selection());
-        let evidence = self.detail_cache.as_ref().map(|cache| &cache.details);
+        let evidence = self.detail_cache.as_ref();
         if let Some(TileId::Group(id)) = selection
             && let Some(group) = evidence
             && let Some(parent) = self.snapshot.entry(id.parent)
@@ -607,7 +768,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 ),
                 format!(
                     "{} members | {} files | {} dirs",
-                    group.children.len(),
+                    group.members.len(),
                     group.counts.files,
                     group.counts.directories,
                 ),
