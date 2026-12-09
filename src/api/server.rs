@@ -29,9 +29,9 @@ use tokio::{
 
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
-    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
-    listener::Token,
+    QueryResult, ReconcileReply, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus,
+    SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent,
+    codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -136,6 +136,7 @@ impl Api {
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
             )
             .route("/v1/refresh", post(refresh))
+            .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
             .layer(DefaultBodyLimit::max(128 * 1024))
@@ -494,6 +495,27 @@ async fn refresh(
         RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
     };
     Ok((code, Json(reply)))
+}
+
+async fn reconcile(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<Json<ReconcileReply>, Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    if !api.inner.refresh.roots().contains(&root) {
+        return Err(Failure::RefreshScope);
+    }
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    if !api.inner.refresh.reconcile(&root, completion) {
+        return Ok(Json(ReconcileReply::Busy));
+    }
+    let reply = match tokio::time::timeout(Duration::from_secs(45), completed).await {
+        Ok(Ok(Ok(()))) => ReconcileReply::Complete,
+        Ok(Ok(Err(error))) => ReconcileReply::Failed(error),
+        Ok(Err(_)) => ReconcileReply::Failed("refresh worker dropped the request".into()),
+        Err(_) => ReconcileReply::StillRunning,
+    };
+    Ok(Json(reply))
 }
 
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {

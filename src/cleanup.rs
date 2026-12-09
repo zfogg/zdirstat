@@ -33,7 +33,7 @@ impl CleanupMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupTarget {
     Filesystem(PathBuf),
-    Docker(DockerObjectRef),
+    Docker(Box<DockerObjectRef>),
 }
 
 #[derive(Debug, Default)]
@@ -73,7 +73,9 @@ impl CleanupSelection {
     pub fn unflag(&mut self, target: &CleanupTarget) {
         match target {
             CleanupTarget::Filesystem(path) => self.filesystem.retain(|mark| mark.path() != path),
-            CleanupTarget::Docker(object) => self.docker.retain(|mark| &mark.object_ref != object),
+            CleanupTarget::Docker(object) => self
+                .docker
+                .retain(|mark| &mark.object_ref != object.as_ref()),
         }
     }
 
@@ -82,26 +84,22 @@ impl CleanupSelection {
     pub fn plan(&self, local_snapshot: Option<&Snapshot>, mode: CleanupMode) -> CleanupPlan {
         let (mut rows, filesystem_estimate) = filesystem::review(&self.filesystem, local_snapshot);
         rows.extend(self.docker.iter().map(|object| {
-            let blocked = if mode != CleanupMode::Permanent {
-                Some("Docker removal requires permanent mode")
-            } else if !object.disposition.is_candidate() {
-                Some("Docker inventory did not establish eligibility")
-            } else {
-                None
-            };
             let estimate = match object.reclaim {
-                DockerReclaim::Estimated(bytes) if blocked.is_none() => Bytes::Known(bytes),
+                DockerReclaim::Estimated(bytes) => Bytes::Known(bytes),
                 _ => Bytes::Unknown,
             };
-            CleanupRow {
-                target: CleanupTarget::Docker(object.object_ref.clone()),
+            let mut row = CleanupRow {
+                target: CleanupTarget::Docker(Box::new(object.object_ref.clone())),
                 reasons: vec![format!("{:?}", object.disposition)],
                 members: Vec::new(),
                 coverage: None,
-                estimate,
-                blocked,
+                estimate: Bytes::Unknown,
+                blocked: None,
                 checked: None,
-            }
+                docker_evidence: Some((object.disposition.is_candidate(), estimate)),
+            };
+            row.apply_mode(mode);
+            row
         }));
         CleanupPlan {
             mode,
@@ -122,6 +120,26 @@ pub struct CleanupRow {
     pub estimate: Bytes,
     pub blocked: Option<&'static str>,
     checked: Option<filesystem::CheckedTarget>,
+    docker_evidence: Option<(bool, Bytes)>,
+}
+
+impl CleanupRow {
+    fn apply_mode(&mut self, mode: CleanupMode) {
+        if let Some((eligible, estimate)) = self.docker_evidence {
+            self.blocked = if mode == CleanupMode::Trash {
+                Some("Docker removal requires permanent mode")
+            } else if !eligible {
+                Some("Docker inventory did not establish eligibility")
+            } else {
+                None
+            };
+            self.estimate = if self.blocked.is_none() {
+                estimate
+            } else {
+                Bytes::Unknown
+            };
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -138,6 +156,16 @@ impl CleanupPlan {
 
     pub fn rows(&self) -> &[CleanupRow] {
         &self.rows
+    }
+
+    /// Change the operation and required confirmation. The reviewed paths,
+    /// exact directory members, and identities stay frozen.
+    pub fn with_mode(mut self, mode: CleanupMode) -> Self {
+        self.mode = mode;
+        for row in &mut self.rows {
+            row.apply_mode(mode);
+        }
+        self
     }
 
     /// Allocated bytes potentially reclaimable once all selected links are removed
@@ -195,7 +223,19 @@ impl ConfirmedCleanup {
     pub fn execute(
         self,
         docker: &DockerEngine,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+    ) -> CleanupResults {
+        self.execute_with(docker, refresh, filesystem::CheckedTarget::execute)
+    }
+
+    fn execute_with(
+        self,
+        docker: &DockerEngine,
         mut refresh: impl FnMut(&Path) -> Result<(), String>,
+        mut execute_file: impl FnMut(
+            &filesystem::CheckedTarget,
+            CleanupMode,
+        ) -> (CleanupOutcome, Vec<PathBuf>),
     ) -> CleanupResults {
         let mut affected = BTreeSet::new();
         let items = self
@@ -210,7 +250,7 @@ impl ConfirmedCleanup {
                     (CleanupTarget::Filesystem(_), None) => {
                         let target = row.checked.expect("executable filesystem row");
                         affected.insert(target.root().to_owned());
-                        let (outcome, paths) = target.execute(self.0.mode);
+                        let (outcome, paths) = execute_file(&target, self.0.mode);
                         changed_paths = paths;
                         outcome
                     }
