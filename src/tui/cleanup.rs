@@ -120,7 +120,6 @@ pub(super) struct RemoteCandidates {
     help: ShortcutHelp,
     docker: Candidates,
     show_docker: bool,
-    group_depth: usize,
 }
 
 impl RemoteCandidates {
@@ -150,7 +149,6 @@ impl RemoteCandidates {
             help: ShortcutHelp::default(),
             docker: Candidates::new(vim),
             show_docker: false,
-            group_depth: 0,
         })
     }
 
@@ -163,9 +161,14 @@ impl RemoteCandidates {
         let next = super::candidates::CandidateScope::new(source, browse, revision)?;
         let mut changed = false;
         if !self.scope.matches(&next) {
+            let refresh = self.pane.refresh_request(next.clone(), Default::default());
             self.scope = next;
-            self.group_depth = 0;
-            self.request(super::candidates::CandidatePane::first_window());
+            if let Some(refresh) = refresh {
+                let generation = self.worker.request_refresh(refresh);
+                self.pane.begin(generation, &self.scope);
+            } else {
+                self.request(super::candidates::CandidatePane::first_window());
+            }
             changed = true;
         }
         if let Some(event) = self.worker.try_result() {
@@ -214,7 +217,7 @@ impl RemoteCandidates {
         use super::candidates::CandidateNavigation as Nav;
         let navigation = match self.input.resolve(*key, Context::Cleanup) {
             Some(Action::Quit) => return Ok(Outcome::Quit),
-            Some(Action::Escape) if self.group_depth == 0 => return Ok(Outcome::Quit),
+            Some(Action::Escape) if !self.pane.in_group() => return Ok(Outcome::Quit),
             Some(Action::Escape) => Some(Nav::Back),
             Some(Action::Move(Direction::Up)) => Some(Nav::Up),
             Some(Action::Move(Direction::Down)) => Some(Nav::Down),
@@ -242,11 +245,6 @@ impl RemoteCandidates {
         };
         if let Some(navigation) = navigation {
             if let Some(rank) = self.pane.navigate(navigation) {
-                if navigation == Nav::OpenGroup {
-                    self.group_depth += 1;
-                } else if navigation == Nav::Back {
-                    self.group_depth = self.group_depth.saturating_sub(1);
-                }
                 self.request(rank);
             }
             return Ok(Outcome::Redraw);
