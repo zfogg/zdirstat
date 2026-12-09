@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -325,6 +325,91 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     }));
     let reopened = client.snapshot(&root).await.unwrap();
     assert_eq!(reopened, latest);
+}
+
+#[tokio::test]
+async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    let removed = root.join("remove-me");
+    fs::write(&removed, "temporary").unwrap();
+    fs::write(root.join("keep"), "retained").unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let initial = next_commit(&mut stream).await;
+    assert_eq!(initial.revision, Revision(1));
+
+    let mut child = binary(fixture.path())
+        .args(["cleanup", "--path", "remove-me", "--root"])
+        .arg(&root)
+        .args([
+            "--execute",
+            "--permanent",
+            "--refresh-index",
+            "--endpoint",
+            &endpoint,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"DELETE PERMANENTLY\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!removed.exists());
+    assert!(root.join("keep").exists());
+
+    let updated = next_commit(&mut stream).await;
+    assert_eq!(updated.revision, Revision(2));
+    let snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert_eq!(snapshot.entries().len(), 2);
+    assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
+    assert!(
+        !snapshot
+            .entries()
+            .any(|entry| entry.path.ends_with("remove-me"))
+    );
+    let children = client
+        .query(&QueryRequest {
+            root: root.clone(),
+            watermark: Some(updated.revision),
+            query: Query::Page {
+                after: None,
+                limit: 1,
+                filter: PageFilter::Children {
+                    directory: snapshot.root().id,
+                },
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(children.watermark, updated.revision);
+    assert!(children.next.is_none());
+    assert_eq!(children.entries.len(), 1);
+    assert_eq!(children.entries[0].entry.path, root.join("keep"));
 }
 
 struct FakeRefresh(PathBuf);

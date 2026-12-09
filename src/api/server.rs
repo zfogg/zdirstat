@@ -30,9 +30,9 @@ use tokio::{
 
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
-    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
-    listener::Token,
+    QueryResult, ReconcileReply, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus,
+    SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent,
+    codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -43,6 +43,8 @@ use crate::{
 };
 
 const REPLAY_LIMIT: u64 = 2048;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONCILE_WAIT: Duration = REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(10));
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UNACKED: usize = 8;
@@ -76,6 +78,8 @@ struct Shared {
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
     #[cfg(test)]
+    reconcile_wait: Duration,
+    #[cfg(test)]
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
 }
 
@@ -96,6 +100,8 @@ impl Api {
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
+                #[cfg(test)]
+                reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
                 search_probe: std::sync::Mutex::default(),
             }),
@@ -154,6 +160,7 @@ impl Api {
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
             )
             .route("/v1/refresh", post(refresh))
+            .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
             .layer(DefaultBodyLimit::max(128 * 1024))
@@ -308,7 +315,7 @@ async fn require_token(
             Json(serde_json::json!({ "code": "unauthorized", "message": "valid API bearer token required" })),
         ).into_response();
     }
-    let Ok(mut response) = timeout(Duration::from_secs(30), next.run(request)).await else {
+    let Ok(mut response) = timeout(REQUEST_TIMEOUT, next.run(request)).await else {
         return StatusCode::REQUEST_TIMEOUT.into_response();
     };
     response.headers_mut().insert(
@@ -655,6 +662,32 @@ async fn refresh(
     Ok((code, Json(reply)))
 }
 
+async fn reconcile(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<Json<ReconcileReply>, Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    // Leave time for the response to pass through the common API deadline.
+    #[cfg(not(test))]
+    let wait = RECONCILE_WAIT;
+    #[cfg(test)]
+    let wait = api.inner.reconcile_wait;
+    if !api.inner.refresh.roots().contains(&root) {
+        return Err(Failure::RefreshScope);
+    }
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    if !api.inner.refresh.reconcile(&root, completion) {
+        return Ok(Json(ReconcileReply::Busy));
+    }
+    let reply = match tokio::time::timeout(wait, completed).await {
+        Ok(Ok(Ok(()))) => ReconcileReply::Complete,
+        Ok(Ok(Err(error))) => ReconcileReply::Failed(error),
+        Ok(Err(_)) => ReconcileReply::Failed("refresh worker dropped the request".into()),
+        Err(_) => ReconcileReply::StillRunning,
+    };
+    Ok(Json(reply))
+}
+
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
     let prior = api.inner.progress.borrow().get(&root).cloned();
     let reply = api.inner.refresh.request(&root);
@@ -997,6 +1030,79 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    struct HeldReconciliation {
+        root: PathBuf,
+        completion: std::sync::Mutex<Option<crate::api::ReconcileCompletion>>,
+    }
+
+    impl Refresh for HeldReconciliation {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+
+        fn request(&self, _: &Path) -> RefreshReply {
+            panic!("reconciliation must not call the cached refresh route")
+        }
+
+        fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+            assert_eq!(root, self.root);
+            assert!(
+                self.completion
+                    .lock()
+                    .unwrap()
+                    .replace(completion)
+                    .is_none()
+            );
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_returns_structured_pending_before_the_http_deadline() {
+        use crate::api::{Client, Error, ListenerConfig};
+
+        let temp = tempfile::tempdir().unwrap();
+        let refresh = Arc::new(HeldReconciliation {
+            root: temp.path().to_owned(),
+            completion: std::sync::Mutex::default(),
+        });
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut api = Api::new(index, refresh.clone()).unwrap();
+        Arc::get_mut(&mut api.inner).unwrap().reconcile_wait = Duration::ZERO;
+        let listener = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+
+        let result = timeout(
+            Duration::from_secs(3),
+            client.reconcile_after_mutation(&refresh.root),
+        )
+        .await
+        .expect("short wait returned a structured response");
+        assert!(
+            matches!(result, Err(Error::ReconcileStillRunning)),
+            "{result:?}"
+        );
+        assert!(refresh.completion.lock().unwrap().is_some());
+        assert!(client.status().await.is_ok());
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

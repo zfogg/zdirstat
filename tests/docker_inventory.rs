@@ -18,6 +18,8 @@ fn missing_docker_context_is_reported_without_an_engine_connection() {
 
 mod extensive {
     use super::*;
+    use std::{io::Write, process::Stdio};
+    use zdirstat::cleanup::{CleanupMode, CleanupOutcome, CleanupSelection};
 
     struct Fixture {
         executable: std::ffi::OsString,
@@ -189,10 +191,15 @@ mod extensive {
             ])
             .parse()
             .unwrap();
-        assert_eq!(
-            row(&inventory, DockerKind::Container, &stopped_id).reclaim,
-            DockerReclaim::Estimated(writable)
-        );
+        let stopped_object = row(&inventory, DockerKind::Container, &stopped_id);
+        let expected = match stopped_object.size {
+            Some(size) => {
+                assert_eq!(size, writable);
+                DockerReclaim::Estimated(writable)
+            }
+            None => DockerReclaim::Unknown,
+        };
+        assert_eq!(stopped_object.reclaim, expected);
         let held = row(&inventory, DockerKind::Volume, &held_volume);
         assert_eq!(held.disposition, DockerDisposition::InUse);
         assert!(held.size.is_some_and(|size| size >= 4), "{held:?}");
@@ -234,14 +241,91 @@ mod extensive {
             cli.revalidate(unused_volume_ref).unwrap(),
             DockerRevalidation::Eligible(_)
         ));
-        fixture.docker(&["volume", "rm", &unused_volume]);
+        let mut docker_cleanup = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+        let mut child = docker_cleanup
+            .args([
+                "cleanup",
+                "--docker-context",
+                &fixture.context,
+                "--docker-object",
+            ])
+            .arg(format!("volume:{unused_volume}"))
+            .args(["--permanent", "--execute"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"DELETE PERMANENTLY\n")
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("Removed"));
         assert!(matches!(
             cli.revalidate(unused_volume_ref).unwrap(),
             DockerRevalidation::Gone
         ));
+        // The daemon can reuse a volume name. Distinct labels make the new
+        // identity observable even when both creations occur in one second.
+        fixture.docker(&[
+            "volume",
+            "create",
+            "--label",
+            "zdirstat.recreated=true",
+            &unused_volume,
+        ]);
+        let mut stale = CleanupSelection::default();
+        stale.flag_docker(row(&inventory, DockerKind::Volume, &unused_volume).clone());
+        let stale_results = stale
+            .plan(None, CleanupMode::Permanent)
+            .confirm("DELETE PERMANENTLY")
+            .unwrap()
+            .execute(&cli, |_| panic!("Docker is not a filesystem-root refresh"));
+        assert!(matches!(
+            stale_results.items[0].outcome,
+            CleanupOutcome::Changed(_)
+        ));
+        assert!(
+            fixture
+                .command(&["volume", "inspect", &unused_volume])
+                .status
+                .success()
+        );
 
         let stopped_ref = &row(&inventory, DockerKind::Container, &stopped_id).object_ref;
-        fixture.docker(&["container", "rm", &stopped_id]);
+        let mut cleanup = CleanupSelection::default();
+        cleanup.flag_docker(row(&inventory, DockerKind::Container, &stopped_id).clone());
+        cleanup.flag_docker(unused_image.clone());
+        let plan = cleanup.plan(None, CleanupMode::Trash);
+        assert!(plan.rows().iter().all(|row| row.blocked.is_some()));
+        let results = plan
+            .with_mode(CleanupMode::Permanent)
+            .confirm("DELETE PERMANENTLY")
+            .unwrap()
+            .execute(&cli, |_| panic!("Docker is not a filesystem-root refresh"));
+        assert!(
+            results
+                .items
+                .iter()
+                .all(|item| item.outcome == CleanupOutcome::Removed),
+            "{results:?}"
+        );
+        assert!(
+            !fixture
+                .command(&["image", "inspect", &unused])
+                .status
+                .success()
+        );
+        assert!(
+            fixture
+                .command(&["container", "inspect", &active_id])
+                .status
+                .success()
+        );
         assert!(matches!(
             cli.revalidate(stopped_ref).unwrap(),
             DockerRevalidation::Gone

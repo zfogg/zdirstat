@@ -1,4 +1,9 @@
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
@@ -9,6 +14,7 @@ use hyper::{
     http::uri::Authority,
 };
 use hyper_util::rt::TokioIo;
+use opentelemetry::trace::FutureExt;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -24,16 +30,16 @@ use tokio_tungstenite::{
 use url::{Host, Url};
 
 use super::{
-    PATH_FORMAT_HEADER, QueryRequest, QueryResult, RefreshReply, RootRequest, SnapshotResponse,
-    Status, StreamAck, StreamEvent,
+    PATH_FORMAT_HEADER, QueryRequest, QueryResult, ReconcileReply, RefreshReply, RootRequest,
+    SnapshotResponse, Status, StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
 };
 use crate::{
     index::Revision,
-    operation_metrics::Count,
-    telemetry::{self, Context, KeyValue, SpanKind},
+    operation_metrics::{Count, Distribution},
+    telemetry::{self, Context, KeyValue, Outcome, SpanKind},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +61,10 @@ pub enum Error {
     Transport(#[from] io::Error),
     #[error("API operation timed out")]
     Timeout,
+    #[error("post-mutation reconciliation: {0}")]
+    Reconcile(String),
+    #[error("post-mutation reconciliation is still running")]
+    ReconcileStillRunning,
     #[error("API protocol: {0}")]
     Protocol(String),
     #[error("API returned {status}: {message}")]
@@ -180,6 +190,62 @@ impl Client {
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await
+    }
+
+    /// Request a full scan after a local mutation and wait for its committed
+    /// completion. On a long scan, the server keeps working after reporting
+    /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
+    /// and verify the affected paths against a later committed snapshot.
+    pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
+        if !telemetry::enabled() {
+            return self.reconcile(root).await;
+        }
+        static COUNT: Count = Count::new("zdirstat.reconcile.count", "{request}");
+        static DURATION: Distribution = Distribution::seconds("zdirstat.reconcile.duration");
+        let start = Instant::now();
+        let operation = telemetry::operation("refresh.reconcile");
+        let result = self
+            .reconcile(root)
+            .with_context(operation.context().clone())
+            .await;
+        let (label, outcome) = match &result {
+            Ok(()) => ("committed", Outcome::Success),
+            Err(Error::ReconcileStillRunning) => ("in_progress", Outcome::Deferred),
+            Err(_) => ("failed", Outcome::Error),
+        };
+        let attributes = [KeyValue::new("refresh.outcome", label)];
+        COUNT.add(1, &attributes);
+        DURATION.record(start.elapsed().as_secs_f64(), &attributes);
+        operation.finish(outcome);
+        result
+    }
+
+    async fn reconcile(&self, root: &Path) -> Result<(), Error> {
+        let status = self.status().await?;
+        let Some(root) = status
+            .roots
+            .into_iter()
+            .find(|registered| dunce::simplified(&registered.root) == dunce::simplified(root))
+        else {
+            return Err(Error::Reconcile(
+                "cleanup root is outside the server's configured scope".into(),
+            ));
+        };
+        let request = RootRequest { root: root.root };
+        let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match self.post("/v1/reconcile", &request, false).await? {
+                ReconcileReply::Complete => return Ok(()),
+                ReconcileReply::Failed(error) => return Err(Error::Reconcile(error)),
+                ReconcileReply::StillRunning => return Err(Error::ReconcileStillRunning),
+                ReconcileReply::Busy if tokio::time::Instant::now() < admission_deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                ReconcileReply::Busy => {
+                    return Err(Error::Reconcile("refresh queue stayed busy".into()));
+                }
+            }
+        }
     }
 
     pub async fn search(

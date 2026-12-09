@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     num::NonZeroUsize,
     ops::ControlFlow,
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Api, Progress, Refresh, RefreshPhase, RefreshReply};
+use super::{Api, Progress, ReconcileCompletion, Refresh, RefreshPhase, RefreshReply};
 use crate::{
     daemon::QUEUE_WAIT,
     index::{self, Index, IndexWriter, Submission},
@@ -31,7 +31,7 @@ static REFRESH_REQUESTS: Count = Count::new("zdirstat.server.refresh.requests", 
 /// boundary with watchers, reconciliation and service-owned scheduling.
 pub struct Foreground {
     roots: BTreeSet<PathBuf>,
-    pending: Mutex<BTreeSet<PathBuf>>,
+    pending: Mutex<BTreeMap<PathBuf, Option<ReconcileCompletion>>>,
     requests: mpsc::SyncSender<Request>,
     stop: AtomicBool,
 }
@@ -47,7 +47,7 @@ impl Foreground {
         let (requests, queue) = mpsc::sync_channel(32);
         let runtime = Arc::new(Self {
             roots: roots.into_iter().collect(),
-            pending: Mutex::new(BTreeSet::new()),
+            pending: Mutex::new(BTreeMap::new()),
             requests,
             stop: AtomicBool::new(false),
         });
@@ -65,12 +65,22 @@ impl Refresh for Foreground {
     }
 
     fn request(&self, root: &Path) -> RefreshReply {
+        self.enqueue(root, None)
+    }
+
+    fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        self.enqueue(root, Some(completion)) == RefreshReply::Queued
+    }
+}
+
+impl Foreground {
+    fn enqueue(&self, root: &Path, completion: Option<ReconcileCompletion>) -> RefreshReply {
         if self.stop.load(Ordering::Relaxed) || !self.roots.contains(root) {
             REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "busy")]);
             return RefreshReply::Busy;
         }
         let mut pending = self.pending.lock().expect("refresh queue mutex");
-        if pending.contains(root) {
+        if pending.contains_key(root) {
             REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "coalesced")]);
             return RefreshReply::AlreadyPending;
         }
@@ -83,7 +93,7 @@ impl Refresh for Foreground {
             REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "busy")]);
             return RefreshReply::Busy;
         }
-        pending.insert(root.into());
+        pending.insert(root.into(), completion);
         REFRESH_REQUESTS.add(1, &[KeyValue::new("refresh.disposition", "queued")]);
         RefreshReply::Queued
     }
@@ -127,11 +137,15 @@ impl ForegroundWorker {
                 }
                 Err(_) => Outcome::Error,
             });
-            self.runtime
+            let completion = self
+                .runtime
                 .pending
                 .lock()
                 .expect("refresh queue mutex")
                 .remove(&root);
+            if let Some(Some(completion)) = completion {
+                let _ = completion.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
             if let Err(error) = result {
                 eprintln!("zdirstat refresh {root:?}: {error}");
             }

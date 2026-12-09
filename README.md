@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** The read-only disk map works with a direct scan or a committed snapshot from the foreground server. The managed background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
+**Project status.** The disk map works with a direct scan or a committed snapshot from the foreground server. The CLI supports indexed search and reviewed local and Docker cleanup. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 
@@ -41,7 +41,7 @@ Run `zdirstat --candidates PATH` for a read-only filesystem report. Use `--expan
 
 Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
 
-Docker images, containers, and volumes should have enough context to tell whether a running or stopped container still needs them.
+Use `zdirstat cleanup --root PATH --path ENTRY` to preview a flagged filesystem path or repeat `--path` for a selection. Add `--execute` to review and confirm the same plan. The default sends eligible paths to OS Trash or the Windows Recycle Bin. `--permanent` requires a separate confirmation phrase. Use `zdirstat cleanup --docker-list` for exact Docker selectors and pass `--docker-object KIND:ID` to review one. [Cleanup review and execution](docs/cleanup.md)
 
 ## Open it while the disk is busy
 

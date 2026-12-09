@@ -96,16 +96,9 @@ pub(super) fn details(path: &Path, metadata: &fs::Metadata) -> io::Result<Detail
     let metadata = file.metadata()?;
     details.reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     // SAFETY: Each query uses the C layout documented for that Win32 information class.
-    let identity = unsafe { query::<FileIdInfo>(&file, FILE_ID_INFO) };
     let standard = unsafe { query::<FileStandardInfo>(&file, FILE_STANDARD_INFO) };
-    match identity {
-        Ok(info) if info.file_id != [0; 16] => {
-            details.object = Some(ObjectId {
-                volume: info.volume_serial_number,
-                file: u128::from_le_bytes(info.file_id),
-            });
-        }
-        Ok(_) => {}
+    match file_identity(&file) {
+        Ok(identity) => details.object = identity,
         Err(error) => details.errors.push(error),
     }
     match standard {
@@ -133,4 +126,13 @@ pub(super) fn details(path: &Path, metadata: &fs::Metadata) -> io::Result<Detail
     }
     details.metadata = Some(metadata);
     Ok(details)
+}
+
+pub(crate) fn file_identity(file: &fs::File) -> io::Result<Option<ObjectId>> {
+    // SAFETY: FILE_ID_INFO writes exactly a FileIdInfo.
+    let info = unsafe { query::<FileIdInfo>(file, FILE_ID_INFO) }?;
+    Ok((info.file_id != [0; 16]).then(|| ObjectId {
+        volume: info.volume_serial_number,
+        file: u128::from_le_bytes(info.file_id),
+    }))
 }

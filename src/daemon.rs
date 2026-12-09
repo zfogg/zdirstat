@@ -22,6 +22,7 @@ use notify::{
 };
 
 use crate::{
+    api::ReconcileCompletion,
     index::{Change, Commit, Error, Index, IndexWriter, Read, Submission, Update},
     operation_metrics::{Count, Distribution, InFlight, Level, measured},
     scan::{ScanEvent, check_directory, observe_file},
@@ -98,6 +99,8 @@ struct RootState {
     active: bool,
     last_completed: Option<SystemTime>,
     request_parent: Option<Context>,
+    queued_reconcile: Option<ReconcileCompletion>,
+    active_reconcile: Option<ReconcileCompletion>,
 }
 
 impl RootState {
@@ -205,6 +208,8 @@ impl RefreshHandle {
                     active: false,
                     last_completed: None,
                     request_parent: None,
+                    queued_reconcile: None,
+                    active_reconcile: None,
                 };
                 (root, state)
             })
@@ -229,6 +234,7 @@ impl RefreshHandle {
             return RefreshRequest::UnknownRoot;
         };
         if state.active
+            || state.queued_reconcile.is_some()
             || state.last_completed.is_none()
             || !state.retries.is_empty()
             || !state.pending.is_empty()
@@ -245,6 +251,27 @@ impl RefreshHandle {
         drop(states);
         self.0.wake();
         RefreshRequest::Queued
+    }
+
+    /// Queue a reconciliation that starts after this request, including if an
+    /// earlier scan is still traversing or committing this root.
+    pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        if self.0.stopping() {
+            return false;
+        }
+        let mut states = self.0.roots.lock().unwrap();
+        let Some(state) = states.get_mut(root) else {
+            return false;
+        };
+        if state.queued_reconcile.is_some() {
+            return false;
+        }
+        state.queued_reconcile = Some(completion);
+        state.request_parent = telemetry::enabled().then(Context::current);
+        state.reconcile_at = Instant::now();
+        drop(states);
+        self.0.wake();
+        true
     }
 }
 
@@ -713,19 +740,20 @@ fn finish_scan(
     {
         eprintln!("refresh of {:?} failed: {error}", status.path);
     }
-    {
+    let completion = {
         let mut states = shared.roots.lock().unwrap();
         let state = states.get_mut(&status.root).unwrap();
         state.active = false;
         state.last_completed = status.last_completed;
-        if status.path == status.root {
+        if status.path == status.root && state.queued_reconcile.is_none() {
             state.reconcile_at = now + settings.reconcile_interval;
         }
         let retry_at = now + settings.reconcile_interval.min(Duration::from_secs(30));
         for path in retries {
             state.retry(&status.root, path, retry_at);
         }
-    }
+        state.active_reconcile.take()
+    };
     OBSERVATIONS.add(
         status.observed,
         &[KeyValue::new("observation.kind", "observed")],
@@ -738,7 +766,11 @@ fn finish_scan(
     } else {
         Outcome::Success
     };
+    let result = status.error.clone().map_or(Ok(()), Err);
     progress(status);
+    if let Some(completion) = completion {
+        let _ = completion.send(result);
+    }
     outcome
 }
 
@@ -777,8 +809,9 @@ fn take_job(
             && match class {
                 ScanClass::Reconcile => state.reconcile_at <= now,
                 ScanClass::Changed => {
-                    (!state.pending.is_empty() && state.ready_at <= now)
-                        || state.retries.values().any(|deadline| *deadline <= now)
+                    state.queued_reconcile.is_none()
+                        && ((!state.pending.is_empty() && state.ready_at <= now)
+                            || state.retries.values().any(|deadline| *deadline <= now))
                 }
             }
     };
@@ -792,7 +825,16 @@ fn take_job(
     let (path, ready_at, kind) = match class {
         ScanClass::Reconcile => {
             state.pending.clear();
-            (root.clone(), state.reconcile_at, "reconcile")
+            state.active_reconcile = state.queued_reconcile.take();
+            (
+                root.clone(),
+                state.reconcile_at,
+                if state.active_reconcile.is_some() {
+                    "requested"
+                } else {
+                    "reconcile"
+                },
+            )
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),

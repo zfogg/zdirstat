@@ -41,6 +41,20 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    fn reconcile(&self, _root: &Path, _completion: ReconcileCompletion) -> bool {
+        false
+    }
+}
+
+pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileReply {
+    Complete,
+    Busy,
+    StillRunning,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

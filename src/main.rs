@@ -31,6 +31,7 @@ use zdirstat::{
 
 mod api_cli;
 mod candidate_cli;
+mod cleanup_cli;
 mod config_cli;
 mod daemon_cli;
 mod local_input;
@@ -50,6 +51,7 @@ fn command() -> Command {
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
+        .subcommand(cleanup_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
         .args([
@@ -507,6 +509,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
         Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
         Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
         Some(("config", _)) => (Mode::Cli, "config"),
+        Some(("cleanup", _)) => (Mode::Cli, "cleanup"),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };
@@ -589,6 +592,9 @@ fn dispatch(
     }
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);
+    }
+    if let Some(("cleanup", cleanup)) = matches.subcommand() {
+        return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
     }
     let options = matches;
     let root = options

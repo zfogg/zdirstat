@@ -73,6 +73,9 @@ mod platform {
 #[path = "windows.rs"]
 mod platform;
 
+#[cfg(windows)]
+pub(crate) use platform::file_identity;
+
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;

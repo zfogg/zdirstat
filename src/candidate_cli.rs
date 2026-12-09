@@ -273,7 +273,7 @@ pub(super) fn write(
     Ok(())
 }
 
-fn bytes(bytes: Bytes) -> String {
+pub(super) fn bytes(bytes: Bytes) -> String {
     match bytes {
         Bytes::Known(count) => count.to_string(),
         Bytes::Partial(count) => format!("{count} (partial)"),
