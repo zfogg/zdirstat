@@ -2304,6 +2304,27 @@ mod paged_host_races {
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
         events
+            .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
+            .unwrap();
+        for character in "other".chars() {
+            events
+                .send(key(KeyCode::Char(character), KeyModifiers::NONE))
+                .unwrap();
+        }
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.search_ready);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_targets == Some(2) && state.review_state.is_some_and(|state| state.0)
+        });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.review_open);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events
             .send(key(KeyCode::Char('['), KeyModifiers::NONE))
             .unwrap();
         wait(&|state| {

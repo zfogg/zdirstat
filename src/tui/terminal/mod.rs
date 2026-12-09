@@ -171,6 +171,7 @@ struct LoopObservation {
     review_attempts: usize,
     page_loading: bool,
     search_open: bool,
+    review_targets: Option<u64>,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -3282,6 +3283,10 @@ where
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
                 search_open: workspace.search_open,
+                review_targets: workspace
+                    .indexed_review
+                    .as_ref()
+                    .and_then(|modal| modal.host.terminal_test_target_count()),
                 search_ready: workspace.search_open
                     && workspace
                         .search
@@ -4366,6 +4371,7 @@ where
             || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
+                    || workspace.multi_capture.is_some()
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
                     || workspace.type_pending.is_some()

@@ -362,6 +362,11 @@ impl IndexedCleanupReview {
     }
 
     #[cfg(test)]
+    pub(crate) fn terminal_test_target_count(&self) -> u64 {
+        self.target_count
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_test_has_removed_result(&self) -> bool {
         self.result_messages.is_empty()
             && self.page.as_ref().is_some_and(|page| {

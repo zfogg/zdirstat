@@ -135,6 +135,13 @@ impl IndexedReviewHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn terminal_test_target_count(&self) -> Option<u64> {
+        self.review
+            .as_ref()
+            .map(IndexedCleanupReview::terminal_test_target_count)
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_test_results_ready(&self) -> bool {
         self.review.as_ref().is_some_and(|review| {
             review.context() == Context::IndexedCleanupResults
