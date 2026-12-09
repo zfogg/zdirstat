@@ -784,6 +784,65 @@ pub(super) async fn seek_child(
     }))
 }
 
+/// Fetch the page containing a search result at the result watermark.
+/// Never treat a retry at a newer watermark as proof of identity continuity.
+pub(super) async fn prepare_source_jump(
+    client: &Client,
+    source: &crate::snapshot::Entry,
+    entry: &crate::snapshot::Entry,
+    revision: Revision,
+) -> Result<PagedSnapshot, FrameError> {
+    use crate::snapshot::EntryKind;
+    if source.object.is_none() || entry.object.is_none() || !entry.path.starts_with(&source.path) {
+        return Err("search result has unresolved source identity".into());
+    }
+    let mut request = if entry.kind == EntryKind::Directory {
+        DirectoryRequest {
+            root: source.path.clone(),
+            directory: Some(entry.id),
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        }
+    } else {
+        let directory = entry
+            .parent
+            .ok_or("search result has no parent directory")?;
+        match seek_child(client, &source.path, directory, entry.id, revision).await? {
+            SeekResult::Found(request) => request,
+            SeekResult::Missing | SeekResult::Moved => {
+                return Err("search result changed; search again".into());
+            }
+        }
+    };
+    request.watermark = Some(revision);
+    let frame = fetch(client, request).await?;
+    if frame.page.watermark != revision {
+        return Err("search result revision changed; search again".into());
+    }
+    let same = |before: &crate::snapshot::Entry, after: &crate::snapshot::Entry| {
+        before.id == after.id
+            && before.path == after.path
+            && before.kind == after.kind
+            && before.object.is_some()
+            && before.object == after.object
+            && !before
+                .created_at
+                .zip(after.created_at)
+                .is_some_and(|(a, b)| a != b)
+    };
+    if !same(source, frame.snapshot.root())
+        || !frame
+            .snapshot
+            .entry(entry.id)
+            .is_some_and(|current| same(entry, current))
+    {
+        return Err("search result identity changed; search again".into());
+    }
+    Ok(frame)
+}
+
 /// Resolve a bounded result window, replaying cursor pages when needed.
 pub(super) async fn tree_search(
     client: &Client,

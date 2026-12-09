@@ -299,6 +299,58 @@ impl PagedHistory {
         Ok(entries.into_values().collect())
     }
 
+    /// Advance saved identities only from the ordered worker post-images.
+    /// Any page with missing, changed or unproven evidence is discarded.
+    pub(super) fn advance_interests(
+        &mut self,
+        from: Revision,
+        to: Revision,
+        entries: &[Entry],
+        changes: &[super::paged_projection::IdentityChange],
+    ) -> usize {
+        let by_id: std::collections::BTreeMap<_, _> =
+            entries.iter().map(|entry| (entry.id, entry)).collect();
+        let before = self.previous.len() + self.next.len();
+        for stack in [&mut self.previous, &mut self.next] {
+            stack.retain_mut(|page| {
+                if page.revision != from {
+                    return false;
+                }
+                let mut identities = Vec::with_capacity(page.identities.len());
+                for old in &page.identities {
+                    if changes.iter().any(|change| {
+                        change.id == old.id
+                            && (change.disappeared
+                                || change.replaced
+                                || change.moved
+                                || change.unresolved)
+                    }) {
+                        return false;
+                    }
+                    let Some(entry) = by_id.get(&old.id) else {
+                        return false;
+                    };
+                    if old.object.is_none()
+                        || entry.object != old.object
+                        || entry.path != old.path
+                        || entry.kind != old.kind
+                        || old
+                            .created_at
+                            .zip(entry.created_at)
+                            .is_some_and(|(before, after)| before != after)
+                    {
+                        return false;
+                    }
+                    identities.push(PageIdentity::from_entry(entry));
+                }
+                page.identities = identities;
+                page.revision = to;
+                true
+            });
+        }
+        before - self.previous.len() - self.next.len()
+    }
+
     /// Set the cursor from the request associated with the displayed frame.
     pub fn set_cursor(&mut self, cursor: HistoryCursor) {
         self.cursor = cursor;
@@ -1118,6 +1170,45 @@ mod paged_history_tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn history_advances_only_with_complete_unchanged_ordered_evidence() {
+        use crate::tui::paged_projection::IdentityChange;
+        let file = entry(3, Some(1), "root/file", EntryKind::File);
+        let snapshot = page([file.clone()]);
+        let mut state = MapState::new(&snapshot);
+        state.select(TileId::Entry(file.id));
+        let mut history = PagedHistory::default();
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        let evidence = history
+            .view_interests_at(&state, &snapshot, Revision(7))
+            .unwrap();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &evidence, &[]),
+            0
+        );
+        assert!(history.interests_at(Revision(8)).is_ok());
+        let change = IdentityChange {
+            id: file.id,
+            disappeared: true,
+            replaced: true,
+            moved: false,
+            unresolved: false,
+        };
+        assert_eq!(
+            history.advance_interests(Revision(8), Revision(9), &evidence, &[change]),
+            1
+        );
+        assert_eq!(
+            history.target(HistoryDirection::Back, Revision(9)),
+            Err(HistoryError::Empty)
+        );
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &[], &[]),
+            1
+        );
     }
 
     #[test]

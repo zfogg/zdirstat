@@ -117,6 +117,10 @@ impl SavedSource {
         Ok(token)
     }
 
+    pub fn into_state(self) -> (MapState, PagedHistory) {
+        (self.state, self.history)
+    }
+
     /// A caller must deliver every observed transition before acknowledging it.
     /// Any transition invalidates this retained view conservatively; a later
     /// matching page alone cannot restore continuity.
@@ -159,6 +163,10 @@ impl SavedSources {
         })
     }
 
+    #[expect(
+        dead_code,
+        reason = "Source-return controls remain disabled until replay recovery is integrated"
+    )]
     pub fn get_mut(&mut self, source: &Path) -> Result<&mut SavedSource, ReturnError> {
         self.0
             .iter_mut()

@@ -1746,6 +1746,17 @@ mod paged_host_races {
             .find(|entry| entry.path == selected)
             .unwrap()
             .id;
+        let expected = first.snapshot.entry(id).unwrap().clone();
+        let prepared = paged_live::prepare_source_jump(
+            &client,
+            first.snapshot.root(),
+            &expected,
+            first.page.watermark,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.page.watermark, first.page.watermark);
+        assert_eq!(prepared.snapshot.entry(id), Some(&expected));
         let mut state = MapState::new(&first.snapshot);
         state.select(crate::map::TileId::Entry(id));
         let mut saved = SavedSource::capture(
@@ -1773,6 +1784,16 @@ mod paged_host_races {
         let commit = db.commit(&[scan]).unwrap().unwrap();
         let target = commit.revision;
         api.publish(&[commit]).unwrap();
+        assert!(
+            paged_live::prepare_source_jump(
+                &client,
+                first.snapshot.root(),
+                &expected,
+                first.page.watermark
+            )
+            .await
+            .is_err()
+        );
         let mut feed = PagedFeed::start(client, request, Duration::from_millis(16)).unwrap();
         let token = saved.offer(&feed).unwrap();
         let mut views = feed.view.clone();

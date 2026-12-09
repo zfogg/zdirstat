@@ -65,10 +65,6 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 #[cfg(test)]
 mod tests;
 
-#[expect(
-    dead_code,
-    reason = "Indexed source switching remains disabled until return replay is integrated"
-)]
 mod saved_sources;
 
 #[derive(Default)]
@@ -87,6 +83,8 @@ struct Workspace {
     refresh_page: Option<RefreshPage>,
     refresh_blocked: Option<super::paged_refresh::PagedRefresh>,
     search_seek: Option<SearchSeek>,
+    source_jump: Option<SourceJump>,
+    saved_sources: saved_sources::SavedSources,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -336,6 +334,17 @@ struct SearchSeek {
     entry: crate::snapshot::Entry,
     revision: Revision,
     job: Job<Result<paged_live::SeekResult, String>>,
+}
+
+enum SourceJump {
+    Preparing {
+        entry: crate::snapshot::Entry,
+        job: Job<Result<paged_live::PagedSnapshot, String>>,
+    },
+    Replaying {
+        feed: PagedFeed,
+        saved: saved_sources::SavedSource,
+    },
 }
 
 struct SelectionJob {
@@ -1485,6 +1494,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.refresh_page = None;
         workspace.refresh_blocked = None;
         workspace.search_seek = None;
+        workspace.source_jump = None;
         if let Some(search) = &mut workspace.search {
             search.suspend_index();
         }
@@ -2265,6 +2275,205 @@ fn page_input_blocked<R: FrameSource>(
             || matches!(event, Event::Mouse(_)))
 }
 
+/// Keep the current frame visible while the target source replays its pinned
+/// search evidence. The target worker is never installed before that fence.
+fn poll_source_jump<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live: &mut LiveView,
+    interval: Duration,
+    dirty: &mut bool,
+) -> Result<(), FrameError> {
+    let prepared = match workspace.source_jump.as_ref() {
+        Some(SourceJump::Preparing { job, .. }) => job.poll()?,
+        _ => None,
+    };
+    if let Some(result) = prepared {
+        let Some(SourceJump::Preparing { entry, .. }) = workspace.source_jump.take() else {
+            unreachable!()
+        };
+        match result {
+            Ok(frame) => {
+                let frame = Arc::new(frame);
+                let mut state = super::MapState::new(&frame.snapshot);
+                state.jump(&frame.snapshot, entry.id);
+                let mut saved = saved_sources::SavedSource::capture(
+                    frame.clone(),
+                    state,
+                    super::PagedHistory::default(),
+                    frame.page.watermark,
+                    Vec::new(),
+                    0,
+                    false,
+                );
+                let client = workspace
+                    .client
+                    .clone()
+                    .ok_or("indexed source is unavailable")?;
+                let feed =
+                    PagedFeed::start_with_canonical(client, frame.request.clone(), None, interval)?;
+                if saved.offer(&feed).is_err() {
+                    workspace.page_loading = false;
+                    workspace.file_message =
+                        Some("Search result identity is unresolved; search again".into());
+                } else {
+                    workspace.source_jump = Some(SourceJump::Replaying { feed, saved });
+                    workspace.file_message = Some("Verifying search result history…".into());
+                }
+            }
+            Err(_) => {
+                workspace.page_loading = false;
+                workspace.file_message = Some("Search result changed; search again".into());
+            }
+        }
+        *dirty = true;
+    }
+    let outcome = match workspace.source_jump.as_mut() {
+        Some(SourceJump::Replaying { feed, saved }) => {
+            feed.poll_stage();
+            if feed.view.has_changed().map_err(io::Error::other)? {
+                let view = feed.view.borrow_and_update().clone();
+                let ready = saved.observe(feed, &view);
+                if !view.identity_changes.is_empty() {
+                    Some(Err(()))
+                } else if ready {
+                    Some(Ok(view))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(outcome) = outcome else {
+        return Ok(());
+    };
+    let Some(SourceJump::Replaying { feed, mut saved }) = workspace.source_jump.take() else {
+        unreachable!()
+    };
+    let Ok(view) = outcome else {
+        workspace.page_loading = false;
+        workspace.file_message = Some("Search result changed during replay; search again".into());
+        *dirty = true;
+        return Ok(());
+    };
+    let Some(frame) = view.frame.clone() else {
+        return Ok(());
+    };
+    if frame.page.watermark != saved.frame.page.watermark {
+        let evidence = view
+            .interest_evidence
+            .as_ref()
+            .filter(|(at, _)| *at == frame.page.watermark);
+        let Some((revision, entries)) = evidence else {
+            workspace.page_loading = false;
+            workspace.file_message =
+                Some("Source history could not be verified; search again".into());
+            *dirty = true;
+            return Ok(());
+        };
+        if saved.history.advance_interests(
+            saved.frame.page.watermark,
+            *revision,
+            entries,
+            &view.identity_changes,
+        ) > 0
+        {
+            workspace.page_loading = false;
+            workspace.file_message = Some("Source history changed; search again".into());
+            *dirty = true;
+            return Ok(());
+        }
+    }
+    let decision = super::paged_refresh::PagedRefresh::capture(
+        &saved.state,
+        &saved.frame.snapshot,
+        frame.page.watermark,
+    )
+    .map(|plan| {
+        plan.decide(
+            &frame.snapshot,
+            frame.page.watermark,
+            super::paged_refresh::SelectionEvidence::Unchecked,
+        )
+    });
+    if !matches!(decision, Some(super::paged_refresh::RefreshDecision::Apply)) {
+        workspace.page_loading = false;
+        workspace.file_message =
+            Some("Search result is not visible at the current revision; search again".into());
+        *dirty = true;
+        return Ok(());
+    }
+    let Some(map) = app.as_mut() else {
+        workspace.page_loading = false;
+        workspace.file_message = Some("The previous map is unavailable; search again".into());
+        *dirty = true;
+        return Ok(());
+    };
+    if let Some(previous) = workspace.displayed_page.clone() {
+        let root = &previous.snapshot.root().path;
+        let marked: Vec<_> = workspace
+            .selection
+            .filesystem()
+            .iter()
+            .filter(|mark| mark.path().starts_with(root))
+            .collect();
+        let extras: Vec<_> = marked
+            .iter()
+            .filter_map(|mark| {
+                workspace
+                    .mark_evidence
+                    .get(mark.path())
+                    .filter(|(revision, _)| *revision == previous.page.watermark)
+                    .map(|(_, entry)| entry.clone())
+            })
+            .collect();
+        let unresolved = marked.len().saturating_sub(extras.len());
+        let history = std::mem::take(&mut workspace.page_history);
+        let old = saved_sources::SavedSource::capture(
+            previous.clone(),
+            map.state.clone(),
+            history,
+            map.revision.unwrap_or(Revision(u64::MAX)),
+            extras,
+            unresolved,
+            true,
+        );
+        let _ = workspace.saved_sources.save(old);
+    } else {
+        workspace.page_history = super::PagedHistory::default();
+    }
+    let (state, history) = saved.into_state();
+    let snapshot = Arc::new(frame.snapshot.clone());
+    let _ = map.switch_root(snapshot.clone(), None);
+    map.restore_pending_state(state);
+    map.remote_tree = None;
+    map.invalidate_types_history();
+    map.revision = Some(frame.page.watermark);
+    workspace.page_history = history;
+    workspace.paged = Some(feed);
+    workspace.paged_view = view;
+    workspace.displayed_page = Some(frame.clone());
+    workspace.pending_page = None;
+    workspace.page_transition = None;
+    workspace.refresh_probe = None;
+    workspace.refresh_page = None;
+    workspace.refresh_blocked = None;
+    workspace.invalidated_page_ids.clear();
+    workspace.mark_evidence.clear();
+    workspace.quarantined_marks.clear();
+    workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
+    workspace.flags_changed = true;
+    workspace.page_loading = false;
+    workspace.file_message = None;
+    live.snapshot = Some(snapshot);
+    live.revision = Some(frame.page.watermark);
+    *dirty = true;
+    Ok(())
+}
+
 fn retry_blocked_refresh<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<'_, R>) {
     if workspace
         .refresh_blocked
@@ -2354,6 +2563,9 @@ where
                 &mut dirty,
             );
             metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace {
+            poll_source_jump(workspace, &mut app, &mut live_state, interval, &mut dirty)?;
         }
         // Input in the preceding turn may have changed a cursor or mark.
         // Fence that displayed identity before considering a newer frame.
@@ -3032,7 +3244,7 @@ where
                         map.snapshot.root().path == root && map.revision == Some(revision)
                     });
                     if let (true, Some(entry), Some(client)) =
-                        (same_root, entry, workspace.client.clone())
+                        (same_root, entry.clone(), workspace.client.clone())
                     {
                         if let Some(directory) = entry.parent {
                             let path = root.clone();
@@ -3061,6 +3273,31 @@ where
                             dirty = true;
                         } else if let Some(map) = &mut app {
                             map.jump(entry.id);
+                            workspace.search_open = false;
+                            dirty = true;
+                        }
+                    } else if let (Some(entry), Some(client)) = (entry, workspace.client.clone()) {
+                        let source = snapshot.root().clone();
+                        if source.path != root {
+                            search.jump_changed();
+                        } else {
+                            let selected = entry.clone();
+                            let job = Job::start(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|runtime| {
+                                        runtime
+                                            .block_on(paged_live::prepare_source_jump(
+                                                &client, &source, &selected, revision,
+                                            ))
+                                            .map_err(|error| error.to_string())
+                                    })
+                            })?;
+                            workspace.source_jump = Some(SourceJump::Preparing { entry, job });
+                            workspace.page_loading = true;
+                            workspace.file_message = Some("Verifying the selected source…".into());
                             workspace.search_open = false;
                             dirty = true;
                         }
@@ -3606,6 +3843,17 @@ where
                 dirty = true;
                 continue;
             }
+        }
+        if let (Some(workspace), Event::Key(key)) = (&mut workspace, &event)
+            && workspace.source_jump.is_some()
+            && key.code == crossterm::event::KeyCode::Esc
+            && !app.as_ref().is_some_and(|map| map.help.is_open())
+        {
+            workspace.source_jump = None;
+            workspace.page_loading = false;
+            workspace.file_message = Some("Source switch cancelled".into());
+            dirty = true;
+            continue;
         }
         if page_input_blocked(workspace.as_ref(), app.as_ref(), &event) {
             continue;
