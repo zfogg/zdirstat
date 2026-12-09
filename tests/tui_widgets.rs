@@ -783,16 +783,24 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
             );
         }
 
-        let tall = Rect::new(0, 0, 80, 48);
-        app.event(Event::Resize(80, 48), tall, 2.0).unwrap();
-        terminal.backend_mut().resize(80, 48);
+        let tall = Rect::new(0, 0, 80, 24);
+        app.event(Event::Resize(80, 24), tall, 2.0).unwrap();
+        terminal.backend_mut().resize(80, 24);
         app.event(key(KeyCode::Char('d')), tall, 2.0).unwrap();
         draw(&mut app, &mut terminal);
-        let details = (4..47)
+        let details = (3..23)
             .map(|row| line(terminal.backend().buffer(), row))
             .collect::<Vec<_>>();
-        assert!(details.iter().any(|row| row.trim_end() == "Age reference:"));
-        assert!(details.iter().any(|row| row.trim_end() == "Scan finished:"));
+        assert!(details.iter().any(|row| row.trim_end() == "Alloc: 24 B"));
+        app.event(key(KeyCode::PageDown), tall, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        let scrolled = (3..23)
+            .map(|row| line(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>();
+        assert_ne!(details, scrolled);
+        for label in ["Age reference:", "Scan finished:"] {
+            assert!(scrolled.iter().any(|row| row.trim_end() == label));
+        }
     }
 }
 
