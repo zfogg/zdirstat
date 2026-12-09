@@ -242,7 +242,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         &self.state
     }
 
-    pub(super) fn active_entry(&self) -> Option<&Entry> {
+    /// Return the concrete entry under the cursor of the active pane or list.
+    pub fn active_entry(&self) -> Option<&Entry> {
         let id = if self.list.is_some() {
             self.listed_entry()
         } else {
