@@ -144,7 +144,13 @@ impl IndexedReviewHost {
                 }
             };
             changed = true;
-            if self.closing && !matches!(reply, MixedWorkerReply::Closed { .. }) {
+            if self.closing
+                && !matches!(
+                    reply,
+                    MixedWorkerReply::Closed { .. }
+                        | MixedWorkerReply::Failed { request: None, .. }
+                )
+            {
                 continue;
             }
             match reply {
@@ -500,6 +506,26 @@ mod tests {
         assert!(host.review.is_some());
         assert!(!state.borrow().cancelled);
         assert!(host.error().unwrap().contains("remains frozen"));
+    }
+
+    #[test]
+    fn cancelled_scope_still_reports_unknown_session_ownership() {
+        let (mut host, state) = setup();
+        let mut input = Input::new(false);
+        host.invalidate_scope(&mut input);
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Failed {
+                request: None,
+                error: "selection start timed out; remote stage ownership is unknown".into(),
+            });
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed { error: None });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().unwrap().contains("ownership is unknown"));
     }
 
     #[test]
