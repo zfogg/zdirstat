@@ -1,9 +1,14 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
 mod indexed;
+mod worker;
 pub use indexed::{
     IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
     IndexedReviewRow,
+};
+pub use worker::{
+    MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply,
+    UnstagedMixedWorkerConfig,
 };
 
 use std::path::PathBuf;

@@ -229,6 +229,10 @@ pub struct MixedIndexedResults {
 }
 
 impl MixedIndexedResults {
+    pub fn docker_count(&self) -> u64 {
+        self.docker.len()
+    }
+
     pub fn docker_page(&self, offset: u64, limit: u32) -> io::Result<Vec<MixedDockerResult>> {
         self.docker
             .page(offset, limit)?
@@ -271,7 +275,7 @@ impl ConfirmedMixedReview {
             .await
     }
 
-    async fn execute_with(
+    pub(crate) async fn execute_with(
         self,
         refresh: impl FnMut(&Path) -> Result<(), String>,
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,

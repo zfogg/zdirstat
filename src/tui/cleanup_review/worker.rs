@@ -1,0 +1,1126 @@
+//! Worker-owned staged mixed cleanup review. No filesystem, SQLite or HTTP
+//! operations are performed on the terminal thread.
+use super::{
+    IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
+    IndexedReviewRow,
+};
+use crate::{
+    api::{Client, SelectionAppend, SelectionPageRequest, SelectionSession, SelectionStart},
+    cleanup::{
+        CleanupMode, IndexedDockerMarks, IndexedEvidence, IndexedMarks, IndexedReview,
+        MixedIndexedResults, MixedIndexedReview, NativeCleanupRoot,
+    },
+    docker::{DockerEngine, DockerObject},
+    index::{
+        Revision,
+        selection::{InventoryEntry, SelectionResult},
+    },
+    snapshot::{Bytes, EntryId, ObjectId},
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use tokio::sync::watch;
+
+const LIMIT: u32 = 128;
+type RefreshCallback = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
+#[cfg(test)]
+type TestRemove =
+    Box<dyn FnMut(&crate::docker::DockerObjectRef) -> crate::cleanup::CleanupOutcome + Send>;
+
+pub struct MixedWorkerConfig {
+    pub directory: PathBuf,
+    pub client: Client,
+    pub session: SelectionSession,
+    pub summary: SelectionResult,
+    pub local_root: Option<NativeCleanupRoot>,
+    pub docker: IndexedDockerMarks,
+    pub engine: DockerEngine,
+    pub refresh: RefreshCallback,
+    pub reason: Box<dyn Fn(&InventoryEntry) -> String + Send>,
+    #[cfg(test)]
+    pub test_remove: Option<TestRemove>,
+}
+
+/// Frozen disk-backed marks, or an already-owned in-memory selection.
+pub enum MixedDockerInput {
+    Frozen(IndexedDockerMarks),
+    Owned(Vec<DockerObject>),
+}
+
+/// Owned marks and Docker objects are moved to the worker before staging.
+pub struct UnstagedMixedWorkerConfig {
+    pub directory: PathBuf,
+    pub client: Client,
+    pub marks: IndexedMarks,
+    pub root_identity: Option<ObjectId>,
+    pub local_root: Option<NativeCleanupRoot>,
+    pub docker: MixedDockerInput,
+    pub expected_docker: u64,
+    pub engine: DockerEngine,
+    pub refresh: RefreshCallback,
+    pub reason: Box<dyn Fn(&InventoryEntry) -> String + Send>,
+    #[cfg(test)]
+    pub test_remove: Option<TestRemove>,
+}
+
+pub enum MixedWorkerReply {
+    Ready(Box<IndexedCleanupReview>),
+    Page(IndexedPage),
+    Mode {
+        review_id: u64,
+        request_id: u64,
+        mode: CleanupMode,
+        estimate: Bytes,
+    },
+    Results {
+        review_id: u64,
+        request_id: u64,
+        execution_error: Option<String>,
+        refresh_error: Option<String>,
+        docker_error: Option<String>,
+        close_error: Option<String>,
+    },
+    Failed {
+        request: Option<IndexedReviewEvent>,
+        error: String,
+    },
+    Closed {
+        error: Option<String>,
+    },
+}
+
+/// Dropping or cancelling signals shutdown; the detached worker performs the
+/// session close. Never join it from the terminal event loop.
+pub struct MixedReviewWorker {
+    jobs: mpsc::Sender<IndexedReviewEvent>,
+    replies: mpsc::Receiver<MixedWorkerReply>,
+    cancel: watch::Sender<bool>,
+}
+impl MixedReviewWorker {
+    pub fn start_from_marks(config: UnstagedMixedWorkerConfig) -> io::Result<Self> {
+        let (jobs, requests) = mpsc::channel();
+        let (send, replies) = mpsc::channel();
+        let (cancel, mut cancelled) = watch::channel(false);
+        thread::Builder::new()
+            .name("zdirstat-mixed-review".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = send.send(MixedWorkerReply::Failed {
+                            request: None,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    match stage(config, &send, &mut cancelled).await {
+                        Ok(Some(config)) => run(config, requests, send, cancelled).await,
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = send.send(MixedWorkerReply::Failed {
+                                request: None,
+                                error,
+                            });
+                        }
+                    }
+                });
+            })?;
+        Ok(Self {
+            jobs,
+            replies,
+            cancel,
+        })
+    }
+
+    pub fn start(config: MixedWorkerConfig) -> io::Result<Self> {
+        let (jobs, requests) = mpsc::channel();
+        let (send, replies) = mpsc::channel();
+        let (cancel, cancelled) = watch::channel(false);
+        thread::Builder::new()
+            .name("zdirstat-mixed-review".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = send.send(MixedWorkerReply::Failed {
+                            request: None,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                runtime.block_on(run(config, requests, send, cancelled));
+            })?;
+        Ok(Self {
+            jobs,
+            replies,
+            cancel,
+        })
+    }
+    pub fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
+        self.jobs.send(event).map_err(io::Error::other)
+    }
+    pub fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+    pub fn cancel(&self) {
+        let _ = self.cancel.send(true);
+        let _ = self.jobs.send(IndexedReviewEvent::Close);
+    }
+}
+impl Drop for MixedReviewWorker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct Cursor {
+    kind: IndexedPageKind,
+    offset: u64,
+    first: Option<EntryId>,
+    last: Option<EntryId>,
+    len: u64,
+}
+
+async fn run(
+    mut config: MixedWorkerConfig,
+    requests: mpsc::Receiver<IndexedReviewEvent>,
+    replies: mpsc::Sender<MixedWorkerReply>,
+    mut cancelled: watch::Receiver<bool>,
+) {
+    let evidence = IndexedEvidence::from_session_cancellable(
+        &config.directory,
+        &config.client,
+        &config.session,
+        &config.summary,
+        async {
+            if !*cancelled.borrow() {
+                let _ = cancelled.changed().await;
+            }
+        },
+    )
+    .await;
+    let evidence = match evidence {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => {
+            let _ = replies.send(MixedWorkerReply::Closed { error: None });
+            return;
+        }
+        Err(error) => {
+            let _ = replies.send(MixedWorkerReply::Failed {
+                request: None,
+                error: error.to_string(),
+            });
+            return;
+        }
+    };
+    let revision = config.summary.watermark;
+    let result = IndexedReview::new(evidence, revision, config.local_root.as_ref())
+        .and_then(|plan| MixedIndexedReview::new(plan, config.docker));
+    let mut plan = match result {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            let _ = replies.send(MixedWorkerReply::Failed {
+                request: None,
+                error: error.to_string(),
+            });
+            close(&config.client, &config.session, &replies).await;
+            return;
+        }
+    };
+    let estimate = plan
+        .as_ref()
+        .and_then(|p| p.filesystem().reclaim_estimate().ok())
+        .unwrap_or(Bytes::Unknown);
+    let widget = IndexedCleanupReview::from_mixed_plan(plan.as_ref().unwrap(), estimate);
+    let widget = match widget {
+        Ok(widget) => widget,
+        Err(error) => {
+            let _ = replies.send(MixedWorkerReply::Failed {
+                request: None,
+                error: error.to_string(),
+            });
+            close(&config.client, &config.session, &replies).await;
+            return;
+        }
+    };
+    let review_id = widget.review_id();
+    if replies
+        .send(MixedWorkerReply::Ready(Box::new(widget)))
+        .is_err()
+    {
+        close(&config.client, &config.session, &replies).await;
+        return;
+    }
+    let mut results: Option<MixedIndexedResults> = None;
+    let mut cursor = None;
+    let mut last_request = None;
+    let mut session_open = true;
+    while let Ok(request) = requests.recv() {
+        if *cancelled.borrow() {
+            break;
+        }
+        let identity = match request {
+            IndexedReviewEvent::Page {
+                review_id,
+                request_id,
+                ..
+            }
+            | IndexedReviewEvent::Mode {
+                review_id,
+                request_id,
+                ..
+            }
+            | IndexedReviewEvent::Confirm {
+                review_id,
+                request_id,
+                ..
+            } => Some((review_id, request_id)),
+            _ => None,
+        };
+        if let Some((id, sequence)) = identity {
+            if id != review_id || last_request.is_some_and(|old| sequence <= old) {
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: Some(request),
+                    error: "stale mixed review request".into(),
+                });
+                continue;
+            }
+            last_request = Some(sequence);
+        }
+        match request {
+            IndexedReviewEvent::Close => break,
+            IndexedReviewEvent::Page {
+                review_id: id,
+                request_id,
+                kind,
+                direction,
+            } if id == review_id => {
+                match make_page(
+                    plan.as_ref(),
+                    results.as_ref(),
+                    &config.reason,
+                    revision,
+                    id,
+                    request_id,
+                    kind,
+                    direction,
+                    cursor.as_ref(),
+                ) {
+                    Ok((page, next)) => {
+                        cursor = Some(next);
+                        if replies.send(MixedWorkerReply::Page(page)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = replies.send(MixedWorkerReply::Failed {
+                            request: Some(request),
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+            IndexedReviewEvent::Mode {
+                review_id: id,
+                request_id,
+                mode,
+            } if id == review_id && plan.is_some() => {
+                let changed = plan.take().unwrap().with_mode(mode);
+                let estimate = changed
+                    .filesystem()
+                    .reclaim_estimate()
+                    .unwrap_or(Bytes::Unknown);
+                plan = Some(changed);
+                let _ = replies.send(MixedWorkerReply::Mode {
+                    review_id: id,
+                    request_id,
+                    mode,
+                    estimate,
+                });
+            }
+            IndexedReviewEvent::Confirm {
+                review_id: id,
+                request_id,
+                mode,
+            } if id == review_id
+                && plan.as_ref().is_some_and(|p| p.filesystem().mode() == mode) =>
+            {
+                let current = plan.take().unwrap();
+                match current.confirm(mode.confirmation()) {
+                    Err(rejected) => {
+                        plan = Some(*rejected);
+                        let _ = replies.send(MixedWorkerReply::Failed {
+                            request: Some(request),
+                            error: "mixed review failed revalidation".into(),
+                        });
+                    }
+                    Ok(_) if *cancelled.borrow() => break,
+                    Ok(confirmed) => {
+                        #[cfg(test)]
+                        let executed = match config.test_remove.as_mut() {
+                            Some(remove) => {
+                                confirmed.execute_with(&mut config.refresh, remove).await
+                            }
+                            None => confirmed.execute(&config.engine, &mut config.refresh).await,
+                        };
+                        #[cfg(not(test))]
+                        let executed = confirmed.execute(&config.engine, &mut config.refresh).await;
+                        match executed {
+                            Ok(value) => {
+                                let close_error =
+                                    close_session(&config.client, &config.session).await;
+                                session_open = close_error.is_some();
+                                let reply = MixedWorkerReply::Results {
+                                    review_id: id,
+                                    request_id,
+                                    execution_error: value.filesystem.execution_error.clone(),
+                                    refresh_error: value.filesystem.refresh_error.clone(),
+                                    docker_error: value.docker_error.clone(),
+                                    close_error,
+                                };
+                                results = Some(value);
+                                cursor = None;
+                                let _ = replies.send(reply);
+                            }
+                            Err(error) => {
+                                let _ = replies.send(MixedWorkerReply::Failed {
+                                    request: Some(request),
+                                    error: error.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            IndexedReviewEvent::Wait | IndexedReviewEvent::Redraw => {}
+            _ => {
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: Some(request),
+                    error: "unexpected mixed review request".into(),
+                });
+            }
+        }
+    }
+    if session_open {
+        close(&config.client, &config.session, &replies).await;
+    } else {
+        let _ = replies.send(MixedWorkerReply::Closed { error: None });
+    }
+}
+
+async fn close(
+    client: &Client,
+    session: &SelectionSession,
+    replies: &mpsc::Sender<MixedWorkerReply>,
+) {
+    let error = close_session(client, session).await;
+    let _ = replies.send(MixedWorkerReply::Closed { error });
+}
+
+async fn close_session(client: &Client, session: &SelectionSession) -> Option<String> {
+    match tokio::time::timeout(Duration::from_secs(5), client.selection_close(session)).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some("selection close timed out".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_page(
+    plan: Option<&MixedIndexedReview>,
+    results: Option<&MixedIndexedResults>,
+    reason: &dyn Fn(&InventoryEntry) -> String,
+    revision: Revision,
+    review_id: u64,
+    request_id: u64,
+    kind: IndexedPageKind,
+    direction: IndexedPageDirection,
+    previous: Option<&Cursor>,
+) -> io::Result<(IndexedPage, Cursor)> {
+    use IndexedPageDirection::{After, Before, First, Last};
+    let previous = match direction {
+        Before(id) => Some(
+            previous
+                .filter(|p| p.kind == kind && p.first == Some(id))
+                .ok_or_else(|| io::Error::other("invalid preceding cursor"))?,
+        ),
+        After(id) => Some(
+            previous
+                .filter(|p| p.kind == kind && p.last == Some(id))
+                .ok_or_else(|| io::Error::other("invalid following cursor"))?,
+        ),
+        First | Last => None,
+    };
+    let reverse = matches!(direction, Last | Before(_));
+    let boundary = match direction {
+        Before(id) | After(id) => Some(id),
+        First | Last => None,
+    };
+    let mut rows: Vec<IndexedReviewRow> = Vec::new();
+    let total = match kind {
+        IndexedPageKind::Targets => {
+            let evidence = plan
+                .ok_or_else(|| io::Error::other("review is unavailable"))?
+                .filesystem()
+                .evidence();
+            let items = if reverse {
+                evidence.targets_before(boundary, LIMIT)?
+            } else {
+                evidence.targets_page(boundary, LIMIT)?
+            };
+            for item in items {
+                let text = reason(&item);
+                rows.push(IndexedReviewRow::target(item, text)?);
+            }
+            evidence.target_count()?
+        }
+        IndexedPageKind::Members(owner) => {
+            let evidence = plan
+                .ok_or_else(|| io::Error::other("review is unavailable"))?
+                .filesystem()
+                .evidence();
+            let items = if reverse {
+                evidence.target_members_before(owner, boundary, LIMIT)?
+            } else {
+                evidence.target_members_page(owner, boundary, LIMIT)?
+            };
+            rows.extend(
+                items
+                    .into_iter()
+                    .map(|item| IndexedReviewRow::member(item, None)),
+            );
+            evidence.target_member_count(owner)?
+        }
+        IndexedPageKind::Results => {
+            let fs = &results
+                .ok_or_else(|| io::Error::other("results are unavailable"))?
+                .filesystem;
+            let items = if reverse {
+                fs.items_before(boundary, LIMIT)?
+            } else {
+                fs.items_page(boundary, LIMIT)?
+            };
+            for item in items {
+                rows.push(IndexedReviewRow::result(item)?);
+            }
+            fs.target_count()?
+        }
+        IndexedPageKind::Names(owner) => {
+            let fs = &results
+                .ok_or_else(|| io::Error::other("results are unavailable"))?
+                .filesystem;
+            let items = if reverse {
+                fs.names_before(owner, boundary, LIMIT)?
+            } else {
+                fs.names_page(owner, boundary, LIMIT)?
+            };
+            rows.extend(items.into_iter().map(IndexedReviewRow::name));
+            fs.target_member_count(owner)?
+        }
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults => {
+            let total = if kind == IndexedPageKind::DockerTargets {
+                plan.ok_or_else(|| io::Error::other("review is unavailable"))?
+                    .docker()
+                    .len()
+            } else {
+                results
+                    .ok_or_else(|| io::Error::other("results are unavailable"))?
+                    .docker_count()
+            };
+            let offset = match direction {
+                First => 0,
+                Last => total.saturating_sub(LIMIT as u64),
+                Before(_) => previous.unwrap().offset.saturating_sub(LIMIT as u64),
+                After(_) => previous.unwrap().offset + previous.unwrap().len,
+            };
+            let limit = if matches!(direction, Before(_)) {
+                (previous.unwrap().offset - offset) as u32
+            } else {
+                LIMIT
+            };
+            if limit > 0 {
+                if kind == IndexedPageKind::DockerTargets {
+                    rows.extend(
+                        plan.unwrap()
+                            .docker()
+                            .page(offset, limit)?
+                            .into_iter()
+                            .map(IndexedReviewRow::docker),
+                    );
+                } else {
+                    rows.extend(
+                        results
+                            .unwrap()
+                            .docker_page(offset, limit)?
+                            .into_iter()
+                            .map(IndexedReviewRow::docker_result),
+                    );
+                }
+            }
+            total
+        }
+    };
+    let len = rows.len() as u64;
+    let offset = match direction {
+        First => Some(0),
+        Last => total.checked_sub(len),
+        Before(_) => previous.unwrap().offset.checked_sub(len),
+        After(_) => previous.unwrap().offset.checked_add(previous.unwrap().len),
+    }
+    .ok_or_else(|| io::Error::other("invalid page offset"))?;
+    let end = offset
+        .checked_add(len)
+        .filter(|end| *end <= total)
+        .ok_or_else(|| io::Error::other("invalid page length"))?;
+    let cursor = Cursor {
+        kind,
+        offset,
+        first: rows.first().map(IndexedReviewRow::id),
+        last: rows.last().map(IndexedReviewRow::id),
+        len,
+    };
+    Ok((
+        IndexedPage {
+            review_id,
+            request_id,
+            revision,
+            kind,
+            offset,
+            total,
+            rows,
+            has_previous: offset > 0,
+            has_next: end < total,
+        },
+        cursor,
+    ))
+}
+
+async fn stage(
+    config: UnstagedMixedWorkerConfig,
+    replies: &mpsc::Sender<MixedWorkerReply>,
+    cancelled: &mut watch::Receiver<bool>,
+) -> Result<Option<MixedWorkerConfig>, String> {
+    let UnstagedMixedWorkerConfig {
+        directory,
+        client,
+        marks,
+        root_identity,
+        local_root,
+        docker,
+        expected_docker,
+        engine,
+        refresh,
+        reason,
+        #[cfg(test)]
+        test_remove,
+    } = config;
+    let frozen = match docker {
+        MixedDockerInput::Frozen(frozen)
+            if frozen.is_frozen() && frozen.len() == expected_docker =>
+        {
+            frozen
+        }
+        MixedDockerInput::Frozen(_) => return Err("Docker selection is incomplete".into()),
+        MixedDockerInput::Owned(docker) => {
+            let mut frozen = IndexedDockerMarks::new(&directory).map_err(|e| e.to_string())?;
+            for batch in docker.chunks(128) {
+                if *cancelled.borrow() {
+                    let _ = replies.send(MixedWorkerReply::Closed { error: None });
+                    return Ok(None);
+                }
+                frozen.append(batch).map_err(|e| e.to_string())?;
+            }
+            frozen.freeze(expected_docker).map_err(|e| e.to_string())?;
+            frozen
+        }
+    };
+    if *cancelled.borrow() {
+        let _ = replies.send(MixedWorkerReply::Closed { error: None });
+        return Ok(None);
+    }
+    let root = marks.root().to_owned();
+    let revision = marks.watermark();
+    let count = marks.len();
+    if count == 0 {
+        return Err("filesystem selection is empty".into());
+    }
+    // Once the start request is sent, wait briefly for the session ID even if
+    // cancellation arrives, so that a successfully created stage can be closed.
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.selection_start(&SelectionStart {
+            root,
+            root_identity,
+            watermark: revision,
+        }),
+    )
+    .await
+    .map_err(|_| "selection start timed out; remote stage ownership is unknown".to_owned())?
+    .map_err(|e| e.to_string())?;
+    let staged: Result<SelectionResult, String> = async {
+        let mut offset = 0;
+        while offset < count {
+            if *cancelled.borrow() {
+                return Err("cancelled".into());
+            }
+            let batch = marks.page(offset, 512).map_err(|e| e.to_string())?;
+            if batch.is_empty() {
+                return Err("selection mark page ended early".into());
+            }
+            let expected = offset
+                .checked_add(batch.len() as u64)
+                .ok_or("selection count overflow")?;
+            let request = SelectionAppend {
+                session: session.session.clone(),
+                offset,
+                marks: batch,
+            };
+            let reply = tokio::select! {
+                _ = cancelled.changed() => return Err("cancelled".into()),
+                reply = client.selection_append(&request) => reply.map_err(|e| e.to_string())?,
+            };
+            if reply.next != expected || expected > count {
+                return Err("selection append offset changed".into());
+            }
+            offset = expected;
+        }
+        let mut offset = 0;
+        loop {
+            if *cancelled.borrow() {
+                return Err("cancelled".into());
+            }
+            let request = SelectionPageRequest {
+                session: session.session.clone(),
+                offset,
+                limit: 512,
+            };
+            let page = tokio::select! {
+                _ = cancelled.changed() => return Err("cancelled".into()),
+                page = client.selection_finish_page(&request) => page.map_err(|e| e.to_string())?,
+            };
+            if page.watermark != revision {
+                return Err("selection revision changed".into());
+            }
+            match (page.next, page.result) {
+                (Some(next), None) if next > offset && next <= count => offset = next,
+                (None, Some(summary))
+                    if summary.watermark == revision && summary.marks == count =>
+                {
+                    return Ok(summary);
+                }
+                _ => return Err("selection finish returned inconsistent progress".into()),
+            }
+        }
+    }
+    .await;
+    match staged {
+        Ok(summary) if !*cancelled.borrow() => Ok(Some(MixedWorkerConfig {
+            directory,
+            client,
+            session,
+            summary,
+            local_root,
+            docker: frozen,
+            engine,
+            refresh,
+            reason,
+            #[cfg(test)]
+            test_remove,
+        })),
+        result => {
+            if let Err(error) = result
+                && error != "cancelled"
+            {
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: None,
+                    error,
+                });
+            }
+            close(&client, &session, replies).await;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::{Api, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart},
+        docker::DockerObject,
+        index::{Index, selection::SelectionMark},
+        tui::input::Input,
+    };
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::{fs, ops::ControlFlow, sync::Arc};
+
+    struct FixtureRefresh(PathBuf);
+    impl Refresh for FixtureRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+    async fn next(worker: &MixedReviewWorker) -> MixedWorkerReply {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(reply) = worker.try_reply().unwrap() {
+                    return reply;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker reply timed out")
+    }
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn worker_pages_mixed_plan_and_closes_cancelled_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("fixture");
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        let revision = read.watermark();
+        drop(read);
+        let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let session = client
+            .selection_start(&SelectionStart {
+                root: root.clone(),
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        let selection_mark = SelectionMark {
+            path: entry.path,
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+        };
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 0,
+                marks: vec![selection_mark.clone()],
+            })
+            .await
+            .unwrap();
+        let summary = client.selection_finish(&session).await.unwrap();
+        let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        let marks: Vec<_> = (0..130)
+            .map(|n| DockerObject::dangling_test_image(&format!("fixture-{n}")))
+            .collect();
+        for batch in marks.chunks(100) {
+            docker.append(batch).unwrap();
+        }
+        docker.freeze(130).unwrap();
+        let worker = MixedReviewWorker::start(MixedWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            session: session.clone(),
+            summary,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: None,
+        })
+        .unwrap();
+        let mut widget = match next(&worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected ready"),
+        };
+        worker.submit(widget.initial_request()).unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected target page"),
+        };
+        worker.submit(widget.initial_request()).unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Failed { .. } => (),
+            _ => panic!("replayed request should fail"),
+        }
+        widget.set_page(page).unwrap();
+        let mut input = Input::new(false);
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Tab)))
+            .unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected Docker page"),
+        };
+        assert_eq!((page.offset, page.rows.len(), page.total), (0, 128, 130));
+        widget.set_page(page).unwrap();
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::PageDown)))
+            .unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected final Docker page"),
+        };
+        assert_eq!((page.offset, page.rows.len()), (128, 2));
+        widget.set_page(page).unwrap();
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::PageUp)))
+            .unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected preceding Docker page"),
+        };
+        assert_eq!((page.offset, page.rows.len()), (0, 128));
+        widget.set_page(page).unwrap();
+        assert_eq!(
+            widget.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        assert_eq!(
+            widget.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        worker.cancel();
+        match next(&worker).await {
+            MixedWorkerReply::Closed { error: None } => (),
+            _ => panic!("expected clean close"),
+        }
+        assert!(client.selection_close(&session).await.is_err());
+        assert!(file.exists());
+        let mut union = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        union.append(&root, revision, &[selection_mark]).unwrap();
+        let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let removed_callback = removed.clone();
+        let staged = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            marks: union,
+            root_identity: root_entry.object,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker: MixedDockerInput::Owned(marks),
+            expected_docker: 130,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: Some(Box::new(move |_| {
+                removed_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::cleanup::CleanupOutcome::Removed
+            })),
+        })
+        .unwrap();
+        let mut widget = match next(&staged).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected staged review"),
+        };
+        staged.submit(widget.initial_request()).unwrap();
+        match next(&staged).await {
+            MixedWorkerReply::Page(page) => {
+                assert_eq!(page.total, 1);
+                widget.set_page(page).unwrap();
+            }
+            _ => panic!("expected staged target"),
+        }
+        staged
+            .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
+            .unwrap();
+        match next(&staged).await {
+            MixedWorkerReply::Mode {
+                review_id,
+                request_id,
+                mode,
+                estimate,
+            } => widget
+                .set_mode(review_id, request_id, mode, estimate)
+                .unwrap(),
+            _ => panic!("expected mode acknowledgement"),
+        }
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &key(KeyCode::Char('y')));
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+        staged
+            .submit(widget.event(&mut input, &key(KeyCode::Enter)))
+            .unwrap();
+        let request = match next(&staged).await {
+            MixedWorkerReply::Results {
+                review_id,
+                request_id,
+                execution_error,
+                refresh_error,
+                docker_error,
+                close_error,
+            } => {
+                assert!(docker_error.is_none());
+                assert!(close_error.is_none());
+                widget
+                    .show_results(review_id, request_id, execution_error, refresh_error)
+                    .unwrap()
+            }
+            _ => panic!("expected mixed results"),
+        };
+        staged.submit(request).unwrap();
+        let page = match next(&staged).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected filesystem results"),
+        };
+        widget.set_page(page).unwrap();
+        staged
+            .submit(widget.event(&mut input, &key(KeyCode::Char('i'))))
+            .unwrap();
+        let names = match next(&staged).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected per-name results"),
+        };
+        assert_eq!((names.total, names.rows.len()), (1, 1));
+        widget.set_page(names).unwrap();
+        staged
+            .submit(widget.event(&mut input, &key(KeyCode::Backspace)))
+            .unwrap();
+        let page = match next(&staged).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected result parent"),
+        };
+        widget.set_page(page).unwrap();
+        staged
+            .submit(widget.event(&mut input, &key(KeyCode::Tab)))
+            .unwrap();
+        match next(&staged).await {
+            MixedWorkerReply::Page(page) => assert_eq!((page.total, page.rows.len()), (130, 128)),
+            _ => panic!("expected Docker results"),
+        }
+        assert_eq!(removed.load(std::sync::atomic::Ordering::SeqCst), 130);
+        staged.cancel();
+        match next(&staged).await {
+            MixedWorkerReply::Closed { error: None } => (),
+            _ => panic!("expected staged close"),
+        }
+        assert!(!file.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_staging_closes_known_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let revision = Revision(5);
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        marks
+            .append(
+                &root,
+                revision,
+                &[SelectionMark {
+                    path: root.join("fixture"),
+                    object: None,
+                    kind: crate::snapshot::EntryKind::File,
+                    created: None,
+                }],
+            )
+            .unwrap();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let notice = arrived.clone();
+        let closed_flag = closed.clone();
+        let routes = axum::Router::new()
+            .route(
+                "/v1/selection/start",
+                axum::routing::post(|| async {
+                    axum::Json(SelectionSession {
+                        session: "fixture".into(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/selection/append",
+                axum::routing::post(move || {
+                    let notice = notice.clone();
+                    async move {
+                        notice.notify_one();
+                        std::future::pending::<axum::Json<bool>>().await
+                    }
+                }),
+            )
+            .route(
+                "/v1/selection/close",
+                axum::routing::post(move || {
+                    let closed = closed_flag.clone();
+                    async move {
+                        closed.store(true, Ordering::SeqCst);
+                        axum::Json(true)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let worker = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+            directory: temp.path().into(),
+            client,
+            marks,
+            root_identity: None,
+            local_root: None,
+            docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image("fixture")]),
+            expected_docker: 1,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: None,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .unwrap();
+        worker.cancel();
+        match next(&worker).await {
+            MixedWorkerReply::Closed { error: None } => (),
+            _ => panic!("expected clean stage close"),
+        }
+        assert!(closed.load(Ordering::SeqCst));
+        server.abort();
+    }
+}

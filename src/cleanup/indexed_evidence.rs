@@ -96,6 +96,12 @@ impl IndexedMarks {
     pub fn len(&self) -> u64 {
         self.count
     }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn watermark(&self) -> Revision {
+        self.watermark
+    }
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
