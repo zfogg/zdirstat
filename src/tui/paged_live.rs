@@ -30,6 +30,109 @@ static RECEIVED_REVISION: Level =
     Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
 static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
 
+/// Search result pages use the shared backend, while jumps resolve only the
+/// selected directory page at the result's original watermark.
+pub(super) struct PagedSearchBackend {
+    search: crate::query::Managed,
+    client: Client,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl PagedSearchBackend {
+    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
+        let search = crate::query::Managed::new(client.clone())?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
+        Ok(Self {
+            search,
+            client,
+            runtime,
+        })
+    }
+}
+
+impl crate::query::Backend for PagedSearchBackend {
+    fn page(
+        &self,
+        query: &crate::query::Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::query::Page, crate::query::Error> {
+        crate::query::Backend::page(&self.search, query, limit, cursor, cancel)
+    }
+
+    fn jump(
+        &self,
+        hit: &crate::query::Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, crate::query::Error> {
+        if cancel() {
+            return Err(crate::query::Error::Cancelled);
+        }
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = async { while !cancel() { time::sleep(Duration::from_millis(12)).await; } } => Err(crate::query::Error::Cancelled),
+                result = paged_search_jump(&self.client, hit, revision) => result,
+            }
+        })
+    }
+}
+
+pub(super) async fn paged_search_jump(
+    client: &Client,
+    hit: &crate::query::Hit,
+    revision: Revision,
+) -> Result<Snapshot, crate::query::Error> {
+    let entry = &hit.indexed.entry;
+    let mut request = if let Some(parent) = entry.parent {
+        match seek_child(client, &hit.root, parent, entry.id, revision)
+            .await
+            .map_err(crate::query::Error::Source)?
+        {
+            SeekResult::Found(request) => request,
+            SeekResult::Missing | SeekResult::Moved => {
+                return Err(crate::query::Error::MissingEntry);
+            }
+        }
+    } else {
+        DirectoryRequest {
+            root: hit.root.clone(),
+            directory: Some(entry.id),
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        }
+    };
+    request.watermark = Some(revision);
+    let frame = fetch(client, request)
+        .await
+        .map_err(crate::query::Error::Source)?;
+    if frame.page.watermark != revision {
+        return Err(crate::query::Error::Changed {
+            expected: revision,
+            actual: frame.page.watermark,
+        });
+    }
+    let found = frame
+        .snapshot
+        .entry(entry.id)
+        .ok_or(crate::query::Error::MissingEntry)?;
+    if found.path != entry.path
+        || found.kind != entry.kind
+        || found.object != entry.object
+        || found.created_at != entry.created_at
+    {
+        return Err(crate::query::Error::MissingEntry);
+    }
+    Ok(frame.snapshot)
+}
+
 /// Stage the exact frozen marks for summary accounting. This result is not a
 /// cleanup plan; its identities must be resolved again during review.
 pub(super) async fn selection_summary(

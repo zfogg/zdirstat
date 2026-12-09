@@ -455,6 +455,18 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
+    let hit = crate::query::Hit {
+        root: root.clone(),
+        indexed: last.page.children[0].clone(),
+        matched: crate::query::Match::Name,
+        candidate_category: None,
+        candidate_reason: None,
+    };
+    let jumped = paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+        .await
+        .unwrap();
+    assert!(jumped.entry(hit.indexed.entry.id).is_some());
+    assert!(jumped.children(nested).count() <= 256);
     let view = &mut feed.view;
     time::timeout(WAIT, async {
         loop {
@@ -482,6 +494,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(
+        paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+            .await
+            .is_err()
+    );
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
