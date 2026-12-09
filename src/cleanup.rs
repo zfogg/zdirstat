@@ -1,0 +1,234 @@
+//! Shared selection, review and execution for native files and Docker.
+
+mod filesystem;
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    docker::{DockerEngine, DockerObject, DockerObjectRef, DockerReclaim},
+    snapshot::{Bytes, Coverage, Snapshot},
+};
+
+pub use filesystem::FilesystemMark;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CleanupMode {
+    #[default]
+    Trash,
+    Permanent,
+}
+
+impl CleanupMode {
+    pub fn confirmation(self) -> &'static str {
+        match self {
+            Self::Trash => "TRASH",
+            Self::Permanent => "DELETE PERMANENTLY",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupTarget {
+    Filesystem(PathBuf),
+    Docker(DockerObjectRef),
+}
+
+#[derive(Debug, Default)]
+pub struct CleanupSelection {
+    filesystem: Vec<FilesystemMark>,
+    docker: Vec<DockerObject>,
+}
+
+impl CleanupSelection {
+    /// Keeps an existing mark when a type group or another view adds the path.
+    pub fn flag_filesystem(&mut self, mark: FilesystemMark) {
+        if !self.filesystem.iter().any(|old| old.path() == mark.path()) {
+            self.filesystem.push(mark);
+        }
+    }
+
+    pub fn flag_docker(&mut self, object: DockerObject) {
+        let selected = &object.object_ref;
+        if !self.docker.iter().any(|old| {
+            let old = &old.object_ref;
+            old.context() == selected.context()
+                && old.kind() == selected.kind()
+                && old.id() == selected.id()
+        }) {
+            self.docker.push(object);
+        }
+    }
+
+    pub fn filesystem(&self) -> &[FilesystemMark] {
+        &self.filesystem
+    }
+
+    pub fn docker(&self) -> &[DockerObject] {
+        &self.docker
+    }
+
+    pub fn unflag(&mut self, target: &CleanupTarget) {
+        match target {
+            CleanupTarget::Filesystem(path) => self.filesystem.retain(|mark| mark.path() != path),
+            CleanupTarget::Docker(object) => self.docker.retain(|mark| &mark.object_ref != object),
+        }
+    }
+
+    /// Supply a snapshot scanned on this host. An indexed or remote snapshot
+    /// without local provenance can supply marks, but must pass `None` here.
+    pub fn plan(&self, local_snapshot: Option<&Snapshot>, mode: CleanupMode) -> CleanupPlan {
+        let (mut rows, filesystem_estimate) = filesystem::review(&self.filesystem, local_snapshot);
+        rows.extend(self.docker.iter().map(|object| {
+            let blocked = if mode != CleanupMode::Permanent {
+                Some("Docker removal requires permanent mode")
+            } else if !object.disposition.is_candidate() {
+                Some("Docker inventory did not establish eligibility")
+            } else {
+                None
+            };
+            let estimate = match object.reclaim {
+                DockerReclaim::Estimated(bytes) if blocked.is_none() => Bytes::Known(bytes),
+                _ => Bytes::Unknown,
+            };
+            CleanupRow {
+                target: CleanupTarget::Docker(object.object_ref.clone()),
+                reasons: vec![format!("{:?}", object.disposition)],
+                members: Vec::new(),
+                coverage: None,
+                estimate,
+                blocked,
+                checked: None,
+            }
+        }));
+        CleanupPlan {
+            mode,
+            rows,
+            filesystem_estimate,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CleanupRow {
+    pub target: CleanupTarget,
+    pub reasons: Vec<String>,
+    /// Exact reviewed descendants for a whole-directory operation.
+    pub members: Vec<PathBuf>,
+    pub coverage: Option<Coverage>,
+    /// Allocated filesystem bytes or a standalone Docker estimate.
+    pub estimate: Bytes,
+    pub blocked: Option<&'static str>,
+    checked: Option<filesystem::CheckedTarget>,
+}
+
+#[derive(Debug)]
+pub struct CleanupPlan {
+    mode: CleanupMode,
+    rows: Vec<CleanupRow>,
+    filesystem_estimate: Bytes,
+}
+
+impl CleanupPlan {
+    pub fn mode(&self) -> CleanupMode {
+        self.mode
+    }
+
+    pub fn rows(&self) -> &[CleanupRow] {
+        &self.rows
+    }
+
+    /// Allocated bytes potentially reclaimable once all selected links are removed
+    /// and, when using Trash, once the trashed items are emptied.
+    pub fn filesystem_estimate(&self) -> Bytes {
+        self.filesystem_estimate
+    }
+
+    pub fn confirm(self, input: &str) -> Result<ConfirmedCleanup, Self> {
+        if input == self.mode.confirmation() && self.rows.iter().any(|row| row.blocked.is_none()) {
+            Ok(ConfirmedCleanup(self))
+        } else {
+            Err(self)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConfirmedCleanup(CleanupPlan);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupOutcome {
+    Trashed,
+    Removed,
+    Gone,
+    Changed(String),
+    Blocked(String),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct CleanupResult {
+    pub target: CleanupTarget,
+    pub outcome: CleanupOutcome,
+    /// Exact filesystem names removed from the source, even on a partial result.
+    pub changed_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct CleanupRefresh {
+    pub root: PathBuf,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct CleanupResults {
+    pub items: Vec<CleanupResult>,
+    pub refresh: Vec<CleanupRefresh>,
+}
+
+impl ConfirmedCleanup {
+    /// Requests refresh once per affected root, including after partial failure.
+    /// Successful Docker removals are reported by object and context. Hosts with
+    /// an inventory view can reload that context after reading the results.
+    pub fn execute(
+        self,
+        docker: &DockerEngine,
+        mut refresh: impl FnMut(&Path) -> Result<(), String>,
+    ) -> CleanupResults {
+        let mut affected = BTreeSet::new();
+        let items = self
+            .0
+            .rows
+            .into_iter()
+            .map(|row| {
+                let mut changed_paths = Vec::new();
+                let outcome = match (&row.target, row.blocked) {
+                    (_, Some(reason)) => CleanupOutcome::Blocked(reason.into()),
+                    (CleanupTarget::Docker(object), None) => docker.remove_for_cleanup(object),
+                    (CleanupTarget::Filesystem(_), None) => {
+                        let target = row.checked.expect("executable filesystem row");
+                        affected.insert(target.root().to_owned());
+                        let (outcome, paths) = target.execute(self.0.mode);
+                        changed_paths = paths;
+                        outcome
+                    }
+                };
+                CleanupResult {
+                    target: row.target,
+                    outcome,
+                    changed_paths,
+                }
+            })
+            .collect();
+        let refresh = affected
+            .into_iter()
+            .map(|root| CleanupRefresh {
+                error: refresh(&root).err(),
+                root,
+            })
+            .collect();
+        CleanupResults { items, refresh }
+    }
+}
