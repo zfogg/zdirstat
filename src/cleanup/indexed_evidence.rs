@@ -393,6 +393,55 @@ impl IndexedEvidence {
         rows.map(|row| decode(&row.map_err(database)?)).collect()
     }
 
+    /// Page the outermost selected targets after overlapping marks are collapsed.
+    pub fn targets_page(
+        &self,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        if !self.complete() || limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("review evidence is incomplete or page is invalid"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT data FROM members WHERE id = owner AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+        ).map_err(database)?;
+        let after = after.map(key);
+        let rows = statement
+            .query_map(
+                params![after.as_ref().map(|value| value.as_slice()), limit],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(database)?;
+        rows.map(|row| decode(&row.map_err(database)?)).collect()
+    }
+
+    /// Page the exact frozen members of one outermost target, including itself.
+    pub fn target_members_page(
+        &self,
+        owner: EntryId,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        if !self.complete() || limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("review evidence is incomplete or page is invalid"));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT data FROM members WHERE owner = ?1 AND (?2 IS NULL OR id > ?2) ORDER BY id LIMIT ?3",
+        ).map_err(database)?;
+        let after = after.map(key);
+        let rows = statement
+            .query_map(
+                params![
+                    key(owner).as_slice(),
+                    after.as_ref().map(|value| value.as_slice()),
+                    limit
+                ],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(database)?;
+        rows.map(|row| decode(&row.map_err(database)?)).collect()
+    }
+
     /// Confirm that a revision is still current before using evidence for review.
     pub fn require_revision(&self, current: Revision) -> io::Result<()> {
         if !self.complete() || current != self.watermark {
