@@ -24,6 +24,7 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    CleanupConfirm,
     CleanupProgress,
     CleanupApplying,
     CleanupResults,
@@ -65,6 +66,12 @@ pub enum Action {
     ClearQuery,
     ToggleMark,
     ReviewCleanup,
+    PermanentlyDeleteSelection,
+    ChooseYes,
+    ChooseNo,
+    ToggleConfirmation,
+    ChooseTrash,
+    ChoosePermanent,
     ToggleAge,
     Details,
     Parent,
@@ -195,10 +202,6 @@ const OPEN_VOLUMES: Binding =
     binding!(OpenVolumes, "Inspect volumes", "F7" => [key(KeyCode::F(7))]);
 const FLAG: Binding = binding!(ToggleMark, "Toggle path flag", "Space" => [key(Char(' '))]);
 const REVIEW: Binding = binding!(ReviewCleanup, "Review flagged paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
-const REVIEW_MODES: &[Binding] = &[
-    binding!(ChoosePermanent, "Preview permanent deletion", "p" => [key(Char('p'))]),
-    binding!(ChooseTrash, "Preview Trash", "t" => [key(Char('t'))]),
-];
 const CANDIDATE_ACTIONS: &[Binding] = &[
     FLAG,
     REVIEW,
@@ -224,10 +227,8 @@ const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCod
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
 const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
 const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
-const NEXT_MAP_PANE: Binding = binding!(FocusNext, "Focus next pane", "F8" => [key(KeyCode::F(8))]);
-const NEXT_UPPER_PANE: Binding =
-    binding!(FocusNext, "Focus next pane", "F8 / Tab" => [key(KeyCode::F(8)), key(Tab)]);
-const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review marked paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
+const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review selection for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
+const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review permanent deletion", "Ctrl+Delete" => [ctrl(KeyCode::Delete)]);
 const PANELS: &[Binding] = &[
     binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
     binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
@@ -255,16 +256,33 @@ const PANE_ACTIONS: &[Binding] = &[
     binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
     binding!(NextMatch, "Next search match", "n" => [key(Char('n'))]),
     binding!(PreviousMatch, "Previous search match", "N" => [key(Char('N'))]),
-    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
     REVIEW_MARKS,
+    REVIEW_PERMANENT,
     DETAILS,
 ];
 const TREE: &[Binding] = &[
     PROMOTE_ROOT,
+    binding!(ToggleMark, "Toggle cleanup mark", "Tab" => [key(Tab)]),
+    binding!(Activate, "Expand or collapse directory", "Enter" => [key(Enter)]),
     binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
     binding!(CollapseTree, "Collapse directory recursively", "_" => [key(Char('_'))]),
     ENTRIES,
+];
+const TYPE_ACTIONS: &[Binding] = &[
+    ACTIVATE,
+    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+];
+const CLEANUP_PREVIEW: &[Binding] = &[
+    binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
+    binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
+];
+const CLEANUP_CONFIRM: &[Binding] = &[
+    binding!(Activate, "Confirm selected choice", "Enter" => [key(Enter)]),
+    binding!(ChooseYes, "Select Yes", "y / Left" => [key(Char('y')), key(KeyCode::Left)]),
+    binding!(ChooseNo, "Select No", "n / Right" => [key(Char('n')), key(KeyCode::Right)]),
+    binding!(ToggleConfirmation, "Switch Yes / No", "Tab" => [key(Tab)]),
 ];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
@@ -278,6 +296,7 @@ const MAP: &[Binding] = &[
     binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
     REVIEW_MARKS,
     PROMOTE_ROOT,
+    REVIEW_PERMANENT,
     DETAILS,
     ENTRIES,
 ];
@@ -332,28 +351,34 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
             (Group::Navigation, PANELS),
-            (Group::Navigation, &[NEXT_MAP_PANE]),
             (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         Tree | Types => &[
             (Group::Global, QUIT),
             (Group::Global, &[CONFIG_ROUTE]),
-            (Group::Navigation, NAVIGATION),
+            (
+                Group::Navigation,
+                &[MOVE_LEFT, MOVE_RIGHT, MOVE_UP, MOVE_DOWN],
+            ),
             (Group::Navigation, SCROLL),
             (Group::Navigation, PANELS),
-            (Group::Navigation, &[NEXT_UPPER_PANE]),
             (Group::Map, PANE_ACTIONS),
             (Group::Global, &[OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         CleanupReview => &[
-            (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
-            (Group::Global, REVIEW_MODES),
+            (Group::Map, CLEANUP_PREVIEW),
         ],
         CleanupProgress | CleanupApplying => &[],
         CleanupResults => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
+        ],
+        CleanupConfirm => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
+            (Group::Map, CLEANUP_CONFIRM),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -425,6 +450,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
+        .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
         .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
@@ -568,16 +594,19 @@ impl Input {
         }
         for (_, row) in self.bindings(context) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
-                if matches!(
+                if (matches!(
                     row.action,
                     ToggleHelp
                         | Escape
                         | QuoteNext
                         | ReviewCleanup
+                        | PermanentlyDeleteSelection
+                        | ToggleConfirmation
                         | ToggleMark
                         | ToggleTree
                         | ToggleTypes
-                ) && event.kind != KeyEventKind::Press
+                ) || context == Context::CleanupConfirm && row.action == Activate)
+                    && event.kind != KeyEventKind::Press
                 {
                     return None;
                 }

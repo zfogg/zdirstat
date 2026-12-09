@@ -916,10 +916,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 key(Action::ReviewCleanup),
                 key(Action::Filter)
             );
-            let pane = key(Action::FocusNext)
-                .split(" / ")
-                .next()
-                .unwrap_or_default();
+            let pane = key(Action::FocusPrevious);
             let with_pane = format!("{pane} Pane | {controls}");
             return if with_pane.len() <= usize::from(width) {
                 with_pane
@@ -928,19 +925,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             };
         }
         if context == Context::Tree {
-            let next = key(Action::FocusNext);
-            let pane = next.split_once(" / ").map_or(next, |(first, _)| first);
             return format!(
-                "{} Tree | {} Pane | {} Find | {} Help",
-                key(Action::ToggleTree),
-                pane,
-                key(Action::Filter),
+                "{} Mark | {} Pane | {} Help",
+                key(Action::ToggleMark),
+                key(Action::FocusPrevious),
                 key(Action::ToggleHelp)
             );
         }
         let age = format!("{} Age", key(Action::ToggleAge));
         let mark = format!("{} Mark", key(Action::ToggleMark));
-        let panes = format!("{} Pane", key(Action::FocusNext));
+        let panes = format!("{} Pane", key(Action::FocusPrevious));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
@@ -1214,6 +1208,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
 #[cfg(test)]
 mod browse_tests;
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn wide_tree_preserves_map_and_right_details_under_the_upper_row() {
+        let mut panels = Panels::default();
+        let area = Rect::new(0, 0, 120, 40);
+        let hidden = Regions::new(area, panels);
+        panels.toggle(Pane::Tree);
+        let tree_only = Regions::new(area, panels);
+        assert_eq!(tree_only.tree.width, area.width);
+        assert_eq!(tree_only.map.width, hidden.map.width);
+        assert_eq!(tree_only.tree.bottom(), tree_only.map.top());
+        assert!(hidden.map.height > tree_only.map.height);
+        assert!(tree_only.details.left() > tree_only.map.right());
+        assert_eq!(tree_only.details.top(), tree_only.map.top());
+        assert_eq!(tree_only.details.right(), area.right());
+        panels.toggle(Pane::Types);
+        let both = Regions::new(area, panels);
+        assert!(both.tree.width < area.width);
+        assert_eq!(both.map, tree_only.map);
+        assert_eq!(both.details, tree_only.details);
+    }
+}
 
 struct Regions {
     body: Rect,

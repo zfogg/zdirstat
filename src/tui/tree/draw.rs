@@ -1,6 +1,12 @@
 use std::time::SystemTime;
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line, widgets::Widget};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+    widgets::Widget,
+};
 
 use crate::{
     map::{Glyphs, escape_label},
@@ -46,26 +52,42 @@ impl TreeWidget<'_> {
         let id = row.entry.id;
         let selected = self.state.cursor() == Some(id);
         let cursor = if selected { '>' } else { ' ' };
-        let mark = if (self.marked)(id) { '*' } else { ' ' };
+        let marked = (self.marked)(id);
+        let mark = if marked { '*' } else { ' ' };
         let highlight = if (self.highlighted)(id) { '=' } else { ' ' };
         let branch = match row.entry.kind {
             EntryKind::Directory if row.expanded => '-',
             EntryKind::Directory => '+',
             _ => ' ',
         };
+        let icon = match (row.entry.kind, self.glyphs) {
+            (EntryKind::Directory, Glyphs::Utf8) => "📁 ",
+            (EntryKind::Directory, Glyphs::Ascii) => "[D] ",
+            _ => "",
+        };
         let path = self.snapshot.display_path(row.entry);
         let name = escape_label(path.file_name().unwrap_or(path.as_os_str()), self.glyphs);
-        let style = if selected && self.focused {
-            self.focus
+        let style = if marked {
+            self.base.add_modifier(Modifier::REVERSED)
+        } else if selected && self.focused {
+            self.focus.remove_modifier(Modifier::REVERSED)
         } else {
             self.base
         };
+        let style = if selected && self.focused {
+            style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            style
+        };
+        let (name_col, size_col, modified, created) = columns(area);
         let indent = row
             .depth
             .saturating_mul(2)
-            .min(usize::from(area.width.saturating_sub(8)) / 3);
-        let title = format!("{cursor}{mark}{highlight} {:indent$}{branch} {name}", "");
-        let (name_col, size_col, modified, created) = columns(area);
+            .min(usize::from(name_col.width.saturating_sub(10)) / 2);
+        let title = format!(
+            "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{name}",
+            ""
+        );
         write(buf, name_col, &title, style);
         write(
             buf,
@@ -75,6 +97,8 @@ impl TreeWidget<'_> {
         );
         write(buf, modified, &column_time(row.entry.modified_at), style);
         write(buf, created, &column_time(row.entry.created_at), style);
+        // Wide glyphs reset their continuation cells during text rendering.
+        buf.set_style(area, style);
     }
 }
 

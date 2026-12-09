@@ -183,10 +183,8 @@ fn map_and_config_commands_respect_the_focused_widget() {
         Some(Action::ToggleMark)
     );
     for context in [Context::Map, Context::Tree, Context::Types] {
-        assert_eq!(
-            input.resolve(key(KeyCode::F(8)), context),
-            Some(Action::FocusNext)
-        );
+        assert_eq!(input.resolve(key(KeyCode::F(8)), context), None);
+        assert!(input.key_label(context, Action::FocusNext).is_empty());
         assert_eq!(input.key_label(context, Action::FocusPrevious), "Shift+Tab");
     }
     let ctrl_bracket = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
@@ -201,11 +199,20 @@ fn map_and_config_commands_respect_the_focused_widget() {
     );
     assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Tree),
-        Some(Action::FocusNext)
+        Some(Action::ToggleMark)
     );
     assert_eq!(
         input.resolve(key(KeyCode::BackTab), Context::Tree),
         Some(Action::FocusPrevious)
+    );
+    assert_eq!(input.resolve(key(KeyCode::Tab), Context::Types), None);
+    assert_eq!(
+        input.resolve(char_key(' '), Context::Types),
+        Some(Action::ToggleMark)
+    );
+    assert_eq!(
+        input.resolve(key(KeyCode::Tab), Context::Editor(Mode::Modeless)),
+        Some(Action::FocusNext)
     );
     assert_eq!(input.resolve(f4, Context::Editor(Mode::Modeless)), None);
     for (c, action) in [
@@ -267,6 +274,40 @@ fn pane_focus_sequences_use_shared_context_and_capabilities() {
     input.set_types_available(true);
     assert_eq!(input.resolve(f3, Context::Map), Some(Action::ToggleTypes));
     assert_eq!(input.resolve(f3, Context::Editor(Mode::Insert)), None);
+}
+
+#[test]
+fn tree_cleanup_keys_and_parent_dispatch_only_in_the_applicable_context() {
+    for vim in [false, true] {
+        let mut input = Input::new(vim);
+        let delete = key(KeyCode::Delete);
+        let permanent = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
+        let back = key(KeyCode::Backspace);
+        assert_eq!(
+            input.resolve(delete, Context::Tree),
+            Some(Action::ReviewCleanup)
+        );
+        assert_eq!(
+            input.resolve(permanent, Context::Tree),
+            Some(Action::PermanentlyDeleteSelection)
+        );
+        assert_eq!(input.resolve(back, Context::Tree), Some(Action::Parent));
+        let editor = Context::Editor(if vim { Mode::Insert } else { Mode::Modeless });
+        assert_eq!(input.resolve(back, editor), Some(Action::Backspace));
+        assert_eq!(input.resolve(delete, editor), Some(Action::DeleteForward));
+        for context in [Context::CleanupConfirm, Context::Help] {
+            for key in [delete, permanent, back] {
+                assert_eq!(input.resolve(key, context), None);
+            }
+        }
+        let repeat_enter =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(input.resolve(repeat_enter, Context::CleanupConfirm), None);
+        assert_eq!(
+            input.resolve(key(KeyCode::Enter), Context::CleanupConfirm),
+            Some(Action::Activate)
+        );
+    }
 }
 
 #[test]

@@ -27,6 +27,9 @@ pub fn from_action(action: Action, state: &TreeState) -> Option<TreeAction> {
         Action::ClearQuery => return Some(TreeAction::SetQuery(TreeQuery::default())),
         Action::ToggleMark => return Some(TreeAction::ToggleMark),
         Action::ReviewCleanup => return Some(TreeAction::ReviewCleanup(CleanupMode::Trash)),
+        Action::PermanentlyDeleteSelection => {
+            return Some(TreeAction::ReviewCleanup(CleanupMode::Permanent));
+        }
         _ => return None,
     };
     Some(TreeAction::Move(motion))
