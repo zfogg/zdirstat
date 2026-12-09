@@ -747,7 +747,7 @@ fn dispatch(
                 .get_many::<PathBuf>("trust-local-cleanup-root")
                 .into_iter()
                 .flatten()
-                .map(|path| Ok(std::path::absolute(local_input::expand_home(path)?)?))
+                .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
             tui::run_indexed_appearance_with_cleanup_roots(
                 client,
