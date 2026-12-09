@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     io,
+    num::NonZeroU16,
     path::PathBuf,
     sync::{
         Arc,
@@ -8,13 +9,11 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
 };
 
-use crossterm::event::{self, Event};
+use crossterm::event::Event;
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Constraint, Layout, Rect},
     style::Modifier,
     widgets::{Paragraph, Wrap},
@@ -31,13 +30,12 @@ use crate::{
 };
 
 use super::{
-    Direction, FrameError, MapApp, MapState, Options, Outcome, TerminalMapSource,
+    Direction, FrameError, Options, Outcome,
     input::{Action, Context, Input, LineEditor, ShortcutHelp},
-    terminal::{cell_aspect, with_terminal},
+    terminal::run_query,
     widgets::path_header,
 };
 
-const POLL: Duration = Duration::from_millis(24);
 type Result<T> = std::result::Result<T, query::Error>;
 
 pub fn run_search(
@@ -49,39 +47,36 @@ pub fn run_search(
     palette: TerminalPalette,
     vim: bool,
 ) -> std::result::Result<(), FrameError> {
-    if query.text.to_str().is_none() {
-        return Err(
-            "interactive query text must be Unicode; use a pattern for native names".into(),
-        );
-    }
-    with_terminal("indexed search", options.mouse, |terminal| {
-        let worker = Worker::start(backend)?;
-        let mut view = Search::new(query, filter_text, limit, vim);
-        let mut maps = HashMap::new();
-        if view.query.view == View::Locate && view.query.text.is_empty() {
-            view.focus = Focus::Text;
-        } else {
-            view.submit(&worker, None, false);
-        }
-        loop {
-            if let Some(reply) = worker.reply()?
-                && let Some((root, revision, id, snapshot)) = view.receive(reply)
-            {
-                let state = maps
-                    .remove(&root)
-                    .and_then(|(previous, state)| (previous == revision).then_some(state));
-                let state = map(terminal, &snapshot, id, state, options, palette, vim)?;
-                maps.insert(root, (revision, state));
-            }
-            terminal.draw(|frame| view.draw(frame, palette, options.glyphs))?;
-            if view.pending && !event::poll(POLL)? {
-                continue;
-            }
-            if view.event(&event::read()?, &worker) {
-                return Ok(());
-            }
-        }
-    })
+    run_search_at(
+        backend,
+        query,
+        filter_text,
+        limit,
+        options,
+        palette,
+        vim,
+        None,
+        NonZeroU16::new(60).unwrap(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Query launch options shared with the CLI"
+)]
+pub fn run_search_at(
+    backend: Box<dyn Backend>,
+    query: Query,
+    filter_text: String,
+    limit: u32,
+    options: Options,
+    palette: TerminalPalette,
+    vim: bool,
+    client: Option<crate::api::Client>,
+    fps: NonZeroU16,
+) -> std::result::Result<(), FrameError> {
+    let search = SearchPane::open(backend, query, filter_text, limit, vim, client.is_some())?;
+    run_query(search, client, options, palette, vim, fps)
 }
 
 enum Request {
@@ -193,6 +188,107 @@ struct Search {
     cancelled: bool,
     selection: usize,
     message: Option<(String, StyleRole)>,
+    intent: Outcome,
+    flags: HashSet<PathBuf>,
+}
+
+pub(super) struct SearchPane {
+    view: Search,
+    worker: Worker,
+    jump: Option<(PathBuf, Revision, EntryId, Snapshot)>,
+}
+
+impl SearchPane {
+    pub fn open(
+        backend: Box<dyn Backend>,
+        query: Query,
+        filters: String,
+        limit: u32,
+        vim: bool,
+        workspace: bool,
+    ) -> std::result::Result<Self, FrameError> {
+        if query.text.to_str().is_none() {
+            return Err(
+                "interactive query text must be Unicode; use a pattern for native names".into(),
+            );
+        }
+        let worker = Worker::start(backend)?;
+        let mut view = Search::new(query, filters, limit, vim);
+        view.input.set_workspace_available(workspace);
+        if view.query.text.is_empty() && view.query.view != View::List {
+            view.focus = Focus::Text;
+        } else {
+            view.submit(&worker, None, false);
+        }
+        Ok(Self {
+            view,
+            worker,
+            jump: None,
+        })
+    }
+
+    pub fn set_vim(&mut self, vim: bool) {
+        self.view.input.set_vim(vim);
+        self.view.text.set_vim(vim);
+        self.view.filters.set_vim(vim);
+    }
+
+    pub fn reset_input(&mut self) {
+        self.view.input.clear();
+    }
+
+    pub fn jump_changed(&mut self) {
+        self.view.message = Some((
+            "That result changed. Use / and Enter to refresh.".into(),
+            StyleRole::Warning,
+        ));
+    }
+
+    pub fn poll(&mut self) -> io::Result<bool> {
+        let Some(reply) = self.worker.reply()? else {
+            return Ok(false);
+        };
+        if let Some(jump) = self.view.receive(reply) {
+            self.jump = Some(jump);
+        }
+        Ok(true)
+    }
+
+    pub fn take_jump(&mut self) -> Option<(PathBuf, Revision, EntryId, Snapshot)> {
+        if self.view.help.is_open() {
+            None
+        } else {
+            self.jump.take()
+        }
+    }
+
+    pub fn active_hit(&self) -> Option<&Hit> {
+        self.view.page.as_ref()?.hits.get(self.view.selection)
+    }
+
+    pub fn set_flags(&mut self, flags: HashSet<PathBuf>) {
+        self.view.flags = flags;
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        palette: TerminalPalette,
+        glyphs: Glyphs,
+    ) {
+        self.view.draw_in(frame, area, palette, glyphs);
+    }
+
+    pub fn event(&mut self, event: &Event) -> Outcome {
+        if self.view.event(event, &self.worker) {
+            return Outcome::Quit;
+        }
+        match std::mem::replace(&mut self.view.intent, Outcome::Wait) {
+            Outcome::Wait => Outcome::Redraw,
+            action => action,
+        }
+    }
 }
 
 impl Search {
@@ -213,6 +309,8 @@ impl Search {
             cancelled: false,
             selection: 0,
             message: None,
+            intent: Outcome::Wait,
+            flags: HashSet::new(),
         }
     }
 
@@ -383,6 +481,8 @@ impl Search {
                     );
                 }
             }
+            Action::ToggleFlag => self.intent = Outcome::Flag,
+            Action::ReviewFlags => self.intent = Outcome::Review,
             Action::PageUp | Action::Move(Direction::Left) if self.focus == Focus::Results => {
                 if let Some(cursor) = self.previous.last().cloned() {
                     self.submit(worker, cursor, false);
@@ -407,8 +507,13 @@ impl Search {
         false
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>, palette: TerminalPalette, glyphs: Glyphs) {
-        let area = frame.area();
+    fn draw_in(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        palette: TerminalPalette,
+        glyphs: Glyphs,
+    ) {
         let style = |role| palette.ratatui(role);
         frame.buffer_mut().set_style(area, style(StyleRole::Canvas));
         if area.is_empty() {
@@ -611,7 +716,12 @@ impl Search {
             let marker = if active { '>' } else { ' ' };
             let path = escape_label(hit.indexed.entry.path.as_os_str(), glyphs);
             let bytes = query::bytes(hit.sizes().get(self.query.metric));
-            let prefix = format!("{marker} {bytes:>10}  ");
+            let flag = if self.flags.contains(&hit.indexed.entry.path) {
+                '*'
+            } else {
+                ' '
+            };
+            let prefix = format!("{marker}{flag} {bytes:>10}  ");
             let row_style = if active {
                 style(StyleRole::Selection).add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
@@ -705,36 +815,6 @@ fn field(
     }
 }
 
-fn map(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    snapshot: &Snapshot,
-    target: EntryId,
-    previous: Option<MapState>,
-    options: Options,
-    palette: TerminalPalette,
-    vim: bool,
-) -> std::result::Result<MapState, FrameError> {
-    let mut app = MapApp::new(snapshot, options, TerminalMapSource::new(palette));
-    app.set_vim(vim);
-    if let Some(state) = previous {
-        app.state = state;
-    }
-    app.state.jump(snapshot, target);
-    loop {
-        let size = terminal.size()?;
-        let aspect = cell_aspect(size.width, size.height);
-        let drawn = terminal.try_draw(|frame| app.draw(frame, aspect).map_err(io::Error::other))?;
-        let area = drawn.area;
-        loop {
-            match app.event(event::read()?, area, aspect)? {
-                Outcome::Quit => return Ok(app.state),
-                Outcome::Redraw => break,
-                Outcome::Wait | Outcome::Config => {}
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,10 +823,15 @@ mod tests {
         map::TileId,
         palette::{ColorDepth, Theme},
         snapshot::ByteMetric,
+        tui::MapState,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::backend::TestBackend;
-    use std::{fs, ops::ControlFlow, time::Instant};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::{
+        fs,
+        ops::ControlFlow,
+        time::{Duration, Instant},
+    };
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -770,7 +855,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| search.draw(frame, palette, Glyphs::Utf8))
+            .draw(|frame| search.draw_in(frame, frame.area(), palette, Glyphs::Utf8))
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)

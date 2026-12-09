@@ -61,6 +61,12 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("fps")
+                .long("fps")
+                .value_name("FPS")
+                .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
+                .requires("tui")
+                .help("Maximum TUI frames per second [default: 60]"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -493,9 +499,13 @@ fn main() -> ExitCode {
         mouse: !options.get_flag("no-mouse"),
         ..tui::Options::default()
     };
+    let fps = options
+        .get_one::<std::num::NonZeroU16>("fps")
+        .copied()
+        .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
     if options.contains_id("view") {
         return finish(
-            query_cli::run(options, map_options, output_palette),
+            query_cli::run(options, map_options, output_palette, fps),
             appearance,
         );
     }
@@ -520,6 +530,26 @@ fn main() -> ExitCode {
                 .try_for_each(|line| writeln!(stdout, "{line}"))
                 .map_err(Into::into)
         };
+        return finish(result, appearance);
+    }
+    if options.get_flag("tui") && options.get_flag("indexed") {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let client = api_cli::client(&config, options)?;
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            tui::run_indexed(
+                client,
+                root,
+                canonical,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+            )
+        })();
         return finish(result, appearance);
     }
     let output = if !options.get_flag("tui") {
@@ -563,13 +593,14 @@ fn main() -> ExitCode {
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_configured(
+                tui::run_configured_at(
                     &snapshot,
                     map_options,
                     TerminalMapSource::new(output_palette),
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),
                     output_palette,
+                    fps,
                 )
             }
         };

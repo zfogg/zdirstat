@@ -2,6 +2,7 @@
 
 mod config;
 pub mod input;
+mod live;
 mod map_input;
 mod renderer;
 mod search;
@@ -11,9 +12,9 @@ mod volumes;
 mod widgets;
 
 pub use renderer::TerminalMapSource;
-pub use search::run_search;
+pub use search::{run_search, run_search_at};
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_configured, run_with_vim};
+pub use terminal::{run, run_configured, run_configured_at, run_indexed, run_with_vim};
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
 
@@ -34,6 +35,10 @@ pub enum Outcome {
     Redraw,
     Quit,
     Config,
+    Search,
+    Candidates,
+    Flag,
+    Review,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -630,6 +630,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
+        let search = key(Action::OpenSearch);
+        if !search.is_empty() && width >= 36 {
+            return format!(
+                "{zoom} | {pan} Pan | {search} Search | {} Cleanup | {help}",
+                key(Action::OpenCandidates)
+            );
+        }
         if width < 36 {
             let toggle = key(Action::ToggleHelp);
             return format!("{toggle} | {age} | {zoom}");

@@ -55,6 +55,10 @@ pub enum Action {
     ZoomOut,
     Config,
     Filter,
+    OpenSearch,
+    OpenCandidates,
+    ToggleFlag,
+    ReviewFlags,
     Create,
     Edit,
     Delete,
@@ -162,6 +166,12 @@ const FOCUS_PREVIOUS: Binding =
 const SEARCH_JUMP: Binding =
     binding!(Activate, "Open selected path in map", "Enter" => [key(Enter)]);
 const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [key(Char('/'))]);
+const OPEN_SEARCH: Binding = binding!(OpenSearch, "Open indexed search", "/" => [key(Char('/'))]);
+const OPEN_CANDIDATES: Binding =
+    binding!(OpenCandidates, "Open cleanup candidates", "F5" => [key(KeyCode::F(5))]);
+const FLAG: Binding = binding!(ToggleFlag, "Toggle path flag", "Space" => [key(Char(' '))]);
+const REVIEW: Binding =
+    binding!(ReviewFlags, "Review flagged paths", "Delete" => [key(KeyCode::Delete)]);
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -243,6 +253,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, FLAG, REVIEW]),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -251,6 +262,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS]),
             (Group::Map, &[CLOSE_LIST]),
+            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, FLAG, REVIEW]),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
@@ -282,10 +294,17 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
                     PAGE_DOWN,
                     SEARCH_JUMP,
                     SEARCH_EDIT,
+                    FLAG,
+                    REVIEW,
                 ],
             ),
         ],
-        Cleanup | Context::Config | ConfigReview | FilePicker => &[
+        Cleanup => &[
+            (Group::Navigation, NAVIGATION),
+            (Group::Navigation, SCROLL),
+            (Group::Global, &[FLAG, REVIEW]),
+        ],
+        Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, &[FOCUS_NEXT, FOCUS_PREVIOUS]),
@@ -322,6 +341,7 @@ pub struct Input {
     pending: Option<(&'static Binding, Key)>,
     quote_next: bool,
     config: bool,
+    workspace: bool,
 }
 
 impl Input {
@@ -347,6 +367,10 @@ impl Input {
         self.config = available;
     }
 
+    pub(super) fn set_workspace_available(&mut self, available: bool) {
+        self.workspace = available;
+    }
+
     /// Clear transient input when a widget loses focus, including switches
     /// between different widgets with the same binding context.
     pub fn clear(&mut self) {
@@ -356,12 +380,14 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(context, self.vim, self.config).map(|(group, row)| Shortcut {
-            group,
-            action: row.action,
-            key: row.regular.label,
-            vim: if self.vim { row.vim.label } else { "" },
-            label: row.label,
+        active_bindings(context, self.vim, self.config, self.workspace).map(|(group, row)| {
+            Shortcut {
+                group,
+                action: row.action,
+                key: row.regular.label,
+                vim: if self.vim { row.vim.label } else { "" },
+                label: row.label,
+            }
         })
     }
 
@@ -399,7 +425,7 @@ impl Input {
             return Some(binding.action);
         }
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
-        for (_, row) in active_bindings(context, self.vim, self.config) {
+        for (_, row) in active_bindings(context, self.vim, self.config, self.workspace) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
                 if matches!(row.action, ToggleHelp | Escape | QuoteNext)
                     && event.kind != KeyEventKind::Press
@@ -430,8 +456,13 @@ fn active_bindings(
     context: Context,
     vim: bool,
     config: bool,
+    workspace: bool,
 ) -> impl Iterator<Item = (Group, &'static Binding)> {
-    bindings(context, vim).filter(move |(_, row)| row.action != Config || config)
+    bindings(context, vim).filter(move |(_, row)| match row.action {
+        Config => config,
+        OpenSearch | OpenCandidates | ToggleFlag | ReviewFlags => workspace,
+        _ => true,
+    })
 }
 
 fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {

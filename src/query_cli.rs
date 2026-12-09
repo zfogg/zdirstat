@@ -1,6 +1,7 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
+    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
@@ -80,6 +81,7 @@ pub fn run(
     args: &ArgMatches,
     map_options: Options,
     palette: TerminalPalette,
+    fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     let view = match args.get_one::<String>("view").map(String::as_str) {
         Some("search") => View::Search,
@@ -116,18 +118,23 @@ pub fn run(
     let config = (interactive || database.is_none())
         .then(|| config_cli::startup(args))
         .transpose()?;
+    let client = database
+        .is_none()
+        .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
+        .transpose()?;
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
     } else {
-        let config = config.as_ref().expect("managed configuration");
-        Box::new(query::Managed::new(crate::api_cli::client(config, args)?)?)
+        Box::new(query::Managed::new(
+            client.clone().expect("managed client"),
+        )?)
     };
     if interactive {
         let vim = config
             .expect("interactive configuration")
             .open(config_cli::scope(args))?
             .vim_bindings()?;
-        return tui::run_search(
+        return tui::run_search_at(
             backend,
             query,
             filter_text,
@@ -135,6 +142,8 @@ pub fn run(
             map_options,
             palette,
             vim,
+            client,
+            fps,
         );
     }
 

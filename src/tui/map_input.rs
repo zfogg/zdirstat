@@ -114,6 +114,10 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
                 return Ok(Outcome::Config);
             }
+            Action::OpenSearch => return Ok(Outcome::Search),
+            Action::OpenCandidates => return Ok(Outcome::Candidates),
+            Action::ToggleFlag => return Ok(Outcome::Flag),
+            Action::ReviewFlags => return Ok(Outcome::Review),
             Action::Details => self.inspect(),
             Action::ToggleAge => {
                 use crate::map::AgeSource;

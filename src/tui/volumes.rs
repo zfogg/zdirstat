@@ -29,7 +29,7 @@ pub fn run_volumes(
                 match view.event(&event::read()?) {
                     Outcome::Quit => return Ok(()),
                     Outcome::Redraw => break,
-                    Outcome::Wait | Outcome::Config => {}
+                    _ => {}
                 }
             }
         }
