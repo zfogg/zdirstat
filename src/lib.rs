@@ -13,9 +13,11 @@ pub mod png_export;
 pub mod query;
 pub mod scan;
 pub mod snapshot;
+pub mod telemetry;
 pub mod tui;
 pub mod util;
 pub mod utils;
 pub mod volumes;
 
 mod accounting;
+mod operation_metrics;

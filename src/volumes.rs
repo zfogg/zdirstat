@@ -156,6 +156,44 @@ impl BackingImage {
 
 #[must_use]
 pub fn inspect(paths: &[PathBuf]) -> Report {
+    if !crate::telemetry::enabled() {
+        return inspect_impl(paths);
+    }
+    use crate::operation_metrics::Size;
+    use crate::telemetry::{KeyValue, Outcome, Severity};
+
+    static VOLUMES: Size = Size::new("zdirstat.volume.objects", "{object}");
+    static ISSUES: Size = Size::new("zdirstat.volume.issues", "{issue}");
+    let operation = crate::telemetry::operation("volume.inspect");
+    let report = inspect_impl(paths);
+    VOLUMES.record(
+        report.mounts.len() as u64,
+        &[KeyValue::new("volume.kind", "mount")],
+    );
+    VOLUMES.record(
+        report.images.len() as u64,
+        &[KeyValue::new("volume.kind", "image")],
+    );
+    let issues = report.issues.len()
+        + report
+            .mounts
+            .iter()
+            .filter(|mount| mount.issue.is_some())
+            .count()
+        + report
+            .images
+            .iter()
+            .map(|image| image.issues.len())
+            .sum::<usize>();
+    ISSUES.record(issues as u64, &[]);
+    if issues > 0 {
+        operation.event(Severity::Warn, "volume inspection incomplete", &[]);
+    }
+    operation.finish(Outcome::Success);
+    report
+}
+
+fn inspect_impl(paths: &[PathBuf]) -> Report {
     let mut report = Report::default();
     let discovered = native::discover(&mut report);
     let mut targets = BTreeMap::<_, ImageTarget>::new();

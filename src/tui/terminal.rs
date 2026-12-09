@@ -1,12 +1,12 @@
+mod input;
+
+use input::MapInput;
+
 use std::{
     io::{self, IsTerminal},
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-use super::terminal_input;
-#[cfg(unix)]
-use crate::appearance::{QueryCache, known_osc_terminal};
 #[cfg(unix)]
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
@@ -18,8 +18,6 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
-#[cfg(unix)]
-use std::io::Write;
 
 use super::{
     FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource, config::ConfigView,
@@ -27,11 +25,76 @@ use super::{
 use crate::{
     appearance::Appearance,
     config::{Config, Scope},
-    palette::{TerminalPalette, Theme},
+    operation_metrics::{Count, Distribution, measured},
+    palette::TerminalPalette,
     snapshot::Snapshot,
+    telemetry::{self, KeyValue},
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+static FRAMES: Count = Count::new("zdirstat.tui.frames", "{frame}");
+static RENDER_TIME: Distribution = Distribution::seconds("zdirstat.tui.render.duration");
+static INPUT: Count = Count::new("zdirstat.tui.input.events", "{event}");
+static INPUT_TIME: Distribution = Distribution::seconds("zdirstat.tui.input.duration");
+static COALESCED: Count = Count::new("zdirstat.tui.frames.coalesced", "{frame}");
+static PANES: Count = Count::new("zdirstat.tui.panes", "{transition}");
+
+pub(super) fn render<T, E>(
+    pane: &'static str,
+    draw: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if !telemetry::enabled() {
+        return draw();
+    }
+    let started = Instant::now();
+    let result = draw();
+    let labels = [
+        KeyValue::new("tui.pane", pane),
+        KeyValue::new(
+            "operation.outcome",
+            if result.is_ok() { "success" } else { "error" },
+        ),
+    ];
+    FRAMES.add(1, &labels);
+    RENDER_TIME.record(started.elapsed().as_secs_f64(), &labels);
+    result
+}
+
+pub(super) fn event_kind(event: &Event) -> &'static str {
+    match event {
+        Event::Key(_) => "key",
+        Event::Mouse(_) => "mouse",
+        Event::Resize(..) => "resize",
+        Event::Paste(_) => "paste",
+        Event::FocusGained | Event::FocusLost => "focus",
+    }
+}
+
+pub(super) fn input<T>(pane: &'static str, kind: &'static str, handle: impl FnOnce() -> T) -> T {
+    if !telemetry::enabled() {
+        return handle();
+    }
+    let started = Instant::now();
+    let result = handle();
+    let labels = [
+        KeyValue::new("tui.pane", pane),
+        KeyValue::new("tui.event", kind),
+    ];
+    INPUT.add(1, &labels);
+    INPUT_TIME.record(started.elapsed().as_secs_f64(), &labels);
+    result
+}
+
+pub(super) fn enter_pane(pane: &'static str) {
+    PANES.add(1, &[KeyValue::new("tui.pane", pane)]);
+}
+
+fn invalidate(dirty: &mut bool, pane: &'static str) {
+    if *dirty {
+        COALESCED.add(1, &[KeyValue::new("tui.pane", pane)]);
+    }
+    *dirty = true;
+}
 
 /// Open an interactive terminal over an existing immutable snapshot.
 pub fn run(
@@ -110,127 +173,65 @@ fn run_app(
     configuration: Option<(Config, Scope, TerminalPalette)>,
     automatic: bool,
 ) -> Result<(), FrameError> {
-    with_session("the disk map", options.mouse, automatic, |terminal| {
-        let mut input = MapInput::new(automatic)?;
-        let mut app = MapApp::new(snapshot, options, renderer);
-        app.set_vim(vim);
-        app.set_config_available(configuration.is_some());
-        let result = event_loop(terminal, &mut input, app, configuration, vim);
-        result.and(input.finish().map_err(Into::into))
-    })
+    with_session(
+        "the disk map",
+        "map",
+        options.mouse,
+        automatic,
+        |terminal| {
+            let mut input = MapInput::new(automatic)?;
+            let mut app = MapApp::new(snapshot, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(configuration.is_some());
+            let result = event_loop(terminal, &mut input, app, configuration, vim);
+            result.and(input.finish().map_err(Into::into))
+        },
+    )
 }
 
 pub(super) fn with_terminal(
     view: &str,
+    pane: &'static str,
     mouse: bool,
     run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
-    with_session(view, mouse, false, run)
+    with_session(view, pane, mouse, false, run)
 }
 
 fn with_session(
     view: &str,
+    pane: &'static str,
     mouse: bool,
     report_focus: bool,
     run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
-    }
-    let mut session = Session::default();
-    session.enter(mouse, report_focus)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run(&mut terminal);
-    let restored = session.restore();
-    result.and(restored.map_err(Into::into))
-}
-
-/// The map and its Config route share this one reader for the full session.
-struct MapInput {
-    #[cfg(unix)]
-    reader: terminal_input::Reader,
-    #[cfg(unix)]
-    cache: Option<QueryCache>,
-}
-
-impl MapInput {
-    fn new(_automatic: bool) -> io::Result<Self> {
-        Ok(Self {
-            #[cfg(unix)]
-            reader: terminal_input::Reader::new()?,
-            #[cfg(unix)]
-            cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
-        })
-    }
-
-    fn request(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        if let Some(cache) = &mut self.cache {
-            let now = Instant::now();
-            cache.expire(now);
-            if cache.due(now) {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(b"\x1b]11;?\x07")?;
-                stdout.flush()?;
-                cache.started(Instant::now());
+    let operation =
+        telemetry::operation_with_attributes("tui.session", &[KeyValue::new("tui.pane", pane)]);
+    let attached = operation.attach();
+    let result = (|| {
+        let (mut session, mut terminal) = measured("tui.startup", || {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::other(format!(
+                    "{view} requires an interactive terminal"
+                )));
             }
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, draw_at: Option<Instant>) -> io::Result<(Option<Event>, Option<Theme>)> {
-        #[cfg(unix)]
-        {
-            if let Some(cache) = &mut self.cache {
-                cache.expire(Instant::now());
-            }
-            let pending = self.cache.as_ref().and_then(QueryCache::pending);
-            let deadline = [draw_at, pending].into_iter().flatten().min();
-            match self.reader.read(deadline)? {
-                Some(terminal_input::Input::User(event)) => {
-                    Ok((terminal_input::map_event(event), None))
-                }
-                Some(terminal_input::Input::Background(color)) => {
-                    let theme = self
-                        .cache
-                        .as_mut()
-                        .and_then(|cache| cache.reply(Instant::now(), &color));
-                    Ok((None, theme))
-                }
-                None => Ok((None, None)),
-            }
-        }
-        #[cfg(windows)]
-        {
-            use crossterm::event;
-            if let Some(deadline) = draw_at
-                && !event::poll(deadline.saturating_duration_since(Instant::now()))?
-            {
-                return Ok((None, None));
-            }
-            Ok((Some(event::read()?), None))
-        }
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        if let Some(deadline) = self.cache.as_ref().and_then(QueryCache::pending) {
-            while Instant::now() < deadline {
-                if matches!(
-                    self.reader.read(Some(deadline))?,
-                    Some(terminal_input::Input::Background(_)) | None
-                ) {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
+            let mut session = Session::default();
+            session.enter(mouse, report_focus)?;
+            Ok((session, Terminal::new(CrosstermBackend::new(io::stdout()))?))
+        })?;
+        enter_pane(pane);
+        let result = run(&mut terminal);
+        let restored = session.restore();
+        result.and(restored.map_err(Into::into))
+    })();
+    drop(attached);
+    operation.finish_result(&result);
+    result
 }
 
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    input: &mut MapInput,
+    reader: &mut MapInput,
     mut app: MapApp<'_, impl FrameSource>,
     mut configuration: Option<(Config, Scope, TerminalPalette)>,
     vim: bool,
@@ -245,27 +246,30 @@ fn event_loop(
     let mut config_open = false;
     loop {
         let now = Instant::now();
+        let pane = if config_open { "config" } else { "map" };
         if dirty && now >= next_draw {
-            terminal.try_draw(|frame| {
-                let current = frame.area();
-                if current != area {
-                    area = current;
-                    aspect = cell_aspect(area.width, area.height);
-                }
-                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-                    view.draw(frame);
-                    Ok(())
-                } else {
-                    app.draw(frame, aspect).map_err(io::Error::other)
-                }
+            render(pane, || {
+                terminal.try_draw(|frame| {
+                    let current = frame.area();
+                    if current != area {
+                        area = current;
+                        aspect = cell_aspect(area.width, area.height);
+                    }
+                    if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                        view.draw(frame);
+                        Ok(())
+                    } else {
+                        app.draw(frame, aspect).map_err(io::Error::other)
+                    }
+                })
             })?;
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
             if std::mem::take(&mut requested) {
-                input.request()?;
+                reader.request()?;
             }
         }
-        let (event, theme) = input.read(dirty.then_some(next_draw))?;
+        let (event, theme) = reader.read(dirty.then_some(next_draw))?;
         if let Some(theme) = theme {
             app.set_theme(theme);
             if let Some((_, _, palette)) = configuration.as_mut() {
@@ -278,27 +282,29 @@ fn event_loop(
         }
         let Some(event) = event else { continue };
         if event == Event::FocusGained {
-            input.request()?;
+            reader.request()?;
         }
+        let kind = event_kind(&event);
         if let Event::Resize(width, height) = event {
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-            match view.event(event) {
+            match input(pane, kind, || view.event(event)) {
                 Outcome::Quit => {
                     config_open = false;
                     app.reset_input();
-                    dirty = true;
+                    enter_pane("map");
+                    invalidate(&mut dirty, "map");
                 }
-                Outcome::Redraw => dirty = true,
+                Outcome::Redraw => invalidate(&mut dirty, pane),
                 _ => {}
             }
             app.set_vim(view.vim());
             requested |= dirty;
             continue;
         }
-        match app.event(event, area, aspect)? {
+        match input(pane, kind, || app.event(event, area, aspect))? {
             Outcome::Wait => {}
             Outcome::Config => {
                 if let Some((settings, scope, palette)) = &configuration {
@@ -307,10 +313,11 @@ fn event_loop(
                     });
                     config_open = true;
                     app.reset_input();
-                    dirty = true;
+                    enter_pane("config");
+                    invalidate(&mut dirty, "config");
                 }
             }
-            Outcome::Redraw => dirty = true,
+            Outcome::Redraw => invalidate(&mut dirty, pane),
             Outcome::Quit => return Ok(()),
         }
         requested |= dirty;
