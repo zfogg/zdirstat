@@ -1001,7 +1001,7 @@ pub(super) struct PagedView {
 
 /// A received revision/gap invalidates a fixed-revision cleanup proof before
 /// any staged I/O, reducer application, or later PagedView publication.
-fn fence_received_event(
+pub(super) fn fence_received_event(
     gate: &super::paged_proof::PagedProofGate,
     event: &Result<StreamEvent, crate::api::Error>,
 ) {

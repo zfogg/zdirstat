@@ -1639,12 +1639,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn same_revision_gap_before_mutation_cancels_confirmed_union() {
-        exercise_gap(false).await;
+        exercise_gap(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn gap_after_first_root_keeps_results_pageable() {
-        exercise_gap(true).await;
+        exercise_gap(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_receipt_blocks_confirmed_union_before_first_mutation() {
+        exercise_gap(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_receipt_after_first_root_preserves_results_and_stops_rest() {
+        exercise_gap(true, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1786,7 +1796,7 @@ mod tests {
         server.abort();
     }
 
-    async fn exercise_gap(after_first_root: bool) {
+    async fn exercise_gap(after_first_root: bool, via_stream: bool) {
         use crate::tui::cleanup_review::{IndexedReviewHost, IndexedReviewHostEvent};
         struct Roots(Vec<PathBuf>);
         impl Refresh for Roots {
@@ -1891,6 +1901,21 @@ mod tests {
             })),
         })
         .unwrap();
+        let proof_signal = worker.proof_invalidator();
+        let gate = crate::tui::paged_proof::PagedProofGate::default();
+        let (view_tx, view_rx) = tokio::sync::watch::channel(crate::tui::paged_live::PagedView {
+            connected: true,
+            ..Default::default()
+        });
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if via_stream {
+            assert!(gate.arm(&view_rx, Arc::new(|view| view.connected)));
+            let signalled = signalled.clone();
+            gate.attach(Arc::new(move || {
+                proof_signal.invalidate();
+                signalled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
         let mut host = IndexedReviewHost::with_initial_mode(worker, Some(CleanupMode::Permanent));
         let mut input = Input::new(false);
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1919,8 +1944,25 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), entered.notified())
             .await
             .unwrap();
-        assert!(host.invalidate_scope(&mut input));
-        barrier.wait();
+        if via_stream {
+            crate::tui::paged_live::fence_received_event(
+                &gate,
+                &Ok(crate::api::StreamEvent::CommitPaged {
+                    revision: crate::index::Revision(revision.0 + 1),
+                }),
+            );
+            assert!(signalled.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                view_rx.borrow().connected,
+                "old view remains published at receipt"
+            );
+            barrier.wait();
+            assert!(host.invalidate_scope(&mut input));
+        } else {
+            assert!(host.invalidate_scope(&mut input));
+            barrier.wait();
+        }
+        drop(view_tx);
         if after_first_root {
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
