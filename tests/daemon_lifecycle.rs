@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Write,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -7,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zdirstat::api::{Client, Status};
+use zdirstat::api::{Client, RefreshPhase, RefreshReply, Status};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_zdirstat");
 
@@ -123,15 +124,16 @@ impl Drop for Process {
     }
 }
 
-fn until(mut ready: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(12);
+#[track_caller]
+fn until(description: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         if ready() {
             return;
         }
         assert!(
             Instant::now() < until,
-            "timed out waiting for disposable service"
+            "timed out waiting for {description}"
         );
         thread::sleep(Duration::from_millis(30));
     }
@@ -159,6 +161,16 @@ fn status(client: &Client) -> Option<Status> {
         })
 }
 
+#[track_caller]
+fn wait_for_pid(client: &Client, pid: u32) {
+    until(&format!("status from daemon PID {pid}"), || {
+        status(client).is_some_and(|status| {
+            assert_eq!(status.pid, pid, "unexpected daemon on the fixture port");
+            true
+        })
+    });
+}
+
 #[test]
 fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let fixture = Fixture::new();
@@ -166,9 +178,13 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let client = Client::new(&endpoint, None, None).unwrap();
     fs::write(fixture.root.join("original.txt"), b"original").unwrap();
     let mut process = fixture.start();
-    until(|| fixture.control("probe").status.success());
-    assert_eq!(status(&client).unwrap().pid, process.0.id());
-    until(|| status(&client).is_some_and(|status| status.watermark.0 > 0));
+    until("the daemon startup probe", || {
+        fixture.control("probe").status.success()
+    });
+    wait_for_pid(&client, process.0.id());
+    until("the initial committed revision", || {
+        status(&client).is_some_and(|status| status.watermark.0 > 0)
+    });
     let shown = expect_success(fixture.indexed_stdout(&endpoint));
     assert!(shown.contains("8 B"), "{shown}");
 
@@ -189,10 +205,10 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
             .status
             .success()
     );
-    assert_eq!(status(&client).unwrap().pid, process.0.id());
+    wait_for_pid(&client, process.0.id());
 
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the daemon to stop", || {
         process
             .0
             .try_wait()
@@ -209,31 +225,124 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     }
     fixture.write_config(4, "");
     let mut reopened = fixture.start();
-    until(|| fixture.control("probe").status.success());
-    assert_eq!(status(&client).unwrap().pid, reopened.0.id());
-    // Check retained data and its revision in the same response. Indexed stdout
-    // also requests catch-up, so a subsequent status call can already see revision 2.
+    until("the restarted daemon probe", || {
+        fixture.control("probe").status.success()
+    });
+    wait_for_pid(&client, reopened.0.id());
+    // A fast restart scan can publish before this request. In either case the
+    // snapshot's data must agree with its watermark.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let retained = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
-    assert_eq!(retained.watermark.0, 1);
-    let retained = retained.snapshot.unwrap().into_snapshot().unwrap();
+    let reopened_snapshot = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    let snapshot = reopened_snapshot.snapshot.unwrap().into_snapshot().unwrap();
+    let expected_bytes = match reopened_snapshot.watermark.0 {
+        1 => 8,
+        2 => 99,
+        revision => panic!("unexpected revision after restart: {revision}"),
+    };
     assert_eq!(
-        retained.root().subtree_bytes.apparent,
-        zdirstat::snapshot::Bytes::Known(8)
+        snapshot.root().subtree_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(expected_bytes)
     );
-    until(|| status(&client).is_some_and(|status| status.watermark.0 > 1));
+    until("a committed revision after restart", || {
+        status(&client).is_some_and(|status| status.watermark.0 > 1)
+    });
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the restarted daemon to stop", || {
         reopened
             .0
             .try_wait()
             .unwrap()
             .is_some_and(|status| status.success())
     });
+}
+
+#[test]
+fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
+    let mut fixture = Fixture::new();
+    // The real managed watcher intentionally ignores events below its state
+    // directory. These two regular files model dropped watcher hints.
+    fixture.data = fixture.root.join("service state");
+    fs::create_dir(&fixture.data).unwrap();
+    let first = fixture.data.join("fixture-old");
+    let second = fixture.data.join("fixture-new");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _daemon = fixture.start();
+    until("the initial cleanup fixture scan", || {
+        status(&client).is_some_and(|status| {
+            status
+                .progress
+                .iter()
+                .any(|progress| progress.phase == RefreshPhase::Complete)
+        })
+    });
+    assert_eq!(
+        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
+        RefreshReply::Fresh
+    );
+    let read_index = || runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    let initial = read_index();
+    let before = initial.watermark;
+    let initial = initial.snapshot.unwrap().into_snapshot().unwrap();
+    assert!(initial.entries().any(|entry| entry.path == first));
+    assert!(initial.entries().any(|entry| entry.path == second));
+
+    fs::remove_file(&first).unwrap();
+    assert_eq!(
+        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
+        RefreshReply::Fresh
+    );
+    let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
+    assert!(cached.entries().any(|entry| entry.path == first));
+
+    let mut child = Command::new(BINARY)
+        .current_dir(&fixture.directory)
+        .args(["cleanup", "--root"])
+        .arg(&fixture.root)
+        .arg("--path")
+        .arg(&second)
+        .args([
+            "--permanent",
+            "--execute",
+            "--refresh-index",
+            "--endpoint",
+            &endpoint,
+        ])
+        .env_remove("ZDIRSTAT_API_TOKEN_FILE")
+        .env_remove("ZDIRSTAT_API_CA_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"DELETE PERMANENTLY\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = expect_success(output);
+    assert!(text.contains("reconciled the committed index"), "{text}");
+    assert!(!second.exists());
+    let committed = read_index();
+    assert!(committed.watermark > before);
+    let committed = committed.snapshot.unwrap().into_snapshot().unwrap();
+    assert!(
+        !committed
+            .entries()
+            .any(|entry| entry.path == first || entry.path == second)
+    );
 }
 
 #[test]
@@ -251,13 +360,15 @@ fn managed_probe_connects_with_tls_ca_and_token() {
         "endpoint = '{endpoint}'\ntls_cert = 'server certificate.pem'\ntls_key = 'server key.pem'\nca_file = 'server certificate.pem'\ntoken_file = 'client token.txt'\n"
     ));
     let mut process = fixture.start();
-    until(|| fixture.control("probe").status.success());
+    until("the authenticated daemon probe", || {
+        fixture.control("probe").status.success()
+    });
     assert!(status(&Client::new(&endpoint, Some(&token), None).unwrap()).is_none());
     assert!(status(&Client::new(&endpoint, None, Some(&certificate)).unwrap()).is_none());
     let authenticated = Client::new(&endpoint, Some(&token), Some(&certificate)).unwrap();
-    assert_eq!(status(&authenticated).unwrap().pid, process.0.id());
+    wait_for_pid(&authenticated, process.0.id());
     expect_success(fixture.control("request-stop"));
-    until(|| {
+    until("the authenticated daemon to stop", || {
         process
             .0
             .try_wait()

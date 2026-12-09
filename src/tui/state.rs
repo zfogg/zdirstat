@@ -92,6 +92,35 @@ struct Page {
     view: DirectoryView,
 }
 
+fn reconcile_page(
+    root: EntryId,
+    group: &mut Option<(TileId, Arc<[EntryId]>)>,
+    view: &mut DirectoryView,
+    snapshot: &Snapshot,
+) {
+    if let Some((_, members)) = group {
+        let retained: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|id| {
+                snapshot
+                    .entry(*id)
+                    .is_some_and(|entry| entry.parent == Some(root))
+            })
+            .collect();
+        if retained.is_empty() {
+            *group = None;
+        } else if retained.len() != members.len() {
+            *members = retained.into();
+        }
+    }
+    if let Some(TileId::Entry(id)) = view.selected
+        && snapshot.entry(id).is_none()
+    {
+        view.selected = None;
+    }
+}
+
 impl MapState {
     pub fn new(snapshot: &Snapshot) -> Self {
         let root = snapshot.root().id;
@@ -123,6 +152,68 @@ impl MapState {
 
     pub fn select(&mut self, id: TileId) {
         self.current().selected = Some(id);
+    }
+
+    pub(super) fn reconcile(&mut self, before: &Snapshot, after: &Snapshot) {
+        let mut root = Some(self.root);
+        self.root = loop {
+            let Some(id) = root else {
+                break after.root().id;
+            };
+            if after
+                .entry(id)
+                .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            {
+                break id;
+            }
+            root = before.entry(id).and_then(|entry| entry.parent);
+        };
+        self.views.retain(|id, view| {
+            let Some(directory) = after
+                .entry(*id)
+                .filter(|entry| entry.kind == EntryKind::Directory)
+            else {
+                return false;
+            };
+            if let Some(TileId::Entry(selected)) = view.selected {
+                view.selected =
+                    std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
+                        .find(|candidate| {
+                            after.entry(*candidate).is_some_and(|entry| {
+                                entry.id != *id && entry.path.starts_with(&directory.path)
+                            })
+                        })
+                        .or_else(|| {
+                            let children = after.children(*id);
+                            if let Some(old) = before.entry(selected) {
+                                children
+                                    .min_by_key(|entry| (entry.path < old.path, &entry.path))
+                                    .map(|entry| entry.id)
+                            } else {
+                                children
+                                    .min_by_key(|entry| &entry.path)
+                                    .map(|entry| entry.id)
+                            }
+                        })
+                        .map(TileId::Entry);
+            }
+            true
+        });
+        self.views.entry(self.root).or_default();
+        reconcile_page(self.root, &mut self.group, &mut self.group_view, after);
+        for history in [&mut self.previous, &mut self.next] {
+            history.retain_mut(|page| {
+                if !self.views.contains_key(&page.root) {
+                    return false;
+                }
+                reconcile_page(page.root, &mut page.group, &mut page.view, after);
+                true
+            });
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.current().selected = None;
     }
 
     pub fn move_focus(&mut self, direction: Direction, visible: &VisibleTiles) {

@@ -30,9 +30,9 @@ use tokio::{
 
 use super::{
     Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
-    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
-    listener::Token,
+    QueryResult, ReconcileReply, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus,
+    SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent,
+    codec::path::FORMAT, listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -43,6 +43,8 @@ use crate::{
 };
 
 const REPLAY_LIMIT: u64 = 2048;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONCILE_WAIT: Duration = REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(10));
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UNACKED: usize = 8;
@@ -76,6 +78,8 @@ struct Shared {
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
     #[cfg(test)]
+    reconcile_wait: Duration,
+    #[cfg(test)]
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
 }
 
@@ -96,6 +100,8 @@ impl Api {
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
+                #[cfg(test)]
+                reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
                 search_probe: std::sync::Mutex::default(),
             }),
@@ -147,11 +153,14 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route("/v1/directory", post(directory_page))
+            .route("/v1/commit-chunk", post(commit_chunk))
             .route(
                 "/v1/search",
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
             )
             .route("/v1/refresh", post(refresh))
+            .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
             .layer(DefaultBodyLimit::max(128 * 1024))
@@ -218,6 +227,10 @@ enum Failure {
     BadRequest,
     #[error("root is absent from this index")]
     MissingRoot,
+    #[error("directory is absent from this indexed root")]
+    MissingDirectory,
+    #[error("commit chunk is unavailable for this revision and ordinal")]
+    MissingCommitChunk,
     #[error("root is outside the configured refresh scope")]
     RefreshScope,
     #[error("index watermark changed; restart the query")]
@@ -250,6 +263,8 @@ impl IntoResponse for Failure {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
+            Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
+            Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
@@ -300,7 +315,7 @@ async fn require_token(
             Json(serde_json::json!({ "code": "unauthorized", "message": "valid API bearer token required" })),
         ).into_response();
     }
-    let Ok(mut response) = timeout(Duration::from_secs(30), next.run(request)).await else {
+    let Ok(mut response) = timeout(REQUEST_TIMEOUT, next.run(request)).await else {
         return StatusCode::REQUEST_TIMEOUT.into_response();
     };
     response.headers_mut().insert(
@@ -390,6 +405,91 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn directory_page(
+    State(api): State<Api>,
+    request: Result<Json<super::DirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::DirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let page = api
+        .read(move |read| {
+            let watermark = read.watermark();
+            if request
+                .watermark
+                .is_some_and(|expected| expected != watermark)
+            {
+                return Err(Failure::Changed);
+            }
+            let reference_at = read
+                .root_reference(&request.root)?
+                .ok_or(Failure::MissingRoot)?;
+            let directory = match request.directory {
+                Some(id) => read.entry(&request.root, id)?,
+                None => read.by_path(&request.root, &request.root)?,
+            }
+            .filter(|indexed| indexed.entry.kind == crate::snapshot::EntryKind::Directory)
+            .ok_or(Failure::MissingDirectory)?;
+            let mut children = if let Some(before) = request.before {
+                read.children_before(&request.root, directory.entry.id, before, request.limit + 1)?
+            } else {
+                read.children_after(
+                    &request.root,
+                    directory.entry.id,
+                    request.after,
+                    request.limit + 1,
+                )?
+            };
+            let overflow = children.len() > request.limit as usize;
+            if overflow {
+                children.pop();
+            }
+            if request.before.is_some() {
+                children.reverse();
+            }
+            let next = (request.before.is_some() || overflow)
+                .then(|| children.last().map(|child| child.entry.id))
+                .flatten();
+            let previous = (request.after.is_some() || (request.before.is_some() && overflow))
+                .then(|| children.first().map(|child| child.entry.id))
+                .flatten();
+            Ok(super::DirectoryPage {
+                watermark,
+                reference_at,
+                directory,
+                children,
+                next,
+                previous,
+            })
+        })
+        .await?;
+    Ok(Json(page))
+}
+
+async fn commit_chunk(
+    State(api): State<Api>,
+    request: Result<Json<super::CommitChunkRequest>, JsonRejection>,
+) -> Result<Json<super::CommitChunk>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let chunk = api
+        .read(move |read| {
+            let (encoded_bytes, data) = read
+                .commit_chunk(request.revision, request.ordinal)?
+                .ok_or(Failure::MissingCommitChunk)?;
+            Ok(super::CommitChunk {
+                revision: request.revision,
+                ordinal: request.ordinal,
+                encoded_bytes,
+                data,
+            })
+        })
+        .await?;
+    Ok(Json(chunk))
 }
 
 async fn query(
@@ -560,6 +660,32 @@ async fn refresh(
         RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
     };
     Ok((code, Json(reply)))
+}
+
+async fn reconcile(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<Json<ReconcileReply>, Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    // Leave time for the response to pass through the common API deadline.
+    #[cfg(not(test))]
+    let wait = RECONCILE_WAIT;
+    #[cfg(test)]
+    let wait = api.inner.reconcile_wait;
+    if !api.inner.refresh.roots().contains(&root) {
+        return Err(Failure::RefreshScope);
+    }
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    if !api.inner.refresh.reconcile(&root, completion) {
+        return Ok(Json(ReconcileReply::Busy));
+    }
+    let reply = match tokio::time::timeout(wait, completed).await {
+        Ok(Ok(Ok(()))) => ReconcileReply::Complete,
+        Ok(Ok(Err(error))) => ReconcileReply::Failed(error),
+        Ok(Err(_)) => ReconcileReply::Failed("refresh worker dropped the request".into()),
+        Err(_) => ReconcileReply::StillRunning,
+    };
+    Ok(Json(reply))
 }
 
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
@@ -904,6 +1030,79 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    struct HeldReconciliation {
+        root: PathBuf,
+        completion: std::sync::Mutex<Option<crate::api::ReconcileCompletion>>,
+    }
+
+    impl Refresh for HeldReconciliation {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+
+        fn request(&self, _: &Path) -> RefreshReply {
+            panic!("reconciliation must not call the cached refresh route")
+        }
+
+        fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+            assert_eq!(root, self.root);
+            assert!(
+                self.completion
+                    .lock()
+                    .unwrap()
+                    .replace(completion)
+                    .is_none()
+            );
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_returns_structured_pending_before_the_http_deadline() {
+        use crate::api::{Client, Error, ListenerConfig};
+
+        let temp = tempfile::tempdir().unwrap();
+        let refresh = Arc::new(HeldReconciliation {
+            root: temp.path().to_owned(),
+            completion: std::sync::Mutex::default(),
+        });
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut api = Api::new(index, refresh.clone()).unwrap();
+        Arc::get_mut(&mut api.inner).unwrap().reconcile_wait = Duration::ZERO;
+        let listener = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+
+        let result = timeout(
+            Duration::from_secs(3),
+            client.reconcile_after_mutation(&refresh.root),
+        )
+        .await
+        .expect("short wait returned a structured response");
+        assert!(
+            matches!(result, Err(Error::ReconcileStillRunning)),
+            "{result:?}"
+        );
+        assert!(refresh.completion.lock().unwrap().is_some());
+        assert!(client.status().await.is_ok());
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

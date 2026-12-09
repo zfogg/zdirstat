@@ -126,11 +126,11 @@ fn accept_export(stream: TcpStream) -> (String, Vec<u8>) {
 
 fn zdirstat() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
-    isolate_otlp(&mut command);
+    clear_otel(&mut command);
     command
 }
 
-fn isolate_otlp(command: &mut Command) {
+fn clear_otel(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -165,6 +165,73 @@ fn assert_service(resource: &Option<opentelemetry_proto::tonic::resource::v1::Re
 
 fn run(command: &mut Command) -> Output {
     command.output().unwrap()
+}
+
+#[test]
+fn tui_exports_qualified_nested_operations() {
+    const CHILD: &str = "ZDIRSTAT_TELEMETRY_TUI_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        use zdirstat::{
+            telemetry::{self, Mode, Outcome},
+            util::env::Environment,
+        };
+        let runtime = telemetry::initialize(Mode::Tui, &Environment::capture()).unwrap();
+        let parent = telemetry::operation("tui.session");
+        let child = telemetry::operation_with_parent("zdirstat.tui.render", parent.context());
+        child.finish(Outcome::Success);
+        parent.finish(Outcome::Success);
+        telemetry::shutdown(Some(runtime));
+        return;
+    }
+    let collector = Collector::start();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("OTEL_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args(["--exact", "tui_exports_qualified_nested_operations"])
+        .env(CHILD, "1")
+        .env("NO_PROXY", "*")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captured = collector.finish();
+    let batches = captured["/v1/traces"].iter().flat_map(|body| {
+        ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+    });
+    let spans: Vec<_> = batches
+        .flat_map(|batch| {
+            assert_eq!(
+                attribute(&batch.resource.unwrap().attributes, "service.name"),
+                Some("zdirstat-tui")
+            );
+            batch.scope_spans
+        })
+        .flat_map(|scope| scope.spans)
+        .collect();
+    let parent = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.session")
+        .unwrap();
+    let child = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.render")
+        .unwrap();
+    assert_eq!(parent.trace_id, child.trace_id);
+    assert_eq!(child.parent_span_id, parent.span_id);
 }
 
 #[test]
@@ -211,7 +278,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         {
             assert_service(&batch.resource);
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cli.command" {
+                if span.name == "zdirstat.cli.command" {
                     let outcome = attribute(&span.attributes, "operation.outcome")
                         .unwrap()
                         .to_owned();
@@ -283,6 +350,195 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         }
     }
     assert!(saw_duration && saw_bytes);
+}
+
+#[test]
+fn tree_exports_bounded_actions_viewport_search_and_marks() {
+    const WORKER: &str = "ZDIRSTAT_TEST_TREE_TELEMETRY";
+    const PRIVATE: &str = "local-tree-path-and-query-must-stay-private-41";
+    if std::env::var_os(WORKER).is_some() {
+        exercise_tree_telemetry(PRIVATE);
+        return;
+    }
+
+    let collector = Collector::start();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    clear_otel(&mut child);
+    let output = run(child
+        .args([
+            "--exact",
+            "tree_exports_bounded_actions_viewport_search_and_marks",
+        ])
+        .env(WORKER, "1")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let requests = collector.finish();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+    }
+    let spans: Vec<_> = requests["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    let mut logs = requests["/v1/logs"]
+        .iter()
+        .flat_map(|body| {
+            ExportLogsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_logs
+        })
+        .flat_map(|resource| resource.scope_logs)
+        .flat_map(|scope| scope.log_records);
+    assert!(logs.any(|log| {
+        log.event_name == "tui.tree.query.finished"
+            && spans.iter().any(|span| {
+                span.name == "zdirstat.tui.tree.query"
+                    && span.trace_id == log.trace_id
+                    && span.span_id == log.span_id
+                    && attribute(&span.attributes, "tree.action") == Some("search_literal")
+            })
+    }));
+
+    let metrics: Vec<_> = requests["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|resource| resource.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .collect();
+    let instruments = |suffix: &str| {
+        let name = format!("zdirstat.tui.tree.{suffix}");
+        metrics.iter().filter(move |metric| metric.name == name)
+    };
+    let actions: Vec<_> = instruments("actions")
+        .filter_map(|metric| match &metric.data {
+            Some(metric::Data::Sum(sum)) => Some(&sum.data_points),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for (action, outcome) in [
+        ("boundary", "unchanged"),
+        ("expand_all", "applied"),
+        ("mark", "intent"),
+        ("search_literal", "applied"),
+        ("search_pattern", "invalid"),
+    ] {
+        assert!(
+            actions.iter().any(
+                |point| attribute(&point.attributes, "tree.action") == Some(action)
+                    && attribute(&point.attributes, "tree.outcome") == Some(outcome)
+            ),
+            "{action} {outcome}"
+        );
+    }
+    for (name, unit, sum) in [
+        ("rebuild.duration", "s", None),
+        ("search.duration", "s", None),
+        ("viewport.duration", "s", None),
+        ("rebuild.rows", "{row}", None),
+        ("search.scanned", "{entry}", None),
+        ("search.matches", "{entry}", Some(1.0)),
+        ("viewport.rows", "{row}", Some(2.0)),
+    ] {
+        assert!(
+            instruments(name).any(|metric| metric.unit == unit
+                && matches!(&metric.data, Some(metric::Data::Histogram(histogram))
+                if histogram.data_points.iter().any(|point| point.count > 0
+                    && sum.is_none_or(|sum| point.sum == Some(sum))))),
+            "{name}"
+        );
+    }
+    use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt;
+    assert!(instruments("marks").any(|metric| {
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            return false;
+        };
+        gauge.data_points.iter().any(|point| {
+            point.value == Some(AsInt(0))
+                && attribute(&point.attributes, "tree.mark.state") == Some("resolved")
+        }) && gauge.data_points.iter().any(|point| {
+            point.value == Some(AsInt(1))
+                && attribute(&point.attributes, "tree.mark.state") == Some("unresolved")
+        })
+    }));
+}
+
+fn exercise_tree_telemetry(private: &str) {
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+    use zdirstat::{
+        map::Glyphs,
+        scan::NativeSnapshotProvider,
+        snapshot::{ByteMetric, LocalSnapshotProvider},
+        telemetry::{self, Mode},
+        tui::tree::{
+            Expansion, TreeAction, TreeMotion, TreeQuery, TreeState, TreeWidget, record_mark_state,
+        },
+        util::env::Environment,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let nested = fixture.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join(private), b"tree fixture").unwrap();
+    let snapshot = NativeSnapshotProvider.open(fixture.path()).unwrap();
+    let runtime = telemetry::initialize(Mode::Tui, &Environment::capture());
+    assert!(runtime.is_some());
+    let mut tree = TreeState::new(&snapshot, snapshot.root().id, ByteMetric::Allocated);
+    for action in [
+        TreeAction::Move(TreeMotion::First),
+        TreeAction::SetExpanded(Expansion::ExpandRecursively),
+        TreeAction::Move(TreeMotion::PageDown),
+        TreeAction::ToggleMark,
+        TreeAction::SetQuery(TreeQuery {
+            text: private.into(),
+            pattern: false,
+        }),
+    ] {
+        tree.action(&snapshot, action, 2).unwrap();
+    }
+    let invalid = TreeQuery {
+        text: format!("{private}\\").into(),
+        pattern: true,
+    };
+    assert!(
+        tree.action(&snapshot, TreeAction::SetQuery(invalid), 2)
+            .is_err()
+    );
+    let widget = TreeWidget {
+        state: &tree,
+        snapshot: &snapshot,
+        glyphs: Glyphs::Ascii,
+        focused: true,
+        base: Style::default(),
+        focus: Style::default(),
+        marked: &|_| false,
+        highlighted: &|_| false,
+    };
+    let area = Rect::new(0, 0, 40, 4);
+    widget.render_at(area, &mut Buffer::empty(area), std::time::UNIX_EPOCH);
+    record_mark_state(1, 0);
+    record_mark_state(0, 1);
+    telemetry::shutdown(runtime);
 }
 
 #[test]
@@ -523,6 +779,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         .collect();
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "http.route") == Some("unmatched")
+            && span.name == "zdirstat.http.server.GET unmatched"
             && span.parent_span_id.is_empty()
     }));
     assert!(spans.iter().any(|span| {
@@ -532,13 +789,172 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
     }));
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "db.system.name") == Some("sqlite")
+            && span.name.starts_with("zdirstat.")
             && span
                 .attributes
                 .iter()
                 .all(|field| field.key != "db.query.text")
     }));
     assert!(spans.iter().any(|span| {
-        span.name == "zdirstat-server.scan"
+        span.name == "zdirstat.scan"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
+    }));
+
+    let metric_units: std::collections::BTreeMap<_, _> = captured["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|batch| batch.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .map(|metric| (metric.name, metric.unit))
+        .collect();
+    assert_eq!(metric_units["zdirstat.process.uptime"], "s");
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        assert_eq!(metric_units["zdirstat.process.cpu.time"], "s");
+        assert_eq!(metric_units["zdirstat.process.memory.peak"], "By");
+    }
+}
+
+#[test]
+fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
+    const PRIVATE_NAME: &str = "private-cleanup-file-12";
+    const PRIVATE_INPUT: &str = "private-confirmation-input-12";
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(PRIVATE_NAME);
+    std::fs::write(&file, vec![42; 8192]).unwrap();
+    let collector = Collector::start();
+
+    for (phrase, remains) in [
+        (PRIVATE_INPUT, true),
+        ("", true),
+        ("DELETE PERMANENTLY", false),
+    ] {
+        let mut child = zdirstat()
+            .args(["cleanup", "--root"])
+            .arg(root.path())
+            .args(["--path", PRIVATE_NAME, "--permanent", "--execute"])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{phrase}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(file.exists(), remains);
+    }
+
+    let captured = collector.finish();
+    for body in captured.values().flatten() {
+        for private in [PRIVATE_NAME, PRIVATE_INPUT, "DELETE PERMANENTLY"] {
+            assert!(
+                !body
+                    .windows(private.len())
+                    .any(|part| part == private.as_bytes())
+            );
+        }
+    }
+    let mut decisions = BTreeMap::new();
+    let mut removed = false;
+    let mut durations = BTreeMap::new();
+    for body in &captured["/v1/metrics"] {
+        for batch in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+        {
+            assert_service(&batch.resource);
+            for metric in batch
+                .scope_metrics
+                .into_iter()
+                .flat_map(|scope| scope.metrics)
+            {
+                if metric.name.ends_with(".duration")
+                    && metric.name.starts_with("zdirstat.cleanup.")
+                {
+                    assert_eq!(metric.unit, "s");
+                    durations.insert(metric.name, ());
+                    continue;
+                }
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    continue;
+                };
+                for point in sum.data_points {
+                    if metric.name == "zdirstat.cleanup.confirmation.count" {
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.mode"),
+                            Some("permanent")
+                        );
+                        let label = attribute(&point.attributes, "cleanup.outcome").unwrap();
+                        decisions.insert(label.to_owned(), point.value);
+                    } else if metric.name == "zdirstat.cleanup.target.count" {
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.target.kind"),
+                            Some("filesystem")
+                        );
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.outcome"),
+                            Some("removed")
+                        );
+                        removed = true;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        decisions.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["accepted", "cancelled", "rejected"]
+    );
+    assert!(removed);
+    assert_eq!(durations.len(), 3);
+
+    let mut rejected = None;
+    let mut execution = None;
+    for body in &captured["/v1/traces"] {
+        for batch in ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+        {
+            for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
+                if span.name == "zdirstat.cleanup.confirmation"
+                    && attribute(&span.attributes, "cleanup.outcome") == Some("rejected")
+                {
+                    rejected = Some((span.trace_id, span.span_id));
+                } else if span.name == "zdirstat.cleanup.execute" {
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.outcome"),
+                        Some("success")
+                    );
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.mode"),
+                        Some("permanent")
+                    );
+                    assert!(execution.is_none());
+                    execution = span.attributes.into_iter().find_map(|item| {
+                        (item.key == "cleanup.failed_targets").then_some(item.value?.value?)
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(execution, Some(Value::IntValue(0)));
+    let rejected = rejected.expect("rejected cleanup confirmation span");
+    assert!(captured["/v1/logs"].iter().any(|body| {
+        ExportLogsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_logs
+            .into_iter()
+            .flat_map(|batch| batch.scope_logs)
+            .flat_map(|scope| scope.log_records)
+            .any(|log| {
+                log.event_name == "operation.failed"
+                    && log.trace_id == rejected.0
+                    && log.span_id == rejected.1
+            })
     }));
 }

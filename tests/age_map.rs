@@ -352,7 +352,7 @@ fn birth_details_distinguish_directory_metadata_and_use_fallback_bytes() {
     let area = Rect::new(0, 0, 100, 36);
     let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     for code in [
-        KeyCode::Tab,
+        KeyCode::Char('e'),
         KeyCode::Down,
         KeyCode::Down,
         KeyCode::Char('d'),

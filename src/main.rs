@@ -4,9 +4,10 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::LazyLock,
     time::Instant,
 };
+
+use gotel::process::metrics::{ProcessF64Histogram, ProcessU64Histogram};
 
 use clap_builder::{
     Arg, ArgAction, ArgGroup, ArgMatches, Command,
@@ -14,21 +15,23 @@ use clap_builder::{
     error::ContextValue,
 };
 use zdirstat::{
+    appearance::Appearance,
     map::{
         AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
         TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
-    palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
+    palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
-    tui::{self, FrameError, TerminalMapSource},
+    tui::{self, FrameError},
     util::env::Environment,
     volumes,
 };
 
 mod api_cli;
 mod candidate_cli;
+mod cleanup_cli;
 mod config_cli;
 mod daemon_cli;
 mod local_input;
@@ -48,6 +51,7 @@ fn command() -> Command {
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
+        .subcommand(cleanup_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
         .args([
@@ -120,7 +124,10 @@ fn command() -> Command {
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
             choices("age", ["mtime", "birth"], "mtime", "Timestamp used for the tile texture"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
-            choices("colorscheme", ["dark", "light"], "dark", "Map and help palette"),
+            Arg::new("colorscheme")
+                .long("colorscheme")
+                .value_parser(PossibleValuesParser::new(["dark", "light"]))
+                .help("Override automatic map colors (dark fallback)"),
             Arg::new("color")
                 .long("color")
                 .value_parser(["auto", "always", "never"])
@@ -158,21 +165,6 @@ fn normalize_compatibility(args: &mut Vec<OsString>) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Appearance {
-    theme: Theme,
-    color: ColorChoice,
-}
-
-impl Appearance {
-    fn palette(self, stream: &impl IsTerminal) -> TerminalPalette {
-        TerminalPalette {
-            theme: self.theme,
-            depth: ColorDepth::for_stream(self.color, stream),
-        }
-    }
-}
-
 // Clap can display help or an error before returning matches. Read just the
 // presentation flags first so that those early exits use the requested style.
 fn appearance(args: &[OsString]) -> Appearance {
@@ -189,8 +181,8 @@ fn appearance(args: &[OsString]) -> Appearance {
         if matches!(flag, "--color" | "--colorscheme") {
             let value = attached.or_else(|| args.next().and_then(|arg| arg.to_str()));
             match (flag, value) {
-                ("--colorscheme", Some("light")) => appearance.theme = Theme::Light,
-                ("--colorscheme", Some("dark")) => appearance.theme = Theme::Dark,
+                ("--colorscheme", Some("light")) => appearance.theme = Some(Theme::Light),
+                ("--colorscheme", Some("dark")) => appearance.theme = Some(Theme::Dark),
                 ("--color", Some("auto")) => appearance.color = ColorChoice::Auto,
                 ("--color", Some("always")) => appearance.color = ColorChoice::Always,
                 ("--color", Some("never")) => appearance.color = ColorChoice::Never,
@@ -326,13 +318,11 @@ fn render(
     if let Ok(Some(bytes)) = &result
         && telemetry::enabled()
     {
-        static SIZE: LazyLock<gotel::opentelemetry::metrics::Histogram<u64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .u64_histogram("zdirstat.output.size")
-                    .with_unit("By")
-                    .build()
-            });
+        static SIZE: ProcessU64Histogram = ProcessU64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.output.size",
+            "By",
+        );
         SIZE.record(*bytes, &attributes);
     }
     operation.finish_result(&result);
@@ -360,7 +350,7 @@ fn render_inner(
                 },
             )?;
         write_png_file(path, snapshot, &layout, options, |role| {
-            let style = appearance.theme.png_style(role);
+            let style = appearance.theme.unwrap_or_default().png_style(role);
             if appearance.color == ColorChoice::Never {
                 let gray = |[r, g, b]: [u8; 3]| {
                     [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
@@ -519,6 +509,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
         Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
         Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
         Some(("config", _)) => (Mode::Cli, "config"),
+        Some(("cleanup", _)) => (Mode::Cli, "cleanup"),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };
@@ -555,13 +546,11 @@ fn launch(
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
     operation.event(Severity::Info, "command.started", &attributes);
     if telemetry::enabled() {
-        static STARTUP: LazyLock<gotel::opentelemetry::metrics::Histogram<f64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .f64_histogram("zdirstat.startup.duration")
-                    .with_unit("s")
-                    .build()
-            });
+        static STARTUP: ProcessF64Histogram = ProcessF64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.startup.duration",
+            "s",
+        );
         STARTUP.record(started.elapsed().as_secs_f64(), &attributes);
     }
     let exit = {
@@ -603,6 +592,9 @@ fn dispatch(
     }
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);
+    }
+    if let Some(("cleanup", cleanup)) = matches.subcommand() {
+        return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
     }
     let options = matches;
     let root = options
@@ -649,13 +641,12 @@ fn dispatch(
                     snapshots.push(snapshot);
                 }
             }
-            tui::run_roots_configured(
-                &snapshots,
+            tui::run_map_configured(
+                snapshots,
                 map_options,
-                TerminalMapSource::new(output_palette),
                 config,
                 config_cli::scope(options),
-                output_palette,
+                appearance,
             )
         })();
         return finish(result, appearance);
@@ -712,6 +703,19 @@ fn dispatch(
     } else {
         None
     };
+    if options.get_flag("indexed") && output.is_none() {
+        return finish(
+            api_cli::open_directory_view(
+                config.expect("indexed config"),
+                options,
+                root,
+                map_options,
+                config_cli::scope(options),
+                appearance,
+            ),
+            appearance,
+        );
+    }
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
@@ -726,17 +730,24 @@ fn dispatch(
             {
                 return Err(format!("output path {path:?} refers to the input archive").into());
             }
+            let appearance = if matches!(output, Some(Output::Stdout)) {
+                Appearance {
+                    theme: Some(appearance.resolve_cli()),
+                    ..appearance
+                }
+            } else {
+                appearance
+            };
             report_scan(&snapshot, appearance);
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_configured(
-                    &snapshot,
+                tui::run_map_configured(
+                    vec![snapshot],
                     map_options,
-                    TerminalMapSource::new(output_palette),
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),
-                    output_palette,
+                    appearance,
                 )
             }
         };

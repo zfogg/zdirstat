@@ -21,9 +21,15 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     Map,
+    Tree,
+    Types,
+    CleanupReview,
+    CleanupConfirm,
+    CleanupProgress,
+    CleanupApplying,
+    CleanupResults,
     Entries,
     Details,
-    Types,
     Search,
     Cleanup,
     Volumes,
@@ -48,17 +54,26 @@ pub enum Action {
     Quit,
     ToggleHelp,
     ToggleEntries,
+    ToggleTree,
     ToggleTypes,
+    FocusPane(Direction),
+    ExpandTree,
+    CollapseTree,
     SortPane,
-    ClearQuery,
-    PreviousMatch,
     NextMatch,
+    PreviousMatch,
+    ClearQuery,
     ToggleMark,
     ReviewCleanup,
+    PermanentlyDeleteSelection,
+    ChooseYes,
+    ChooseNo,
+    ToggleConfirmation,
+    ChooseTrash,
+    ChoosePermanent,
     ToggleAge,
     Details,
     Parent,
-    HistoryBack,
     HistoryForward,
     PreviousRoot,
     NextRoot,
@@ -111,7 +126,7 @@ impl Group {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Key(KeyCode, KeyModifiers);
 
 impl Key {
@@ -174,18 +189,6 @@ const FOCUS_PREVIOUS: Binding =
 const SEARCH_JUMP: Binding =
     binding!(Activate, "Open selected path in map", "Enter" => [key(Enter)]);
 const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [key(Char('/'))]);
-const TOGGLE_FILE_TYPES: Binding =
-    binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]);
-const FILE_TYPES: &[Binding] = &[
-    binding!(Filter, "Search file types", "/" => [key(Char('/'))]),
-    binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
-    binding!(NextMatch, "Next type match", "n" => [key(Char('n'))]),
-    binding!(PreviousMatch, "Previous type match", "N" => [key(Char('N'))]),
-    binding!(SortPane, "Sort by size / type / count", "s" => [key(Char('s'))]),
-    binding!(Activate, "Reveal first member in tree", "Enter" => [key(Enter)]),
-    binding!(ToggleMark, "Toggle type mark", "Space" => [key(Char(' '))]),
-    binding!(ReviewCleanup, "Review marked paths", "Delete" => [key(KeyCode::Delete)], "x" => [key(Char('x'))]),
-];
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -203,12 +206,68 @@ const PAGE_UP: Binding =
     binding!(PageUp, "Page up", "PgUp" => [key(KeyCode::PageUp)], "Ctrl+B" => [ctrl(Char('b'))]);
 const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCode::PageDown)], "Ctrl+F" => [ctrl(Char('f'))]);
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
-const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "Tab" => [key(Tab)]);
+const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
+const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
+const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review selection for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
+const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review permanent deletion", "Ctrl+Delete" => [ctrl(KeyCode::Delete)]);
+const PANELS: &[Binding] = &[
+    binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
+    binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
+    binding!(FocusPrevious, "Focus previous pane", "Shift+Tab" => [shift(BackTab), shift(Tab)]),
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('h'))]),
+        ..binding!(FocusPane(Left), "Focus pane left", "" => [], "Ctrl+W h" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('j'))]),
+        ..binding!(FocusPane(Down), "Focus pane below", "" => [], "Ctrl+W j" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('k'))]),
+        ..binding!(FocusPane(Up), "Focus pane above", "" => [], "Ctrl+W k" => [])
+    },
+    Binding {
+        sequence: Some([ctrl(Char('w')), key(Char('l'))]),
+        ..binding!(FocusPane(Right), "Focus pane right", "" => [], "Ctrl+W l" => [])
+    },
+];
+const PANE_ACTIONS: &[Binding] = &[
+    binding!(SortPane, "Cycle sort column", "s" => [key(Char('s'))]),
+    binding!(Filter, "Edit pane search", "/" => [key(Char('/'))]),
+    binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
+    binding!(NextMatch, "Next search match", "n" => [key(Char('n'))]),
+    binding!(PreviousMatch, "Previous search match", "N" => [key(Char('N'))]),
+    REVIEW_MARKS,
+    REVIEW_PERMANENT,
+    DETAILS,
+];
+const TREE: &[Binding] = &[
+    binding!(ToggleMark, "Toggle cleanup mark", "Tab" => [key(Tab)]),
+    binding!(Activate, "Expand or collapse directory", "Enter" => [key(Enter)]),
+    binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
+    binding!(CollapseTree, "Collapse directory recursively", "_" => [key(Char('_'))]),
+    ENTRIES,
+];
+const TYPE_ACTIONS: &[Binding] = &[
+    ACTIVATE,
+    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+];
+const CLEANUP_PREVIEW: &[Binding] = &[
+    binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
+    binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
+];
+const CLEANUP_CONFIRM: &[Binding] = &[
+    binding!(Activate, "Confirm selected choice", "Enter" => [key(Enter)]),
+    binding!(ChooseYes, "Select Yes", "y / Left" => [key(Char('y')), key(KeyCode::Left)]),
+    binding!(ChooseNo, "Select No", "n / Right" => [key(Char('n')), key(KeyCode::Right)]),
+    binding!(ToggleConfirmation, "Switch Yes / No", "Tab" => [key(Tab)]),
+];
 const ROOTS: &[Binding] = &[
     binding!(PreviousRoot, "Previous scan root", "[" => [key(Char('['))]),
     binding!(NextRoot, "Next scan root", "]" => [key(Char(']'))]),
 ];
-const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F2" => [key(KeyCode::F(2))]);
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -216,11 +275,13 @@ const MAP: &[Binding] = &[
     binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
-    binding!(Parent, "Parent directory", "Backspace" => [key(KeyCode::Backspace)]),
-    binding!(HistoryBack, "Previous map page", "Ctrl+[" => [ctrl(Char('[')), ctrl(KeyCode::Esc)]),
+    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('[')), ctrl(KeyCode::Esc)]),
     // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
     binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
+    binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
+    REVIEW_MARKS,
+    REVIEW_PERMANENT,
     DETAILS,
     ENTRIES,
 ];
@@ -271,10 +332,32 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
     let groups: &[(Group, &[Binding])] = match context {
         Map => &[
             (Group::Global, QUIT),
-            (Group::Global, &[CONFIG_ROUTE, TOGGLE_FILE_TYPES]),
+            (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
             (Group::Map, ROOTS),
+            (Group::Navigation, PANELS),
+        ],
+        Tree | Types => &[
+            (Group::Global, QUIT),
+            (Group::Global, &[CONFIG_ROUTE]),
+            (
+                Group::Navigation,
+                &[MOVE_LEFT, MOVE_RIGHT, MOVE_UP, MOVE_DOWN],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Navigation, PANELS),
+            (Group::Map, PANE_ACTIONS),
+        ],
+        CleanupReview => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
+            (Group::Map, CLEANUP_PREVIEW),
+        ],
+        CleanupConfirm => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
+            (Group::Map, CLEANUP_CONFIRM),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -289,15 +372,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
             (Group::Navigation, SCROLL),
         ],
-        Types => &[
-            (Group::Global, QUIT),
-            (Group::Global, &[TOGGLE_FILE_TYPES]),
-            (
-                Group::Navigation,
-                &[MOVE_UP, MOVE_DOWN, FOCUS_NEXT, FOCUS_PREVIOUS],
-            ),
+        CleanupProgress | CleanupApplying => &[],
+        CleanupResults => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
-            (Group::Navigation, FILE_TYPES),
         ],
         Help => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
@@ -335,15 +413,17 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         ],
         Editor(_) => &[(Group::Editor, EDITOR)],
     };
-    let global = if context == Editor(Mode::Insert) {
-        &[TOGGLE_HELP, LEAVE_INSERT][..]
-    } else {
-        GLOBAL
+    let global = match context {
+        Editor(Mode::Insert) => &[TOGGLE_HELP, LEAVE_INSERT][..],
+        CleanupApplying => &[TOGGLE_HELP][..],
+        _ => GLOBAL,
     };
     std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())
         .chain((context == Context::Config).then_some((Group::Config, CONFIG)))
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
+        .chain((context == Tree).then_some((Group::Map, TREE)))
+        .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
         .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
@@ -362,7 +442,7 @@ pub struct Shortcut {
 pub struct Input {
     vim: bool,
     context: Option<Context>,
-    pending: Option<(&'static Binding, Key)>,
+    pending: Option<Key>,
     quote_next: bool,
     config: bool,
     types: bool,
@@ -392,7 +472,6 @@ impl Input {
         self.config = available;
     }
 
-    /// A host enables F3 once it can display and dispatch to the type pane.
     pub fn set_types_available(&mut self, available: bool) {
         self.types = available;
     }
@@ -453,13 +532,23 @@ impl Input {
         {
             return Some(InsertChar(c));
         }
-        if let Some((binding, last)) = self.pending.take()
-            && event.kind == KeyEventKind::Press
-            && last.matches(event)
-        {
-            return Some(binding.action);
-        }
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
+        if let Some(pending) = self.pending.take()
+            && event.kind == KeyEventKind::Press
+            && let Some((_, row)) = active_bindings(
+                context,
+                self.vim,
+                self.config,
+                self.types,
+                self.multiple_roots,
+            )
+            .find(|(_, row)| {
+                row.sequence
+                    .is_some_and(|[first, last]| first == pending && last.matches(event))
+            })
+        {
+            return Some(row.action);
+        }
         for (_, row) in active_bindings(
             context,
             self.vim,
@@ -468,10 +557,19 @@ impl Input {
             self.multiple_roots,
         ) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
-                if matches!(
+                if (matches!(
                     row.action,
-                    ToggleHelp | Escape | QuoteNext | ToggleTypes | ToggleMark | ReviewCleanup
-                ) && event.kind != KeyEventKind::Press
+                    ToggleHelp
+                        | Escape
+                        | QuoteNext
+                        | ReviewCleanup
+                        | PermanentlyDeleteSelection
+                        | ToggleConfirmation
+                        | ToggleMark
+                        | ToggleTree
+                        | ToggleTypes
+                ) || context == Context::CleanupConfirm && row.action == Activate)
+                    && event.kind != KeyEventKind::Press
                 {
                     return None;
                 }
@@ -479,11 +577,11 @@ impl Input {
                 return Some(row.action);
             }
             if vim
-                && let Some([first, last]) = row.sequence
+                && let Some([first, _]) = row.sequence
                 && first.matches(event)
             {
                 if event.kind == KeyEventKind::Press {
-                    self.pending = Some((row, last));
+                    self.pending = Some(first);
                 }
                 return None;
             }
@@ -506,6 +604,7 @@ fn active_bindings(
         Config => config,
         ToggleTypes => types,
         PreviousRoot | NextRoot => multiple_roots,
+        FocusPane(_) => vim,
         _ => true,
     })
 }

@@ -1,0 +1,37 @@
+# Reviewed cleanup
+
+Use `zdirstat --candidates PATH` to discover filesystem cleanup candidates and `zdirstat cleanup` to review an explicit selection.
+
+```sh
+zdirstat cleanup --root ./project --path target --path logs/old.txt
+zdirstat cleanup --root ./project --path target --execute
+zdirstat cleanup --root ./project --path target --permanent --execute
+```
+
+Paths are native absolute or relative to the scan root. Omit `--root` to use the working directory. The plan shows native paths, candidate reasons where available, coverage, and the exact members of whole-directory targets. It removes overlapping descendant marks and keeps distinct hard-link names. The combined filesystem estimate counts allocated bytes once per object and requires all known links to be selected. Trash moves do not free those bytes until the items are emptied.
+
+Preview is the default. With `--execute`, the CLI displays and flushes the plan before reading the confirmation phrase from stdin. Enter `TRASH` for OS Trash or Recycle Bin, or choose `--permanent` and enter `DELETE PERMANENTLY`. A blank line, EOF or a different phrase cancels. The CLI reports each target, paths removed from the source, and any refresh errors. An unresolved target makes the execution exit nonzero, including when another target succeeded.
+
+Each affected local root is rescanned. For a root also served by the index, add `--refresh-index` to run a full reconciliation through the configured API. Reconciliation runs after any earlier scan of the root and confirms completion after committing and publishing. If the scan takes longer than the API wait limit, the CLI reports that reconciliation is still running. A live view can follow the root's progress and apply ordered commits, then verify the affected paths in the updated snapshot. A completed progress phase alone is insufficient because an earlier scan may also have finished. The executor uses local scan evidence for filesystem targets. Indexed filesystem paths with unverified host provenance can be reviewed as blocked marks by the TUI host.
+
+## Docker
+
+```sh
+zdirstat cleanup --docker-list --docker-context dev
+zdirstat cleanup --docker-context dev --docker-object volume:unused-cache --permanent
+zdirstat cleanup --docker-context dev --docker-object volume:unused-cache --permanent --execute
+```
+
+Docker operations are permanent. The plan retains the exact image or container ID or the volume name with its creation identity, scoped to the discovered context and daemon. The executor repeats inventory and dependency checks before each deletion. It uses Docker's non-force remove operation for one object at a time and leaves anonymous volumes and parent images outside container or image removal. Estimates come from Docker's inventory.
+
+## Revalidation boundaries
+
+Cleanup refuses scan roots, volume boundaries, archive members, symlinks, reparse points and directories with unverified identity, contents or coverage. A whole-directory review freezes the known names. Changes observed at confirmation block that target. Permanent Unix removal checks each name through no-follow parent descriptors and removes directories only when empty. Windows permanent removal acts through a verified file handle.
+
+Native Trash accepts a pathname. It provides no atomic compare-and-move for an object or directory manifest. The executor rechecks the manifest immediately before invoking it, and reports platform failures without a permanent fallback. Concurrent edits during the OS call can affect which content moves. Unix name removal and Docker volume deletion also lack an atomic compare-and-delete for the leaf identity. Docker enforces its own current dependency checks when it receives the request.
+
+On macOS, Trash uses NSFileManager so it also works in SSH sessions. Finder can restore an item by moving it out of Trash.
+
+## Disposable checks
+
+Run `cargo test --locked --test cleanup` for selection, revalidation, and CLI coverage and `cargo test --locked --test api confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers` for live refresh. The native Trash smoke test is `cargo test --locked --test cleanup -- --ignored`. For Docker, set `ZDIRSTAT_TEST_DOCKER_CONTEXT` to a disposable engine and provide a local shell image via `ZDIRSTAT_TEST_DOCKER_IMAGE` if BusyBox 1.37 is unavailable. Run `cargo test --locked --test docker_inventory -- --ignored`.

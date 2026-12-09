@@ -13,7 +13,7 @@ use std::{
 };
 
 const APPLICATION_ID: i64 = 0x5a44_5354;
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const EXTENSION_SCHEMA_VERSION: i64 = 2;
 pub(super) const MAX_ENTRIES: u32 = 100_000;
 pub(super) const MAX_SCAN_ISSUES: u32 = 4096;
@@ -22,7 +22,7 @@ const MAX_ROOTS: u32 = 4096;
 const MAX_REPORTS: u32 = 4096;
 const MAX_ANCESTORS: u32 = 4096;
 const MAX_PAGE_ROWS: u32 = 4096;
-const MAX_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
+pub(super) const MAX_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
 
 fn check_page(limit: u32) -> Result<(), Error> {
     if limit > MAX_PAGE_ROWS {
@@ -75,10 +75,15 @@ pub(super) fn open(path: &Path) -> Result<Index, Error> {
             queries::batch(&tx, "CreateSchema", sqlite_sql!("schema"))?;
             queries::batch(&tx, "CreateSubtreeScans", sqlite_sql!("subtree_scans"))?;
             queries::batch(&tx, "CreateExtensionIndex", sqlite_sql!("extension_index"))?;
+            queries::batch(&tx, "CreateCommitChunks", sqlite_sql!("commit_chunks"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        1 => migrate_v1(&tx)?,
+        1 => {
+            migrate_v1(&tx)?;
+            migrate_v2(&tx)?;
+        }
+        2 => migrate_v2(&tx)?,
         VERSION => {}
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
@@ -129,6 +134,16 @@ fn migrate_v1(connection: &Connection) -> Result<(), Error> {
         connection,
         "CreateExtensionIndex",
         sqlite_sql!("extension_index"),
+    )?;
+    Ok(())
+}
+
+fn migrate_v2(connection: &Connection) -> Result<(), Error> {
+    queries::batch(connection, "MigrateV2", sqlite_sql!("migrate_v2"))?;
+    queries::batch(
+        connection,
+        "CreateCommitChunks",
+        sqlite_sql!("commit_chunks"),
     )?;
     connection.pragma_update(None, "user_version", VERSION)?;
     Ok(())
@@ -200,7 +215,7 @@ pub(super) fn read(path: &Path) -> Result<Read, Error> {
 fn open_read(path: &Path) -> Result<Read, Error> {
     let connection = connect(path, false, false)?;
     queries::batch(&connection, "BeginRead", sqlite_sql!("begin_read"))?;
-    if !matches!(schema_version(&connection)?, 1 | VERSION) {
+    if !matches!(schema_version(&connection)?, 1 | 2 | VERSION) {
         return Err(Error::Invalid("unsupported index schema version"));
     }
     let watermark = watermark(&connection)?;
@@ -787,6 +802,30 @@ impl Read {
             })
     }
 
+    /// Read the nearest children preceding a cursor, in descending ID order.
+    pub(crate) fn children_before(
+        &self,
+        root: &Path,
+        directory: EntryId,
+        before: EntryId,
+        limit: u32,
+    ) -> Result<Vec<IndexedEntry>, Error> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let directory =
+            i64::try_from(directory.0).map_err(|_| Error::Invalid("invalid directory entry ID"))?;
+        let before = i64::try_from(before.0).unwrap_or(i64::MAX);
+        PagePreviousChildren::builder()
+            .root(&root.0)
+            .directory(Some(directory))
+            .before(before)
+            .limit(limit.into())
+            .build()
+            .map_bounded(&self.connection, limit, |row| {
+                record(row.id, row.path, row.parent, &row.data)?.indexed()
+            })
+    }
+
     /// Visit entries in the native database path order, starting at an inclusive
     /// path key. A scope limits the indexed range to the exact path and its
     /// descendants. Returns false if that scope has no committed entry.
@@ -1127,6 +1166,21 @@ impl Read {
             return Err(Error::Invalid("consumer watermark is ahead of the index"));
         }
         let mut total = 0;
+        if schema_version(&self.connection)? < VERSION {
+            return PageLegacyCommits::builder()
+                .after(after.0 as i64)
+                .through(self.watermark.0 as i64)
+                .limit(limit.into())
+                .max_bytes(MAX_PAYLOAD_BYTES.into())
+                .build()
+                .map(&self.connection, |row| {
+                    charge_payload("commit replay page", &mut total, row.size)?;
+                    commit_record(
+                        Revision(row.revision as u64),
+                        journal(row.format, &row.data)?,
+                    )
+                });
+        }
         PageCommits::builder()
             .after(after.0 as i64)
             .through(self.watermark.0 as i64)
@@ -1137,12 +1191,47 @@ impl Read {
                 charge_payload("commit replay page", &mut total, row.size)?;
                 commit_record(
                     Revision(row.revision as u64),
-                    journal(row.format, &row.data)?,
+                    if row.format == 3 {
+                        super::replay::read(&self.connection, row.revision, row.size)?
+                    } else {
+                        journal(row.format, &row.data)?
+                    },
                 )
             })
     }
 
+    pub(crate) fn commit_chunk(
+        &self,
+        revision: Revision,
+        ordinal: u32,
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+            return Ok(None);
+        }
+        let Some(size) = ReadChunkedCommitSize::builder()
+            .revision(revision.0 as i64)
+            .build()
+            .optional(&self.connection)?
+            .and_then(|row| row.payload_size)
+        else {
+            return Ok(None);
+        };
+        Ok(ReadCommitChunk::builder()
+            .revision(revision.0 as i64)
+            .ordinal(ordinal.into())
+            .build()
+            .optional(&self.connection)?
+            .map(|row| (size as u64, row.data)))
+    }
+
     pub(crate) fn commit_size(&self, revision: Revision) -> Result<Option<i64>, Error> {
+        if schema_version(&self.connection)? < VERSION {
+            return Ok(ReadLegacyCommitSize::builder()
+                .revision(revision.0 as i64)
+                .build()
+                .optional(&self.connection)?
+                .map(|row| row.size));
+        }
         Ok(ReadCommitSize::builder()
             .revision(revision.0 as i64)
             .build()
@@ -1277,6 +1366,56 @@ mod tests {
     }
 
     #[test]
+    fn managed_scan_crosses_staging_batches_and_replays_multiple_chunks() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for directory in 0..5 {
+            let branch = root.join(directory.to_string());
+            fs::create_dir(&branch).unwrap();
+            for file in 0..260 {
+                let name = format!("tiny-{file:04}-{}.txt", "a".repeat(72));
+                fs::write(branch.join(name), b"x").unwrap();
+            }
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("zdirstat-scan-")
+        }));
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+        assert_eq!(root_entry.entry.descendants.files, 1300);
+        assert_eq!(root_entry.entry.descendants.directories, 5);
+        let first_page = read
+            .children_after(&root, root_entry.entry.id, None, 2)
+            .unwrap();
+        let second_page = read
+            .children_after(&root, root_entry.entry.id, Some(first_page[1].entry.id), 2)
+            .unwrap();
+        let previous = read
+            .children_before(&root, root_entry.entry.id, second_page[0].entry.id, 2)
+            .unwrap();
+        assert_eq!(
+            previous.iter().rev().collect::<Vec<_>>(),
+            first_page.iter().collect::<Vec<_>>()
+        );
+        let first = read.commit_chunk(commit.revision, 0).unwrap().unwrap();
+        let last = read.commit_chunk(commit.revision, 1).unwrap().unwrap();
+        assert_eq!(first.0, last.0);
+        assert_eq!(first.1.len(), 256 * 1024);
+        assert_eq!(read.commits_after(Revision(0), 1).unwrap(), [commit]);
+    }
+
+    #[test]
     fn migrates_v1_extensions_and_replays_existing_commits() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1289,11 +1428,14 @@ mod tests {
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let original = index.commit(&[scan]).unwrap().unwrap();
         let connection = connect(&database, true, false).unwrap();
-        let bytes: Vec<u8> = connection
-            .query_row("SELECT data FROM commits", [], |row| row.get(0))
-            .unwrap();
+        let size = ReadCommitSize::builder()
+            .revision(1)
+            .build()
+            .one(&connection)
+            .unwrap()
+            .size;
         // Recreate the previous layout and journal serialization from these rows.
-        let old: Vec<_> = journal(2, &bytes)
+        let old: Vec<_> = super::super::replay::read(&connection, 1, size)
             .unwrap()
             .into_iter()
             .map(|root| {
@@ -1316,6 +1458,8 @@ mod tests {
             .execute_batch(
                 "DROP INDEX files_by_extension;
              ALTER TABLE entries DROP COLUMN extension;
+             DROP TABLE commit_chunks;
+             ALTER TABLE commits DROP COLUMN payload_size;
              ALTER TABLE commits DROP COLUMN format;
              ALTER TABLE clocks DROP COLUMN incarnation;
              DROP TABLE subtree_scans;

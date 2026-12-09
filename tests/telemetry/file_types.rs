@@ -22,7 +22,7 @@ use zdirstat::{
     util::env::Environment,
 };
 
-use super::{Collector, attribute, isolate_otlp};
+use super::{Collector, attribute, clear_otel};
 
 const CHILD: &str = "ZDIRSTAT_TEST_FILE_TYPES_OTLP_CHILD";
 const PRIVATE_PATH: &str = "private-file-type-path-42";
@@ -37,7 +37,7 @@ fn operations_export_bounded_cohorts() {
     }
     let collector = Collector::start();
     let mut command = Command::new(std::env::current_exe().unwrap());
-    isolate_otlp(&mut command);
+    clear_otel(&mut command);
     let output = command
         .args([
             "--exact",
@@ -85,7 +85,7 @@ fn operations_export_bounded_cohorts() {
         ("review", "committed_snapshot", "subtree"),
     ];
     for (operation, source, scope) in expected_spans {
-        let name = format!("zdirstat-tui.file_types.{operation}");
+        let name = format!("zdirstat.file_types.{operation}");
         assert!(
             spans.iter().any(|span| {
                 span.name == name
@@ -98,7 +98,7 @@ fn operations_export_bounded_cohorts() {
     }
     let review = spans
         .iter()
-        .find(|span| span.name == "zdirstat-tui.file_types.review")
+        .find(|span| span.name == "zdirstat.file_types.review")
         .unwrap();
     let logs = captured["/v1/logs"]
         .iter()

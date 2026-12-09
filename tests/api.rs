@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -327,6 +327,91 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     assert_eq!(reopened, latest);
 }
 
+#[tokio::test]
+async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    let removed = root.join("remove-me");
+    fs::write(&removed, "temporary").unwrap();
+    fs::write(root.join("keep"), "retained").unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let initial = next_commit(&mut stream).await;
+    assert_eq!(initial.revision, Revision(1));
+
+    let mut child = binary(fixture.path())
+        .args(["cleanup", "--path", "remove-me", "--root"])
+        .arg(&root)
+        .args([
+            "--execute",
+            "--permanent",
+            "--refresh-index",
+            "--endpoint",
+            &endpoint,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"DELETE PERMANENTLY\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!removed.exists());
+    assert!(root.join("keep").exists());
+
+    let updated = next_commit(&mut stream).await;
+    assert_eq!(updated.revision, Revision(2));
+    let snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert_eq!(snapshot.entries().len(), 2);
+    assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
+    assert!(
+        !snapshot
+            .entries()
+            .any(|entry| entry.path.ends_with("remove-me"))
+    );
+    let children = client
+        .query(&QueryRequest {
+            root: root.clone(),
+            watermark: Some(updated.revision),
+            query: Query::Page {
+                after: None,
+                limit: 1,
+                filter: PageFilter::Children {
+                    directory: snapshot.root().id,
+                },
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(children.watermark, updated.revision);
+    assert!(children.next.is_none());
+    assert_eq!(children.entries.len(), 1);
+    assert_eq!(children.entries[0].entry.path, root.join("keep"));
+}
+
 struct FakeRefresh(PathBuf);
 
 impl Refresh for FakeRefresh {
@@ -385,6 +470,43 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
         .unwrap();
     assert_eq!(last_page.entries[0].entry.path, file);
     assert_eq!(last_page.next, None);
+    let directory = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: Some(first_page.entries[0].entry.id),
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(first_page.watermark),
+        })
+        .await
+        .unwrap();
+    assert_eq!(directory.watermark, first_page.watermark);
+    assert_eq!(directory.directory.entry.path, root);
+    assert_eq!(directory.directory.entry.descendants.files, 1);
+    assert_eq!(directory.children, last_page.entries);
+    assert_eq!(directory.next, None);
+    let chunk = client
+        .commit_chunk(zdirstat::api::CommitChunkRequest {
+            revision: Revision(1),
+            ordinal: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chunk.revision, Revision(1));
+    assert_eq!(chunk.ordinal, 0);
+    assert!(!chunk.data.is_empty());
+    assert_eq!(chunk.encoded_bytes, chunk.data.len() as u64);
+    assert!(matches!(
+        client
+            .commit_chunk(zdirstat::api::CommitChunkRequest {
+                revision: Revision(1),
+                ordinal: 1,
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+
     let filtered = client
         .query(&page(
             None,
@@ -504,7 +626,7 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     }
     writer
         .execute(
-            "UPDATE commits SET data = zeroblob(16777217) WHERE revision = 2",
+            "UPDATE commits SET payload_size = 16777217 WHERE revision = 2",
             [],
         )
         .unwrap();

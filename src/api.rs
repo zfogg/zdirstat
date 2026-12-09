@@ -41,6 +41,20 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    fn reconcile(&self, _root: &Path, _completion: ReconcileCompletion) -> bool {
+        false
+    }
+}
+
+pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileReply {
+    Complete,
+    Busy,
+    StillRunning,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +205,45 @@ pub struct QueryResult {
     pub watermark: Revision,
     pub entries: Vec<IndexedEntry>,
     pub next: Option<EntryId>,
+}
+
+/// Direct children and stored rollup of a directory at one committed watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    /// Use None to select the indexed root itself.
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+    pub watermark: Option<Revision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryPage {
+    pub watermark: Revision,
+    #[serde(with = "codec::time")]
+    pub reference_at: SystemTime,
+    pub directory: IndexedEntry,
+    pub children: Vec<IndexedEntry>,
+    pub next: Option<EntryId>,
+    pub previous: Option<EntryId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunkRequest {
+    pub revision: Revision,
+    pub ordinal: u32,
+}
+
+/// A fragment of the version-two journal encoding for one committed revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunk {
+    pub revision: Revision,
+    pub ordinal: u32,
+    pub encoded_bytes: u64,
+    pub data: Vec<u8>,
 }
 
 /// A ranked query evaluated against one committed database read.

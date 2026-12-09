@@ -264,7 +264,7 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
         status.trim_end(),
         format!("Dir partial | Allocated bytes | Age reference {reference}")
     );
-    app.event(key(KeyCode::Tab, KeyModifiers::NONE), wide.area, 2.0)
+    app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     // The entry list provides access to a directory even if child tiles cover it.
     let list = screen(&mut app, WIDE);
@@ -344,7 +344,7 @@ fn split_map_keyboard_opens_a_group() {
         .unwrap();
     let focused = screen(&mut app, SMALL_SPLIT);
     assert!(row(&focused, 1).contains("Other items"));
-    app.event(key(KeyCode::Tab, KeyModifiers::NONE), split.area, 2.0)
+    app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), split.area, 2.0)
         .unwrap();
     let list = screen(&mut app, SMALL_SPLIT);
     assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));

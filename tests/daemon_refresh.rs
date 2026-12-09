@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU32,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
@@ -167,6 +167,68 @@ fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     .unwrap();
     until(&receive, complete);
     assert_eq!(apparent(&index, root), Some(Bytes::Known(6)));
+}
+
+#[test]
+fn reconciliation_requested_during_commit_runs_a_new_full_scan() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    let hidden = root.join("watcher-excluded");
+    fs::create_dir_all(&hidden).unwrap();
+    let file = hidden.join("will-be-removed");
+    fs::write(&file, "prior scan sees this").unwrap();
+    let handle = RefreshHandle::new(vec![root]).unwrap();
+    let root = handle.roots().remove(0);
+    let settings = Settings {
+        roots: vec![root.clone()],
+        state_directory: Some(root.join("watcher-excluded")),
+        ..Settings::default()
+    };
+    let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+    let (entered, committing) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let gate = Mutex::new(Some(gate));
+    let _worker = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        |_| Ok(()),
+        move |progress| {
+            if progress.committing
+                && let Some(gate) = gate.lock().unwrap().take()
+            {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(12)).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    committing.recv_timeout(Duration::from_secs(12)).unwrap();
+    fs::remove_file(&file).unwrap();
+    let (completion, mut result) = tokio::sync::oneshot::channel();
+    assert!(handle.reconcile_after_mutation(&root, completion));
+    assert_eq!(
+        result.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    release.send(()).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), result)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        });
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    assert!(
+        !snapshot
+            .entries()
+            .any(|entry| entry.path.ends_with("will-be-removed"))
+    );
 }
 
 #[test]
