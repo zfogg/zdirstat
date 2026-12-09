@@ -1828,6 +1828,7 @@ mod paged_host_races {
                 .as_deref()
                 .is_some_and(|message| message.contains("unresolved history"))
                 && !state.capture_open
+                && state.review_attempts >= 1
         });
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
@@ -2087,7 +2088,8 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| {
-            !state.capture_open
+            state.review_attempts >= 2
+                && !state.capture_open
                 && state
                     .message
                     .as_deref()

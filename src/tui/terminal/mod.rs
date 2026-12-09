@@ -104,6 +104,8 @@ struct Workspace {
     mark_evidence: HashMap<PathBuf, (Revision, crate::snapshot::Entry)>,
     quarantined_marks: HashSet<PathBuf>,
     quarantine_all_marks: bool,
+    #[cfg(test)]
+    review_attempts: usize,
     interest_blocked: bool,
     flags_changed: bool,
     file_message: Option<String>,
@@ -158,6 +160,7 @@ struct LoopObservation {
     quarantined: usize,
     capture_open: bool,
     review_open: bool,
+    review_attempts: usize,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -625,6 +628,10 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        #[cfg(test)]
+        {
+            self.review_attempts += 1;
+        }
         if self.interest_blocked {
             self.file_message =
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
@@ -3028,6 +3035,7 @@ where
                 },
                 capture_open: workspace.indexed_capture.is_some(),
                 review_open: workspace.indexed_review.is_some(),
+                review_attempts: workspace.review_attempts,
                 search_ready: workspace.search_open
                     && workspace
                         .search
