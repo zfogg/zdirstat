@@ -187,6 +187,13 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn scoped_search(
+        &self,
+        request: &super::ScopedSearchRequest,
+    ) -> Result<super::ScopedSearchPage, Error> {
+        self.post("/v1/scoped-search", request, false).await
+    }
+
     pub async fn sorted_directory(
         &self,
         request: &super::SortedDirectoryRequest,

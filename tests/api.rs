@@ -1039,10 +1039,45 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
         );
         request.before = None;
     }
+    let mut scoped = zdirstat::api::ScopedSearchRequest {
+        root: root.clone(),
+        browse_id: first.directory.entry.id,
+        watermark: Revision(1),
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "file-".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+        cursor: None,
+        limit: 64,
+    };
+    let mut hits = 0;
+    loop {
+        let page = client.scoped_search(&scoped).await.unwrap();
+        for hit in &page.hits {
+            assert_eq!(
+                hit.ancestry.first().unwrap().entry.id,
+                hit.hit.indexed.entry.id
+            );
+            assert_eq!(hit.ancestry.last().unwrap().entry.id, scoped.browse_id);
+        }
+        hits += page.hits.len();
+        scoped.cursor = page.next;
+        if scoped.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(hits, 300);
     fs::write(root.join("new"), b"new").unwrap();
     index.commit(&[observe()]).unwrap();
     assert!(matches!(
         client.sorted_directory(&request).await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client.scoped_search(&scoped).await,
         Err(Error::Response { status: 409, .. })
     ));
     server.abort();

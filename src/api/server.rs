@@ -156,6 +156,7 @@ impl Api {
             .route("/v1/directory", post(directory_page))
             .route("/v1/type-summary", post(type_summary))
             .route("/v1/sorted-directory", post(sorted_directory))
+            .route("/v1/scoped-search", post(scoped_search))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
             .route(
@@ -408,6 +409,39 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn scoped_search(
+    State(api): State<Api>,
+    request: Result<Json<super::ScopedSearchRequest>, JsonRejection>,
+) -> Result<Json<super::ScopedSearchPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
+        return Err(Failure::BadRequest);
+    }
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            Ok(super::scoped_search::search(&read, request, &|| {
+                stop.load(Ordering::Relaxed)
+            }))
+        })
+        .await?;
+    match result {
+        Ok(Some(page)) => Ok(Json(page)),
+        Ok(None) => Err(Failure::MissingDirectory),
+        Err(report::Error::Changed { .. } | report::Error::Restart) => Err(Failure::Changed),
+        Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
+        Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
+        Err(error) => {
+            eprintln!("zdirstat API scoped search: {error:?}");
+            Err(Failure::Internal)
+        }
+    }
 }
 
 async fn sorted_directory(

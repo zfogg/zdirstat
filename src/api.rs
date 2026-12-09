@@ -4,9 +4,11 @@ mod client;
 pub(crate) mod codec;
 mod foreground;
 mod listener;
+mod scoped_search;
 mod server;
 mod sorted_directory;
 mod type_summary;
+pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
 pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
 pub use type_summary::{
     AgeBuckets, TypeCohort, TypeKey, TypeMember, TypeMembers, TypeMembersRequest, TypeSummary,
