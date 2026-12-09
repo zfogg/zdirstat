@@ -190,6 +190,17 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
         };
         let category = crate::query::Backend::page(&backend, &query, 1, None, &|| false).unwrap();
         let cursor = category.next.as_deref().expect("more than one candidate");
+        for invalid in [
+            "candidate:zz".to_owned(),
+            format!("candidate:{}", "00".repeat(257)),
+            format!("{cursor}00"),
+            cursor.replacen("candidate:01", "candidate:02", 1),
+        ] {
+            assert!(matches!(
+                crate::query::Backend::page(&backend, &query, 1, Some(&invalid), &|| false),
+                Err(crate::query::Error::Invalid(_))
+            ));
+        }
         let second =
             crate::query::Backend::page(&backend, &query, 1, Some(cursor), &|| false).unwrap();
         assert_ne!(
