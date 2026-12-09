@@ -152,10 +152,13 @@ impl PagedProjection {
                 || item.unresolved
         });
         for item in interests {
-            if let Some(old) = next.get(&item.entry.id) {
-                if old.current.as_ref() != Some(&item) {
+            if let Some(old) = next.get_mut(&item.entry.id) {
+                if old.current_identity.as_ref() != Some(&item.entry)
+                    || old.current.as_ref().is_some_and(|current| current != &item)
+                {
                     return Err(invalid("interest differs from applied evidence"));
                 }
+                old.current = Some(item);
             } else {
                 insert_initial(&mut next, &self.root, item)?;
             }
