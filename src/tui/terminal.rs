@@ -290,7 +290,7 @@ fn event_loop<R: FrameSource>(
                 } else if let Some(renderer) = live_renderer.take() {
                     let mut map = MapApp::shared(target, options, renderer);
                     map.input
-                        .set_workspace_available(workspace.client.is_some());
+                        .set_workspace_available(true, workspace.client.is_some());
                     map.set_vim(vim);
                     map.set_config_available(configuration.is_some());
                     app = Some(map);
@@ -315,7 +315,7 @@ fn event_loop<R: FrameSource>(
                     let mut map = MapApp::shared(snapshot, options, renderer);
                     map.set_vim(vim);
                     map.set_config_available(configuration.is_some());
-                    map.input.set_workspace_available(true);
+                    map.input.set_workspace_available(true, true);
                     app = Some(map);
                 }
             }

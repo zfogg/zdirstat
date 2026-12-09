@@ -827,6 +827,58 @@ impl Read {
         .collect()
     }
 
+    /// Read the committed suffix keys and the attributed snapshot from the same
+    /// transaction. `None` as the browse ID selects the indexed root.
+    pub fn snapshot_with_file_types(
+        &self,
+        root: &Path,
+        browse: Option<EntryId>,
+    ) -> Result<Option<(Snapshot, crate::file_type::FileTypeIndex)>, Error> {
+        use crate::file_type::{FileTypeIndex, TypeKey};
+        use std::collections::HashMap;
+
+        let Some(snapshot) = self.snapshot(root)? else {
+            return Ok(None);
+        };
+        let browse = browse.unwrap_or(snapshot.root().id);
+        let revision = self.root_revision(root)?;
+        let root = NativePath::new(&normalized(root)?);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id,extension FROM entries INDEXED BY files_by_extension
+             WHERE root=? AND extension IS NOT NULL",
+        )?;
+        let keys = statement
+            .query_map([&root.0], |row| {
+                Ok((
+                    EntryId(row.get::<_, i64>(0)? as u64),
+                    NativePath(row.get(1)?),
+                ))
+            })?
+            .map(|row| {
+                let (id, key) = row?;
+                let key = key.decode()?.into_os_string();
+                let key = if key.is_empty() {
+                    TypeKey::NoExtension
+                } else {
+                    TypeKey::Extension(key)
+                };
+                Ok((id, key))
+            })
+            .collect::<Result<HashMap<_, _>, Error>>()?;
+        if snapshot
+            .entries()
+            .any(|entry| entry.kind == EntryKind::File && !keys.contains_key(&entry.id))
+        {
+            return Err(Error::Invalid(
+                "missing committed suffix key for indexed file",
+            ));
+        }
+        Ok(
+            FileTypeIndex::build(&snapshot, browse, Some(revision), |id| keys[&id].clone())
+                .map(|types| (snapshot, types)),
+        )
+    }
+
     /// The requested entry followed by its parents, nearest first.
     pub fn ancestry(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
         let root = NativePath::new(&normalized(root)?);

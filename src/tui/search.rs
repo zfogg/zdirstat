@@ -214,7 +214,7 @@ impl SearchPane {
         }
         let worker = Worker::start(backend)?;
         let mut view = Search::new(query, filters, limit, vim);
-        view.input.set_workspace_available(workspace);
+        view.input.set_workspace_available(workspace, workspace);
         if view.query.text.is_empty() && view.query.view != View::List {
             view.focus = Focus::Text;
         } else {
@@ -481,8 +481,8 @@ impl Search {
                     );
                 }
             }
-            Action::ToggleFlag => self.intent = Outcome::Flag,
-            Action::ReviewFlags => self.intent = Outcome::Review,
+            Action::ToggleMark => self.intent = Outcome::Flag,
+            Action::ReviewCleanup => self.intent = Outcome::Review,
             Action::PageUp | Action::Move(Direction::Left) if self.focus == Focus::Results => {
                 if let Some(cursor) = self.previous.last().cloned() {
                     self.submit(worker, cursor, false);

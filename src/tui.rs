@@ -11,6 +11,7 @@ mod state;
 mod terminal;
 pub mod tree;
 mod tree_host;
+pub mod types;
 mod volumes;
 mod widgets;
 

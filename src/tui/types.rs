@@ -1,0 +1,434 @@
+//! File types pane. The host owns focus, panel layout and cleanup execution.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
+
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+};
+
+use crate::{
+    file_type::{FileTypeIndex, TypeKey, TypeScope, TypeSort},
+    map::Glyphs,
+    snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
+};
+
+use super::{
+    Direction,
+    input::{Action, Context, LineEditor},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TypeIntent {
+    Unhandled,
+    Redraw,
+    HighlightType(Option<TypeKey>),
+    RevealEntry(EntryId),
+    /// The cohort's state changed. Read the current marks through `marked_keys`.
+    ToggleMark(TypeKey),
+    ReviewCleanup,
+}
+
+/// Frozen input for the shared review. Keep the resulting cleanup plan after
+/// refresh and let its executor revalidate each original path at confirmation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeSelection {
+    pub scope: TypeScope,
+    pub entries: Vec<EntryId>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TypePaint {
+    pub focused: bool,
+    pub glyphs: Glyphs,
+    pub nerd_font: bool,
+    pub panel: Style,
+    pub focus: Style,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct MarkScope {
+    source: PathBuf,
+    source_object: Option<ObjectId>,
+    browse_path: PathBuf,
+    browse_object: Option<ObjectId>,
+}
+
+pub struct TypePanel {
+    index: FileTypeIndex,
+    metric: ByteMetric,
+    cursor: Option<usize>,
+    first_row: usize,
+    rows: Vec<TypeKey>,
+    sort: TypeSort,
+    search: String,
+    before_search: Option<TypeKey>,
+    editor: Option<LineEditor>,
+    marks: HashMap<MarkScope, BTreeSet<TypeKey>>,
+}
+
+impl TypePanel {
+    pub fn new(index: FileTypeIndex, metric: ByteMetric) -> Self {
+        let metric = display_metric(&index, metric);
+        let mut panel = Self {
+            index,
+            metric,
+            cursor: None,
+            first_row: 0,
+            rows: Vec::new(),
+            sort: TypeSort::default(),
+            search: String::new(),
+            before_search: None,
+            editor: None,
+            marks: HashMap::new(),
+        };
+        panel.rebuild_rows(None);
+        panel
+    }
+
+    pub fn replace_index(&mut self, index: FileTypeIndex, metric: ByteMetric) {
+        let selected = self.selected().cloned();
+        self.metric = display_metric(&index, metric);
+        self.index = index;
+        self.rebuild_rows(selected.as_ref());
+    }
+
+    pub fn index(&self) -> &FileTypeIndex {
+        &self.index
+    }
+
+    pub fn context(&self) -> Context {
+        self.editor
+            .as_ref()
+            .map_or(Context::Types, |editor| Context::Editor(editor.mode()))
+    }
+
+    pub fn set_vim(&mut self, enabled: bool) {
+        if let Some(editor) = &mut self.editor {
+            editor.set_vim(enabled);
+        }
+    }
+
+    pub fn selected(&self) -> Option<&TypeKey> {
+        self.cursor.and_then(|cursor| self.rows.get(cursor))
+    }
+
+    pub fn highlighted(&self, entry: EntryId) -> bool {
+        self.selected()
+            .is_some_and(|key| self.index.contains(key, entry))
+    }
+
+    pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
+        self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    /// Resolve only the marked cohorts at the current revision. Keep stale
+    /// members in the request so review can report them using snapshot evidence.
+    /// The shared planner performs scope and ancestor checks on tree selections.
+    pub fn review_selection(
+        &self,
+        tree_marks: impl IntoIterator<Item = EntryId>,
+    ) -> Option<TypeSelection> {
+        let scope = self.index.scope();
+        if scope.read_only {
+            return None;
+        }
+        let entries = tree_marks
+            .into_iter()
+            .chain(
+                self.marked_keys()
+                    .flat_map(|key| self.index.members(key).iter().copied()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        (!entries.is_empty()).then(|| TypeSelection {
+            scope: scope.clone(),
+            entries,
+        })
+    }
+
+    pub fn action(&mut self, action: Action, vim: bool, area: Rect) -> TypeIntent {
+        if let Some(editor) = &mut self.editor {
+            if editor.apply(action) {
+                return TypeIntent::Redraw;
+            }
+            let query = match action {
+                Action::Activate => editor.text().to_owned(),
+                Action::Escape => self.search.clone(),
+                _ => return TypeIntent::Unhandled,
+            };
+            self.editor = None;
+            self.set_search(query);
+            return TypeIntent::HighlightType(self.selected().cloned());
+        }
+        let max = self.rows.len().saturating_sub(1);
+        let page = Self::page_size(area).max(1);
+        let cursor = self.cursor.unwrap_or(0);
+        let has_search = !self.search.is_empty();
+        match action {
+            Action::Filter => {
+                self.editor = Some(LineEditor::new(self.search.clone(), vim));
+                return TypeIntent::Redraw;
+            }
+            Action::Escape if has_search => self.set_search(String::new()),
+            Action::SortPane => {
+                self.sort = match self.sort {
+                    TypeSort::Size => TypeSort::Type,
+                    TypeSort::Type => TypeSort::Count,
+                    TypeSort::Count => TypeSort::Size,
+                };
+                let selected = self.selected().cloned();
+                self.rebuild_rows(selected.as_ref());
+            }
+            Action::Move(Direction::Up) => self.move_to(cursor.saturating_sub(1)),
+            Action::Move(Direction::Down) => self.move_to(cursor.saturating_add(1).min(max)),
+            Action::First => self.move_to(0),
+            Action::Last => self.move_to(max),
+            Action::PageUp => self.move_to(cursor.saturating_sub(page)),
+            Action::PageDown => self.move_to(cursor.saturating_add(page).min(max)),
+            Action::NextMatch if has_search => {
+                self.move_to(if cursor == max { 0 } else { cursor + 1 })
+            }
+            Action::PreviousMatch if has_search => {
+                self.move_to(if cursor == 0 { max } else { cursor - 1 })
+            }
+            Action::Activate => {
+                return self
+                    .selected()
+                    .and_then(|key| self.index.members(key).first())
+                    .map_or(TypeIntent::Unhandled, |id| TypeIntent::RevealEntry(*id));
+            }
+            Action::ToggleMark if !self.index.scope().read_only => {
+                let Some(key) = self.selected().cloned() else {
+                    return TypeIntent::Unhandled;
+                };
+                let marks = self.marks.entry(self.mark_scope()).or_default();
+                if !marks.remove(&key) {
+                    marks.insert(key.clone());
+                }
+                return TypeIntent::ToggleMark(key);
+            }
+            Action::ReviewCleanup if !self.index.scope().read_only => {
+                return TypeIntent::ReviewCleanup;
+            }
+            _ => return TypeIntent::Unhandled,
+        }
+        self.follow_cursor(page);
+        TypeIntent::HighlightType(self.selected().cloned())
+    }
+
+    /// Search paste is always text. The host routes it only to the topmost view.
+    pub fn paste(&mut self, text: &str) -> bool {
+        if let Some(editor) = &mut self.editor {
+            editor.paste(text);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_scope(&self) -> MarkScope {
+        let scope = self.index.scope();
+        MarkScope {
+            source: scope.source.clone(),
+            source_object: scope.source_object,
+            browse_path: scope.browse_path.clone(),
+            browse_object: scope.browse_object,
+        }
+    }
+
+    fn move_to(&mut self, row: usize) {
+        self.cursor = self.rows.get(row).map(|_| row);
+    }
+
+    fn set_search(&mut self, search: String) {
+        let mut selected = self.selected().cloned();
+        if self.search.is_empty() && !search.is_empty() {
+            self.before_search = selected.clone();
+        } else if search.is_empty() && !self.search.is_empty() {
+            selected = self.before_search.take();
+        }
+        if self.search != search {
+            self.search = search;
+            self.rebuild_rows(selected.as_ref());
+        }
+    }
+
+    fn rebuild_rows(&mut self, selected: Option<&TypeKey>) {
+        let pattern = self.search.to_lowercase();
+        self.rows = self
+            .index
+            .rows(self.metric, self.sort)
+            .into_iter()
+            .filter(|row| {
+                pattern.is_empty()
+                    || row
+                        .key
+                        .label(Glyphs::Utf8)
+                        .to_lowercase()
+                        .contains(&pattern)
+                    || row.mime_hint.is_some_and(|hint| hint.contains(&pattern))
+            })
+            .map(|row| row.key.clone())
+            .collect();
+        self.cursor = selected
+            .and_then(|key| self.rows.iter().position(|row| row == key))
+            .or_else(|| (!self.rows.is_empty()).then_some(0));
+    }
+
+    fn page_size(area: Rect) -> usize {
+        usize::from(area.height.saturating_sub(2))
+    }
+
+    fn follow_cursor(&mut self, page: usize) {
+        self.first_row = self.first_row.min(self.rows.len().saturating_sub(page));
+        if let Some(cursor) = self.cursor {
+            if cursor < self.first_row {
+                self.first_row = cursor;
+            } else if cursor >= self.first_row.saturating_add(page) {
+                self.first_row = cursor.saturating_add(1).saturating_sub(page);
+            }
+        }
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, paint: TypePaint) {
+        if area.is_empty() {
+            return;
+        }
+        let page = Self::page_size(area);
+        self.follow_cursor(page.max(1));
+        let scope = self.index.scope();
+        let metric = match (scope.read_only, self.metric) {
+            (true, _) => "Uncompressed",
+            (false, ByteMetric::Apparent) => "Apparent",
+            (false, ByteMetric::Allocated) => "Allocated",
+        };
+        let heading = if paint.focused {
+            "> File types"
+        } else {
+            "  File types"
+        };
+        let header_style = if paint.focused {
+            paint.focus.add_modifier(Modifier::BOLD)
+        } else {
+            paint.panel
+        };
+        let coverage = match self.index.coverage() {
+            Coverage::Complete => "",
+            Coverage::Partial => " | partial",
+            Coverage::Unobserved => " | unobserved",
+        };
+        let buf = frame.buffer_mut();
+        buf.set_style(area, paint.panel);
+        let header = format!("{heading} | {metric}{coverage}");
+        buf.set_line(
+            area.x,
+            area.y,
+            &Line::styled(header, header_style),
+            area.width,
+        );
+        if area.height == 1 {
+            return;
+        }
+
+        let wide = area.width >= 30;
+        let label_width = if wide { area.width - 18 } else { area.width };
+        let active_marks = self.marks.get(&self.mark_scope());
+        for (offset, key) in self.rows.iter().skip(self.first_row).take(page).enumerate() {
+            let row = self.index.row(key).expect("visible file type");
+            let cursor = self.cursor == Some(self.first_row + offset);
+            let is_marked = active_marks.is_some_and(|marks| marks.contains(key));
+            let y = area.y + 1 + offset as u16;
+            let marker = if is_marked { '*' } else { ' ' };
+            let arrow = if cursor { '>' } else { ' ' };
+            let label = format!(
+                "{arrow}{marker} {} {}",
+                row.icon
+                    .glyph(paint.nerd_font && paint.glyphs == Glyphs::Utf8),
+                key.label(paint.glyphs),
+            );
+            let style = if cursor && paint.focused {
+                header_style.add_modifier(Modifier::REVERSED)
+            } else {
+                paint.panel
+            };
+            buf.set_style(Rect::new(area.x, y, area.width, 1), style);
+            buf.set_line(area.x, y, &Line::styled(label, style), label_width);
+            if wide {
+                let stats = format!(
+                    "{} / {}",
+                    row.files,
+                    compact_size(row.sizes.get(self.metric))
+                );
+                let stats = format!("{stats:>18}");
+                buf.set_stringn(area.x + label_width, y, stats, 18, style);
+            }
+        }
+        let footer = if let Some(editor) = &self.editor {
+            format!("/{}", editor.text())
+        } else if self.rows.is_empty() {
+            if self.search.is_empty() {
+                "No regular files".into()
+            } else {
+                "No matching file types".into()
+            }
+        } else if let Some(row) = self.selected().and_then(|key| self.index.row(key)) {
+            let mime = row
+                .mime_hint
+                .map_or_else(String::new, |hint| format!(" | {hint}"));
+            let details = format!(
+                "{metric} {} | {}",
+                compact_size(row.sizes.get(self.metric)),
+                row.files
+            );
+            let hidden_marks = active_marks.map_or(0, |marks| marks.len());
+            let filter = if self.search.is_empty() {
+                String::new()
+            } else {
+                format!(" | /{}", self.search)
+            };
+            let sort = match self.sort {
+                TypeSort::Type => "Type",
+                TypeSort::Count => "Count",
+                TypeSort::Size => "Size",
+            };
+            format!("{details} files | {hidden_marks} marked | {sort}{mime}{filter}")
+        } else {
+            String::new()
+        };
+        let y = area.bottom() - 1;
+        buf.set_line(area.x, y, &Line::styled(footer, paint.panel), area.width);
+        if paint.focused
+            && let Some(editor) = &self.editor
+        {
+            use unicode_width::UnicodeWidthStr;
+            let prefix = editor.text().get(..editor.caret()).unwrap_or_default();
+            let x = 1 + prefix
+                .width()
+                .min(usize::from(area.width.saturating_sub(1)));
+            frame.set_cursor_position((area.x + (x as u16).min(area.width - 1), y));
+        }
+    }
+}
+
+fn compact_size(bytes: Bytes) -> String {
+    match bytes {
+        Bytes::Known(value) => format!("{value} B"),
+        Bytes::Partial(value) => format!("{value} B+"),
+        Bytes::Unknown => "unknown".into(),
+    }
+}
+
+fn display_metric(index: &FileTypeIndex, metric: ByteMetric) -> ByteMetric {
+    if index.scope().read_only {
+        ByteMetric::Apparent
+    } else {
+        metric
+    }
+}
