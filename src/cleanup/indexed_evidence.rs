@@ -268,6 +268,32 @@ impl IndexedEvidence {
                     return Err(error("inventory identity differs from selected evidence"));
                 }
             }
+            let mut statement = transaction
+                .prepare("SELECT owner, count(*) FROM members GROUP BY owner")
+                .map_err(database)?;
+            let mut rows = statement.query([]).map_err(database)?;
+            while let Some(row) = rows.next().map_err(database)? {
+                let owner: Vec<u8> = row.get(0).map_err(database)?;
+                let count: i64 = row.get(1).map_err(database)?;
+                let bytes: Vec<u8> = transaction
+                    .query_row(
+                        "SELECT data FROM members WHERE id = ?1 AND owner = ?1",
+                        [&owner],
+                        |row| row.get(0),
+                    )
+                    .map_err(database)?;
+                let member: InventoryEntry = decode(&bytes)?;
+                let entry = member.indexed.entry;
+                let expected = entry
+                    .descendants
+                    .files
+                    .checked_add(entry.descendants.directories)
+                    .and_then(|count| count.checked_add(1))
+                    .ok_or_else(|| error("inventory descendant count overflow"))?;
+                if u64::try_from(count).ok() != Some(expected) {
+                    return Err(error("inventory is missing reviewed descendants"));
+                }
+            }
         }
         transaction.commit().map_err(database)?;
         self.inventory_cursor = page.next;

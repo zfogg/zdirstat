@@ -289,6 +289,12 @@ fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
     let mut cursor = first_inventory.next;
     while !evidence.complete() {
         let page = stage.inventory(&read, cursor, 1).unwrap();
+        if page.complete && !page.entries.is_empty() {
+            let mut truncated = page.clone();
+            truncated.entries.clear();
+            assert!(evidence.append_inventory(cursor, &truncated).is_err());
+            assert!(!evidence.complete());
+        }
         evidence.append_inventory(cursor, &page).unwrap();
         cursor = page.next;
     }
