@@ -139,8 +139,10 @@ fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     }
     assert_eq!(replica.revision, Revision(601));
     assert!(Arc::ptr_eq(replica.snapshot.as_ref().unwrap(), &initial));
+    view.catching_up = true;
     replica.publish(&mut view, &published);
     assert_eq!(displayed.borrow().revision, Some(Revision(1)));
+    assert_eq!(view.status(view.revision), "Refreshing · revision 1");
     assert!(Arc::ptr_eq(
         displayed.borrow().snapshot.as_ref().unwrap(),
         &initial
@@ -270,7 +272,7 @@ async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> Li
     .unwrap_or_else(|error| {
         panic!(
             "live state did not arrive: {error}; {}",
-            feed.view.borrow().status()
+            feed.view.borrow().status(feed.view.borrow().revision)
         )
     })
 }
@@ -471,7 +473,10 @@ async fn real_api_applies_commits_and_replays_after_restart() {
     assert_eq!(*cached, http);
     stop.send(()).unwrap();
     server.await.unwrap();
-    let stale = until(&mut feed, |view| view.status().contains("Disconnected")).await;
+    let stale = until(&mut feed, |view| {
+        view.status(view.revision).contains("Disconnected")
+    })
+    .await;
     assert_eq!(stale.revision, Some(Revision(2)));
     assert!(Arc::ptr_eq(stale.snapshot.as_ref().unwrap(), &cached));
     for size in [8, 13] {

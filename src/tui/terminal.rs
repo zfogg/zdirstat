@@ -785,11 +785,11 @@ fn event_loop<R: FrameSource>(
                     if let Some(endpoint) = &endpoint {
                         let cached_disconnect = live_state.problem.is_some() && app.is_some();
                         body = live_layout(area, cached_disconnect);
-                        let status = if live_state.snapshot.is_none() && app.is_some() {
-                            format!("{} | cached map is stale", live_state.status())
-                        } else {
-                            live_state.status()
-                        };
+                        let displayed = app.as_ref().and_then(|map| map.revision);
+                        let mut status = live_state.status(displayed);
+                        if live_state.snapshot.is_none() && displayed.is_some() {
+                            status.push_str(" | cached map is stale");
+                        }
                         let status = crate::map::escape_label(std::ffi::OsStr::new(&status), options.glyphs);
                         frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
                         if cached_disconnect && area.height >= 2 {

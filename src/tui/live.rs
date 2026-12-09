@@ -228,23 +228,29 @@ fn disconnected(state: &mut LiveView, updates: &watch::Sender<LiveView>, problem
 }
 
 impl LiveView {
-    pub fn status(&self) -> String {
+    pub fn status(&self, displayed: Option<Revision>) -> String {
+        let caption = |status: &str| {
+            displayed.map_or_else(
+                || status.into(),
+                |revision| format!("{status} · revision {}", revision.0),
+            )
+        };
         if let Some(problem) = &self.problem {
-            let status = if self.snapshot.is_some() {
+            let status = if displayed.is_some() {
                 "Disconnected · stale"
             } else {
                 "Disconnected"
             };
-            return format!("{status} | {problem}");
+            return format!("{} | {problem}", caption(status));
         }
         if let Some(problem) = &self.refresh_problem {
-            return format!("Refresh unavailable | {problem}");
+            return format!("{} | {problem}", caption("Refresh unavailable"));
         }
         if let Some(progress) = &self.progress {
             match progress.phase {
                 RefreshPhase::Failed => {
                     let detail = progress.message.as_deref().unwrap_or("See daemon logs");
-                    return format!("Refresh failed | {detail}");
+                    return format!("{} | {detail}", caption("Refresh failed"));
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
                     let stage = if self.snapshot.is_some() {
@@ -253,8 +259,10 @@ impl LiveView {
                         "First scan"
                     };
                     return format!(
-                        "{stage} | {} observed | {} issues",
-                        progress.observed, progress.issues
+                        "{} | {} observed | {} issues",
+                        caption(stage),
+                        progress.observed,
+                        progress.issues
                     );
                 }
                 RefreshPhase::Complete => {}
@@ -262,22 +270,20 @@ impl LiveView {
         }
         if let Some(snapshot) = &self.snapshot {
             if self.catching_up {
-                return "Refreshing".into();
+                return caption("Refreshing");
             }
-            let revision = self.revision.map_or(0, |revision| revision.0);
             let coverage = match snapshot.root().coverage {
                 _ if snapshot.root().stale => "Stale",
                 Coverage::Complete => "Live",
                 _ => "Live · partial scan",
             };
-            format!("{coverage} · revision {revision}")
+            caption(coverage)
         } else {
-            if self.connected {
+            caption(if self.connected {
                 "First scan"
             } else {
                 "Connecting"
-            }
-            .into()
+            })
         }
     }
 }

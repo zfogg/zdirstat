@@ -34,6 +34,23 @@ async fn wait(workspace: &mut Workspace) -> Option<Arc<Snapshot>> {
     .unwrap()
 }
 
+fn review_text(
+    review: &mut Review,
+    terminal: &mut Terminal<TestBackend>,
+    palette: TerminalPalette,
+) -> String {
+    terminal
+        .draw(|frame| review.draw(frame, frame.area(), palette, Glyphs::Ascii))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
 #[tokio::test]
 async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() {
     let palette = TerminalPalette {
@@ -85,16 +102,7 @@ async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() 
         wait(&mut workspace).await;
         let mut backend = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         let review = workspace.review.as_mut().unwrap();
-        backend
-            .draw(|frame| review.draw(frame, area, palette, Glyphs::Ascii))
-            .unwrap();
-        let preview = backend
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let preview = review_text(review, &mut backend, palette);
         assert!(
             preview.contains("[No]") && preview.contains("focused") && !preview.contains("marked")
         );
@@ -116,16 +124,7 @@ async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() 
             .unwrap();
         wait(&mut workspace).await;
         let review = workspace.review.as_mut().unwrap();
-        backend
-            .draw(|frame| review.draw(frame, area, palette, Glyphs::Ascii))
-            .unwrap();
-        let preview = backend
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let preview = review_text(review, &mut backend, palette);
         assert!(
             preview.contains("Permanent deletion")
                 && preview.contains("[No]")
@@ -143,4 +142,69 @@ async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() 
         app.replace_snapshot(refreshed);
         assert_eq!(app.tree_cursor(), Some(id(&focused)));
     }
+}
+
+#[tokio::test]
+async fn indexed_review_keeps_the_displayed_revision_when_the_map_advances() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let path = root.join("reviewed");
+    fs::write(&path, b"before").unwrap();
+    let scan = |previous| {
+        Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, previous, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        )
+    };
+    let initial = scan(None);
+    let id = initial
+        .entries()
+        .find(|entry| entry.path == path)
+        .unwrap()
+        .id;
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut app = MapApp::shared(
+        initial.clone(),
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    app.jump(id);
+    app.revision = Some(Revision(21));
+    let pending = LiveView {
+        snapshot: Some(initial.clone()),
+        revision: app.revision,
+        catching_up: true,
+        ..LiveView::default()
+    };
+    assert_eq!(pending.status(app.revision), "Refreshing · revision 21");
+    let mut workspace = Workspace::default();
+    workspace
+        .open_review(Some(&mut app), false, Some(CleanupMode::Permanent))
+        .unwrap();
+    wait(&mut workspace).await;
+    fs::write(&path, b"next revision").unwrap();
+    app.replace_snapshot(scan(Some(&initial)));
+    app.revision = Some(Revision(22));
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let review = workspace.review.as_mut().unwrap();
+    let preview = review_text(review, &mut terminal, palette);
+    assert!(preview.contains("Reviewed index revision 21"));
+    assert!(!preview.contains("Reviewed index revision 22"));
+    assert!(preview.contains("filesystem execution requires a local scan"));
+    review
+        .event(&key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        review
+            .event(&key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap(),
+        Outcome::Wait
+    );
+    assert!(!review.executing());
+    assert_eq!(fs::read(&path).unwrap(), b"next revision");
 }
