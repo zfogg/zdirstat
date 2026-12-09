@@ -144,6 +144,34 @@ fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
             .iter()
             .any(|request| request.directory == directories[0].id)
     );
+    tree.action(
+        TreeAction::SetQuery(zdirstat::tui::tree::TreeQuery {
+            text: "match".into(),
+            pattern: false,
+        }),
+        4,
+    );
+    let search = tree.pending_search().unwrap().clone();
+    let chains: Vec<_> = (0..256)
+        .map(|index| {
+            let mut entry = file_template.clone();
+            entry.id = EntryId(900_000 + index);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("match-{index:03}"));
+            vec![root.clone(), entry]
+        })
+        .collect();
+    tree.accept_search(
+        &search,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: None,
+            next: None,
+            chains,
+        },
+    )
+    .unwrap();
+    assert!((900_000..900_256).contains(&tree.cursor().0));
 }
 
 #[test]
@@ -199,14 +227,16 @@ fn oversized_search_ancestry_is_rejected_without_replacing_the_view() {
 
 #[test]
 fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
-    use zdirstat::snapshot::EntryId;
-    use zdirstat::tui::tree::Expansion;
+    use zdirstat::snapshot::{EntryId, ObjectId};
+    use zdirstat::tui::tree::{Expansion, TreeMotion};
     let snapshot = fixture::snapshot(Path::new("root"));
     let root = snapshot.root().clone();
     let template = snapshot.entry(fixture::DOCS).unwrap();
     let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
     let root_id = root.id;
+    let root_entry = root.clone();
     let mut parent = root;
+    let mut first_window = Vec::new();
     for depth in 0..40 {
         let request = tree
             .pending_requests()
@@ -217,11 +247,18 @@ fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
             .map(|index| {
                 let mut entry = template.clone();
                 entry.id = EntryId(200_000 + depth * 256 + index);
+                entry.object = Some(ObjectId {
+                    volume: 1,
+                    file: u128::from(entry.id.0),
+                });
                 entry.parent = Some(parent.id);
                 entry.path = parent.path.join(format!("d{depth:02}-{index:03}"));
                 entry
             })
             .collect();
+        if depth == 0 {
+            first_window = children.clone();
+        }
         tree.accept_page(
             &request,
             DirectoryResult {
@@ -234,7 +271,7 @@ fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
             },
         )
         .unwrap();
-        parent = children[0].clone();
+        parent = children[128].clone();
         tree.action(TreeAction::Reveal(parent.id), 4);
         tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
     }
@@ -249,6 +286,51 @@ fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
         .filter(|id| tree.entry(*id).is_some())
         .count();
     assert!(cached < zdirstat::tui::tree::remote::MAX_CACHED_ENTRIES);
+    let retained = first_window[128].id;
+    let marks = std::collections::BTreeSet::from([retained]);
+    tree.action(TreeAction::Reveal(retained), 4);
+    tree.action(TreeAction::Move(TreeMotion::Up), 4);
+    let before = tree
+        .pending_requests()
+        .into_iter()
+        .find(|request| request.directory == root_id && request.before == Some(retained))
+        .unwrap();
+    tree.accept_page(
+        &before,
+        DirectoryResult {
+            revision: Revision(7),
+            directory: root_entry.clone(),
+            children: first_window[..128].to_vec(),
+            previous: None,
+            next: Some(first_window[127].id),
+            total: 256,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), first_window[127].id);
+    tree.action(TreeAction::Move(TreeMotion::Down), 4);
+    let after = tree
+        .pending_requests()
+        .into_iter()
+        .find(|request| request.directory == root_id && request.after == Some(first_window[127].id))
+        .unwrap();
+    tree.accept_page(
+        &after,
+        DirectoryResult {
+            revision: Revision(7),
+            directory: root_entry,
+            children: first_window[128..].to_vec(),
+            previous: Some(retained),
+            next: None,
+            total: 256,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), retained);
+    assert!(marks.contains(&retained));
+    assert!(tree.visible().iter().any(
+        |row| matches!(row, RemoteRow::Entry { entry, expanded: true, .. } if entry.id == retained)
+    ));
 }
 
 #[test]
