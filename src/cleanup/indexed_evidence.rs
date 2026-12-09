@@ -1603,6 +1603,32 @@ impl ConfirmedIndexedReview {
         cancelled: &impl Fn() -> bool,
         signal: impl std::future::Future<Output = ()>,
     ) -> Result<IndexedCleanupResults, IndexedEvidenceError> {
+        let current = self.preflight_cancellable(cancelled, signal).await?;
+        self.execute_preflighted(current, refresh, cancelled)
+            .map_err(Into::into)
+    }
+
+    /// Execute against a lease checked by the combined review immediately
+    /// before its mutation phase. Native evidence is revalidated here too.
+    pub(super) fn execute_preflighted(
+        self,
+        current: Revision,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<IndexedCleanupResults> {
+        let mode = self.0.mode;
+        super::instrumentation::indexed_execute(mode, || {
+            self.execute_with_cancellable(current, refresh, |_| {}, |_| {}, cancelled)
+        })
+    }
+
+    /// Validate the server-side lease without mutating either source. A
+    /// combined review also validates every native manifest before mutation.
+    pub(crate) async fn preflight_cancellable(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<Revision, IndexedEvidenceError> {
         check_cancelled(cancelled)?;
         let (client, session) = self
             .0
@@ -1638,10 +1664,7 @@ impl ConfirmedIndexedReview {
         {
             return Err(error("indexed selection is unresolved").into());
         }
-        let mode = self.0.mode;
-        Ok(super::instrumentation::indexed_execute(mode, || {
-            self.execute_with_cancellable(page.watermark, refresh, |_| {}, |_| {}, cancelled)
-        })?)
+        Ok(page.watermark)
     }
 
     #[cfg(test)]
