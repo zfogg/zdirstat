@@ -386,6 +386,346 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[tokio::test]
+    #[ignore = "extensive"]
+    async fn semantic_replay_over_16m_is_atomic_and_keeps_modal_responsive() {
+        use crate::{
+            api::{
+                Client, QueryResult, RefreshReply, SemanticReplayPage, SemanticReplayRequest,
+                StreamEvent,
+            },
+            index::{EntryDelta, Index, SemanticEvent},
+        };
+        use axum::{
+            Json, Router,
+            extract::WebSocketUpgrade,
+            extract::ws::Message,
+            routing::{get, post},
+        };
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        use tokio::{
+            sync::{mpsc, watch},
+            time,
+        };
+
+        const ENTRY_PAGES: u64 = 36;
+        const ISSUE_PAGES: u64 = 8;
+        const ISSUE_CHUNK: usize = 150_000;
+        const PER_PAGE: u64 = 10;
+        const NAME_BYTES: usize = 50_000;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("selected"), b"fixture").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+        let selected = read
+            .by_path(&root, &root.join("selected"))
+            .unwrap()
+            .unwrap();
+        drop(read);
+        let selected_id = selected.entry.id;
+        let latest = Arc::new(AtomicU64::new(1));
+        let served_bytes = Arc::new(AtomicU64::new(0));
+        let (begin, gate) = watch::channel(false);
+        let (release, replay_gate) = watch::channel(false);
+        let (paused, mut pause_seen) = mpsc::unbounded_channel();
+        let (acks, mut ack_seen) = mpsc::unbounded_channel();
+        let semantic_route = {
+            let root = root.clone();
+            let selected = selected.clone();
+            let latest = latest.clone();
+            let served_bytes = served_bytes.clone();
+            move |Json(request): Json<SemanticReplayRequest>| {
+                let root = root.clone();
+                let selected = selected.clone();
+                let latest = latest.clone();
+                let served_bytes = served_bytes.clone();
+                let paused = paused.clone();
+                let mut replay_gate = replay_gate.clone();
+                async move {
+                    assert_eq!(request.revision, Revision(2));
+                    if request.ordinal == 1 {
+                        paused.send(()).unwrap();
+                        replay_gate.wait_for(|value| *value).await.unwrap();
+                    }
+                    let mut events = Vec::new();
+                    if request.ordinal == 0 {
+                        events.push(SemanticEvent::Root { path: root.clone() });
+                        events.push(SemanticEvent::Entry(EntryDelta::Remove(selected_id)));
+                    }
+                    if request.ordinal < ENTRY_PAGES {
+                        for item in 0..PER_PAGE {
+                            let n = request.ordinal * PER_PAGE + item;
+                            let mut entry = selected.clone();
+                            entry.entry.id = EntryId(10_000 + n);
+                            entry.entry.path =
+                                root.join(format!("{n:04}-{}", "x".repeat(NAME_BYTES)));
+                            entry.entry.object.as_mut().unwrap().file = u128::from(10_000 + n);
+                            events.push(SemanticEvent::Entry(EntryDelta::Upsert(Box::new(entry))));
+                        }
+                    } else {
+                        let chunk = request.ordinal - ENTRY_PAGES;
+                        if chunk == 0 {
+                            events.push(SemanticEvent::Reference { time: UNIX_EPOCH });
+                            events.push(SemanticEvent::ScanBegin {
+                                subtree: None,
+                                times: SnapshotTimes {
+                                    started_at: UNIX_EPOCH,
+                                    finished_at: UNIX_EPOCH,
+                                    reference_at: UNIX_EPOCH,
+                                },
+                            });
+                            events.push(SemanticEvent::ScanIssueBegin {
+                                path: root.join("broken"),
+                                kind: std::io::ErrorKind::PermissionDenied,
+                                message_bytes: (ISSUE_PAGES as usize * ISSUE_CHUNK) as u64,
+                            });
+                        }
+                        events.push(SemanticEvent::ScanIssueChunk {
+                            offset: chunk * ISSUE_CHUNK as u64,
+                            data_hex: "61".repeat(ISSUE_CHUNK),
+                        });
+                    }
+                    let next = if request.ordinal + 1 == ENTRY_PAGES + ISSUE_PAGES {
+                        events.push(SemanticEvent::ScanIssueEnd);
+                        events.push(SemanticEvent::ScanEnd);
+                        events.push(SemanticEvent::RootEnd);
+                        events.push(SemanticEvent::End);
+                        latest.store(2, Ordering::SeqCst);
+                        None
+                    } else {
+                        Some(format!("page-{}", request.ordinal + 1))
+                    };
+                    let page = SemanticReplayPage {
+                        revision: Revision(2),
+                        ordinal: request.ordinal,
+                        events,
+                        next,
+                    };
+                    served_bytes.fetch_add(
+                        serde_json::to_vec(&page).unwrap().len() as u64,
+                        Ordering::SeqCst,
+                    );
+                    Json(page)
+                }
+            }
+        };
+        let routes = Router::new()
+            .route(
+                "/v1/directory",
+                post({
+                    let root_entry = root_entry.clone();
+                    let selected = selected.clone();
+                    let latest = latest.clone();
+                    move || {
+                        let root_entry = root_entry.clone();
+                        let selected = selected.clone();
+                        let latest = latest.clone();
+                        async move {
+                            let revision = latest.load(Ordering::SeqCst);
+                            Json(DirectoryPage {
+                                watermark: Revision(revision),
+                                reference_at: UNIX_EPOCH,
+                                directory: root_entry,
+                                children: if revision == 1 {
+                                    vec![selected]
+                                } else {
+                                    Vec::new()
+                                },
+                                next: None,
+                                previous: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/query",
+                post({
+                    let root_entry = root_entry.clone();
+                    let latest = latest.clone();
+                    move || {
+                        let root_entry = root_entry.clone();
+                        let latest = latest.clone();
+                        async move {
+                            Json(QueryResult {
+                                watermark: Revision(latest.load(Ordering::SeqCst)),
+                                entries: vec![root_entry],
+                                next: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+            .route("/v1/semantic-replay", post(semantic_route.clone()))
+            .route("/v2/semantic-replay", post(semantic_route))
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        socket
+                            .send(Message::Text(
+                                serde_json::to_string(&StreamEvent::Ready {
+                                    watermark: Revision(1),
+                                })
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        let mut gate = gate;
+                        gate.wait_for(|value| *value).await.unwrap();
+                        socket
+                            .send(Message::Text(
+                                serde_json::to_string(&StreamEvent::CommitPaged {
+                                    revision: Revision(2),
+                                })
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if let Message::Text(text) = message
+                                && text.contains("\"ack\"")
+                            {
+                                acks.send(text.to_string()).unwrap();
+                                break;
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    })
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let feed = PagedFeed::start(
+            Client::new(&endpoint, None, None).unwrap(),
+            DirectoryRequest {
+                root,
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let mut updates = feed.view.clone();
+        let initial = time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = updates.borrow_and_update().clone();
+                if view
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.watermark == Revision(1))
+                {
+                    break view;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let mut map = app(Arc::new(initial.frame.as_ref().unwrap().snapshot.clone()));
+        map.state.select(crate::map::TileId::Entry(selected_id));
+        let area = Rect::new(0, 0, 80, 24);
+        map.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        map.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        let viewport = map.state.viewport();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            paged_view: initial,
+            ..Workspace::default()
+        };
+        let mut map = Some(map);
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        begin.send(true).unwrap();
+        time::timeout(Duration::from_secs(20), pause_seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updates.borrow().observed, Some(Revision(1)));
+        assert_eq!(
+            updates.borrow().frame.as_ref().unwrap().page.watermark,
+            Revision(1)
+        );
+        assert!(
+            ack_seen.try_recv().is_err(),
+            "partial replay must not be acknowledged"
+        );
+        let current = map.as_mut().unwrap();
+        assert!(current.help.is_open());
+        current
+            .event(key(KeyCode::Esc, KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        current
+            .event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        assert!(current.help.is_open());
+        assert_eq!(
+            current.state.selection(),
+            Some(crate::map::TileId::Entry(selected_id))
+        );
+        assert_eq!(current.state.viewport(), viewport);
+        release.send(true).unwrap();
+        assert_eq!(
+            time::timeout(Duration::from_secs(60), ack_seen.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "{\"ack\":2}"
+        );
+        assert!(served_bytes.load(Ordering::SeqCst) > 16 * 1024 * 1024);
+        let applied = time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = updates.borrow_and_update().clone();
+                if view.observed == Some(Revision(2))
+                    && view
+                        .identity_changes
+                        .iter()
+                        .any(|change| change.id == selected_id && change.disappeared)
+                {
+                    break view;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        accept_paged_view(
+            &mut workspace,
+            &mut map,
+            &mut live,
+            applied,
+            "map",
+            &mut dirty,
+        )
+        .unwrap();
+        let current = map.as_ref().unwrap();
+        assert_ne!(
+            current.state.selection(),
+            Some(crate::map::TileId::Entry(selected_id))
+        );
+        assert!(current.help.is_open());
+        assert_eq!(current.state.viewport(), viewport);
+        server.abort();
+    }
+
     fn draw(map: &mut MapApp<'_, TerminalMapSource>) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
         terminal
