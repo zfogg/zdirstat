@@ -194,6 +194,10 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        if app.as_ref().is_some_and(|map| map.remote_tree.is_some()) {
+            self.file_message = Some("Indexed review requires complete selection evidence".into());
+            return Ok(());
+        }
         let mut selection = self.selection.clone();
         let (revision, snapshot) = match app {
             Some(map) => {

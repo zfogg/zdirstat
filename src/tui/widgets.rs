@@ -399,7 +399,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .len()
                 .saturating_sub(self.flags.len()),
         );
-        self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
+        self.selection_summary = if self.remote_tree.is_some() {
+            None
+        } else {
+            SelectionSummary::new(&self.snapshot, selection, &self.flags)
+        };
         self.flags_dirty = false;
     }
 

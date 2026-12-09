@@ -11,7 +11,8 @@ use tokio::{runtime::Builder, sync::watch, time};
 use crate::{
     api::{
         Client, DirectoryPage, DirectoryRequest, DirectorySort, Query, QueryRequest,
-        ScopedSearchRequest, SelectionAppend, SelectionStart, SortedDirectoryRequest, StreamEvent,
+        ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
+        SortedDirectoryRequest, StreamEvent,
     },
     index::{IndexedEntry, Revision},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
@@ -63,7 +64,26 @@ pub(super) async fn selection_summary(
             }
             offset = result.next;
         }
-        let result = client.selection_finish(&session).await?;
+        let mut finish_offset = 0;
+        let result = loop {
+            let page = client
+                .selection_finish_page(&SelectionPageRequest {
+                    session: session.session.clone(),
+                    offset: finish_offset,
+                    limit: 512,
+                })
+                .await?;
+            if page.watermark != revision {
+                return Err("selection finish revision changed".into());
+            }
+            match (page.next, page.result) {
+                (None, Some(result)) => break result,
+                (Some(next), None) if next > finish_offset && next <= marks.len() as u64 => {
+                    finish_offset = next
+                }
+                _ => return Err("selection finish returned inconsistent progress".into()),
+            }
+        };
         if result.watermark != revision || result.marks != marks.len() as u64 {
             return Err("selection staging returned an inconsistent summary".into());
         }
