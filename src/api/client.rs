@@ -187,6 +187,20 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn type_summary(
+        &self,
+        request: &super::TypeSummaryRequest,
+    ) -> Result<super::TypeSummary, Error> {
+        self.post("/v1/type-summary", request, false).await
+    }
+
+    pub async fn type_members(
+        &self,
+        request: &super::TypeMembersRequest,
+    ) -> Result<super::TypeMembers, Error> {
+        self.post("/v1/type-members", request, false).await
+    }
+
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await

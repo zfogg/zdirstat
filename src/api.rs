@@ -5,6 +5,11 @@ pub(crate) mod codec;
 mod foreground;
 mod listener;
 mod server;
+mod type_summary;
+pub use type_summary::{
+    AgeBuckets, TypeCohort, TypeKey, TypeMember, TypeMembers, TypeMembersRequest, TypeSummary,
+    TypeSummaryRequest,
+};
 
 pub use client::{Client, Error, Subscription};
 pub use foreground::Foreground;

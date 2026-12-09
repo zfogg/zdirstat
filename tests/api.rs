@@ -538,6 +538,39 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     assert_eq!(ancestors.entries[0].entry.id, id);
     assert_eq!(ancestors.entries[1].entry.path, root);
 
+    let summary = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary.watermark, Revision(1));
+    assert_eq!(summary.cohorts.len(), 1);
+    assert_eq!(
+        summary.cohorts[0].key,
+        zdirstat::api::TypeKey::Extension("txt".into())
+    );
+    assert_eq!(summary.cohorts[0].files, 1);
+    let members = client
+        .type_members(&zdirstat::api::TypeMembersRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            keys: vec![summary.cohorts[0].key.clone()],
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(members.entries.len(), 1);
+    assert_eq!(members.entries[0].indexed.entry.path, file);
+    assert_eq!(members.entries[0].ancestry.last().unwrap().entry.path, root);
+    assert!(members.next.is_none());
+
     let writer = rusqlite::Connection::open(&db).unwrap();
     writer
         .execute_batch("BEGIN IMMEDIATE; DELETE FROM entries;")
@@ -605,6 +638,30 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     api.publish(std::slice::from_ref(&committed)).unwrap();
     assert_eq!(next_commit(&mut stream).await, committed);
     drop(stream);
+
+    let stale_summary = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_summary, Error::Response { status: 409, .. }));
+    let stale_members = client
+        .type_members(&zdirstat::api::TypeMembersRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            keys: vec![zdirstat::api::TypeKey::Extension("txt".into())],
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_members, Error::Response { status: 409, .. }));
 
     let mut reconnect = client.subscribe(Revision(1)).await.unwrap();
     assert_eq!(next_commit(&mut reconnect).await.revision, Revision(2));

@@ -154,6 +154,8 @@ impl Api {
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
             .route("/v1/directory", post(directory_page))
+            .route("/v1/type-summary", post(type_summary))
+            .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
             .route(
                 "/v1/search",
@@ -405,6 +407,47 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn type_summary(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSummaryRequest>, JsonRejection>,
+) -> Result<Json<super::TypeSummary>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::type_summary::summary(&read, &request)?.ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
+}
+
+async fn type_members(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeMembersRequest>, JsonRejection>,
+) -> Result<Json<super::TypeMembers>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || request.keys.is_empty()
+        || request.keys.len() > MAX_QUERY_PAGE as usize
+    {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::type_summary::members(&read, &request)?.ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
 }
 
 async fn directory_page(
