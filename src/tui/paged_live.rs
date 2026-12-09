@@ -30,6 +30,26 @@ static RECEIVED_REVISION: Level =
     Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
 static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
 
+pub(super) fn validate_paged_commit(
+    previous: Revision,
+    root: &std::path::Path,
+    commit: &crate::index::Commit,
+) -> Result<(), &'static str> {
+    if previous.0.checked_add(1) != Some(commit.revision.0) {
+        return Err("Nonconsecutive index revision");
+    }
+    if commit
+        .roots
+        .iter()
+        .filter(|delta| delta.root == root)
+        .count()
+        > 1
+    {
+        return Err("Duplicate root delta in index revision");
+    }
+    Ok(())
+}
+
 /// Search result pages use the shared backend, while jumps resolve only the
 /// selected directory page at the result's original watermark.
 pub(super) struct PagedSearchBackend {
@@ -743,6 +763,14 @@ pub(super) async fn follow(
                     updates.send_replace(view.clone());
                 }
                 Ok(StreamEvent::Commit { commit }) => {
+                    if let Err(error) = validate_paged_commit(observed, &refresh_root, &commit) {
+                        admitted_root = None;
+                        view.connected = false;
+                        view.refreshing = true;
+                        view.problem = Some(error.into());
+                        updates.send_replace(view.clone());
+                        break;
+                    }
                     observed = commit.revision;
                     view.observed = Some(observed);
                     dirty = view

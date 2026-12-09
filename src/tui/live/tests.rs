@@ -23,6 +23,27 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[test]
+fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
+    let root = PathBuf::from("root");
+    let delta = crate::index::RootDelta {
+        root: root.clone(),
+        entries: Vec::new(),
+        reference_at: std::time::UNIX_EPOCH,
+        completed_scan: None,
+        subtree_scans: Vec::new(),
+    };
+    let mut commit = crate::index::Commit {
+        revision: Revision(2),
+        roots: vec![delta.clone()],
+    };
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(1), &root, &commit).is_ok());
+    commit.roots.push(delta);
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(1), &root, &commit).is_err());
+    commit.roots.clear();
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
+}
+
 fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("root/branch")).unwrap();
