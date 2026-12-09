@@ -211,6 +211,8 @@ async fn indexed_review_keeps_the_displayed_revision_when_the_map_advances() {
 
 #[tokio::test]
 async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
+    use crate::cleanup::CleanupTarget;
+
     let fixture = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(fixture.path()).unwrap();
     let focused = root.join("focused-file-fixture.txt");
@@ -277,9 +279,13 @@ async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
             let review = workspace.review.as_mut().unwrap();
             let preview = review_text(review, &mut backend, palette);
             assert!(preview.contains("[No]"));
-            assert!(!preview.contains(image));
-            assert_eq!(preview.contains("marked-file-fixture.txt"), mark_file);
-            assert_eq!(preview.contains("focused-file-fixture.txt"), !mark_file);
+            let plan = review.plan();
+            assert_eq!(plan.mode(), mode);
+            let [row] = plan.rows() else {
+                panic!("expected one filesystem target");
+            };
+            let expected = if mark_file { &marked } else { &focused };
+            assert_eq!(row.target, CleanupTarget::Filesystem(expected.clone()));
             assert_eq!(
                 review
                     .event(&key(KeyCode::Enter, KeyModifiers::NONE))
@@ -292,9 +298,11 @@ async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
     workspace.open_review(Some(&mut app), false, None).unwrap();
     wait(&mut workspace).await;
     let review = workspace.review.as_mut().unwrap();
-    let preview = review_text(review, &mut backend, palette);
-    assert!(preview.contains(image));
-    assert!(preview.contains("marked-file-fixture.txt"));
+    let [file_row, docker_row] = review.plan().rows() else {
+        panic!("expected both provider targets");
+    };
+    assert_eq!(file_row.target, CleanupTarget::Filesystem(marked.clone()));
+    assert!(matches!(&docker_row.target, CleanupTarget::Docker(object) if object.id() == image));
     assert_eq!(workspace.selection.docker().len(), 1);
     assert!(focused.exists() && marked.exists());
 }
