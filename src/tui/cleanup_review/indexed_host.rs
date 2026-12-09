@@ -145,6 +145,61 @@ mod tests {
             .unwrap();
         assert!(format!("{:?}", terminal.backend().buffer()).contains("session start timed out"));
     }
+
+    #[test]
+    fn page_and_mode_replies_are_routed_and_revision_changes_block_review() {
+        use crate::{cleanup::CleanupMode, snapshot::Bytes};
+        let (mut host, state) = setup();
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        let page = review.host_fixture_page();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Page(page));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().is_none());
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Char('p'))),
+            IndexedReviewHostEvent::Redraw
+        );
+        let request_id = match state.borrow().requests.last().unwrap() {
+            IndexedReviewEvent::Mode {
+                request_id,
+                mode: CleanupMode::Permanent,
+                ..
+            } => *request_id,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Mode {
+                review_id: id,
+                request_id,
+                mode: CleanupMode::Permanent,
+                estimate: Bytes::Known(10),
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().is_none());
+        assert!(host.invalidate_revision(Revision(8), &mut input));
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(
+            !state
+                .borrow()
+                .requests
+                .iter()
+                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
+        );
+    }
 }
 
 impl Worker for MixedReviewWorker {

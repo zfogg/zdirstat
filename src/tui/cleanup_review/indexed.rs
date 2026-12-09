@@ -235,6 +235,26 @@ impl IndexedCleanupReview {
     pub(super) fn host_fixture() -> Self {
         Self::new(Revision(7), CleanupMode::Trash, Bytes::Unknown, None, 1, 1).unwrap()
     }
+
+    #[cfg(test)]
+    pub(super) fn host_fixture_page(&self) -> IndexedPage {
+        IndexedPage {
+            review_id: self.review_id,
+            request_id: 0,
+            revision: self.revision,
+            kind: IndexedPageKind::Targets,
+            offset: 0,
+            total: 1,
+            rows: vec![IndexedReviewRow {
+                id: EntryId(1),
+                label: "example".into(),
+                detail: Some("fixture".into()),
+                member_count: Some(1),
+            }],
+            has_previous: false,
+            has_next: false,
+        }
+    }
     /// Mixed Docker marks are explicitly shown and block this filesystem-only
     /// plan until the host can present and confirm the complete mixed scope.
     pub fn from_plan(plan: &IndexedReview, estimate: Bytes, docker_marks: u64) -> io::Result<Self> {
