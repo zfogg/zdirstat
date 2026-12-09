@@ -31,3 +31,27 @@ impl<T: Send + 'static> CleanupJob<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CleanupJob;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn dropped_job_can_still_use_its_resources() {
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let job = CleanupJob::start(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            done.send(()).unwrap();
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(job);
+        assert!(finished.try_recv().is_err());
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}

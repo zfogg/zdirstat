@@ -106,6 +106,8 @@ struct Workspace {
     quarantine_all_marks: bool,
     #[cfg(test)]
     review_attempts: usize,
+    #[cfg(test)]
+    selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     interest_blocked: bool,
     flags_changed: bool,
     file_message: Option<String>,
@@ -163,6 +165,7 @@ struct LoopObservation {
     review_attempts: usize,
     page_loading: bool,
     search_open: bool,
+    selection_idle: bool,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -170,6 +173,16 @@ struct LoopObservation {
     review_state: Option<(bool, CleanupMode, bool, bool, bool)>,
     message: Option<String>,
     interest: Option<super::paged_interest::InterestToken>,
+}
+
+#[cfg(test)]
+struct TestSelectionJob(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for TestSelectionJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct IndexedCapture {
@@ -3040,6 +3053,20 @@ where
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
                 search_open: workspace.search_open,
+                selection_idle: workspace.selection_jobs_running.load(Ordering::Acquire) == 0
+                    && workspace.selection_job.is_none()
+                    && !workspace.flags_changed
+                    && (workspace.selection.filesystem().is_empty()
+                        || app.as_ref().is_some_and(|map| {
+                            let matches = |key: &SelectionKey| {
+                                key.generation == workspace.selection_generation
+                                    && Some(key.revision) == map.revision
+                                    && key.root == map.snapshot.root().path
+                                    && key.root_object == map.snapshot.root().object
+                            };
+                            workspace.selection_current.as_ref().is_some_and(matches)
+                                || workspace.selection_failed.as_ref().is_some_and(matches)
+                        })),
                 search_ready: workspace.search_open
                     && workspace
                         .search
@@ -3540,7 +3567,15 @@ where
                 {
                     let root = map.snapshot.root().clone();
                     let marks = workspace.selection.filesystem().to_vec();
+                    #[cfg(test)]
+                    let running = {
+                        let running = workspace.selection_jobs_running.clone();
+                        running.fetch_add(1, Ordering::AcqRel);
+                        TestSelectionJob(running)
+                    };
                     let job = Job::start(move || {
+                        #[cfg(test)]
+                        let _running = running;
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()

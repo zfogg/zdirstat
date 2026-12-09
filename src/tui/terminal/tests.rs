@@ -1713,8 +1713,14 @@ mod paged_host_races {
             .copied()
             .find(|address| address.is_ipv4())
             .unwrap();
-        let server =
-            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         let request = DirectoryRequest {
             root: a.clone(),
@@ -1836,13 +1842,15 @@ mod paged_host_races {
                 && !state.capture_open
                 && state.review_attempts >= 1
         });
+        wait(&|state| state.selection_idle);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
-        server.abort();
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1965,8 +1973,14 @@ mod paged_host_races {
             .copied()
             .find(|address| address.is_ipv4())
             .unwrap();
-        let server =
-            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         let request = DirectoryRequest {
             root: a.clone(),
@@ -2101,12 +2115,14 @@ mod paged_host_races {
                     .as_deref()
                     .is_some_and(|message| message.contains("unresolved history"))
         });
+        wait(&|state| state.selection_idle);
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
-        server.abort();
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
