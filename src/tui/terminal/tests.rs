@@ -2167,15 +2167,20 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_root_keys_restore_a_verified_marked_source() {
-        indexed_root_review_case(false).await;
+        indexed_root_review_case(0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn same_revision_transition_before_union_handoff_blocks_review() {
-        indexed_root_review_case(true).await;
+        indexed_root_review_case(1).await;
     }
 
-    async fn indexed_root_review_case(inject_transition: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_before_union_handoff_blocks_review() {
+        indexed_root_review_case(2).await;
+    }
+
+    async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
             index::Index,
@@ -2238,7 +2243,7 @@ mod paged_host_races {
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
         let (handoff_release, release_wait) = mpsc::channel();
-        let handoff = inject_transition.then_some((handoff_entered, release_wait));
+        let handoff = (injection != 0).then_some((handoff_entered, release_wait));
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
@@ -2343,20 +2348,25 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
-        if inject_transition {
+        if injection != 0 {
             let updates = handoff_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("multi-source handoff was not reached");
             updates.send_modify(|view| {
-                view.transition_revision = view.observed;
-                view.identity_changes
-                    .push(crate::tui::paged_projection::IdentityChange {
-                        id: EntryId(1),
-                        disappeared: false,
-                        replaced: false,
-                        moved: false,
-                        unresolved: true,
-                    });
+                if injection == 2 {
+                    view.connected = false;
+                    view.problem = Some("fixture disconnect".into());
+                } else {
+                    view.transition_revision = view.observed;
+                    view.identity_changes
+                        .push(crate::tui::paged_projection::IdentityChange {
+                            id: EntryId(1),
+                            disappeared: false,
+                            replaced: false,
+                            moved: false,
+                            unresolved: true,
+                        });
+                }
             });
             let held_view = updates.borrow();
             handoff_release.send(()).unwrap();
@@ -3275,6 +3285,7 @@ mod paged_host_races {
         let token = saved.offer(&feed).unwrap();
         let mut pending = view(page.clone());
         pending.observed = Some(Revision(7));
+        pending.connected = true;
         assert!(!saved.observe(&feed, &pending));
         pending.interest_ready = Some(token);
         assert!(saved.observe(&feed, &pending));
@@ -4263,6 +4274,15 @@ mod paged_host_races {
 
     #[test]
     fn multi_review_rechecks_latest_stream_before_accepting_ready() {
+        multi_review_stream_invalidation(false);
+    }
+
+    #[test]
+    fn disconnect_while_multi_review_open_invalidates_worker() {
+        multi_review_stream_invalidation(true);
+    }
+
+    fn multi_review_stream_invalidation(disconnect: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let source = Arc::new(
@@ -4290,6 +4310,7 @@ mod paged_host_races {
         let mut current = view(page.clone());
         current.observed = Some(Revision(1));
         current.interest_ready = Some(token);
+        current.connected = true;
         updates.send_replace(current.clone());
         let map = app(source.clone());
         let scope =
@@ -4322,9 +4343,19 @@ mod paged_host_races {
         replies
             .send(super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture_ready())
             .unwrap();
+        if disconnect {
+            let modal = workspace.indexed_review.as_mut().unwrap();
+            poll_indexed_modal(modal, Some(&map));
+            assert!(requests.try_recv().is_ok());
+        }
         // A same-watermark transition arrives after the previous host check,
         // before the worker's Ready reply is accepted.
-        current.transition_revision = Some(Revision(1));
+        if disconnect {
+            current.connected = false;
+            current.problem = Some("fixture disconnect".into());
+        } else {
+            current.transition_revision = Some(Revision(1));
+        }
         updates.send_replace(current);
         assert!(invalidate_unready_multi_modal(&mut workspace, Some(&map)));
         assert!(cancelled.load(Ordering::Acquire));

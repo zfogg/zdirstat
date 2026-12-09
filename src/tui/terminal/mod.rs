@@ -396,7 +396,10 @@ fn multi_feed_ready(
     revision: Revision,
     displayed: &paged_live::PagedSnapshot,
 ) -> bool {
-    view.observed == Some(revision)
+    view.connected
+        && !view.refreshing
+        && view.problem.is_none()
+        && view.observed == Some(revision)
         && view.frame.as_ref().is_some_and(|frame| {
             frame.page.watermark == revision
                 && frame.request == displayed.request
