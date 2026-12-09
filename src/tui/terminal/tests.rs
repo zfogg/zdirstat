@@ -3200,6 +3200,13 @@ mod paged_host_races {
         assert!(!saved.observe(&feed, &pending));
         pending.interest_ready = Some(token);
         assert!(saved.observe(&feed, &pending));
+        assert!(multi_feed_ready(&feed, &pending, Revision(7)));
+        let mut transition = pending.clone();
+        transition.transition_revision = Some(Revision(7));
+        assert!(
+            !multi_feed_ready(&feed, &transition, Revision(7)),
+            "same-revision pending transitions must block multi-source handoff"
+        );
         pending.identity_changes.push(IdentityChange {
             id: EntryId(1),
             disappeared: true,
@@ -3207,6 +3214,10 @@ mod paged_host_races {
             moved: false,
             unresolved: false,
         });
+        assert!(
+            !multi_feed_ready(&feed, &pending, Revision(7)),
+            "unresolved identity evidence must block multi-source handoff"
+        );
         assert!(!saved.observe(&feed, &pending));
         pending.identity_changes.clear();
         assert!(
@@ -3601,7 +3612,7 @@ mod paged_host_races {
                     .target(HistoryDirection::Back, Revision(3)),
                 Err(crate::tui::HistoryError::Empty)
             );
-            if let Some(map) = &map {
+            if let Some(map) = &mut map {
                 assert_eq!(map.state.root(), EntryId(9));
                 assert_ne!(
                     map.state.selection(),
@@ -3609,6 +3620,23 @@ mod paged_host_races {
                 );
                 assert!(map.types.is_none());
                 assert_eq!(map.type_recovery.unresolved_count(), 1);
+                if let Some(mark) = FilesystemMark::from_snapshot(&old, EntryId(3), vec![]) {
+                    workspace.selection.flag_filesystem(mark);
+                }
+                workspace.flags_changed = false;
+                workspace.gap_barrier = None;
+                workspace.page_loading = false;
+                workspace.interest_blocked = false;
+                workspace.quarantine_all_marks = false;
+                workspace.quarantined_marks.clear();
+                workspace.start_multi_capture(map, false).unwrap();
+                assert!(workspace.multi_capture.is_none());
+                assert!(
+                    workspace
+                        .file_message
+                        .as_deref()
+                        .is_some_and(|message| message.contains("marked file types"))
+                );
             }
         }
     }

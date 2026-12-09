@@ -250,6 +250,10 @@ impl TypePanel {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
     }
 
+    pub(super) fn has_any_mark(&self) -> bool {
+        self.unresolved_marks > 0 || self.marks.values().any(|marks| !marks.is_empty())
+    }
+
     pub fn sort(&self) -> TypeSort {
         self.sort
     }

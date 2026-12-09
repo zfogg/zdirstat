@@ -322,6 +322,17 @@ fn indexed_capture_targets(
     (filesystem, docker)
 }
 
+fn multi_feed_ready(feed: &PagedFeed, view: &PagedView, revision: Revision) -> bool {
+    view.observed == Some(revision)
+        && view
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.page.watermark == revision)
+        && view.transition_revision.is_none()
+        && view.identity_changes.is_empty()
+        && feed.interest_ready(view)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TypeLoadKey {
     source: PathBuf,
@@ -818,10 +829,11 @@ impl Workspace {
                 Some("Marked paths have unresolved history; wait or unmark before review".into());
             return Ok(());
         }
-        if map
-            .types
-            .as_ref()
-            .is_some_and(|panel| panel.marked_keys().next().is_some())
+        if map.type_recovery.unresolved_count() > 0
+            || map
+                .types
+                .as_ref()
+                .is_some_and(super::types::TypePanel::has_any_mark)
         {
             self.file_message =
                 Some("Multi-source review with marked file types is not available yet".into());
@@ -846,10 +858,7 @@ impl Workspace {
             return Ok(());
         };
         let latest = feed.view.borrow().clone();
-        if frame.page.watermark != revision
-            || latest.observed != Some(revision)
-            || !feed.interest_ready(&latest)
-        {
+        if frame.page.watermark != revision || !multi_feed_ready(feed, &latest, revision) {
             self.file_message = Some("Wait for the index to catch up before review".into());
             return Ok(());
         }
@@ -3485,16 +3494,20 @@ where
                 browse: browse.id,
                 browse_object: browse.object,
             });
-            let allowed = !workspace.flags_changed
-                && workspace.gap_barrier.is_none()
-                && !workspace.page_loading
-                && workspace.source_jump.is_none()
-                && !workspace.interest_blocked
-                && browse.is_some_and(|browse| {
-                    capture
-                        .scope
-                        .matches(map.snapshot.root(), browse, capture.fence.revision)
-                });
+            let allowed =
+                !workspace.flags_changed
+                    && workspace.gap_barrier.is_none()
+                    && !workspace.page_loading
+                    && workspace.source_jump.is_none()
+                    && !workspace.interest_blocked
+                    && workspace.paged.as_ref().zip(latest.as_ref()).is_some_and(
+                        |(feed, latest)| multi_feed_ready(feed, latest, capture.fence.revision),
+                    )
+                    && browse.is_some_and(|browse| {
+                        capture
+                            .scope
+                            .matches(map.snapshot.root(), browse, capture.fence.revision)
+                    });
             let result = if allowed {
                 current
                     .as_ref()
