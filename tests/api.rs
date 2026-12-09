@@ -1,3 +1,6 @@
+#[path = "api/remote_file_types.rs"]
+mod remote_file_types;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},

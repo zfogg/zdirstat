@@ -6,6 +6,9 @@ use std::{
     time::SystemTime,
 };
 
+mod remote;
+pub use remote::{RemoteTypeError, RemoteTypeReview};
+
 use super::{
     SuffixRules, TypeKey,
     metrics::{Dimensions, Source},
@@ -279,7 +282,9 @@ impl FileTypeIndex {
     }
 
     pub(crate) fn set_revision(&mut self, revision: Option<Revision>) {
-        self.scope.revision = revision;
+        if !self.is_remote() {
+            self.scope.revision = revision;
+        }
     }
 
     pub fn coverage(&self) -> Coverage {

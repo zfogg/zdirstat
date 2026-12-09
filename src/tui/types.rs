@@ -13,7 +13,7 @@ use ratatui::{
 };
 
 use crate::{
-    file_type::{FileTypeIndex, TypeKey, TypeScope, TypeSort},
+    file_type::{FileTypeIndex, RemoteTypeError, RemoteTypeReview, TypeKey, TypeScope, TypeSort},
     map::Glyphs,
     snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
     telemetry::{self, Outcome},
@@ -134,6 +134,11 @@ impl TypePanel {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
     }
 
+    /// Capture the marked remote cohorts before the host starts asynchronous review.
+    pub fn freeze_remote_review(&self) -> Result<Option<RemoteTypeReview>, RemoteTypeError> {
+        self.index.freeze_remote_review(self.marked_keys())
+    }
+
     /// Resolve only the marked cohorts at the current revision. Keep stale
     /// members in the request so review can report them using snapshot evidence.
     /// The shared planner performs scope and ancestor checks on tree selections.
@@ -161,7 +166,7 @@ impl TypePanel {
         tree_marks: impl IntoIterator<Item = EntryId>,
     ) -> Option<TypeSelection> {
         let scope = self.index.scope();
-        if scope.read_only {
+        if scope.read_only || self.index.is_remote() {
             return None;
         }
         let entries = tree_marks
