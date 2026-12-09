@@ -77,6 +77,7 @@ struct DirectoryView {
     selected: Option<TileId>,
 }
 
+#[derive(Clone)]
 pub struct MapState {
     scan_root: EntryId,
     root: EntryId,

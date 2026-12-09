@@ -300,7 +300,15 @@ impl Workspace {
             self.file_message = Some("Indexed review requires complete selection evidence".into());
             return Ok(());
         }
-        let mut selection = self.selection.clone();
+        let mut selection = if mode.is_some() {
+            let mut filesystem = CleanupSelection::default();
+            for mark in self.selection.filesystem() {
+                filesystem.flag_filesystem(mark.clone());
+            }
+            filesystem
+        } else {
+            self.selection.clone()
+        };
         let (revision, snapshot) = match app {
             Some(map) => {
                 if map.types.is_some() {
@@ -1932,7 +1940,6 @@ fn event_loop_inner<R: FrameSource>(
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
                     if let Some(mut active) = reader.take() {
                         active.finish()?;
-                        drop(active);
                     }
                     let edited = workspace.edit(map, session, options.mouse);
                     *reader = Some(MapInput::new(session.automatic)?);
