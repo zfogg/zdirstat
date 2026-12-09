@@ -75,6 +75,9 @@ impl StagedRevision {
     }
 }
 impl InterestFence {
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn token(&self) -> InterestToken {
         InterestToken(self.0.generation.load(Ordering::SeqCst))
     }
