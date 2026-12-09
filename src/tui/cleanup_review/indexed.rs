@@ -61,6 +61,35 @@ pub struct IndexedReviewRow {
 }
 
 impl IndexedReviewRow {
+    #[cfg(test)]
+    pub(crate) fn test_rendered_result(self) -> String {
+        let mut review = IndexedCleanupReview::new(
+            Revision(1),
+            CleanupMode::Permanent,
+            Bytes::Unknown,
+            None,
+            0,
+            1,
+        )
+        .unwrap();
+        review.busy = false;
+        review.expected = IndexedPageKind::Results;
+        review.page = Some(IndexedPage {
+            review_id: review.review_id,
+            request_id: 0,
+            revision: Revision(1),
+            kind: IndexedPageKind::Results,
+            offset: 0,
+            total: 1,
+            rows: vec![self],
+            has_previous: false,
+            has_next: false,
+        });
+        let area = Rect::new(0, 0, 150, 16);
+        let mut buffer = Buffer::empty(area);
+        review.draw(area, &mut buffer, Style::default(), Glyphs::Ascii);
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
     /// A Docker row uses its frozen store position as the page cursor.
     pub fn docker(mark: FrozenDockerMark) -> Self {
         let eligibility = if mark.candidate {

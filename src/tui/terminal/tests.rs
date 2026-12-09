@@ -708,15 +708,20 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_confirmed_indexed_cleanup_refreshes_the_live_map() {
-        terminal_indexed_cleanup(true).await;
+        terminal_indexed_cleanup(true, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_indexed_cleanup_without_local_provenance_is_denied() {
-        terminal_indexed_cleanup(false).await;
+        terminal_indexed_cleanup(false, false).await;
     }
 
-    async fn terminal_indexed_cleanup(trusted: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_root_replaced_after_authority_capture_is_denied() {
+        terminal_indexed_cleanup(true, true).await;
+    }
+
+    async fn terminal_indexed_cleanup(trusted: bool, replace_root: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply, StreamEvent};
         use crate::daemon::{RefreshHandle, RefreshRequest, Runtime, Settings};
         use crate::index::Index;
@@ -742,6 +747,16 @@ mod paged_host_races {
         let state_dir = root.join("service state");
         fs::create_dir_all(&state_dir).unwrap();
         let root = dunce::canonicalize(root).unwrap();
+        let trusted_cleanup_roots = if trusted {
+            vec![crate::cleanup::NativeCleanupRoot::capture(&root).unwrap()]
+        } else {
+            Vec::new()
+        };
+        if replace_root {
+            fs::rename(&root, temp.path().join("old-root")).unwrap();
+            fs::create_dir_all(root.join("service state")).unwrap();
+        }
+        let authorized = trusted && !replace_root;
         let state_dir = root.join("service state");
         let file = state_dir.join("terminal-disposable");
         fs::write(&file, b"disposable").unwrap();
@@ -813,11 +828,6 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let (finished, done) = std::sync::mpsc::channel();
-        let trusted_cleanup_roots = if trusted {
-            vec![crate::cleanup::NativeCleanupRoot::capture(&root).unwrap()]
-        } else {
-            Vec::new()
-        };
         let observed_path = file.clone();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
@@ -878,9 +888,9 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::CONTROL))
             .unwrap();
         wait(&|state| {
-            state.review_state == Some((true, CleanupMode::Permanent, !trusted, false, false))
+            state.review_state == Some((true, CleanupMode::Permanent, !authorized, false, false))
         });
-        if !trusted {
+        if !authorized {
             events
                 .send(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();

@@ -357,7 +357,7 @@ pub(super) fn apply_docker_cancellable(
     mode: CleanupMode,
     mut remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
     cancelled: &impl Fn() -> bool,
-    mut attempted: bool,
+    _attempted: bool,
 ) -> io::Result<()> {
     let mut offset = 0;
     loop {
@@ -374,7 +374,7 @@ pub(super) fn apply_docker_cancellable(
                     .connection
                     .execute("UPDATE results SET state=1 WHERE position=?1", [position])
                     .map_err(db)?;
-                if !attempted && cancelled() {
+                if cancelled() {
                     docker
                         .connection
                         .execute("UPDATE results SET state=0 WHERE position=?1", [position])
@@ -384,7 +384,6 @@ pub(super) fn apply_docker_cancellable(
                         "cleanup review cancelled",
                     ));
                 }
-                attempted = true;
                 remove(&mark.object)
             };
             let encoded = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
@@ -527,13 +526,17 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_stops_before_first_mutation_but_not_after_one_started() {
+    fn cancellation_stops_before_each_mutation_and_preserves_results() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let mut store = IndexedDockerMarks::new(dir.path()).unwrap();
         store
-            .append(&[DockerObject::dangling_test_image("fixture")])
+            .append(&[
+                DockerObject::dangling_test_image("fixture"),
+                DockerObject::dangling_test_image("other"),
+            ])
             .unwrap();
-        store.freeze(1).unwrap();
+        store.freeze(2).unwrap();
         store
             .connection
             .execute_batch("INSERT INTO results(position,state) SELECT position,0 FROM marks")
@@ -555,18 +558,26 @@ mod tests {
             store.result_page(0, 1).unwrap()[0].state,
             MixedDockerState::Untouched
         );
-        apply_docker_cancellable(
+        let cancelled = AtomicBool::new(false);
+        let result = apply_docker_cancellable(
             &store,
             CleanupMode::Permanent,
             |_| {
                 calls += 1;
+                cancelled.store(true, Ordering::SeqCst);
                 CleanupOutcome::Removed
             },
-            &|| true,
+            &|| cancelled.load(Ordering::SeqCst),
             true,
-        )
-        .unwrap();
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(calls, 1);
+        let states = store.result_page(0, 2).unwrap();
+        assert_eq!(
+            states[0].state,
+            MixedDockerState::Complete(CleanupOutcome::Removed)
+        );
+        assert_eq!(states[1].state, MixedDockerState::Untouched);
     }
 
     #[tokio::test]
