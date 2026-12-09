@@ -39,18 +39,25 @@ mod tests {
 
     #[test]
     fn dropped_job_can_still_use_its_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_path_buf();
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let job = CleanupJob::start(move || {
             started.send(()).unwrap();
             wait.recv().unwrap();
+            assert!(
+                !path.exists(),
+                "the temporary directory was already removed"
+            );
             done.send(()).unwrap();
         })
         .unwrap();
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(job);
         assert!(finished.try_recv().is_err());
+        drop(temp);
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(5)).unwrap();
     }
