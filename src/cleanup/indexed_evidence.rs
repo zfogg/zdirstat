@@ -1864,7 +1864,6 @@ impl ConfirmedIndexedReview {
                     } else {
                         let mut cursor: Option<(i64, Vec<u8>)> = None;
                         let mut outcome = super::CleanupOutcome::Removed;
-                        let mut owner_changed = false;
                         loop {
                             let row = evidence.connection.query_row(
                                 "SELECT depth, id, data FROM members WHERE owner = ?1 AND (?2 IS NULL OR depth < ?2 OR (depth = ?2 AND id < ?3)) ORDER BY depth DESC, id DESC LIMIT 1",
@@ -1889,20 +1888,21 @@ impl ConfirmedIndexedReview {
                             before_remove(&member.indexed.entry.path);
                             if let Err(error) = check_cancelled(cancelled) {
                                 evidence.connection.execute("UPDATE result_names SET state = 0 WHERE owner = ?1 AND id = ?2", params![key(owner).as_slice(), &id]).map_err(database)?;
-                                if owner_changed {
-                                    let partial = super::CleanupOutcome::Failed(
-                                        "Interrupted after partial removal".into(),
-                                    );
-                                    evidence
-                                        .connection
-                                        .execute(
-                                            "UPDATE results SET outcome = ?2 WHERE id = ?1",
-                                            params![key(owner).as_slice(), encode(&partial)?],
-                                        )
-                                        .map_err(database)?;
-                                }
                                 return Err(error);
                             }
+                            // Persist a conservative owner outcome before each external call.
+                            // Any later I/O or bookkeeping failure must not make a partially
+                            // changed owner look unreached; successful completion replaces it.
+                            let partial = super::CleanupOutcome::Failed(
+                                "Removal incomplete; inspect per-name results".into(),
+                            );
+                            evidence
+                                .connection
+                                .execute(
+                                    "UPDATE results SET outcome = ?2 WHERE id = ?1",
+                                    params![key(owner).as_slice(), encode(&partial)?],
+                                )
+                                .map_err(database)?;
                             attempted = true;
                             match super::filesystem::remove_review_member(
                                 &root,
@@ -1911,7 +1911,6 @@ impl ConfirmedIndexedReview {
                                 &parents,
                             ) {
                                 Ok(()) => {
-                                    owner_changed = true;
                                     evidence.connection.execute(
                                         "UPDATE result_names SET state = 1 WHERE owner = ?1 AND id = ?2",
                                         params![key(owner).as_slice(), &id],
@@ -2071,6 +2070,105 @@ mod execution_tests {
     }
 
     #[test]
+    fn bookkeeping_failure_after_removal_keeps_partial_owner_and_refreshes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a"), b"a").unwrap();
+        fs::write(folder.join("b"), b"b").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        evidence.connection.execute_batch("CREATE TRIGGER fail_removed_name BEFORE UPDATE OF state ON result_names WHEN NEW.state = 1 BEGIN SELECT RAISE(FAIL, 'injected result update failure'); END;").unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+            .unwrap()
+            .with_mode(CleanupMode::Permanent);
+        let mut refreshed = 0;
+        let results = ConfirmedIndexedReview(review)
+            .execute_with_cancellable(
+                summary.watermark,
+                |_| {
+                    refreshed += 1;
+                    Ok(())
+                },
+                |_| {},
+                |_| {},
+                &|| false,
+            )
+            .unwrap();
+        assert!(results.mutation_attempted);
+        assert!(
+            results
+                .execution_error
+                .as_deref()
+                .unwrap()
+                .contains("injected result update failure")
+        );
+        assert_eq!(refreshed, 1);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        let row = crate::tui::cleanup_review::IndexedReviewRow::result(
+            results
+                .items_page(None, 10)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            row.test_rendered_result()
+                .contains("Removal incomplete; inspect per-name results")
+        );
+        let names = results.names_page(entry.id, None, 10).unwrap();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.state == IndexedNameState::Uncertain)
+                .count(),
+            1
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.state == IndexedNameState::Untouched)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn cancellation_after_first_removal_keeps_results_and_refreshes() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let temp = tempfile::tempdir().unwrap();
@@ -2146,7 +2244,7 @@ mod execution_tests {
                 .unwrap();
         assert!(
             row.test_rendered_result()
-                .contains("Interrupted after partial removal")
+                .contains("Removal incomplete; inspect per-name results")
         );
         let names = results.names_page(entry.id, None, 10).unwrap();
         assert_eq!(names.len(), 3);
