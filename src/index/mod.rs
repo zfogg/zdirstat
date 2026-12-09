@@ -11,6 +11,7 @@ pub use replay::{SemanticEvent, SemanticSubtree};
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
+pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
 pub mod type_stage;
 mod writer;
 

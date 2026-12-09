@@ -1903,6 +1903,30 @@ fn event_loop_inner<R: FrameSource>(
             live_state = feed.view.borrow_and_update().clone();
             metrics::invalidate(&mut dirty, pane);
         }
+        if live_state.snapshot_limit
+            && let Some(workspace) = &mut workspace
+            && workspace.paged.is_none()
+            && let (Some(client), Some(map)) = (workspace.client.clone(), app.as_ref())
+        {
+            let root = map.snapshot.root().path.clone();
+            let request = crate::api::DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            let paged =
+                PagedFeed::start_with_canonical(client, request.clone(), Some(root), interval)?;
+            drop(workspace.feed.take());
+            workspace.paged = Some(paged);
+            workspace.pending_page = Some(request);
+            workspace.page_loading = true;
+            workspace.file_message = Some("Loading indexed directory…".into());
+            live_state.snapshot_limit = false;
+            metrics::invalidate(&mut dirty, pane);
+        }
         if let Some(workspace) = &mut workspace
             && let Some(feed) = &mut workspace.paged
             && feed.view.has_changed().map_err(io::Error::other)?
