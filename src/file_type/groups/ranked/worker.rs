@@ -93,6 +93,12 @@ impl RankedTypeWorker {
         self.submit(Work::Close)
     }
 
+    /// Stop the worker and transfer the join handle to teardown code. Join
+    /// outside the terminal loop if the caller needs to wait for cleanup.
+    pub fn shutdown(mut self) -> JoinHandle<()> {
+        self.join.take().expect("live ranked Types worker")
+    }
+
     /// Poll one complete result for the most recent request without blocking.
     pub fn try_result(&self) -> Option<RankedTypeEvent> {
         self.result
@@ -113,9 +119,8 @@ impl RankedTypeWorker {
 impl Drop for RankedTypeWorker {
     fn drop(&mut self) {
         self.commands.send_replace(Command::Stop);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        // Dropping the join handle detaches the worker. Its runtime keeps
+        // running until the stage close attempt has completed.
     }
 }
 

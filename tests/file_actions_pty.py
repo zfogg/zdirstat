@@ -3,6 +3,7 @@
 
 import json
 import pathlib
+import re
 import shlex
 import shutil
 import socket
@@ -345,10 +346,18 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-keyboard-more-") as temp:
             def cursor(path):
                 return expect("> " + str(path.relative_to(root)))
 
+            def visible_file_numbers(capture):
+                return [
+                    int(match[1])
+                    for line in capture.splitlines()
+                    if (match := re.match(r"\s*(?:>\s*)?f(\d{2})\.txt\s+", line))
+                ]
+
             key("Home")
-            cursor(root)
+            first_page = visible_file_numbers(cursor(root))
+            assert first_page[0] == 29 and first_page[-1] > 0
             key("PageDown")
-            cursor(root / "f15.txt")
+            cursor(entries[first_page[-1] - 1])
             key("PageUp")
             cursor(root)
             key("End")
@@ -367,9 +376,10 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-keyboard-more-") as temp:
             tmux("resize-window", "-t", "check", "-x", "80", "-y", "24")
             expect("d Dates")
             key("End")
-            cursor(root / "f00.txt")
+            last_page = visible_file_numbers(cursor(root / "f00.txt"))
+            assert last_page[-1] == 0 and len(last_page) < len(first_page)
             key("PageUp")
-            expect("f0")
+            cursor(entries[len(last_page)])
             key("Home", "End", "Delete")
             expect("[No]")
             key("Enter")

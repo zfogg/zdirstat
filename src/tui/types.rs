@@ -27,6 +27,20 @@ use super::{
     input::{Action, Context, LineEditor},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankedTypePage {
+    First,
+    Previous,
+    Next,
+    Last,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedTypeNavigation {
+    pub page: RankedTypePage,
+    pub preferred: Option<TypeKey>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TypeIntent {
     Unhandled,
@@ -36,6 +50,7 @@ pub enum TypeIntent {
     /// The cohort's state changed. Read the current marks through `marked_keys`.
     ToggleMark(TypeKey),
     ReviewCleanup,
+    RankedWindow(RankedTypeNavigation),
 }
 
 /// Frozen input for the shared review. Keep the resulting cleanup plan after
@@ -102,6 +117,27 @@ impl TypePanel {
         self.metric = display_metric(&index, metric);
         self.index = index;
         self.rebuild_rows(selected.as_ref());
+    }
+
+    /// Install the accepted server window and select its navigation target.
+    pub fn replace_ranked_index(
+        &mut self,
+        index: FileTypeIndex,
+        metric: ByteMetric,
+        navigation: &RankedTypeNavigation,
+    ) {
+        debug_assert!(index.is_ranked());
+        self.replace_index(index, metric);
+        self.cursor = navigation
+            .preferred
+            .as_ref()
+            .and_then(|key| self.rows.iter().position(|row| row == key))
+            .or_else(|| match navigation.page {
+                RankedTypePage::Previous | RankedTypePage::Last => self.rows.len().checked_sub(1),
+                RankedTypePage::First | RankedTypePage::Next => {
+                    (!self.rows.is_empty()).then_some(0)
+                }
+            });
     }
 
     pub fn index(&self) -> &FileTypeIndex {
@@ -211,20 +247,47 @@ impl TypePanel {
                 _ => return TypeIntent::Unhandled,
             };
             self.editor = None;
-            self.set_search(query);
-            return TypeIntent::HighlightType(self.selected().cloned());
+            return self.set_search(query).map_or_else(
+                || TypeIntent::HighlightType(self.selected().cloned()),
+                TypeIntent::RankedWindow,
+            );
         }
         let max = self.rows.len().saturating_sub(1);
         let page = Self::page_size(area).max(1);
         let cursor = self.cursor.unwrap_or(0);
         let has_search = !self.search.is_empty();
+        if self.index.is_ranked() {
+            let ranked_page = match action {
+                Action::First => Some(RankedTypePage::First),
+                Action::Last => Some(RankedTypePage::Last),
+                Action::Move(Direction::Up) if cursor == 0 => Some(RankedTypePage::Previous),
+                Action::Move(Direction::Down) if cursor == max => Some(RankedTypePage::Next),
+                Action::PageUp if cursor < page => Some(RankedTypePage::Previous),
+                Action::PageDown if cursor.saturating_add(page) > max => Some(RankedTypePage::Next),
+                Action::PreviousMatch if has_search && cursor == 0 => {
+                    Some(RankedTypePage::Previous)
+                }
+                Action::NextMatch if has_search && cursor == max => Some(RankedTypePage::Next),
+                _ => None,
+            };
+            if let Some(page) = ranked_page {
+                return TypeIntent::RankedWindow(RankedTypeNavigation {
+                    page,
+                    preferred: None,
+                });
+            }
+        }
         match action {
             Action::Filter => {
                 self.editor = Some(LineEditor::new(self.search.clone(), vim));
                 return TypeIntent::Redraw;
             }
-            Action::Escape if has_search => self.set_search(String::new()),
-            Action::ClearQuery => self.set_search(String::new()),
+            Action::Escape | Action::ClearQuery if has_search => {
+                if let Some(navigation) = self.set_search(String::new()) {
+                    return TypeIntent::RankedWindow(navigation);
+                }
+            }
+            Action::ClearQuery => {}
             Action::SortPane => {
                 self.sort = match self.sort {
                     TypeSort::Size => TypeSort::Type,
@@ -232,6 +295,12 @@ impl TypePanel {
                     TypeSort::Count => TypeSort::Size,
                 };
                 let selected = self.selected().cloned();
+                if self.index.is_ranked() {
+                    return TypeIntent::RankedWindow(RankedTypeNavigation {
+                        page: RankedTypePage::First,
+                        preferred: selected,
+                    });
+                }
                 self.rebuild_rows(selected.as_ref());
             }
             Action::Move(Direction::Up) => self.move_to(cursor.saturating_sub(1)),
@@ -310,9 +379,9 @@ impl TypePanel {
         self.cursor = self.rows.get(row).map(|_| row);
     }
 
-    fn set_search(&mut self, search: String) {
+    fn set_search(&mut self, search: String) -> Option<RankedTypeNavigation> {
         if self.search == search {
-            return;
+            return None;
         }
         let operation = self.index.telemetry.operation("file_types.filter");
         let mut selected = self.selected().cloned();
@@ -326,6 +395,10 @@ impl TypePanel {
         if let Some(operation) = operation {
             operation.finish(Outcome::Success);
         }
+        self.index.is_ranked().then_some(RankedTypeNavigation {
+            page: RankedTypePage::First,
+            preferred: selected,
+        })
     }
 
     fn rebuild_rows(&mut self, selected: Option<&TypeKey>) {
