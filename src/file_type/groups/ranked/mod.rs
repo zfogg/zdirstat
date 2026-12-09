@@ -1,5 +1,6 @@
 mod capture;
 mod worker;
+pub(crate) use capture::capture_proven_type_scope;
 pub use capture::{CapturedIndexedMarks, IndexedCaptureRequest, IndexedCaptureScope};
 pub use worker::{
     RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker,
@@ -68,7 +69,11 @@ impl TypeSessionLease {
             }),
         };
         if let Err(error) = check_watermark(session.watermark, watermark) {
-            let _ = lease.close(client, session.watermark).await;
+            if let Err(close) = lease.close(client, session.watermark).await {
+                return Err(RemoteTypeError::ReviewStorage(std::io::Error::other(
+                    format!("{error}; session close failed: {close}"),
+                )));
+            }
             return Err(error);
         }
         Ok(lease)

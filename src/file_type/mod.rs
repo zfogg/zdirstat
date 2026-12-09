@@ -6,6 +6,7 @@ use std::{
 };
 
 mod groups;
+pub(crate) use groups::capture_proven_type_scope;
 pub(crate) mod metrics;
 pub use groups::{
     CapturedIndexedMarks, FileIcon, FileTypeIndex, FileTypeRow, IndexedCaptureRequest,

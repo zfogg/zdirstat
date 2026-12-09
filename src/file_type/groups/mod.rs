@@ -8,6 +8,7 @@ use std::{
 
 mod ranked;
 mod remote;
+pub(crate) use ranked::capture_proven_type_scope;
 pub use ranked::{
     CapturedIndexedMarks, IndexedCaptureRequest, IndexedCaptureScope, RankedTypeEvent,
     RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession, RankedTypeWindow,
