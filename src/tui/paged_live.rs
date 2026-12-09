@@ -537,6 +537,7 @@ impl PagedFeed {
         )
     }
 
+    #[cfg(test)]
     pub fn start(
         client: Client,
         request: DirectoryRequest,

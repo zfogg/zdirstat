@@ -886,10 +886,22 @@ fn run_indexed_inner(
         options.mouse,
         automatic,
         |terminal, session| {
-            let feed = LiveFeed::start(client.clone(), root, canonical, frame_interval(fps))?;
+            let feed = PagedFeed::start_with_canonical(
+                client.clone(),
+                crate::api::DirectoryRequest {
+                    root,
+                    directory: None,
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: None,
+                },
+                Some(canonical),
+                frame_interval(fps),
+            )?;
             let workspace = Workspace {
                 client: Some(client),
-                feed: Some(feed),
+                paged: Some(feed),
                 local_file_root,
                 ..Workspace::default()
             };
@@ -2601,6 +2613,12 @@ fn event_loop_inner<R: FrameSource>(
             Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
             Outcome::Candidates => {
                 if let Some(workspace) = &mut workspace {
+                    if workspace.paged.is_some() {
+                        workspace.file_message =
+                            Some("Indexed candidates are not yet available".into());
+                        dirty = true;
+                        continue;
+                    }
                     workspace
                         .candidates
                         .get_or_insert_with(|| Candidates::new(vim));
