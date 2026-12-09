@@ -1,0 +1,59 @@
+version: 1
+id: zdirstat-tui
+name: zdirstat TUI latency, live sessions, and panels
+description: Interactive work in the active Spaniel session over the past 30 minutes.
+magic_variables:
+  - name: session_id
+    kind: string
+panels:
+  - title: Interactive operation latency
+    display_type: table
+    position: 0
+    layout: { x: 1, y: 1, w: 12, h: 1 }
+    query: |
+      SELECT
+        name AS operation,
+        count(*) AS calls,
+        count(*) FILTER (WHERE status_code = 2) AS errors,
+        round(quantile_cont(duration_ns, 0.95) / 1000000.0, 2) AS p95_ms
+      FROM spans
+      WHERE
+        session_id = $session_id
+        AND service_name = 'zdirstat-tui'
+        AND start_ns >= epoch_ns(current_timestamp) - 1800000000000
+      GROUP BY
+        name
+      ORDER BY
+        calls DESC,
+        operation
+  - title: Latest frames, input, and live state
+    display_type: table
+    position: 1
+    layout: { x: 1, y: 2, w: 12, h: 1 }
+    query: |
+      SELECT
+        name AS metric,
+        unit,
+        attributes AS dimensions,
+        CASE
+          WHEN histogram_count IS NOT NULL THEN histogram_sum / nullif(histogram_count, 0)
+          ELSE value
+        END AS mean_or_value,
+        histogram_count AS samples
+      FROM metrics
+      WHERE
+        session_id = $session_id
+        AND service_name = 'zdirstat-tui'
+        AND timestamp_ns >= epoch_ns(current_timestamp) - 1800000000000
+        AND regexp_matches(name, '^zdirstat\.(tui|stream|search|tree|types)\.')
+      QUALIFY
+        row_number() OVER (
+          PARTITION BY
+            name,
+            series_key,
+            attributes
+          ORDER BY timestamp_ns DESC
+        ) = 1
+      ORDER BY
+        metric,
+        dimensions

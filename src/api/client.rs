@@ -30,7 +30,11 @@ use super::{
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
 };
-use crate::index::Revision;
+use crate::{
+    index::Revision,
+    operation_metrics::Count,
+    telemetry::{self, Context, KeyValue, SpanKind},
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -209,7 +213,13 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
-        timeout(CONNECT_TIMEOUT, async {
+        let operation = telemetry::operation_with_kind(
+            "http.client.upgrade",
+            &Context::current(),
+            SpanKind::Client,
+        );
+        operation.attribute("http.route", "/v1/stream");
+        let result = timeout(CONNECT_TIMEOUT, async {
             let scheme = if self.tls.is_some() { "wss" } else { "ws" };
             let mut request = format!("{scheme}://{}/v1/stream?after={}", self.authority, after.0)
                 .into_client_request()
@@ -217,6 +227,7 @@ impl Client {
             request
                 .headers_mut()
                 .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
+            telemetry::inject_trace_context(operation.context(), request.headers_mut());
             if let Some(token) = &self.token {
                 request
                     .headers_mut()
@@ -237,7 +248,9 @@ impl Client {
             })
         })
         .await
-        .map_err(|_| Error::Timeout)?
+        .unwrap_or(Err(Error::Timeout));
+        operation.finish_result(&result);
+        result
     }
 
     async fn connect(&self) -> Result<Socket, Error> {
@@ -264,7 +277,7 @@ impl Client {
 
     async fn post<Q: Serialize, R: DeserializeOwned>(
         &self,
-        path: &str,
+        path: &'static str,
         query: &Q,
         allow_busy: bool,
     ) -> Result<R, Error> {
@@ -276,10 +289,40 @@ impl Client {
     async fn request<R: DeserializeOwned>(
         &self,
         method: Method,
-        path: &str,
+        path: &'static str,
         body: Bytes,
         allow_busy: bool,
     ) -> Result<R, Error> {
+        let operation = telemetry::operation_with_kind(
+            "http.client.request",
+            &Context::current(),
+            SpanKind::Client,
+        );
+        operation.attribute("http.route", path);
+        operation.attribute(
+            "http.request.method",
+            if method == Method::POST {
+                "POST"
+            } else {
+                "GET"
+            },
+        );
+        let result = self
+            .send_request(method, path, body, allow_busy, operation.context())
+            .await;
+        operation.finish_result(&result);
+        result
+    }
+
+    async fn send_request<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &'static str,
+        body: Bytes,
+        allow_busy: bool,
+        context: &Context,
+    ) -> Result<R, Error> {
+        static RESPONSES: Count = Count::new("zdirstat.http.client.responses", "{response}");
         let response = timeout(REQUEST_TIMEOUT, async {
             let uri: Uri = path.parse().map_err(protocol)?;
             let mut request = Request::builder()
@@ -292,7 +335,8 @@ impl Client {
             if let Some(token) = &self.token {
                 request = request.header(header::AUTHORIZATION, token.clone());
             }
-            let request = request.body(Full::new(body)).map_err(protocol)?;
+            let mut request = request.body(Full::new(body)).map_err(protocol)?;
+            telemetry::inject_trace_context(context, request.headers_mut());
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(self.connect().await?))
                     .await
@@ -319,6 +363,13 @@ impl Client {
         .await
         .map_err(|_| Error::Timeout)??;
         let (status, bytes) = response;
+        RESPONSES.add(
+            1,
+            &[
+                KeyValue::new("http.route", path),
+                KeyValue::new("http.response.status_code", i64::from(status.as_u16())),
+            ],
+        );
         if status.is_success() || (allow_busy && status == StatusCode::TOO_MANY_REQUESTS) {
             return serde_json::from_slice(&bytes).map_err(protocol);
         }

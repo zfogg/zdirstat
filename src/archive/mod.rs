@@ -91,6 +91,10 @@ pub fn open_archive_with_limits(
     path: &Path,
     limits: ArchiveLimits,
 ) -> Result<Option<Snapshot>, ArchiveError> {
+    crate::operation_metrics::measured("archive.open", || open_archive_impl(path, limits))
+}
+
+fn open_archive_impl(path: &Path, limits: ArchiveLimits) -> Result<Option<Snapshot>, ArchiveError> {
     let started = SystemTime::now();
     let path = std::path::absolute(path).map_err(ArchiveError::Io)?;
     let Some((mut file, container_bytes)) = open_regular(&path)? else {
@@ -117,7 +121,28 @@ pub fn open_archive_with_limits(
         Format::Tar => tar::read_plain(file, container_bytes, &mut tree)?,
         Format::Gzip => tar::read_gzip(file, container_bytes, &mut tree)?,
     }
-    tree.finish(path, container_bytes, started).map(Some)
+    let snapshot = tree.finish(path, container_bytes, started)?;
+    if crate::telemetry::enabled() {
+        use crate::operation_metrics::Size;
+        use crate::telemetry::KeyValue;
+
+        static ENTRIES: Size = Size::new("zdirstat.archive.entries", "{entry}");
+        static BYTES: Size = Size::new("zdirstat.archive.container.size", "By");
+        static ISSUES: Size = Size::new("zdirstat.archive.issues", "{issue}");
+        let format = match format {
+            Format::Zip => "zip",
+            Format::Tar => "tar",
+            Format::Gzip => "tar.gz",
+        };
+        let attributes = [KeyValue::new("archive.format", format)];
+        ENTRIES.record(
+            snapshot.entries().len().saturating_sub(1) as u64,
+            &attributes,
+        );
+        BYTES.record(container_bytes, &attributes);
+        ISSUES.record(snapshot.issues().len() as u64, &attributes);
+    }
+    Ok(Some(snapshot))
 }
 
 fn open_regular(path: &Path) -> Result<Option<(File, u64)>, ArchiveError> {

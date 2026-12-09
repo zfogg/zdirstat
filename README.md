@@ -62,6 +62,12 @@ Manage settings with `zdirstat config` or press **F2** in the TUI to open Config
 
 The performance target is the experience of using `dust` or `rg`. Measure a cold scan and an indexed reopen separately. Check that live updates still feel responsive when a lot of little files change, and that the service can keep up without monopolizing a small ARM machine. Size accounting should tell you when apparent file size and bytes allocated on disk differ, because that matters when you're trying to free space.
 
+## Inspect telemetry locally
+
+zdirstat emits OpenTelemetry logs, metrics, and traces for CLI commands, TUI sessions, and the server and daemon. Start the project's dedicated Spaniel collector with `docker compose up -d --wait` to see all three signals locally. Configure another collector with the standard `OTEL_EXPORTER_OTLP_*` environment variables, or set `OTEL_SDK_DISABLED=true` to disable telemetry.
+
+[Spaniel setup and dashboards](docs/telemetry-spaniel.md) · [Instruments and dimensions](docs/telemetry-metrics.md)
+
 ## Get involved
 
 The [issues](https://github.com/zfogg/zdirstat/issues) lay out the work from filesystem accounting through rendering and cleanup. Real test cases are especially welcome. A sparse file, a build tree with hundreds of thousands of entries, a Docker setup with shared layers, or an SSH terminal with an unusual color configuration can each expose a different problem. When reporting a case, include the OS, filesystem or terminal where relevant, and what you expected to see. A small reproduction is usually enough.
