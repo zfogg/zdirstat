@@ -186,6 +186,9 @@ impl RemoteTree {
     /// Reset only after the host has obtained the root at the new revision.
     /// Expanded paths are reopened as their identities are verified by pages.
     pub fn reset_revision(&mut self, root: Entry, revision: Revision) -> Result<(), FetchError> {
+        if revision < self.revision {
+            return Err(FetchError::Stale);
+        }
         if root.path != self.root_path || root.kind != EntryKind::Directory {
             return Err(FetchError::InvalidPage);
         }
@@ -279,6 +282,8 @@ impl RemoteTree {
             if first.id != self.root
                 || first.path != self.root_path
                 || first.object != self.entries[&self.root].object
+                || first.kind != EntryKind::Directory
+                || first.created_at != self.entries[&self.root].created_at
             {
                 return Err(FetchError::InvalidPage);
             }
@@ -297,6 +302,7 @@ impl RemoteTree {
                         prior.path != entry.path
                             || prior.object != entry.object
                             || prior.kind != entry.kind
+                            || prior.created_at != entry.created_at
                     })
                 {
                     return Err(FetchError::InvalidPage);
@@ -389,7 +395,9 @@ impl RemoteTree {
         if page.directory.id != parent.id
             || page.directory.path != parent.path
             || page.directory.object != parent.object
+            || page.directory.created_at != parent.created_at
             || page.directory.kind != EntryKind::Directory
+            || page.children.len() > request.limit as usize
             || page.children.iter().any(|entry| {
                 entry.parent != Some(parent.id)
                     || entry.path.parent() != Some(parent.path.as_path())
@@ -756,6 +764,9 @@ impl RemoteTree {
                 }
             }
             TreeAction::ToggleMark => {
+                if !self.search_ready {
+                    return None;
+                }
                 return Some(PaneIntent::ToggleMark(MarkTarget::Entry(prior)));
             }
             TreeAction::ReviewCleanup(mode) => return Some(PaneIntent::ReviewCleanup(mode)),
