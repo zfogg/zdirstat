@@ -801,6 +801,30 @@ impl Read {
             })
     }
 
+    /// Read the nearest children preceding a cursor, in descending ID order.
+    pub(crate) fn children_before(
+        &self,
+        root: &Path,
+        directory: EntryId,
+        before: EntryId,
+        limit: u32,
+    ) -> Result<Vec<IndexedEntry>, Error> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let directory =
+            i64::try_from(directory.0).map_err(|_| Error::Invalid("invalid directory entry ID"))?;
+        let before = i64::try_from(before.0).unwrap_or(i64::MAX);
+        PagePreviousChildren::builder()
+            .root(&root.0)
+            .directory(Some(directory))
+            .before(before)
+            .limit(limit.into())
+            .build()
+            .map_bounded(&self.connection, limit, |row| {
+                record(row.id, row.path, row.parent, &row.data)?.indexed()
+            })
+    }
+
     /// Visit entries in the native database path order, starting at an inclusive
     /// path key. A scope limits the indexed range to the exact path and its
     /// descendants. Returns false if that scope has no committed entry.
@@ -1247,6 +1271,19 @@ mod tests {
         let root_entry = read.by_path(&root, &root).unwrap().unwrap();
         assert_eq!(root_entry.entry.descendants.files, 1300);
         assert_eq!(root_entry.entry.descendants.directories, 5);
+        let first_page = read
+            .children_after(&root, root_entry.entry.id, None, 2)
+            .unwrap();
+        let second_page = read
+            .children_after(&root, root_entry.entry.id, Some(first_page[1].entry.id), 2)
+            .unwrap();
+        let previous = read
+            .children_before(&root, root_entry.entry.id, second_page[0].entry.id, 2)
+            .unwrap();
+        assert_eq!(
+            previous.iter().rev().collect::<Vec<_>>(),
+            first_page.iter().collect::<Vec<_>>()
+        );
         let first = read.commit_chunk(commit.revision, 0).unwrap().unwrap();
         let last = read.commit_chunk(commit.revision, 1).unwrap().unwrap();
         assert_eq!(first.0, last.0);

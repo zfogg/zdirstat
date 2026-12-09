@@ -405,7 +405,9 @@ async fn directory_page(
     request: Result<Json<super::DirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::DirectoryPage>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
-    if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
         return Err(Failure::BadRequest);
     }
     let page = api
@@ -426,24 +428,36 @@ async fn directory_page(
             }
             .filter(|indexed| indexed.entry.kind == crate::snapshot::EntryKind::Directory)
             .ok_or(Failure::MissingDirectory)?;
-            let mut children = read.children_after(
-                &request.root,
-                directory.entry.id,
-                request.after,
-                request.limit + 1,
-            )?;
-            let next = if children.len() > request.limit as usize {
-                children.pop();
-                children.last().map(|child| child.entry.id)
+            let mut children = if let Some(before) = request.before {
+                read.children_before(&request.root, directory.entry.id, before, request.limit + 1)?
             } else {
-                None
+                read.children_after(
+                    &request.root,
+                    directory.entry.id,
+                    request.after,
+                    request.limit + 1,
+                )?
             };
+            let overflow = children.len() > request.limit as usize;
+            if overflow {
+                children.pop();
+            }
+            if request.before.is_some() {
+                children.reverse();
+            }
+            let next = (request.before.is_some() || overflow)
+                .then(|| children.last().map(|child| child.entry.id))
+                .flatten();
+            let previous = (request.after.is_some() || (request.before.is_some() && overflow))
+                .then(|| children.first().map(|child| child.entry.id))
+                .flatten();
             Ok(super::DirectoryPage {
                 watermark,
                 reference_at,
                 directory,
                 children,
                 next,
+                previous,
             })
         })
         .await?;

@@ -712,6 +712,19 @@ fn dispatch(
     } else {
         None
     };
+    if options.get_flag("indexed") && output.is_none() {
+        return finish(
+            api_cli::open_directory_view(
+                config.expect("indexed config"),
+                options,
+                root,
+                map_options,
+                config_cli::scope(options),
+                output_palette,
+            ),
+            appearance,
+        );
+    }
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {

@@ -23,6 +23,10 @@ SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id;
 SELECT id,path,parent,data FROM entries
 WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit;
 
+-- name: PagePreviousChildren :many
+SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit;
+
 -- name: ListAliases :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND object=:object LIMIT :limit;
 

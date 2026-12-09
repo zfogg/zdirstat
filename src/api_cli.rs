@@ -321,6 +321,134 @@ pub(super) fn open(
     Ok((snapshot, None))
 }
 
+pub(super) fn open_directory_view(
+    config: Config,
+    args: &ArgMatches,
+    requested: &Path,
+    options: zdirstat::tui::Options,
+    scope: zdirstat::config::Scope,
+    palette: zdirstat::palette::TerminalPalette,
+) -> Result<(), FrameError> {
+    let client = client(&config, args)?;
+    let path = crate::local_input::expand_home(requested)?;
+    let root = std::path::absolute(&path)?;
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let runtime = runtime()?;
+    let mut request = api::DirectoryRequest {
+        root,
+        directory: None,
+        after: None,
+        before: None,
+        limit: zdirstat::tui::INDEXED_MAP_PAGE_SIZE,
+        watermark: None,
+    };
+    let initial = runtime.block_on(async {
+        let result = client.directory(&request).await;
+        if request.root != canonical
+            && matches!(
+                result,
+                Err(api::Error::Response {
+                    status: 400 | 404,
+                    ..
+                })
+            )
+        {
+            request.root = canonical;
+            client.directory(&request).await
+        } else {
+            result
+        }
+    });
+    let (page, catch_up) = match initial {
+        Ok(page) => {
+            let catch_up = CatchUp::start(client.clone(), request.root.clone())
+                .map_err(|error| {
+                    eprintln!("zdirstat cannot start indexed catch-up: {error}");
+                })
+                .ok();
+            (page, catch_up)
+        }
+        Err(error @ api::Error::Response { status: 404, .. }) => {
+            let status = runtime
+                .block_on(client.status())
+                .map_err(|error| connect_error(&client, error))?;
+            if !status.roots.iter().any(|root| root.root == request.root) {
+                return Err(connect_error(&client, error).into());
+            }
+            let page = runtime.block_on(wait_for_directory(&client, &request))?;
+            (page, None)
+        }
+        Err(error) => return Err(connect_error(&client, error).into()),
+    };
+    let result = zdirstat::tui::run_indexed_directory(
+        request.root,
+        page,
+        options,
+        config,
+        scope,
+        palette,
+        |request| runtime.block_on(client.directory(request)),
+    );
+    if let Some(catch_up) = catch_up {
+        catch_up.finish();
+    }
+    result
+}
+
+async fn wait_for_directory(
+    client: &Client,
+    request: &api::DirectoryRequest,
+) -> Result<api::DirectoryPage, String> {
+    use tokio::time::{Instant, sleep, timeout_at};
+    let root = &request.root;
+    let expired = || format!("timed out waiting for the first indexed directory of {root:?}");
+    let mut deadline = Instant::now() + FIRST_SCAN_IDLE;
+    if matches!(
+        timeout_at(deadline, client.refresh(root))
+            .await
+            .map_err(|_| expired())?
+            .map_err(|error| connect_error(client, error))?,
+        RefreshReply::Busy
+    ) {
+        return Err(format!(
+            "indexed refresh queue is full for {root:?}; retry later"
+        ));
+    }
+    eprintln!("zdirstat awaiting the first committed scan of {root:?}");
+    let mut progress = None;
+    loop {
+        match timeout_at(deadline, client.directory(request))
+            .await
+            .map_err(|_| expired())?
+        {
+            Ok(page) => return Ok(page),
+            Err(api::Error::Response { status: 404, .. }) => {}
+            Err(error) => return Err(connect_error(client, error)),
+        }
+        let status = timeout_at(deadline, client.status())
+            .await
+            .map_err(|_| expired())?
+            .map_err(|error| connect_error(client, error))?;
+        if let Some(latest) = status
+            .progress
+            .into_iter()
+            .find(|latest| latest.root == *root)
+        {
+            if latest.phase == RefreshPhase::Failed {
+                return Err(format!(
+                    "indexed refresh failed for {root:?}: {}",
+                    latest.message.as_deref().unwrap_or("see daemon logs"),
+                ));
+            }
+            if progress.as_ref() != Some(&latest) {
+                deadline = Instant::now() + FIRST_SCAN_IDLE;
+                progress = Some(latest);
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub(super) struct CatchUp {
     worker: thread::JoinHandle<Result<RefreshReply, String>>,
     root: PathBuf,

@@ -99,5 +99,6 @@ streams its child records through the parent index.
 
 The current reconciliation bridge converts staged nodes into the existing
 in-memory snapshot, and the compatibility WebSocket reads complete revisions.
-Those paths still have the limits listed above. They need a disk-backed
-reconciler and a paged map consumer before large roots can bypass those limits.
+Those paths still have the limits listed above. The indexed TUI loads directory
+pages and stored rollups through the API. Larger roots need a disk-backed
+reconciler and a publication path that avoids rebuilding a complete revision.

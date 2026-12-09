@@ -390,6 +390,7 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
             root: root.clone(),
             directory: Some(first_page.entries[0].entry.id),
             after: None,
+            before: None,
             limit: 1,
             watermark: Some(first_page.watermark),
         })
@@ -540,7 +541,7 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     }
     writer
         .execute(
-            "UPDATE commits SET data = zeroblob(16777217) WHERE revision = 2",
+            "UPDATE commits SET payload_size = 16777217 WHERE revision = 2",
             [],
         )
         .unwrap();

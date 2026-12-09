@@ -572,6 +572,124 @@ impl<'a> PageChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
         }
     }
 }
+pub struct PagePreviousChildrenRow {
+    pub id: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+    pub data: Vec<u8>,
+}
+impl PagePreviousChildrenRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            parent: row.get(2)?,
+            data: row.get(3)?,
+        })
+    }
+}
+pub struct PagePreviousChildren<'a> {
+    root: &'a [u8],
+    directory: Option<i64>,
+    before: i64,
+    limit: i64,
+}
+impl TypedQuery for PagePreviousChildren<'_> {
+    const NAME: &'static str = "PagePreviousChildren";
+    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":directory", &self.directory),
+            (":before", &self.before),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PagePreviousChildren<'_> {
+    type Row = PagePreviousChildrenRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PagePreviousChildrenRow::from_row;
+}
+impl<'a> PagePreviousChildren<'a> {
+    pub const fn builder() -> PagePreviousChildrenBuilder<'a, ((), (), (), ())> {
+        PagePreviousChildrenBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PagePreviousChildrenBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Directory, Before, Limit> PagePreviousChildrenBuilder<'a, ((), Directory, Before, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PagePreviousChildrenBuilder<'a, (&'a [u8], Directory, Before, Limit)> {
+        let ((), directory, before, limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Before, Limit> PagePreviousChildrenBuilder<'a, (Root, (), Before, Limit)> {
+    pub fn directory(
+        self,
+        directory: Option<i64>,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Option<i64>, Before, Limit)> {
+        let (root, (), before, limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, Limit> PagePreviousChildrenBuilder<'a, (Root, Directory, (), Limit)> {
+    pub fn before(
+        self,
+        before: i64,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Directory, i64, Limit)> {
+        let (root, directory, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, Before> PagePreviousChildrenBuilder<'a, (Root, Directory, Before, ())> {
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> PagePreviousChildrenBuilder<'a, (Root, Directory, Before, i64)> {
+        let (root, directory, before, ()) = self.fields;
+        let _phantom = self._phantom;
+        PagePreviousChildrenBuilder {
+            fields: (root, directory, before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PagePreviousChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
+    pub fn build(self) -> PagePreviousChildren<'a> {
+        let (root, directory, before, limit) = self.fields;
+        PagePreviousChildren {
+            root,
+            directory,
+            before,
+            limit,
+        }
+    }
+}
 pub struct ListAliasesRow {
     pub id: i64,
     pub path: Vec<u8>,

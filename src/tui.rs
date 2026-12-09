@@ -13,7 +13,10 @@ mod widgets;
 pub use renderer::TerminalMapSource;
 pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_configured, run_roots_configured, run_with_vim};
+pub use terminal::{
+    INDEXED_MAP_PAGE_SIZE, run, run_configured, run_indexed_directory, run_roots_configured,
+    run_with_vim,
+};
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
 

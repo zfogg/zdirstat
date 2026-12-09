@@ -201,6 +201,7 @@ pub struct DirectoryRequest {
     /// Use None to select the indexed root itself.
     pub directory: Option<EntryId>,
     pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
     pub limit: u32,
     pub watermark: Option<Revision>,
 }
@@ -213,6 +214,7 @@ pub struct DirectoryPage {
     pub directory: IndexedEntry,
     pub children: Vec<IndexedEntry>,
     pub next: Option<EntryId>,
+    pub previous: Option<EntryId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
