@@ -4,8 +4,9 @@ use std::{
 };
 
 use crate::{
+    index::Revision,
     map::{CellRect, TerminalFrame, TileId},
-    snapshot::{EntryId, EntryKind, Snapshot},
+    snapshot::{Entry, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
 // Fit, 1.5×, 2×, 3×, 4×, 6× and 8× the map pane.
@@ -99,6 +100,309 @@ struct Page {
 struct BrowsePromotion {
     root: EntryId,
     previous_view: EntryId,
+}
+
+/// A page to fetch before changing the map's visible history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryTarget {
+    pub directory: EntryId,
+    pub selection: Option<EntryId>,
+    pub revision: Revision,
+    pub cursor: HistoryCursor,
+}
+
+/// The cursor identifying the displayed page within a directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryCursor {
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryError {
+    Empty,
+    StaleRevision,
+    MissingEntry(EntryId),
+    ReplacedEntry(EntryId),
+}
+
+#[derive(Clone)]
+struct PageIdentity {
+    id: EntryId,
+    path: std::path::PathBuf,
+    kind: EntryKind,
+    object: Option<ObjectId>,
+}
+
+impl PageIdentity {
+    fn from_entry(entry: &Entry) -> Self {
+        Self {
+            id: entry.id,
+            path: entry.path.clone(),
+            kind: entry.kind,
+            object: entry.object,
+        }
+    }
+
+    fn validate(&self, snapshot: &Snapshot) -> Result<(), HistoryError> {
+        let entry = snapshot
+            .entry(self.id)
+            .ok_or(HistoryError::MissingEntry(self.id))?;
+        if entry.path != self.path
+            || entry.kind != self.kind
+            || (self.object.is_some() && entry.object != self.object)
+        {
+            return Err(HistoryError::ReplacedEntry(self.id));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SavedPage {
+    page: Page,
+    identities: Vec<PageIdentity>,
+    cursor: HistoryCursor,
+}
+
+/// Bounded history for snapshots that contain only one indexed directory page.
+///
+/// Capture the old visible page before requesting a different one. For history
+/// navigation, fetch the target at the requested revision and call `restore`
+/// only after the page and its ancestry have arrived.
+#[derive(Default)]
+pub struct PagedHistory {
+    previous: Vec<SavedPage>,
+    next: Vec<SavedPage>,
+    cursor: HistoryCursor,
+}
+
+impl PagedHistory {
+    const LIMIT: usize = 64;
+
+    fn capture(
+        state: &MapState,
+        snapshot: &Snapshot,
+        cursor: HistoryCursor,
+    ) -> Result<SavedPage, HistoryError> {
+        let page = state.page();
+        let mut ids = vec![state.scan_root, page.root];
+        for promotion in &page.promotions {
+            ids.extend([promotion.root, promotion.previous_view]);
+        }
+        match page.view.selected {
+            Some(TileId::Entry(id)) => ids.push(id),
+            Some(TileId::Group(group)) => ids.extend([group.parent, group.anchor]),
+            None => {}
+        }
+        if let Some((TileId::Group(group), members)) = &page.group {
+            ids.extend([group.parent, group.anchor]);
+            ids.extend(members.iter().copied());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let identities = ids
+            .into_iter()
+            .map(|id| {
+                snapshot
+                    .entry(id)
+                    .map(PageIdentity::from_entry)
+                    .ok_or(HistoryError::MissingEntry(id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(SavedPage {
+            page,
+            identities,
+            cursor,
+        })
+    }
+
+    /// Set the cursor from the request associated with the displayed frame.
+    pub fn set_cursor(&mut self, cursor: HistoryCursor) {
+        self.cursor = cursor;
+    }
+
+    fn push(stack: &mut Vec<SavedPage>, page: SavedPage) {
+        if stack.len() == Self::LIMIT {
+            stack.remove(0);
+        }
+        stack.push(page);
+    }
+
+    /// Record a successful transition to another page.
+    pub fn record(&mut self, state: &MapState, snapshot: &Snapshot) -> Result<(), HistoryError> {
+        let saved = Self::capture(state, snapshot, self.cursor)?;
+        Self::push(&mut self.previous, saved);
+        self.next.clear();
+        Ok(())
+    }
+
+    /// Install a fetched page only after validating its directory against the
+    /// currently displayed snapshot and the requested revision.
+    pub fn install(
+        &mut self,
+        state: &mut MapState,
+        current: &Snapshot,
+        fetched: &Snapshot,
+        directory: EntryId,
+        requested_revision: Revision,
+        received_revision: Revision,
+    ) -> Result<(), HistoryError> {
+        if requested_revision != received_revision {
+            return Err(HistoryError::StaleRevision);
+        }
+        if fetched.root().id != state.scan_root {
+            return Err(HistoryError::ReplacedEntry(state.scan_root));
+        }
+        let scan_root = current
+            .entry(state.scan_root)
+            .ok_or(HistoryError::MissingEntry(state.scan_root))?;
+        PageIdentity::from_entry(scan_root).validate(fetched)?;
+        let original = current
+            .entry(directory)
+            .ok_or(HistoryError::MissingEntry(directory))?;
+        PageIdentity::from_entry(original).validate(fetched)?;
+        if original.kind != EntryKind::Directory {
+            return Err(HistoryError::ReplacedEntry(directory));
+        }
+        let mut promotions = state.promotions.clone();
+        if !under(fetched, directory, state.browse_root())
+            && promotions
+                .last()
+                .is_some_and(|promotion| promotion.previous_view == directory)
+        {
+            promotions.pop();
+        }
+        for promotion in &promotions {
+            for id in [promotion.root, promotion.previous_view] {
+                let entry = current.entry(id).ok_or(HistoryError::MissingEntry(id))?;
+                PageIdentity::from_entry(entry).validate(fetched)?;
+            }
+        }
+        let browse_root = promotions
+            .last()
+            .map_or(state.scan_root, |promotion| promotion.root);
+        if !under(fetched, directory, browse_root) {
+            return Err(HistoryError::ReplacedEntry(directory));
+        }
+        self.record(state, current)?;
+        let mut view = state.views.get(&directory).copied().unwrap_or_default();
+        if let Some(TileId::Entry(selected)) = view.selected {
+            let valid = current
+                .entry(selected)
+                .is_some_and(|old| PageIdentity::from_entry(old).validate(fetched).is_ok());
+            if !valid {
+                view.selected = None;
+            }
+        } else {
+            view.selected = None;
+        }
+        state.scan_root = fetched.root().id;
+        state.root = directory;
+        state.promotions = promotions;
+        state.group = None;
+        state.views.clear();
+        state.views.insert(directory, view);
+        state.previous.clear();
+        state.next.clear();
+        Ok(())
+    }
+
+    /// Discard a history target after the index confirms that it no longer exists.
+    pub fn discard(&mut self, direction: HistoryDirection) -> Result<(), HistoryError> {
+        match direction {
+            HistoryDirection::Back => self.previous.pop(),
+            HistoryDirection::Forward => self.next.pop(),
+        }
+        .map(|_| ())
+        .ok_or(HistoryError::Empty)
+    }
+
+    /// Describe the page to fetch, pinning the request to the caller's revision.
+    pub fn target(
+        &self,
+        direction: HistoryDirection,
+        revision: Revision,
+    ) -> Result<HistoryTarget, HistoryError> {
+        let saved = match direction {
+            HistoryDirection::Back => self.previous.last(),
+            HistoryDirection::Forward => self.next.last(),
+        }
+        .ok_or(HistoryError::Empty)?;
+        let selection = match saved.page.view.selected {
+            Some(TileId::Entry(id)) => Some(id),
+            Some(TileId::Group(group)) => Some(group.anchor),
+            _ => None,
+        };
+        Ok(HistoryTarget {
+            directory: saved.page.root,
+            selection,
+            revision,
+            cursor: saved.cursor,
+        })
+    }
+
+    /// Validate a fetched page before restoring history. On error the current
+    /// state and both history stacks stay unchanged.
+    pub fn restore(
+        &mut self,
+        state: &mut MapState,
+        current: &Snapshot,
+        fetched: &Snapshot,
+        direction: HistoryDirection,
+        requested: &HistoryTarget,
+        revision: Revision,
+    ) -> Result<(), HistoryError> {
+        if requested.revision != revision {
+            return Err(HistoryError::StaleRevision);
+        }
+        if fetched.root().id != state.scan_root {
+            return Err(HistoryError::ReplacedEntry(state.scan_root));
+        }
+        if self.target(direction, revision)? != *requested {
+            return Err(HistoryError::StaleRevision);
+        }
+        let saved = match direction {
+            HistoryDirection::Back => self.previous.last(),
+            HistoryDirection::Forward => self.next.last(),
+        }
+        .ok_or(HistoryError::Empty)?;
+        for identity in &saved.identities {
+            identity.validate(fetched)?;
+        }
+        let root = fetched
+            .entry(saved.page.root)
+            .ok_or(HistoryError::MissingEntry(saved.page.root))?;
+        if root.kind != EntryKind::Directory {
+            return Err(HistoryError::ReplacedEntry(root.id));
+        }
+        let current = Self::capture(state, current, self.cursor)?;
+        let saved = match direction {
+            HistoryDirection::Back => {
+                let saved = self.previous.pop().expect("validated history");
+                Self::push(&mut self.next, current);
+                saved
+            }
+            HistoryDirection::Forward => {
+                let saved = self.next.pop().expect("validated history");
+                Self::push(&mut self.previous, current);
+                saved
+            }
+        };
+        self.cursor = saved.cursor;
+        state.scan_root = fetched.root().id;
+        state.views.clear();
+        state.previous.clear();
+        state.next.clear();
+        state.restore(saved.page);
+        Ok(())
+    }
 }
 
 impl MapState {
@@ -589,4 +893,356 @@ fn center(rect: CellRect) -> (f64, f64) {
         (f64::from(rect.left) + f64::from(rect.right)) * 0.5,
         (f64::from(rect.top) + f64::from(rect.bottom)) * 0.5,
     )
+}
+
+#[cfg(test)]
+mod paged_history_tests {
+    use super::*;
+    use crate::snapshot::{ByteAttribution, ByteSizes, Bytes, Counts, Coverage, SnapshotTimes};
+    use std::{path::PathBuf, time::UNIX_EPOCH};
+
+    fn entry(id: u64, parent: Option<u64>, path: &str, kind: EntryKind) -> Entry {
+        let bytes = ByteSizes {
+            apparent: Bytes::Known(1),
+            allocated: Bytes::Known(1),
+        };
+        Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path: PathBuf::from(path),
+            kind,
+            object: Some(ObjectId {
+                volume: 1,
+                file: u128::from(id),
+            }),
+            observed_bytes: bytes,
+            subtree_bytes: bytes,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Complete,
+            stale: false,
+        }
+    }
+
+    fn page(children: impl IntoIterator<Item = Entry>) -> Snapshot {
+        let root = entry(1, None, "root", EntryKind::Directory);
+        Snapshot::new(
+            root.id,
+            std::iter::once(root).chain(children),
+            SnapshotTimes {
+                started_at: UNIX_EPOCH,
+                finished_at: UNIX_EPOCH,
+                reference_at: UNIX_EPOCH,
+            },
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn history_refetches_evicted_pages_without_drawing_a_missing_root() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let file = entry(3, Some(2), "root/dir/file", EntryKind::File);
+        let outer = page([directory.clone()]);
+        let inner = page([directory.clone(), file.clone()]);
+        let mut state = MapState::new(&outer);
+        state.select(TileId::Entry(directory.id));
+        state.viewport_mut().zoom(true, (0.5, 0.5));
+        let viewport = state.viewport();
+        let mut history = PagedHistory::default();
+        history
+            .install(
+                &mut state,
+                &outer,
+                &inner,
+                directory.id,
+                Revision(7),
+                Revision(7),
+            )
+            .unwrap();
+        state.select(TileId::Entry(file.id));
+        let target = history.target(HistoryDirection::Back, Revision(7)).unwrap();
+        assert_eq!(target.directory, outer.root().id);
+        history
+            .restore(
+                &mut state,
+                &inner,
+                &outer,
+                HistoryDirection::Back,
+                &target,
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.root(), outer.root().id);
+        assert_eq!(state.selection(), Some(TileId::Entry(directory.id)));
+        assert_eq!(state.viewport(), viewport);
+        let target = history
+            .target(HistoryDirection::Forward, Revision(7))
+            .unwrap();
+        assert_eq!(target.selection, Some(file.id));
+        assert_eq!(
+            history.restore(
+                &mut state,
+                &outer,
+                &inner,
+                HistoryDirection::Forward,
+                &target,
+                Revision(8)
+            ),
+            Err(HistoryError::StaleRevision)
+        );
+        let mut replacement = file.clone();
+        replacement.object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        assert_eq!(
+            history.restore(
+                &mut state,
+                &outer,
+                &page([directory.clone(), replacement]),
+                HistoryDirection::Forward,
+                &target,
+                Revision(7)
+            ),
+            Err(HistoryError::ReplacedEntry(file.id))
+        );
+        assert_eq!(
+            history.restore(
+                &mut state,
+                &outer,
+                &page([directory.clone()]),
+                HistoryDirection::Forward,
+                &target,
+                Revision(7)
+            ),
+            Err(HistoryError::MissingEntry(file.id))
+        );
+        assert_eq!(state.root(), outer.root().id);
+        history
+            .restore(
+                &mut state,
+                &outer,
+                &inner,
+                HistoryDirection::Forward,
+                &target,
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.root(), directory.id);
+        assert_eq!(state.selection(), Some(TileId::Entry(file.id)));
+    }
+
+    #[test]
+    fn stale_deleted_and_replaced_entries_do_not_mutate_state() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let outer = page([directory.clone()]);
+        let mut state = MapState::new(&outer);
+        let mut history = PagedHistory::default();
+        let empty = page([]);
+        assert_eq!(
+            history.install(
+                &mut state,
+                &outer,
+                &outer,
+                directory.id,
+                Revision(2),
+                Revision(3)
+            ),
+            Err(HistoryError::StaleRevision)
+        );
+        assert_eq!(
+            history.install(
+                &mut state,
+                &outer,
+                &empty,
+                directory.id,
+                Revision(2),
+                Revision(2)
+            ),
+            Err(HistoryError::MissingEntry(directory.id))
+        );
+        let mut replacement = directory.clone();
+        replacement.object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        assert_eq!(
+            history.install(
+                &mut state,
+                &outer,
+                &page([replacement]),
+                directory.id,
+                Revision(2),
+                Revision(2)
+            ),
+            Err(HistoryError::ReplacedEntry(directory.id))
+        );
+        assert_eq!(state.root(), outer.root().id);
+        assert_eq!(
+            history.target(HistoryDirection::Back, Revision(2)),
+            Err(HistoryError::Empty)
+        );
+    }
+
+    #[test]
+    fn same_directory_pages_keep_history_bounded_beyond_256_entries() {
+        let children: Vec<_> = (0..300)
+            .map(|n| entry(n + 2, Some(1), &format!("root/file{n}"), EntryKind::File))
+            .collect();
+        let first = page(children[..256].iter().cloned());
+        let second = page(children[256..].iter().cloned());
+        let mut state = MapState::new(&first);
+        state.select(TileId::Entry(children[10].id));
+        let mut history = PagedHistory::default();
+        history
+            .install(
+                &mut state,
+                &first,
+                &second,
+                EntryId(1),
+                Revision(5),
+                Revision(5),
+            )
+            .unwrap();
+        assert_eq!(state.selection(), None);
+        let second_cursor = HistoryCursor {
+            after: Some(children[255].id),
+            before: None,
+        };
+        history.set_cursor(second_cursor);
+        state.select(TileId::Entry(children[299].id));
+        let target = history.target(HistoryDirection::Back, Revision(5)).unwrap();
+        assert_eq!(target.cursor, HistoryCursor::default());
+        history
+            .restore(
+                &mut state,
+                &second,
+                &first,
+                HistoryDirection::Back,
+                &target,
+                Revision(5),
+            )
+            .unwrap();
+        assert_eq!(state.selection(), Some(TileId::Entry(children[10].id)));
+        let target = history
+            .target(HistoryDirection::Forward, Revision(5))
+            .unwrap();
+        assert_eq!(target.cursor, second_cursor);
+        for _ in 0..100 {
+            history.record(&state, &first).unwrap();
+        }
+        assert_eq!(history.previous.len(), PagedHistory::LIMIT);
+    }
+
+    #[test]
+    fn promoted_browse_root_survives_page_navigation() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let child = entry(3, Some(2), "root/dir/child", EntryKind::Directory);
+        let outer = page([directory.clone()]);
+        let inner = page([directory.clone(), child.clone()]);
+        let nested = page([
+            directory.clone(),
+            child.clone(),
+            entry(4, Some(3), "root/dir/child/file", EntryKind::File),
+        ]);
+        let mut state = MapState::new(&outer);
+        assert!(state.promote(&outer, directory.id));
+        let mut history = PagedHistory::default();
+        history
+            .install(
+                &mut state,
+                &inner,
+                &nested,
+                child.id,
+                Revision(7),
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.browse_root(), directory.id);
+        let target = history.target(HistoryDirection::Back, Revision(7)).unwrap();
+        history
+            .restore(
+                &mut state,
+                &nested,
+                &inner,
+                HistoryDirection::Back,
+                &target,
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.root(), directory.id);
+        assert_eq!(state.browse_root(), directory.id);
+        history
+            .install(
+                &mut state,
+                &inner,
+                &outer,
+                EntryId(1),
+                Revision(7),
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.root(), EntryId(1));
+        assert_eq!(state.browse_root(), EntryId(1));
+    }
+
+    #[test]
+    fn history_preserves_a_group_selection_for_layout_reconciliation() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let outer = page([directory.clone()]);
+        let inner = page([
+            directory.clone(),
+            entry(3, Some(2), "root/dir/file", EntryKind::File),
+        ]);
+        let group = crate::map::GroupId {
+            parent: EntryId(1),
+            anchor: directory.id,
+        };
+        let mut state = MapState::new(&outer);
+        state.select(TileId::Group(group));
+        let mut history = PagedHistory::default();
+        history
+            .install(
+                &mut state,
+                &outer,
+                &inner,
+                directory.id,
+                Revision(7),
+                Revision(7),
+            )
+            .unwrap();
+        let target = history.target(HistoryDirection::Back, Revision(7)).unwrap();
+        assert_eq!(target.selection, Some(group.anchor));
+        history
+            .restore(
+                &mut state,
+                &inner,
+                &outer,
+                HistoryDirection::Back,
+                &target,
+                Revision(7),
+            )
+            .unwrap();
+        assert_eq!(state.selection(), Some(TileId::Group(group)));
+    }
+
+    #[test]
+    fn history_retains_cursor_when_no_tile_is_selected() {
+        let snapshot = page([]);
+        let state = MapState::new(&snapshot);
+        let mut history = PagedHistory::default();
+        let cursor = HistoryCursor {
+            after: Some(EntryId(256)),
+            before: None,
+        };
+        history.set_cursor(cursor);
+        history.record(&state, &snapshot).unwrap();
+        let target = history.target(HistoryDirection::Back, Revision(1)).unwrap();
+        assert_eq!(target.selection, None);
+        assert_eq!(target.cursor, cursor);
+    }
 }
