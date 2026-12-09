@@ -1245,6 +1245,19 @@ fn event_loop<R: FrameSource>(
                 )
             {
                 map.input.set_pages_available(true);
+                if map.remote_types
+                    && map.types.as_ref().is_none_or(|panel| {
+                        let scope = panel.index().scope();
+                        scope.revision != Some(revision)
+                            || scope.root != browse.id
+                            || scope.browse_path != browse.path
+                            || scope.browse_object != browse.object
+                            || scope.source != map.snapshot.root().path
+                            || scope.source_object != map.snapshot.root().object
+                    })
+                {
+                    map.remote_types_ready = false;
+                }
                 if let Some(tree) = &mut map.remote_tree {
                     if tree.revision() != revision {
                         let _ = tree.reset_revision(browse, revision);
