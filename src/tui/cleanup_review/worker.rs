@@ -44,6 +44,8 @@ pub struct MixedWorkerConfig {
     pub reason: Box<dyn Fn(&InventoryEntry) -> String + Send>,
     #[cfg(test)]
     pub test_remove: Option<TestRemove>,
+    #[cfg(test)]
+    pub test_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Frozen disk-backed marks, or an already-owned in-memory selection.
@@ -66,6 +68,8 @@ pub struct UnstagedMixedWorkerConfig {
     pub reason: Box<dyn Fn(&InventoryEntry) -> String + Send>,
     #[cfg(test)]
     pub test_remove: Option<TestRemove>,
+    #[cfg(test)]
+    pub test_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub enum MixedWorkerReply {
@@ -245,10 +249,27 @@ async fn run(
             return;
         }
     };
+    #[cfg(test)]
+    let probe = config.test_probe.clone();
+    let is_cancelled = || {
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe();
+        }
+        *cancelled.borrow()
+    };
     let estimate = plan
         .as_ref()
-        .and_then(|p| p.filesystem().reclaim_estimate().ok())
+        .and_then(|p| {
+            p.filesystem()
+                .reclaim_estimate_cancellable(&is_cancelled)
+                .ok()
+        })
         .unwrap_or(Bytes::Unknown);
+    if *cancelled.borrow() {
+        close(&config.client, &config.session, &replies).await;
+        return;
+    }
     let widget = IndexedCleanupReview::from_mixed_plan(plan.as_ref().unwrap(), estimate);
     let widget = match widget {
         Ok(widget) => widget,
@@ -346,8 +367,11 @@ async fn run(
                 let changed = plan.take().unwrap().with_mode(mode);
                 let estimate = changed
                     .filesystem()
-                    .reclaim_estimate()
+                    .reclaim_estimate_cancellable(&is_cancelled)
                     .unwrap_or(Bytes::Unknown);
+                if *cancelled.borrow() {
+                    break;
+                }
                 plan = Some(changed);
                 let _ = replies.send(MixedWorkerReply::Mode {
                     review_id: id,
@@ -364,7 +388,8 @@ async fn run(
                 && plan.as_ref().is_some_and(|p| p.filesystem().mode() == mode) =>
             {
                 let current = plan.take().unwrap();
-                match current.confirm(mode.confirmation()) {
+                match current.confirm_cancellable(mode.confirmation(), &is_cancelled) {
+                    Err(_) if *cancelled.borrow() => break,
                     Err(rejected) => {
                         plan = Some(*rejected);
                         let _ = replies.send(MixedWorkerReply::Failed {
@@ -437,7 +462,8 @@ async fn close(
 
 async fn close_session(client: &Client, session: &SelectionSession) -> Option<String> {
     match tokio::time::timeout(Duration::from_secs(5), client.selection_close(session)).await {
-        Ok(Ok(_)) => None,
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("selection close was not confirmed".into()),
         Ok(Err(error)) => Some(error.to_string()),
         Err(_) => Some("selection close timed out".into()),
     }
@@ -631,6 +657,8 @@ async fn stage(
         reason,
         #[cfg(test)]
         test_remove,
+        #[cfg(test)]
+        test_probe,
     } = config;
     let frozen = match docker {
         MixedDockerInput::Frozen(frozen)
@@ -674,7 +702,7 @@ async fn stage(
     )
     .await
     .map_err(|_| "selection start timed out; remote stage ownership is unknown".to_owned())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("selection start failed; remote stage ownership is unknown: {e}"))?;
     let staged: Result<SelectionResult, String> = async {
         let mut offset = 0;
         while offset < count {
@@ -744,6 +772,8 @@ async fn stage(
             reason,
             #[cfg(test)]
             test_remove,
+            #[cfg(test)]
+            test_probe,
         })),
         result => {
             if let Err(error) = result
@@ -846,6 +876,63 @@ mod tests {
             .await
             .unwrap();
         let summary = client.selection_finish(&session).await.unwrap();
+        let cancel_session = client
+            .selection_start(&SelectionStart {
+                root: root.clone(),
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: cancel_session.session.clone(),
+                offset: 0,
+                marks: vec![selection_mark.clone()],
+            })
+            .await
+            .unwrap();
+        let cancel_summary = client.selection_finish(&cancel_session).await.unwrap();
+        let mut cancel_docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        cancel_docker
+            .append(&[DockerObject::dangling_test_image("cancel-fixture")])
+            .unwrap();
+        cancel_docker.freeze(1).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_probe, barrier_probe, count_probe) =
+            (entered.clone(), barrier.clone(), count.clone());
+        let cancel_worker = MixedReviewWorker::start(MixedWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            session: cancel_session.clone(),
+            summary: cancel_summary,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker: cancel_docker,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: None,
+            test_probe: Some(Arc::new(move || {
+                if count_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    entered_probe.notify_one();
+                    barrier_probe.wait();
+                }
+            })),
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        cancel_worker.cancel();
+        barrier.wait();
+        match next(&cancel_worker).await {
+            MixedWorkerReply::Closed { error: None } => (),
+            _ => panic!("expected cancelled local review to close"),
+        }
+        assert!(client.selection_close(&cancel_session).await.is_err());
+        assert!(file.exists());
         let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
         let marks: Vec<_> = (0..130)
             .map(|n| DockerObject::dangling_test_image(&format!("fixture-{n}")))
@@ -865,6 +952,7 @@ mod tests {
             refresh: Box::new(|_| Ok(())),
             reason: Box::new(|_| "selected".into()),
             test_remove: None,
+            test_probe: None,
         })
         .unwrap();
         let mut widget = match next(&worker).await {
@@ -944,6 +1032,7 @@ mod tests {
                 removed_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::cleanup::CleanupOutcome::Removed
             })),
+            test_probe: None,
         })
         .unwrap();
         let mut widget = match next(&staged).await {
@@ -1110,6 +1199,7 @@ mod tests {
             refresh: Box::new(|_| Ok(())),
             reason: Box::new(|_| "selected".into()),
             test_remove: None,
+            test_probe: None,
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), arrived.notified())
@@ -1121,6 +1211,32 @@ mod tests {
             _ => panic!("expected clean stage close"),
         }
         assert!(closed.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_close_is_reported() {
+        let routes = axum::Router::new().route(
+            "/v1/selection/close",
+            axum::routing::post(|| async { axum::Json(false) }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let session = SelectionSession {
+            session: "fixture".into(),
+        };
+        assert_eq!(
+            close_session(&client, &session).await.as_deref(),
+            Some("selection close was not confirmed")
+        );
         server.abort();
     }
 }
