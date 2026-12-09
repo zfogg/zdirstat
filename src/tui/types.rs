@@ -140,6 +140,7 @@ impl TypeRecovery {
         panel.unresolved_marks = self.unresolved_count();
     }
 
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
     pub(super) fn marked_scopes(
         &self,
     ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
@@ -265,6 +266,7 @@ impl TypePanel {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
     }
 
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
     pub(super) fn marked_scopes(
         &self,
     ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
