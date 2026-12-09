@@ -1671,6 +1671,106 @@ mod paged_host_races {
     }
 
     #[test]
+    fn saved_source_waits_for_matching_replay_and_eviction_is_unresolved() {
+        use super::saved_sources::{ReturnError, SavedSource, SavedSources};
+        use crate::tui::{HistoryError, MapState, PagedHistory, paged_projection::IdentityChange};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let make = |root: PathBuf, revision| {
+            let snapshot = Arc::new(
+                Snapshot::new(
+                    EntryId(1),
+                    [entry(1, None, root.to_str().unwrap(), EntryKind::Directory)],
+                    SnapshotTimes {
+                        started_at: UNIX_EPOCH,
+                        finished_at: UNIX_EPOCH,
+                        reference_at: UNIX_EPOCH,
+                    },
+                    ByteAttribution::OncePerObject,
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            let mut page = Arc::try_unwrap(frame(&snapshot, EntryId(1), revision))
+                .ok()
+                .unwrap();
+            page.request.root = root;
+            page.effective_request = page.request.clone();
+            let state = MapState::new(&snapshot);
+            (Arc::new(page), state)
+        };
+        let (page, state) = make(root.clone(), 7);
+        let (feed, _, _) = PagedFeed::fixture(page.request.clone());
+        let mut saved = SavedSource::capture(
+            page.clone(),
+            state,
+            PagedHistory::default(),
+            Revision(7),
+            Vec::new(),
+            0,
+            false,
+        );
+        let token = saved.offer(&feed).unwrap();
+        let mut pending = view(page.clone());
+        pending.observed = Some(Revision(7));
+        assert!(!saved.observe(&feed, &pending));
+        pending.interest_ready = Some(token);
+        assert!(saved.observe(&feed, &pending));
+        pending.identity_changes.push(IdentityChange {
+            id: EntryId(1),
+            disappeared: true,
+            replaced: false,
+            moved: false,
+            unresolved: false,
+        });
+        assert!(!saved.observe(&feed, &pending));
+        pending.identity_changes.clear();
+        assert!(
+            !saved.observe(&feed, &pending),
+            "invalidation must remain sticky"
+        );
+        assert!(matches!(saved.offer(&feed), Err(ReturnError::Missing)));
+        let mut sources = SavedSources::default();
+        for n in 0..17 {
+            let (page, state) = make(root.join(n.to_string()), 7);
+            let saved = SavedSource::capture(
+                page,
+                state,
+                PagedHistory::default(),
+                Revision(7),
+                Vec::new(),
+                0,
+                false,
+            );
+            let evicted = sources.save(saved);
+            if n == 16 {
+                assert_eq!(evicted, Some(root.join("0")));
+            } else {
+                assert!(evicted.is_none());
+            }
+        }
+        assert!(matches!(
+            sources.get_mut(&root.join("0")),
+            Err(ReturnError::Missing)
+        ));
+        assert!(sources.get_mut(&root.join("16")).is_ok());
+        let (page, state) = make(root, 8);
+        let mut stale = SavedSource::capture(
+            page,
+            state,
+            PagedHistory::default(),
+            Revision(7),
+            Vec::new(),
+            0,
+            false,
+        );
+        assert!(matches!(
+            stale.offer(&feed),
+            Err(ReturnError::Evidence(HistoryError::StaleRevision))
+        ));
+    }
+
+    #[test]
     fn offered_source_baseline_requires_exact_source_page_and_watermark() {
         use crate::tui::paged_interest::{InterestFence, InterestSnapshot};
         let temp = tempfile::tempdir().unwrap();

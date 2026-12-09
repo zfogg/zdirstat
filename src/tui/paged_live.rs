@@ -1189,20 +1189,14 @@ impl PagedFeed {
 
     /// Offer the exact host-retained page and its captured interests together.
     /// The worker validates the baseline and otherwise enters unresolved recovery.
-    #[expect(
-        dead_code,
-        reason = "Source switching remains disabled until the host return path is wired"
-    )]
     pub fn offer_saved_baseline(
         &self,
         frame: Arc<PagedSnapshot>,
         entries: Vec<crate::snapshot::Entry>,
         unresolved_marks: usize,
         unresolved_quarantined: bool,
-    ) -> bool {
-        let Some(token) = self.fence.advance() else {
-            return false;
-        };
+    ) -> Option<InterestToken> {
+        let token = self.fence.advance()?;
         let source = frame.snapshot.root().path.clone();
         let displayed = frame.page.watermark;
         let page = frame.request.clone();
@@ -1216,7 +1210,7 @@ impl PagedFeed {
             unresolved_marks,
             unresolved_quarantined,
         }));
-        true
+        Some(token)
     }
 
     pub fn poll_stage(&mut self) -> bool {

@@ -65,6 +65,12 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 #[cfg(test)]
 mod tests;
 
+#[expect(
+    dead_code,
+    reason = "Indexed source switching remains disabled until return replay is integrated"
+)]
+mod saved_sources;
+
 #[derive(Default)]
 struct Workspace {
     client: Option<Client>,
