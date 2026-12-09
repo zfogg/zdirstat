@@ -628,11 +628,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 details.extend_from_slice(selection);
                 details.push(String::new());
             }
+            let times = self.snapshot.times();
+            timestamp(&mut info, "Age reference", Some(times.reference_at), now);
             field(&mut info, "Scan root", root_path);
             field(&mut info, "Selected path", path);
             field(&mut info, "Directory coverage", current.coverage.as_str());
-            let times = self.snapshot.times();
-            timestamp(&mut info, "Age reference", Some(times.reference_at), now);
             timestamp(&mut info, "Scan finished", Some(times.finished_at), now);
             field(
                 &mut info,

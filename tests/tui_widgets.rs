@@ -859,11 +859,11 @@ fn multiple_roots_keep_relative_selection_and_independent_navigation() {
             format!("{}/3 [ ]  {}", index + 1, root.root().path.display())
         );
         for code in [
-            KeyCode::Tab,
+            KeyCode::Char('e'),
             KeyCode::Down,
             KeyCode::Down,
             KeyCode::Enter,
-            KeyCode::Tab,
+            KeyCode::Char('e'),
             KeyCode::Enter,
         ] {
             app.event(key(code), area, 2.0).unwrap();
