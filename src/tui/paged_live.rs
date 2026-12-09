@@ -1,0 +1,260 @@
+use std::{collections::BTreeMap, io, sync::Arc, thread, time::Duration};
+
+use tokio::{runtime::Builder, sync::watch, time};
+
+use crate::{
+    api::{Client, DirectoryPage, DirectoryRequest, Query, QueryRequest, StreamEvent},
+    index::IndexedEntry,
+    snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
+};
+
+use super::FrameError;
+
+/// One directory page and its ancestry, read at the same global watermark.
+pub(super) struct PagedSnapshot {
+    pub snapshot: Snapshot,
+    pub page: DirectoryPage,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct PagedView {
+    pub frame: Option<Arc<PagedSnapshot>>,
+    pub connected: bool,
+    pub refreshing: bool,
+    pub problem: Option<String>,
+}
+
+pub(super) struct PagedFeed {
+    pub view: watch::Receiver<PagedView>,
+    request: watch::Sender<DirectoryRequest>,
+    stop: Option<watch::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl PagedFeed {
+    pub fn start(
+        client: Client,
+        request: DirectoryRequest,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        let (request, requests) = watch::channel(request);
+        let (updates, view) = watch::channel(PagedView::default());
+        let (stop, mut stopped) = watch::channel(());
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let worker = thread::Builder::new()
+            .name("zdirstat-paged-live".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = stopped.changed() => {}
+                        _ = follow(client, requests, updates, interval) => {}
+                    }
+                });
+            })?;
+        Ok(Self {
+            view,
+            request,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn navigate(&self, request: DirectoryRequest) {
+        self.request.send_replace(request);
+    }
+}
+
+impl Drop for PagedFeed {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) async fn follow(
+    client: Client,
+    mut requests: watch::Receiver<DirectoryRequest>,
+    updates: watch::Sender<PagedView>,
+    interval: Duration,
+) {
+    let mut view = PagedView::default();
+    let mut next_load = time::Instant::now();
+    loop {
+        let mut request = requests.borrow_and_update().clone();
+        request.watermark = None;
+        view.refreshing = true;
+        updates.send_replace(view.clone());
+        let result = tokio::select! {
+            changed = requests.changed() => {
+                if changed.is_err() { return; }
+                continue;
+            }
+            result = async {
+                time::sleep_until(next_load).await;
+                fetch(&client, request).await
+            } => result,
+        };
+        let frame = match result {
+            Ok(frame) => Arc::new(frame),
+            Err(error) => {
+                view.connected = false;
+                view.problem = Some(error.to_string());
+                updates.send_replace(view.clone());
+                tokio::select! {
+                    changed = requests.changed() => if changed.is_err() { return; },
+                    _ = time::sleep(Duration::from_millis(500)) => {}
+                }
+                continue;
+            }
+        };
+        let revision = frame.page.watermark;
+        view.frame = Some(frame);
+        view.refreshing = false;
+        view.problem = None;
+        updates.send_replace(view.clone());
+        next_load = time::Instant::now() + interval;
+        let mut stream = match client.subscribe(revision).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                view.connected = false;
+                view.problem = Some(error.to_string());
+                updates.send_replace(view.clone());
+                time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        loop {
+            let event = tokio::select! {
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    break;
+                }
+                event = stream.recv() => event,
+            };
+            match event {
+                Ok(StreamEvent::Ready { watermark }) => {
+                    view.connected = true;
+                    view.refreshing = watermark.0 > revision.0;
+                    view.problem = None;
+                    updates.send_replace(view.clone());
+                }
+                Ok(StreamEvent::Progress { .. }) => {}
+                Ok(StreamEvent::Commit { .. } | StreamEvent::Resnapshot { .. }) => break,
+                Err(error) => {
+                    view.connected = false;
+                    view.problem = Some(error.to_string());
+                    updates.send_replace(view.clone());
+                    time::sleep(Duration::from_millis(500)).await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn fetch(
+    client: &Client,
+    mut request: DirectoryRequest,
+) -> Result<PagedSnapshot, FrameError> {
+    // A commit can land between the directory read and its ancestry read.
+    // Retry with a fresh watermark without mixing data from the two reads.
+    for _ in 0..3 {
+        let mut page = match client.directory(&request).await {
+            Err(error) if error.watermark_changed() => {
+                request.watermark = None;
+                continue;
+            }
+            result => result?,
+        };
+        // A deletion can empty a formerly valid last page. Keep the user in
+        // the nearest surviving page instead of stranding them with no cursor
+        // or previous-page token. Pin the fallback to the same watermark.
+        if page.children.is_empty()
+            && let Some(anchor) = request.after
+        {
+            let mut previous = request.clone();
+            previous.after = None;
+            previous.before = Some(anchor);
+            previous.watermark = Some(page.watermark);
+            page = match client.directory(&previous).await {
+                Err(error) if error.watermark_changed() => {
+                    request.watermark = None;
+                    continue;
+                }
+                result => result?,
+            };
+            if page.children.len() < request.limit as usize && page.previous.is_none() {
+                previous.before = None;
+                page = match client.directory(&previous).await {
+                    Err(error) if error.watermark_changed() => {
+                        request.watermark = None;
+                        continue;
+                    }
+                    result => result?,
+                };
+            }
+        }
+        let query = QueryRequest {
+            root: request.root.clone(),
+            watermark: Some(page.watermark),
+            query: Query::Ancestry {
+                id: page.directory.entry.id,
+            },
+        };
+        let ancestors = match client.query(&query).await {
+            Err(error) if error.watermark_changed() => {
+                request.watermark = None;
+                continue;
+            }
+            result => result?,
+        };
+        let snapshot = projection(&page, ancestors.entries)?;
+        return Ok(PagedSnapshot { snapshot, page });
+    }
+    Err("indexed directory changed repeatedly while loading its page".into())
+}
+
+fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snapshot, FrameError> {
+    let root = ancestors
+        .iter()
+        .find(|entry| entry.entry.parent.is_none())
+        .ok_or("indexed directory ancestry has no root")?
+        .entry
+        .id;
+    let mut entries = BTreeMap::new();
+    for indexed in ancestors
+        .into_iter()
+        .chain(std::iter::once(page.directory.clone()))
+        .chain(page.children.iter().cloned())
+    {
+        entries.insert(indexed.entry.id, indexed);
+    }
+    let ages: Vec<(EntryId, IndexedAge)> = entries
+        .values()
+        .filter(|entry| entry.entry.kind == crate::snapshot::EntryKind::Directory)
+        .map(|entry| {
+            (
+                entry.entry.id,
+                IndexedAge {
+                    modified: entry.newest_file_mtime,
+                    created: entry.earliest_file_birth,
+                },
+            )
+        })
+        .collect();
+    let reference = page.reference_at;
+    Ok(Snapshot::new(
+        root,
+        entries.into_values().map(|entry| entry.entry),
+        SnapshotTimes {
+            started_at: reference,
+            finished_at: reference,
+            reference_at: reference,
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )?
+    .with_indexed_ages(ages))
+}

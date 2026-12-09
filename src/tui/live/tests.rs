@@ -92,6 +92,159 @@ fn renderer() -> TerminalMapSource {
     })
 }
 
+#[tokio::test]
+async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
+    use crate::api::DirectoryRequest;
+    use crate::tui::paged_live;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    for number in 0..257 {
+        fs::write(root.join("nested").join(format!("file-{number:03}")), b"a").unwrap();
+    }
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let nested = db
+        .read()
+        .unwrap()
+        .by_path(&root, &root.join("nested"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
+    let api = Api::new(db.clone(), Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut request = DirectoryRequest {
+        root: root.clone(),
+        directory: Some(nested),
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let first = paged_live::fetch(&client, request.clone()).await.unwrap();
+    assert_eq!(first.page.children.len(), 256);
+    assert_eq!(first.snapshot.root().path, root);
+    assert_eq!(first.snapshot.children(nested).count(), 256);
+    request.after = first.page.next;
+    request.watermark = Some(first.page.watermark);
+    let last_request = request.clone();
+    let last = paged_live::fetch(&client, request.clone()).await.unwrap();
+    assert_eq!(last.page.children.len(), 1);
+    assert!(last.page.previous.is_some());
+    let mut feed =
+        paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
+            .unwrap();
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            if view.borrow_and_update().connected
+                && view
+                    .borrow()
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.children.len() == 1)
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    fs::write(root.join("nested/new-file"), b"new").unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    api.publish(
+        &db.commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(updated.page.watermark.0 > last.page.watermark.0);
+    assert_eq!(updated.snapshot.root().path, root);
+    assert_eq!(updated.snapshot.children(nested).count(), 2);
+    time::timeout(WAIT, async {
+        loop {
+            if view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| {
+                    frame.page.watermark == updated.page.watermark && frame.page.children.len() == 2
+                })
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let current = view.borrow().frame.as_ref().unwrap().page.clone();
+    let previous = DirectoryRequest {
+        root: root.clone(),
+        directory: Some(nested),
+        after: None,
+        before: current.previous,
+        limit: 256,
+        watermark: Some(current.watermark),
+    };
+    feed.navigate(previous);
+    let view = &mut feed.view;
+    time::timeout(WAIT, async {
+        loop {
+            if view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| {
+                    frame.page.watermark == updated.page.watermark
+                        && frame.page.children.len() == 256
+                })
+            {
+                break;
+            }
+            view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(root.join("nested/file-256")).unwrap();
+    fs::remove_file(root.join("nested/new-file")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    api.publish(
+        &db.commit(&[update])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let fallback = paged_live::fetch(&client, last_request).await.unwrap();
+    assert_eq!(fallback.page.children.len(), 256);
+    assert!(fallback.page.watermark.0 > updated.page.watermark.0);
+    drop(feed);
+    server.abort();
+}
+
 #[test]
 fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     let (_temp, root, _, snapshot) = indexed_tree();

@@ -12,6 +12,8 @@ pub mod input;
 mod live;
 mod map_input;
 mod native_open;
+#[cfg(test)]
+mod paged_live;
 pub mod panels;
 mod renderer;
 mod search;
