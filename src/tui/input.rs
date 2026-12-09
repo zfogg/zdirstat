@@ -49,6 +49,7 @@ pub enum Action {
     FocusNext,
     FocusPrevious,
     Activate,
+    PromoteRoot,
     Escape,
     Quit,
     ToggleHelp,
@@ -179,6 +180,8 @@ const TOGGLE_HELP: Binding =
 const ESCAPE: Binding = binding!(Escape, "Back / close", "Esc" => [key(Esc)]);
 const LEAVE_INSERT: Binding = binding!(Escape, "Return to normal mode", "Esc" => [key(Esc)]);
 const ACTIVATE: Binding = binding!(Activate, "Open / select", "Enter" => [key(Enter)]);
+const PROMOTE_ROOT: Binding =
+    binding!(PromoteRoot, "Use directory as browse root", "Shift+Enter" => [shift(Enter)]);
 const FOCUS_NEXT: Binding = binding!(FocusNext, "Next field", "Tab" => [key(Tab)]);
 const FOCUS_PREVIOUS: Binding =
     binding!(FocusPrevious, "Previous field", "Shift+Tab" => [shift(BackTab)]);
@@ -257,6 +260,7 @@ const PANE_ACTIONS: &[Binding] = &[
     DETAILS,
 ];
 const TREE: &[Binding] = &[
+    PROMOTE_ROOT,
     binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
     binding!(CollapseTree, "Collapse directory recursively", "_" => [key(Char('_'))]),
@@ -273,6 +277,7 @@ const MAP: &[Binding] = &[
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
     REVIEW_MARKS,
+    PROMOTE_ROOT,
     DETAILS,
     ENTRIES,
 ];

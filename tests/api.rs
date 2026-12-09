@@ -267,9 +267,8 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
             .any(|entry| entry.path.file_name() == Some(native_name.as_os_str()))
     );
 
-    // Add a path while no stream is subscribed. The TUI reaches its terminal gate
-    // through the same indexed path and delivers its catch-up request even
-    // when invoked without an interactive console.
+    // Add a path while no stream is subscribed. A redirected TUI fails the
+    // terminal check before starting its live worker.
     fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
     let tui = binary(dir)
         .args(["--indexed", "--tui", "--endpoint", &endpoint])
@@ -277,6 +276,10 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&tui.stderr).contains("interactive terminal"));
+    assert!(matches!(
+        client.refresh(&root).await.unwrap(),
+        RefreshReply::Queued | RefreshReply::AlreadyPending
+    ));
 
     let mut contender = binary(dir);
     start(&mut contender);

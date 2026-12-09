@@ -76,6 +76,7 @@ struct DirectoryView {
 pub struct MapState {
     root: EntryId,
     views: HashMap<EntryId, DirectoryView>,
+    promotions: Vec<(EntryId, EntryId)>,
 }
 
 impl MapState {
@@ -84,6 +85,7 @@ impl MapState {
         Self {
             root,
             views: HashMap::from([(root, DirectoryView::default())]),
+            promotions: Vec::new(),
         }
     }
 
@@ -163,6 +165,16 @@ impl MapState {
             })
             .collect();
         self.views.entry(self.root).or_default();
+        self.promotions = self
+            .promotions
+            .iter()
+            .filter_map(|&(from, to)| {
+                let from = remap(from)?;
+                let to = remap(to)?;
+                (from.id != to.id && to.path.starts_with(&from.path)).then_some((from.id, to.id))
+            })
+            .collect();
+        self.prune_promotions(after);
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -209,10 +221,27 @@ impl MapState {
     }
 
     pub fn back(&mut self, snapshot: &Snapshot) -> bool {
+        if let Some(&(from, to)) = self.promotions.last()
+            && to == self.root
+        {
+            self.promotions.pop();
+            return self.go_to_ancestor(snapshot, from);
+        }
         snapshot
             .entry(self.root)
             .and_then(|entry| entry.parent)
             .is_some_and(|parent| self.go_to_ancestor(snapshot, parent))
+    }
+
+    pub(super) fn promote(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
+        let previous = self.root;
+        let selection = self.selection();
+        if !self.open_directory(snapshot, id) {
+            return false;
+        }
+        self.views.get_mut(&previous).unwrap().selected = selection;
+        self.promotions.push((previous, id));
+        true
     }
 
     pub(super) fn jump(&mut self, snapshot: &Snapshot, id: EntryId) {
@@ -228,6 +257,7 @@ impl MapState {
                 self.select(TileId::Entry(id));
             }
         }
+        self.prune_promotions(snapshot);
     }
 
     pub fn go_to_ancestor(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
@@ -239,11 +269,21 @@ impl MapState {
                     ..DirectoryView::default()
                 });
                 self.root = parent;
+                self.prune_promotions(snapshot);
                 return true;
             }
             child = parent;
         }
         false
+    }
+
+    fn prune_promotions(&mut self, snapshot: &Snapshot) {
+        let root = snapshot.entry(self.root).unwrap();
+        self.promotions.retain(|(_, to)| {
+            snapshot
+                .entry(*to)
+                .is_some_and(|entry| root.path.starts_with(&entry.path))
+        });
     }
 
     fn current(&mut self) -> &mut DirectoryView {

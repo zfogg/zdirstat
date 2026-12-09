@@ -107,8 +107,7 @@ fn combined_cohorts_and_tree_marks_share_one_frozen_cleanup_plan() {
     let plan = trash.with_mode(CleanupMode::Permanent);
     let plan = plan
         .confirm("TRASH")
-        .err()
-        .expect("permanent mode requires explicit confirmation");
+        .expect_err("permanent mode requires explicit confirmation");
     let late = root.join("elsewhere/late.aaa");
     let stale = root.join("elsewhere/stale.ccc");
     fs::write(&late, b"late").unwrap();

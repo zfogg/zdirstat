@@ -230,13 +230,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn active_entry(&self) -> Option<&Entry> {
-        self.listed_entry()
-            .or_else(|| self.tree_cursor())
-            .or_else(|| match self.state.selection() {
-                Some(TileId::Entry(id)) => Some(id),
+        let id = if self.list.is_some() {
+            self.listed_entry()
+        } else {
+            match (self.panels.focus(), self.state.selection()) {
+                (Pane::Tree, _) => self.tree_cursor(),
+                (Pane::Map, Some(TileId::Entry(id))) => Some(id),
                 _ => None,
-            })
-            .and_then(|id| self.snapshot.entry(id))
+            }
+        }?;
+        self.snapshot.entry(id)
     }
 
     pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
@@ -1187,6 +1190,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 }
 
+#[cfg(test)]
+mod browse_tests;
+
 struct Regions {
     body: Rect,
     tree: Rect,
@@ -1209,11 +1215,11 @@ impl Regions {
         let body = Rect::new(area.x, area.y + header, area.width, height);
         let layout = panels.layout(body);
         let lower = layout.map;
-        let (mut map, details) = if lower == body && area.width >= 78 && height >= 8 {
-            let width = area.width - 34;
+        let (mut map, details) = if lower.width >= 78 && lower.height >= 5 {
+            let width = lower.width - 34;
             (
-                Rect::new(body.x, body.y, width, height),
-                Rect::new(body.x + width + 1, body.y, 33, height),
+                Rect::new(lower.x, lower.y, width, lower.height),
+                Rect::new(lower.x + width + 1, lower.y, 33, lower.height),
             )
         } else if lower != body && lower.height > 0 {
             let details_height = match lower.height {

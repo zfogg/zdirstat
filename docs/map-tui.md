@@ -8,6 +8,7 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Zoom                      | **+** and **-** around the selection, or the center | Wheel around the pointer                |
 | Pan                       | **Shift** + arrows                                  | Drag two or more cells before releasing |
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
+| Promote a directory       | **Shift+Enter** on a map tile or tree row           |                                         |
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Return to an ancestor     | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
 | Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
@@ -41,11 +42,13 @@ Press **F2** to show or hide the tree above the map. Use **F8** and **Shift+Tab*
 
 Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and navigate the hierarchy, **Backspace** to select the parent, and **\*** or **_** to expand or collapse recursively. **s** cycles size, name, modification, and creation sort. **/** searches names and paths through collapsed branches. Add `glob:` to use the shared wildcard matcher. **n/N** cycle matches and **c** clears the search and restores the prior cursor and expansion.
 
+Tree navigation preserves the active browse root. Use **Shift+Enter** on a directory in the tree or map to browse that directory, and use the map's **Backspace** or **Ctrl+[** to return to the previous root and viewport. Modified Enter requires a terminal that distinguishes the modifiers.
+
 The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. The timestamp columns show whole seconds in UTC. **d** shows both byte metrics, coverage, and the entry's full native modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
 The map and tree share path marks. The map marks individual entries with **Tab** and displays them with `*`. Open a map group with **Enter** to access its members. **Delete** or Vim **D** opens a cleanup preview for the marked paths with Trash selected. The preview lists the exact targets, coverage, estimates, and reviewed descendants. **Esc** cancels, and **Enter** opens confirmation. Select **p** to review permanent deletion and confirm with `DELETE PERMANENTLY`. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
 
-Press **F3** to show file types. With both panels visible, the tree and types share the upper area, and the map stays below them. On narrow terminals the active upper panel uses the full width. **Space** on a type marks its current cohort. The review resolves those marks and the tree's explicit marks to exact paths in the displayed snapshot.
+Press **F3** to show file types. The tree and types share the upper row when both are visible. On wide terminals the lower map keeps its details pane on the right. On narrow terminals the active upper panel uses the full width and details move below the map. **Space** on a type marks its current cohort. The review resolves those marks and the tree's explicit marks to exact paths in the displayed snapshot.
 
 ## Development fixture
 

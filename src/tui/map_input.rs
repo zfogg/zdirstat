@@ -210,12 +210,24 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
                 self.reset_input();
             }
-            Action::FocusNext | Action::FocusPrevious => {
+            Action::FocusNext | Action::FocusPrevious
+                if !matches!(self.context(), Context::Editor(_)) =>
+            {
                 self.panels.cycle(action == Action::FocusPrevious);
                 self.reset_input();
             }
             Action::FocusPane(direction) => {
                 self.panels.move_focus(direction);
+                self.reset_input();
+            }
+            Action::PromoteRoot => {
+                let Some(entry) = self.active_entry() else {
+                    return Ok(Outcome::Wait);
+                };
+                let id = entry.id;
+                if !self.state.promote(&self.snapshot, id) {
+                    return Ok(Outcome::Wait);
+                }
                 self.reset_input();
             }
             Action::Escape if self.panels.focus() == Pane::Tree => {
