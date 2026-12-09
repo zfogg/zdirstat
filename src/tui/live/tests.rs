@@ -1941,6 +1941,16 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
     assert!(app.help.is_open());
     assert_eq!(app.state().selection(), None);
     assert_eq!(app.state().viewport(), viewport);
+    // The terminal publishes its newly displayed baseline after the gap.
+    // Do not depend on the background fixture driver winning that race.
+    assert!(feed.update_interest(
+        root.clone(),
+        fresh.page.watermark,
+        fresh.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    ));
     let trace = time::timeout(WAIT, async {
         let mut messages = Vec::new();
         while messages.len() < 2 {
