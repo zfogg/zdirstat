@@ -966,11 +966,11 @@ impl Read {
 
     /// Current branch reports in overlay order, from earliest to latest scan.
     pub fn completed_subtree_scans(&self, root: &Path) -> Result<Vec<CompletedSubtreeScan>, Error> {
+        let root = NativePath::new(&normalized(root)?);
         // Version 1 stored only full-root scan reports.
         if schema_version(&self.connection)? == 1 {
             return Ok(Vec::new());
         }
-        let root = NativePath::new(&normalized(root)?);
         let mut scoped = self.connection.prepare(
             "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
              WHERE s.root=? AND s.path=e.path ORDER BY s.entry",

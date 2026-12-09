@@ -26,6 +26,7 @@ pub(super) fn arguments() -> [Arg; 7] {
         Arg::new("candidates")
             .long("candidates")
             .action(ArgAction::SetTrue)
+            .conflicts_with("indexed")
             .conflicts_with_all([
                 "tui",
                 "volumes",
