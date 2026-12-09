@@ -172,6 +172,10 @@ struct LoopObservation {
     page_loading: bool,
     search_open: bool,
     review_targets: Option<u64>,
+    types_ready: bool,
+    types_marked: usize,
+    review_reasons: Vec<String>,
+    review_docker: Option<u64>,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -3415,6 +3419,19 @@ where
                     .indexed_review
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_target_count()),
+                types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
+                types_marked: app
+                    .as_ref()
+                    .and_then(|map| map.types.as_ref())
+                    .map_or(0, |types| types.marked_keys().count()),
+                review_reasons: workspace
+                    .indexed_review
+                    .as_ref()
+                    .map_or_else(Vec::new, |modal| modal.host.terminal_test_reasons()),
+                review_docker: workspace
+                    .indexed_review
+                    .as_ref()
+                    .and_then(|modal| modal.host.terminal_test_docker_marks()),
                 search_ready: workspace.search_open
                     && workspace
                         .search

@@ -2235,6 +2235,10 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let roots = vec![a.clone(), b.clone()];
+        let mut selection = CleanupSelection::default();
+        selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
+            "sha256:multi-root-fixture",
+        ));
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_running = running.clone();
         let ui = std::thread::spawn(move || {
@@ -2243,6 +2247,7 @@ mod paged_host_races {
                 paged: Some(feed),
                 source_roots: roots,
                 source_roots_requested: true,
+                selection,
                 selection_jobs_running: ui_running,
                 observer: Some(observations),
                 ..Workspace::default()
@@ -2303,6 +2308,12 @@ mod paged_host_races {
         wait(&|state| state.review_open);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
+        events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.types_ready);
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.types_marked == 1);
         events
             .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
             .unwrap();
@@ -2319,11 +2330,17 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| {
-            state.review_targets == Some(2) && state.review_state.is_some_and(|state| state.0)
+            state.review_targets == Some(2)
+                && state.review_docker == Some(1)
+                && state.review_state.is_some_and(|state| state.0)
+                && state.review_reasons.iter().any(|reason| {
+                    reason.contains("Marked file type") && reason.contains("Selected path")
+                })
         });
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('['), KeyModifiers::NONE))
             .unwrap();

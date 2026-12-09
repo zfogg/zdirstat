@@ -142,6 +142,20 @@ impl IndexedReviewHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn terminal_test_reasons(&self) -> Vec<String> {
+        self.review
+            .as_ref()
+            .map_or_else(Vec::new, IndexedCleanupReview::terminal_test_reasons)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_docker_marks(&self) -> Option<u64> {
+        self.review
+            .as_ref()
+            .map(IndexedCleanupReview::terminal_test_docker_marks)
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_test_results_ready(&self) -> bool {
         self.review.as_ref().is_some_and(|review| {
             review.context() == Context::IndexedCleanupResults

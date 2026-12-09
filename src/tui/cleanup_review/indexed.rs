@@ -367,6 +367,21 @@ impl IndexedCleanupReview {
     }
 
     #[cfg(test)]
+    pub(crate) fn terminal_test_reasons(&self) -> Vec<String> {
+        self.page.as_ref().map_or_else(Vec::new, |page| {
+            page.rows
+                .iter()
+                .filter_map(|row| row.detail.clone())
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_docker_marks(&self) -> u64 {
+        self.docker_marks
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_test_has_removed_result(&self) -> bool {
         self.result_messages.is_empty()
             && self.page.as_ref().is_some_and(|page| {
