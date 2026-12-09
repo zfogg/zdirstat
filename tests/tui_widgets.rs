@@ -791,13 +791,16 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         let details = (3..23)
             .map(|row| line(terminal.backend().buffer(), row))
             .collect::<Vec<_>>();
-        assert!(details.iter().any(|row| row.trim_end() == "Age reference:"));
+        assert!(details.iter().any(|row| row.trim_end() == "Alloc: 24 B"));
         app.event(key(KeyCode::PageDown), tall, 2.0).unwrap();
         draw(&mut app, &mut terminal);
-        assert!(
-            (3..23)
-                .any(|row| line(terminal.backend().buffer(), row).trim_end() == "Scan finished:")
-        );
+        let scrolled = (3..23)
+            .map(|row| line(terminal.backend().buffer(), row))
+            .collect::<Vec<_>>();
+        assert_ne!(details, scrolled);
+        for label in ["Age reference:", "Scan finished:"] {
+            assert!(scrolled.iter().any(|row| row.trim_end() == label));
+        }
     }
 }
 
