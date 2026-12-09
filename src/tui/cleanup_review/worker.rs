@@ -1956,8 +1956,9 @@ mod tests {
                 view_rx.borrow().connected,
                 "old view remains published at receipt"
             );
+            // Do not signal the host here: the worker must stop solely from
+            // the feed receipt, before any UI invalidation can race it.
             barrier.wait();
-            assert!(host.invalidate_scope(&mut input));
         } else {
             assert!(host.invalidate_scope(&mut input));
             barrier.wait();
