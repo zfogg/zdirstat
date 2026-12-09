@@ -6,7 +6,9 @@ use std::{
     time::SystemTime,
 };
 
+mod ranked;
 mod remote;
+pub use ranked::{RankedTypeMarks, RankedTypeSession, RankedTypeWindow};
 pub use remote::{RemoteTypeError, RemoteTypeReview};
 
 use super::{
@@ -141,6 +143,7 @@ pub struct FileTypeIndex {
     coverage: Coverage,
     pub(crate) telemetry: Dimensions,
     groups: BTreeMap<TypeKey, FileTypeRow>,
+    ranked_order: Option<Vec<TypeKey>>,
     entries: HashMap<EntryId, TypeKey>,
 }
 
@@ -220,6 +223,7 @@ impl FileTypeIndex {
             coverage: directory.coverage,
             telemetry,
             groups: BTreeMap::new(),
+            ranked_order: None,
             entries: HashMap::new(),
         };
         let mut pending = vec![root];
@@ -300,6 +304,9 @@ impl FileTypeIndex {
     }
 
     pub fn rows(&self, metric: ByteMetric, sort: TypeSort) -> Vec<&FileTypeRow> {
+        if let Some(order) = &self.ranked_order {
+            return order.iter().map(|key| &self.groups[key]).collect();
+        }
         let mut rows: Vec<_> = self.groups.values().collect();
         match sort {
             TypeSort::Type => {}

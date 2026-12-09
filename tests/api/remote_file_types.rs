@@ -313,3 +313,245 @@ async fn remote_type_budget_accepts_exact_fill_and_refuses_a_fifth_request() {
     proxy.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
+    use zdirstat::{
+        file_type::{RankedTypeSession, TypeKey},
+        index::type_stage::{TypeRankSort, TypeRankSpec},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    for number in 0..1101 {
+        fs::write(root.join(format!("file.type{number:04}")), b"x").unwrap();
+    }
+    let pdf = root.join("manual.PDF");
+    fs::write(&pdf, vec![0; 4096]).unwrap();
+    let index = Index::open(temp.path().join("ranked.sqlite")).unwrap();
+    let scan = || {
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        (
+            read.by_path(&root, &root).unwrap().unwrap().entry,
+            read.watermark(),
+        )
+    };
+    let (source, watermark) = scan();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut session = RankedTypeSession::open(&client, &source, &source, watermark)
+        .await
+        .unwrap();
+    assert_eq!(session.summary().files, 1102);
+    let base = TypeRankSpec {
+        metric: ByteMetric::Apparent,
+        sort: TypeRankSort::Type,
+        search: String::new(),
+        after: None,
+        before: None,
+        last: false,
+        limit: 128,
+    };
+    let keys = |index: &FileTypeIndex| {
+        index
+            .rows(ByteMetric::Apparent, TypeSort::Type)
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let first = session.rank(&client, base.clone()).await.unwrap();
+    assert_eq!(keys(&first.index).len(), 128);
+    assert!(first.previous.is_none());
+    let first_keys = keys(&first.index);
+    let second = session
+        .rank(
+            &client,
+            TypeRankSpec {
+                after: first.next,
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(first_keys.last() < keys(&second.index).first());
+    let previous = session
+        .rank(
+            &client,
+            TypeRankSpec {
+                before: second.previous,
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys(&previous.index), first_keys);
+
+    let expected = TypeKey::Extension("type0000".into());
+    let mut panel = TypePanel::new(first.index, ByteMetric::Apparent);
+    mark(&mut panel, ".type0000");
+    let last = session
+        .rank(
+            &client,
+            TypeRankSpec {
+                last: true,
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(last.next.is_none());
+    assert!(last.previous.is_some());
+    assert!(last.index.row(&expected).is_none());
+    assert!(
+        last.index
+            .row(&TypeKey::Extension("type1100".into()))
+            .is_some()
+    );
+    panel.replace_index(last.index, ByteMetric::Apparent);
+    assert_eq!(panel.marked_keys().collect::<Vec<_>>(), [&expected]);
+    mark(&mut panel, ".type1100");
+    let marks = panel.freeze_ranked_marks().unwrap().unwrap();
+
+    // Review should represent the captured marks even after the user edits them.
+    mark(&mut panel, ".type1100");
+    assert!(matches!(
+        panel.freeze_remote_review(),
+        Err(RemoteTypeError::RankedLookupRequired)
+    ));
+    let found = session
+        .freeze_review(&client, &marks)
+        .await
+        .unwrap()
+        .resolve(&client)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    let selected = found
+        .iter()
+        .map(|member| member.indexed.entry.path.as_path())
+        .collect::<Vec<_>>();
+    assert!(selected.contains(&root.join("file.type0000").as_path()));
+    assert!(selected.contains(&root.join("file.type1100").as_path()));
+
+    let mime = session
+        .rank(
+            &client,
+            TypeRankSpec {
+                search: "APPLICATION/PDF".into(),
+                sort: TypeRankSort::Size,
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(keys(&mime.index), [TypeKey::Extension("pdf".into())]);
+    assert!(mime.next.is_none() && mime.previous.is_none());
+
+    fs::remove_file(root.join("file.type0000")).unwrap();
+    let (new_source, newer) = scan();
+    assert!(matches!(
+        session.rank(&client, base.clone()).await,
+        Err(RemoteTypeError::Changed)
+    ));
+    assert!(matches!(
+        session.freeze_review(&client, &marks).await,
+        Err(RemoteTypeError::Changed)
+    ));
+    session.close(&client).await.unwrap();
+    let mut updated = RankedTypeSession::open(&client, &new_source, &new_source, newer)
+        .await
+        .unwrap();
+    let current = updated.rank(&client, base).await.unwrap();
+    panel.replace_index(current.index, ByteMetric::Apparent);
+    assert_eq!(panel.marked_keys().collect::<Vec<_>>(), [&expected]);
+    let missing = panel.freeze_ranked_marks().unwrap().unwrap();
+    assert!(matches!(
+        updated.freeze_review(&client, &missing).await,
+        Err(RemoteTypeError::IncompleteScope)
+    ));
+    updated.close(&client).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_ranked_build_closes_the_started_server_session() {
+    use tokio::sync::Notify;
+    use zdirstat::{
+        api::{TypeBuildRequest, TypeClosed, TypeSession, TypeSessionRef},
+        file_type::RankedTypeSession,
+        index::type_stage::TypeBuildPage,
+        scan::NativeSnapshotProvider,
+        snapshot::LocalSnapshotProvider,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = NativeSnapshotProvider
+        .open(temp.path())
+        .unwrap()
+        .root()
+        .clone();
+    let watermark = Revision(7);
+    let entered = Arc::new(Notify::new());
+    let closed = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post(move || async move {
+                Json(TypeSession {
+                    session: "fixture".into(),
+                    watermark,
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post({
+                let entered = entered.clone();
+                move |Json(request): Json<TypeBuildRequest>| async move {
+                    assert_eq!(request.session, "fixture");
+                    entered.notify_one();
+                    std::future::pending::<Json<TypeBuildPage>>().await
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post({
+                let closed = closed.clone();
+                move |Json(request): Json<TypeSessionRef>| async move {
+                    assert_eq!(request.session, "fixture");
+                    closed.notify_one();
+                    Json(TypeClosed {
+                        closed: true,
+                        watermark,
+                    })
+                }
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    let opening =
+        tokio::spawn(
+            async move { RankedTypeSession::open(&client, &source, &source, watermark).await },
+        );
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    opening.abort();
+    assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
+    tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
+    server.abort();
+}
