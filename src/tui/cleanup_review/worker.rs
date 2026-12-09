@@ -1587,16 +1587,35 @@ mod tests {
         }
     }
     async fn next(worker: &MixedReviewWorker) -> MixedWorkerReply {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(reply) = worker.try_reply().unwrap() {
-                    return reply;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        next_phase(worker, "worker test").await
+    }
+
+    async fn next_phase(worker: &MixedReviewWorker, phase: &str) -> MixedWorkerReply {
+        next_with_progress(worker, phase, &|| 0).await
+    }
+
+    async fn next_with_progress(
+        worker: &MixedReviewWorker,
+        phase: &str,
+        progress: &impl Fn() -> usize,
+    ) -> MixedWorkerReply {
+        let mut observed = progress();
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(reply) = worker.try_reply().unwrap() {
+                return reply;
             }
-        })
-        .await
-        .expect("worker reply timed out")
+            let current = progress();
+            if current != observed {
+                observed = current;
+                deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker reply timed out at {phase}; progress {observed}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -2490,7 +2509,7 @@ mod tests {
             .unwrap();
         cancel_worker.cancel();
         barrier.wait();
-        match next(&cancel_worker).await {
+        match next_phase(&cancel_worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Closed { error: None } => (),
             _ => panic!("expected cancelled local review to close"),
         }
@@ -2569,7 +2588,8 @@ mod tests {
             })),
         })
         .unwrap();
-        let confirm_widget = match next(&confirm_worker).await {
+        let confirm_widget = match next_phase(&confirm_worker, concat!(file!(), ":", line!())).await
+        {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected confirmation review"),
         };
@@ -2578,7 +2598,7 @@ mod tests {
             .submit(confirm_widget.initial_request())
             .unwrap();
         assert!(matches!(
-            next(&confirm_worker).await,
+            next_phase(&confirm_worker, concat!(file!(), ":", line!())).await,
             MixedWorkerReply::Page(_)
         ));
         confirm_worker
@@ -2589,7 +2609,7 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(
-            next(&confirm_worker).await,
+            next_phase(&confirm_worker, concat!(file!(), ":", line!())).await,
             MixedWorkerReply::Mode { .. }
         ));
         armed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2607,7 +2627,7 @@ mod tests {
         confirm_barrier.wait();
         assert!(confirm_checks.load(std::sync::atomic::Ordering::SeqCst) > second_walk_check);
         assert!(matches!(
-            next(&confirm_worker).await,
+            next_phase(&confirm_worker, concat!(file!(), ":", line!())).await,
             MixedWorkerReply::Closed { error: None }
         ));
         assert!(client.selection_close(&confirm_session).await.is_err());
@@ -2634,17 +2654,17 @@ mod tests {
             test_probe: None,
         })
         .unwrap();
-        let mut widget = match next(&worker).await {
+        let mut widget = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected ready"),
         };
         worker.submit(widget.initial_request()).unwrap();
-        let page = match next(&worker).await {
+        let page = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected target page"),
         };
         worker.submit(widget.initial_request()).unwrap();
-        match next(&worker).await {
+        match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Failed { .. } => (),
             _ => panic!("replayed request should fail"),
         }
@@ -2653,7 +2673,7 @@ mod tests {
         worker
             .submit(widget.event(&mut input, &key(KeyCode::Tab)))
             .unwrap();
-        let page = match next(&worker).await {
+        let page = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected Docker page"),
         };
@@ -2662,7 +2682,7 @@ mod tests {
         worker
             .submit(widget.event(&mut input, &key(KeyCode::PageDown)))
             .unwrap();
-        let page = match next(&worker).await {
+        let page = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected final Docker page"),
         };
@@ -2671,7 +2691,7 @@ mod tests {
         worker
             .submit(widget.event(&mut input, &key(KeyCode::PageUp)))
             .unwrap();
-        let page = match next(&worker).await {
+        let page = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected preceding Docker page"),
         };
@@ -2686,7 +2706,7 @@ mod tests {
             IndexedReviewEvent::Redraw
         );
         worker.cancel();
-        match next(&worker).await {
+        match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Closed { error: None } => (),
             _ => panic!("expected clean close"),
         }
@@ -2714,12 +2734,12 @@ mod tests {
             test_probe: None,
         })
         .unwrap();
-        let mut widget = match next(&staged).await {
+        let mut widget = match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected staged review"),
         };
         staged.submit(widget.initial_request()).unwrap();
-        match next(&staged).await {
+        match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => {
                 assert_eq!(page.total, 1);
                 widget.set_page(page).unwrap();
@@ -2729,7 +2749,7 @@ mod tests {
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
             .unwrap();
-        match next(&staged).await {
+        match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Mode {
                 review_id,
                 request_id,
@@ -2747,7 +2767,11 @@ mod tests {
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Enter)))
             .unwrap();
-        let request = match next(&staged).await {
+        let request = match next_with_progress(&staged, "mixed execution", &|| {
+            removed.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await
+        {
             MixedWorkerReply::Results {
                 review_id,
                 request_id,
@@ -2765,7 +2789,7 @@ mod tests {
             _ => panic!("expected mixed results"),
         };
         staged.submit(request).unwrap();
-        let page = match next(&staged).await {
+        let page = match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected filesystem results"),
         };
@@ -2773,7 +2797,7 @@ mod tests {
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Char('i'))))
             .unwrap();
-        let names = match next(&staged).await {
+        let names = match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected per-name results"),
         };
@@ -2782,7 +2806,7 @@ mod tests {
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Backspace)))
             .unwrap();
-        let page = match next(&staged).await {
+        let page = match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected result parent"),
         };
@@ -2790,13 +2814,13 @@ mod tests {
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Tab)))
             .unwrap();
-        match next(&staged).await {
+        match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => assert_eq!((page.total, page.rows.len()), (130, 128)),
             _ => panic!("expected Docker results"),
         }
         assert_eq!(removed.load(std::sync::atomic::Ordering::SeqCst), 130);
         staged.cancel();
-        match next(&staged).await {
+        match next_phase(&staged, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Closed { error: None } => (),
             _ => panic!("expected staged close"),
         }
@@ -2885,7 +2909,7 @@ mod tests {
             .await
             .unwrap();
         worker.cancel();
-        match next(&worker).await {
+        match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Closed { error: None } => (),
             _ => panic!("expected clean stage close"),
         }
@@ -2982,7 +3006,7 @@ mod tests {
             1,
         ))
         .unwrap();
-        match next(&docker_only).await {
+        match next_phase(&docker_only, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Failed { error, .. } => {
                 assert!(error.contains("filesystem selection is empty"))
             }
@@ -2995,7 +3019,7 @@ mod tests {
             root.join("missing"),
         )
         .unwrap();
-        match next(&invalid_worker).await {
+        match next_phase(&invalid_worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Failed { error, .. } => {
                 assert!(error.contains("local cleanup root could not be verified"));
             }
@@ -3004,12 +3028,12 @@ mod tests {
         let worker =
             MixedReviewWorker::start_from_local_marks(config(marks, vec![], 0), root.clone())
                 .unwrap();
-        let mut widget = match next(&worker).await {
+        let mut widget = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected filesystem review"),
         };
         worker.submit(widget.initial_request()).unwrap();
-        let page = match next(&worker).await {
+        let page = match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Page(page) => page,
             _ => panic!("expected filesystem page"),
         };
@@ -3029,7 +3053,7 @@ mod tests {
         worker
             .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
             .unwrap();
-        match next(&worker).await {
+        match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Mode {
                 review_id,
                 request_id,
@@ -3050,7 +3074,7 @@ mod tests {
         worker
             .submit(widget.event(&mut input, &key(KeyCode::Enter)))
             .unwrap();
-        match next(&worker).await {
+        match next_phase(&worker, concat!(file!(), ":", line!())).await {
             MixedWorkerReply::Results {
                 execution_error: None,
                 refresh_error: None,
@@ -3063,7 +3087,7 @@ mod tests {
         assert!(!file.exists());
         worker.cancel();
         assert!(matches!(
-            next(&worker).await,
+            next_phase(&worker, concat!(file!(), ":", line!())).await,
             MixedWorkerReply::Closed { error: None }
         ));
         server.abort();
