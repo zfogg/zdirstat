@@ -5,7 +5,7 @@
 //! remove record has no old parent, so treating it as unrelated is unsafe.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -50,6 +50,7 @@ pub struct PagedProjection {
     root: PathBuf,
     revision: Revision,
     tracked: BTreeMap<EntryId, Tracked>,
+    page_ids: BTreeSet<EntryId>,
     page_dirty: bool,
     metadata_dirty: bool,
     seen: Connection,
@@ -75,10 +76,12 @@ impl PagedProjection {
             return Err(invalid("invalid paged projection bounds"));
         }
         let mut tracked = BTreeMap::new();
+        let mut page_ids = BTreeSet::from([page_directory]);
         for item in page {
             if item.entry.parent != Some(page_directory) {
                 return Err(invalid("page entry is not a direct child"));
             }
+            page_ids.insert(item.entry.id);
             insert_initial(&mut tracked, &root, item)?;
         }
         for item in identities {
@@ -101,6 +104,7 @@ impl PagedProjection {
             root,
             revision,
             tracked,
+            page_ids,
             page_dirty: false,
             metadata_dirty: false,
             seen,
@@ -123,6 +127,43 @@ impl PagedProjection {
     /// interests to an ID outside this set.
     pub fn tracks(&self, id: EntryId) -> bool {
         self.tracked.contains_key(&id)
+    }
+    /// Replace auxiliary focus/mark interests from evidence pinned to the
+    /// currently applied revision. The caller must first replay from the
+    /// displayed identity's revision if that is older. Sticky changes and
+    /// visible page identities survive replacement until the host consumes them.
+    pub fn replace_interests(
+        &mut self,
+        revision: Revision,
+        interests: Vec<IndexedEntry>,
+    ) -> io::Result<()> {
+        if revision != self.revision || interests.len() > MAX_TRACKED {
+            return Err(invalid("stale or oversized projection interests"));
+        }
+        let mut next = self.tracked.clone();
+        let requested: BTreeSet<_> = interests.iter().map(|entry| entry.entry.id).collect();
+        next.retain(|id, item| {
+            self.page_ids.contains(id)
+                || requested.contains(id)
+                || item.disappeared
+                || item.replaced
+                || item.moved
+                || item.unresolved
+        });
+        for item in interests {
+            if let Some(old) = next.get(&item.entry.id) {
+                if old.current.as_ref() != Some(&item) {
+                    return Err(invalid("interest differs from applied evidence"));
+                }
+            } else {
+                insert_initial(&mut next, &self.root, item)?;
+            }
+        }
+        if next.len() > MAX_TRACKED {
+            return Err(invalid("too many projection interests"));
+        }
+        self.tracked = next;
+        Ok(())
     }
     pub fn entry(&self, id: EntryId) -> Option<&IndexedEntry> {
         self.tracked.get(&id)?.current.as_ref()

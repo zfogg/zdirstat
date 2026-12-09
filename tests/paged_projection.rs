@@ -403,3 +403,105 @@ fn begin_failure_rolls_back_before_retry() {
     commit(&mut projection, 3, &root, &[]);
     assert_eq!(projection.revision(), Revision(3));
 }
+
+#[test]
+fn changed_interest_during_staging_aborts_and_replays_from_displayed_revision() {
+    use zdirstat::tui::paged_interest::InterestFence;
+    let (_temp, root, mut projection) = setup();
+    let fence = InterestFence::default();
+    let token = fence.token();
+    {
+        let mut tx = projection.begin(Revision(2)).unwrap();
+        tx.begin_root(&root).unwrap();
+        tx.push(&EntryDelta::Remove(EntryId(299))).unwrap();
+        fence.advance().unwrap(); // terminal moved focus while the worker staged
+        assert!(!fence.current(token));
+        // Drop rather than publish/ACK the obsolete revision.
+    }
+    assert_eq!(projection.revision(), Revision(1));
+    let interest = indexed(&root, 299, Some(1));
+    projection
+        .replace_interests(Revision(1), vec![interest])
+        .unwrap();
+    let new_token = fence.token();
+    commit(
+        &mut projection,
+        2,
+        &root,
+        &[EntryDelta::Remove(EntryId(299))],
+    );
+    assert!(fence.current(new_token));
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == EntryId(299) && change.disappeared)
+    );
+    projection.replace_interests(Revision(2), vec![]).unwrap();
+    assert!(
+        projection.tracks(EntryId(299)),
+        "pending transitions must survive interest removal"
+    );
+}
+
+#[test]
+fn interest_update_rejects_stale_conflicting_and_oversized_evidence_atomically() {
+    use zdirstat::tui::paged_projection::MAX_TRACKED;
+    let (_temp, root, mut projection) = setup();
+    let entry = indexed(&root, 299, Some(1));
+    assert!(
+        projection
+            .replace_interests(Revision(2), vec![entry.clone()])
+            .is_err()
+    );
+    assert!(!projection.tracks(entry.entry.id));
+    projection
+        .replace_interests(Revision(1), vec![entry.clone()])
+        .unwrap();
+    let mut mismatch = entry.clone();
+    mismatch.entry.object = Some(ObjectId {
+        volume: 1,
+        file: 42,
+    });
+    assert!(
+        projection
+            .replace_interests(Revision(1), vec![mismatch])
+            .is_err()
+    );
+    assert_eq!(projection.entry(entry.entry.id), Some(&entry));
+    let many = (1000..1000 + MAX_TRACKED as u64)
+        .map(|id| indexed(&root, id, Some(1)))
+        .collect();
+    assert!(projection.replace_interests(Revision(1), many).is_err());
+    assert!(projection.tracks(entry.entry.id));
+}
+
+#[test]
+fn unrelated_root_updates_do_not_consume_current_root_interest() {
+    let (_temp, root, mut projection) = setup();
+    let target = indexed(&root, 299, Some(1));
+    projection
+        .replace_interests(Revision(1), vec![target.clone()])
+        .unwrap();
+    let other = root.with_file_name("other-root");
+    commit(
+        &mut projection,
+        2,
+        &other,
+        &[EntryDelta::Remove(target.entry.id)],
+    );
+    assert_eq!(projection.entry(target.entry.id), Some(&target));
+    assert!(projection.identity_changes().is_empty());
+    commit(
+        &mut projection,
+        3,
+        &root,
+        &[EntryDelta::Remove(target.entry.id)],
+    );
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == target.entry.id && change.disappeared)
+    );
+}
