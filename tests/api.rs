@@ -364,6 +364,28 @@ async fn deferred_stream_acknowledges_only_the_applied_revision() {
     assert!(stream.acknowledge(Revision(2)).await.is_err());
     stream.acknowledge(commit.revision).await.unwrap();
     assert!(stream.acknowledge(commit.revision).await.is_err());
+    let mut abandoned = client.subscribe(Revision(0)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = abandoned.recv_deferred().await.unwrap() {
+                assert_eq!(commit.revision, Revision(1));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // A failed local application must reconnect from its applied watermark,
+    // rather than treating a received but unacknowledged revision as applied.
+    drop(abandoned);
+    let mut replay = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(15), next_commit(&mut replay))
+            .await
+            .unwrap()
+            .revision,
+        Revision(1)
+    );
 }
 
 #[tokio::test]
