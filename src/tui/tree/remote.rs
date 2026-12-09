@@ -763,10 +763,74 @@ impl RemoteTree {
             if projected <= MAX_CACHED_ENTRIES {
                 break;
             }
-            if !self.evict_offscreen_window(&protected) {
+            if !self.evict_offscreen_window(&protected)
+                && !self.compact_ancestor_window(&protected, request.directory)
+            {
                 return false;
             }
         }
+        true
+    }
+
+    /// Retain the one branch needed by the selected/requested ancestry and
+    /// represent its omitted siblings as ordinary exclusive-anchor gaps.
+    fn compact_ancestor_window(&mut self, protected: &BTreeSet<EntryId>, request: EntryId) -> bool {
+        let candidate = protected
+            .iter()
+            .copied()
+            .filter(|id| *id != request)
+            .find_map(|id| {
+                let state = self.children.get(&id)?;
+                if !state.loaded || state.requested.is_some() || state.members.len() < 2 {
+                    return None;
+                }
+                let kept: Vec<_> = state
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|child| protected.contains(child))
+                    .collect();
+                (kept.len() == 1).then(|| (id, kept[0]))
+            });
+        let Some((parent, keep)) = candidate else {
+            return false;
+        };
+        let state = &self.children[&parent];
+        let index = state.members.iter().position(|id| *id == keep).unwrap();
+        let previous = (index > 0 || state.previous.is_some()).then_some(keep);
+        let next = (index + 1 < state.members.len() || state.next.is_some()).then_some(keep);
+        let paths: Vec<_> = state
+            .members
+            .iter()
+            .filter(|id| **id != keep)
+            .filter_map(|id| self.entries.get(id).map(|entry| entry.path.clone()))
+            .collect();
+        let removed: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| paths.iter().any(|path| entry.path.starts_with(path)))
+            .map(|entry| entry.id)
+            .collect();
+        for id in removed {
+            if self.expanded.remove(&id)
+                && let Some(entry) = self.entries.get(&id)
+            {
+                let identity = Identity::of(entry);
+                if !self.saved_expanded.contains(&identity) {
+                    if self.saved_expanded.len() < MAX_CACHED_ENTRIES {
+                        self.saved_expanded.push(identity);
+                    } else {
+                        self.recursive_capacity = true;
+                    }
+                }
+            }
+            self.entries.remove(&id);
+            self.children.remove(&id);
+        }
+        let state = self.children.get_mut(&parent).unwrap();
+        state.members = vec![keep];
+        state.previous = previous;
+        state.next = next;
         true
     }
 

@@ -128,7 +128,7 @@ fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
             .flat_map(|index| (0..256).map(move |number| EntryId(100_000 + index * 256 + number)))
             .filter(|id| tree.entry(*id).is_some())
             .count();
-        assert!(cached + directories.len() + 1 <= MAX_CACHED_ENTRIES);
+        assert!(cached + directories.len() < MAX_CACHED_ENTRIES);
         assert!(tree.visible().len() <= MAX_CACHED_ENTRIES + directories.len() + 1);
     }
     assert!(
@@ -198,15 +198,16 @@ fn oversized_search_ancestry_is_rejected_without_replacing_the_view() {
 }
 
 #[test]
-fn capacity_keeps_the_selected_ancestry_and_exposes_a_retryable_failure() {
+fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
     use zdirstat::snapshot::EntryId;
     use zdirstat::tui::tree::Expansion;
     let snapshot = fixture::snapshot(Path::new("root"));
     let root = snapshot.root().clone();
     let template = snapshot.entry(fixture::DOCS).unwrap();
     let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let root_id = root.id;
     let mut parent = root;
-    for depth in 0..32 {
+    for depth in 0..40 {
         let request = tree
             .pending_requests()
             .into_iter()
@@ -221,7 +222,7 @@ fn capacity_keeps_the_selected_ancestry_and_exposes_a_retryable_failure() {
                 entry
             })
             .collect();
-        let result = tree.accept_page(
+        tree.accept_page(
             &request,
             DirectoryResult {
                 revision: Revision(7),
@@ -231,35 +232,23 @@ fn capacity_keeps_the_selected_ancestry_and_exposes_a_retryable_failure() {
                 next: None,
                 previous: None,
             },
-        );
-        if depth == 31 {
-            assert_eq!(result, Err(FetchError::Capacity));
-            assert_eq!(tree.cursor(), parent.id);
-            assert!(tree.directory_failed(parent.id));
-            let area = ratatui::layout::Rect::new(0, 0, 80, 6);
-            let mut buffer = ratatui::buffer::Buffer::empty(area);
-            zdirstat::tui::tree::remote::RemoteTreeWidget {
-                state: &tree,
-                glyphs: zdirstat::map::Glyphs::Ascii,
-                focused: true,
-                base: ratatui::style::Style::default(),
-                focus: ratatui::style::Style::default(),
-                marked: &|_| false,
-                highlighted: &|_| false,
-            }
-            .render_at(area, &mut buffer, fixture::reference_time());
-            let screen: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(screen.contains("Cache full"));
-            tree.retry_directory(parent.id);
-            assert!(!tree.directory_failed(parent.id));
-            return;
-        }
-        result.unwrap();
+        )
+        .unwrap();
         parent = children[0].clone();
         tree.action(TreeAction::Reveal(parent.id), 4);
         tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
     }
-    panic!("expected the bounded ancestry limit");
+    assert_eq!(tree.cursor(), parent.id);
+    assert!(
+        tree.visible()
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Gap { parent, .. } if *parent == root_id))
+    );
+    let cached = (0..40)
+        .flat_map(|depth| (0..256).map(move |index| EntryId(200_000 + depth * 256 + index)))
+        .filter(|id| tree.entry(*id).is_some())
+        .count();
+    assert!(cached < zdirstat::tui::tree::remote::MAX_CACHED_ENTRIES);
 }
 
 #[test]
