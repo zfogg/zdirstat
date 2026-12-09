@@ -71,6 +71,7 @@ pub(super) struct TypeReplayFence {
     interest: InterestSnapshot,
     feed_fence: InterestFence,
     transition_epoch: u64,
+    connection_epoch: u64,
 }
 
 /// A cheap, read-only view of a dedicated proof feed. The feed owner must
@@ -81,6 +82,7 @@ pub(super) struct TypeReplayMonitor {
     interest: InterestSnapshot,
     fence: InterestFence,
     transition_epoch: u64,
+    connection_epoch: u64,
     target: Revision,
 }
 
@@ -92,6 +94,8 @@ impl TypeReplayMonitor {
             && view.connected
             && !view.refreshing
             && view.problem.is_none()
+            && view.connection_epoch == self.connection_epoch
+            && view.connection_epoch != u64::MAX
             && view.transition_epoch == self.transition_epoch
             && view.transition_revision.is_none()
             && view.identity_changes.is_empty()
@@ -124,6 +128,7 @@ impl TypeReplayFence {
             interest,
             fence,
             transition_epoch: self.transition_epoch,
+            connection_epoch: self.connection_epoch,
             target,
         })
     }
@@ -388,6 +393,7 @@ impl TypeScopeEvidence {
             interest,
             feed_fence,
             transition_epoch: view.transition_epoch,
+            connection_epoch: view.connection_epoch,
         })
     }
 
@@ -408,6 +414,8 @@ impl TypeScopeEvidence {
             *interest == receipt.interest && fence.same_instance(&receipt.feed_fence)
         });
         if !valid_interest
+            || view.connection_epoch != receipt.connection_epoch
+            || view.connection_epoch == u64::MAX
             || view.transition_epoch != receipt.transition_epoch
             || view.transition_revision.is_some()
             || !view.identity_changes.is_empty()
@@ -451,12 +459,10 @@ impl TypeScopeEvidence {
     }
 
     fn quarantine_baseline(&mut self, source: &Path, revision: Revision) {
-        for scope in self
-            .scopes
-            .values_mut()
-            .filter(|scope| scope.chain[0].path == source && scope.revision == revision)
-        {
-            scope.unresolved = true;
+        for ((root, _, baseline), scope) in &mut self.scopes {
+            if root == source && *baseline == revision.0 {
+                scope.unresolved = true;
+            }
         }
     }
 
@@ -902,7 +908,16 @@ mod tests {
         assert!(!monitor.valid());
         updates.send_replace(latest.clone());
         assert!(monitor.valid());
-        assert_eq!(store.verified(Revision(4)).unwrap().len(), 1);
+        // A disconnect and reconnect may be coalesced into one watch update.
+        // The epoch must make the old proof permanently invalid.
+        let mut reconnected = latest.clone();
+        reconnected.connection_epoch += 1;
+        updates.send_replace(reconnected);
+        assert!(!monitor.valid());
+        assert!(store.apply_replayed(&feed, &receipt, Revision(4)).is_err());
+        updates.send_replace(latest.clone());
+        assert_eq!(store.unresolved_count(), 1);
+        assert!(store.verified(Revision(4)).is_err());
 
         let mut store = TypeScopeEvidence::default();
         store

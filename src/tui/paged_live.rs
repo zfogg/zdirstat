@@ -990,10 +990,20 @@ pub(super) struct PagedView {
     /// The displayed interest generation for which ordered replay caught up.
     pub interest_ready: Option<InterestToken>,
     pub connected: bool,
+    /// Sticky epoch prevents a disconnect/reconnect from disappearing when
+    /// watch-channel views are coalesced.
+    pub connection_epoch: u64,
     pub refreshing: bool,
     pub problem: Option<String>,
     pub refresh_problem: Option<String>,
     pub progress: Option<Progress>,
+}
+
+fn mark_disconnected(view: &mut PagedView) {
+    if view.connected {
+        view.connection_epoch = view.connection_epoch.saturating_add(1);
+    }
+    view.connected = false;
 }
 
 fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
@@ -1395,7 +1405,7 @@ async fn unresolved_barrier(
     updates: &watch::Sender<PagedView>,
     acknowledgements: &mut watch::Receiver<Option<(Revision, u64)>>,
 ) -> bool {
-    view.connected = false;
+    mark_disconnected(view);
     view.refreshing = true;
     view.interest_ready = None;
     view.problem =
@@ -1503,7 +1513,7 @@ pub(super) async fn follow(
                 Some(Arc::new(frame))
             }
             Some(Err(error)) => {
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
                 updates.send_replace(view.clone());
                 tokio::select! {
@@ -1526,7 +1536,7 @@ pub(super) async fn follow(
                         view.problem = Some(format!(
                             "Could not initialize paged revision state: {error}"
                         ));
-                        view.connected = false;
+                        mark_disconnected(&mut view);
                         updates.send_replace(view.clone());
                         time::sleep(Duration::from_millis(500)).await;
                         continue;
@@ -1536,7 +1546,7 @@ pub(super) async fn follow(
                 remember_baseline(&mut baselines, frame.clone());
                 view.frame = Some(frame);
                 view.observed = Some(revision);
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.refreshing = true;
                 view.problem = None;
                 updates.send_replace(view.clone());
@@ -1600,7 +1610,7 @@ pub(super) async fn follow(
                 Ok(next) => next,
                 Err(error) => {
                     view.problem = Some(format!("Cannot replay displayed identities: {error}"));
-                    view.connected = false;
+                    mark_disconnected(&mut view);
                     updates.send_replace(view.clone());
                     if interests.changed().await.is_err() {
                         return;
@@ -1617,7 +1627,7 @@ pub(super) async fn follow(
                 reducer.replace_identity_interests(revision, interest.entries.clone())
         {
             view.problem = Some(format!("Cannot track displayed identities: {error}"));
-            view.connected = false;
+            mark_disconnected(&mut view);
             updates.send_replace(view.clone());
             retained = Some((reducer, revision, refresh_root, baseline_request));
             if interests.changed().await.is_err() {
@@ -1629,7 +1639,7 @@ pub(super) async fn follow(
         let mut stream = match client.subscribe_semantic(revision).await {
             Ok(stream) => stream,
             Err(error) => {
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
                 updates.send_replace(view.clone());
                 retained = Some((reducer, revision, refresh_root, baseline_request));
@@ -1845,7 +1855,7 @@ pub(super) async fn follow(
                             break;
                         }
                         admitted_root = None;
-                        view.connected = false;
+                        mark_disconnected(&mut view);
                         view.refreshing = true;
                         view.problem = Some(format!("Could not apply index revision: {error}"));
                         updates.send_replace(view.clone());
@@ -1887,7 +1897,7 @@ pub(super) async fn follow(
                     }
                     updates.send_replace(view.clone());
                     if let Err(error) = stream.acknowledge(observed).await {
-                        view.connected = false;
+                        mark_disconnected(&mut view);
                         view.refreshing = true;
                         view.problem =
                             Some(format!("Could not acknowledge applied revision: {error}"));
@@ -1936,7 +1946,7 @@ pub(super) async fn follow(
                     break;
                 }
                 Err(error) => {
-                    view.connected = false;
+                    mark_disconnected(&mut view);
                     view.problem = Some(error.to_string());
                     updates.send_replace(view.clone());
                     time::sleep(Duration::from_millis(500)).await;
@@ -2134,6 +2144,25 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[test]
+    fn disconnect_epoch_survives_coalescing_and_never_wraps() {
+        let mut view = super::PagedView::default();
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 0);
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 1);
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 1);
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 2);
+        view.connection_epoch = u64::MAX;
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, u64::MAX);
+    }
 
     #[test]
     fn validates_fragment_offsets_limits_and_split_utf8() {
