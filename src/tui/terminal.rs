@@ -345,7 +345,10 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
+    #[cfg(unix)]
     raw: bool,
+    #[cfg(windows)]
+    console: Option<super::console_modes::ConsoleModes>,
     screen: bool,
     mouse: bool,
     #[cfg(unix)]
@@ -356,8 +359,15 @@ struct Session {
 
 impl Session {
     fn enter(&mut self, mouse: bool, _report_focus: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.console = Some(super::console_modes::ConsoleModes::capture()?);
+        }
         terminal::enable_raw_mode()?;
-        self.raw = true;
+        #[cfg(unix)]
+        {
+            self.raw = true;
+        }
         self.screen = true;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
         #[cfg(unix)]
@@ -393,8 +403,13 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
+        #[cfg(unix)]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
+        }
+        #[cfg(windows)]
+        if let Some(console) = self.console.take() {
+            result = result.and(console.restore());
         }
         result
     }

@@ -1,6 +1,8 @@
 //! Read-only snapshot navigation and terminal presentation.
 
 mod config;
+#[cfg(windows)]
+mod console_modes;
 pub mod input;
 mod map_input;
 mod renderer;
