@@ -27,7 +27,6 @@ pub fn args() -> [Arg; 7] {
             .value_parser(["search", "locate", "list"])
             .conflicts_with_all([
                 "volumes",
-                "candidates",
                 "scan",
                 "output-file",
                 "format",

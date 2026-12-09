@@ -1,6 +1,6 @@
 # Reviewed cleanup
 
-Use `zdirstat --candidates PATH` to discover filesystem cleanup candidates and `zdirstat cleanup` to review an explicit selection.
+Use `zdirstat cleanup --candidates PATH` to discover filesystem cleanup candidates and `zdirstat cleanup` to review an explicit selection.
 
 ```sh
 zdirstat cleanup --root ./project --path target --path logs/old.txt

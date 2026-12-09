@@ -85,7 +85,7 @@ pub(super) fn indexed_args() -> [Arg; 5] {
         Arg::new("indexed")
             .long("indexed")
             .action(ArgAction::SetTrue)
-            .conflicts_with_all(["volumes", "candidates", "index-file"])
+            .conflicts_with_all(["volumes", "index-file"])
             .help("Open a committed map from the API and request catch-up"),
         Arg::new("endpoint")
             .long("endpoint")

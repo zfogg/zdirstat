@@ -29,7 +29,13 @@ pub(super) fn command() -> Command {
         .args([
             path("root")
                 .value_name("ROOT")
+                .conflicts_with("candidate-root")
                 .help("Local scan root (default: working directory)"),
+            Arg::new("candidate-root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .requires("candidates")
+                .help("Root to inspect for candidates (defaults to the working directory)"),
             path("path")
                 .value_name("PATH")
                 .action(ArgAction::Append)
@@ -67,6 +73,7 @@ pub(super) fn command() -> Command {
                 .requires("refresh-index")
                 .value_name("FILE"),
         ])
+        .args(candidate_cli::arguments())
 }
 
 fn select_paths(
