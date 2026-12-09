@@ -179,6 +179,27 @@ fn map_and_config_commands_respect_the_focused_widget() {
     assert_eq!(input.key_label(Context::Map, Action::ToggleEntries), "e");
     assert_eq!(input.key_label(Context::Map, Action::ToggleTree), "F2");
     assert_eq!(
+        input.resolve(key(KeyCode::Tab), Context::Map),
+        Some(Action::ToggleMark)
+    );
+    for context in [Context::Map, Context::Tree, Context::Types] {
+        assert_eq!(
+            input.resolve(key(KeyCode::F(8)), context),
+            Some(Action::FocusNext)
+        );
+        assert_eq!(input.key_label(context, Action::FocusPrevious), "Shift+Tab");
+    }
+    let ctrl_bracket = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
+    assert_eq!(
+        input.resolve(ctrl_bracket, Context::Map),
+        Some(Action::Parent)
+    );
+    assert_eq!(input.resolve(ctrl_bracket, Context::Tree), None);
+    assert_eq!(
+        input.resolve(ctrl_bracket, Context::Editor(Mode::Modeless)),
+        None
+    );
+    assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Tree),
         Some(Action::FocusNext)
     );

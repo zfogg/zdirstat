@@ -28,7 +28,7 @@ use super::{
     cleanup_job::CleanupJob,
     cleanup_review::{CleanupReview, ReviewEvent},
     input::{Action, Context, LineEditor},
-    panels::{MarkTarget, Pane, PaneIntent},
+    panels::{CleanupMode, MarkTarget, Pane, PaneIntent},
     tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action},
     widgets::MapSnapshot,
 };
@@ -241,20 +241,38 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.tree.toggle_mark(snapshot, id);
             }
             Ok(Some(PaneIntent::ReviewCleanup(mode))) => {
-                if self.tree.cleanup_pending() {
-                    self.tree.message = Some("Previous cleanup preview is finishing");
-                    return Outcome::Redraw;
-                }
-                let local_snapshot = self.local_cleanup_snapshot();
-                let marks = self.tree.marks.clone();
-                self.tree.track_cleanup(Activity::Plan, move || {
-                    CleanupUpdate::Plan(marks.plan(local_snapshot.as_deref(), mode))
-                });
-                self.reset_input();
+                return self.review_marks(mode);
             }
             Err(_) => self.tree.message = Some("Invalid search. Check escapes and query length."),
             _ => {}
         }
+        Outcome::Redraw
+    }
+
+    pub(super) fn mark_map_selection(&mut self) -> Outcome {
+        self.tree.message = None;
+        match self.state.selection() {
+            Some(TileId::Entry(id)) => self.tree.toggle_mark(&self.snapshot, id),
+            Some(TileId::Group(_)) => {
+                self.tree.message = Some("Open the group to mark individual paths");
+            }
+            None => self.tree.message = Some("Select a map tile to mark"),
+        }
+        Outcome::Redraw
+    }
+
+    pub(super) fn review_marks(&mut self, mode: CleanupMode) -> Outcome {
+        self.tree.message = None;
+        if self.tree.cleanup_pending() {
+            self.tree.message = Some("Previous cleanup preview is finishing");
+            return Outcome::Redraw;
+        }
+        let local_snapshot = self.local_cleanup_snapshot();
+        let marks = self.tree.marks.clone();
+        self.tree.track_cleanup(Activity::Plan, move || {
+            CleanupUpdate::Plan(marks.plan(local_snapshot.as_deref(), mode))
+        });
+        self.reset_input();
         Outcome::Redraw
     }
 
@@ -469,7 +487,6 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use crate::{
-        cleanup::CleanupMode,
         map::TileId,
         palette::{ColorDepth, TerminalPalette, Theme as PaletteTheme},
         snapshot::LocalSnapshotProvider,
@@ -561,14 +578,37 @@ mod tests {
 
         event(&mut app, KeyCode::Tab);
         app.state.select(TileId::Entry(group));
+        event(&mut app, KeyCode::Char('?'));
+        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Esc);
+        assert!(app.tree.marked_ids.contains(&group));
+        event(&mut app, KeyCode::Tab);
+        assert!(!app.tree.marked_ids.contains(&group));
+        event(&mut app, KeyCode::Tab);
+        assert!(app.tree.marked_ids.contains(&group));
         event(&mut app, KeyCode::Enter);
         assert_eq!(app.state.root(), group);
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::F(8));
         assert_eq!(app.prepare_tree(5).cursor(), Some(group));
         event(&mut app, KeyCode::Tab);
-        event(&mut app, KeyCode::Backspace);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL)),
+            AREA,
+            2.0,
+        )
+        .unwrap();
         assert_eq!(app.state.root(), snapshot.root().id);
+        event(&mut app, KeyCode::Enter);
+        assert_eq!(app.state.root(), group);
+        event(&mut app, KeyCode::Esc);
+        assert_eq!(app.state.root(), snapshot.root().id);
+        app.state.select(TileId::Group(crate::map::GroupId {
+            parent: snapshot.root().id,
+            anchor: group,
+        }));
         event(&mut app, KeyCode::Tab);
+        assert_eq!(app.tree.marked_ids.len(), 6);
+        event(&mut app, KeyCode::F(8));
         assert_eq!(app.prepare_tree(5).cursor(), Some(group));
 
         let replaced = root.join("i/pick.txt");

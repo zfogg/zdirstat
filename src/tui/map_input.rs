@@ -4,7 +4,7 @@ use ratatui::layout::{Position, Rect};
 use super::{
     Direction, FrameError, FrameSource, MapApp, Outcome,
     input::{Action, Context},
-    panels::Pane,
+    panels::{CleanupMode, Pane},
     tree::{TreeAction, TreeWidget},
     widgets::{EntryList, Overlay, cell_rect},
 };
@@ -163,10 +163,15 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
             }
             _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
-            Action::Escape => return Ok(Outcome::Quit),
-            Action::Parent => {
+            Action::ToggleMark => return Ok(self.mark_map_selection()),
+            Action::ReviewCleanup => return Ok(self.review_marks(CleanupMode::Trash)),
+            Action::Parent | Action::Escape => {
                 if !self.state.back(&self.snapshot) {
-                    return Ok(Outcome::Wait);
+                    return Ok(if action == Action::Escape {
+                        Outcome::Quit
+                    } else {
+                        Outcome::Wait
+                    });
                 }
                 self.reset_input();
             }
