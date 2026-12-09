@@ -566,6 +566,59 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         }
     }
     fs::remove_file(external).unwrap();
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use zdirstat::tui::{
+        cleanup_review::{
+            IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind,
+            IndexedReviewEvent, IndexedReviewRow,
+        },
+        input::Input,
+    };
+    let mut view = IndexedCleanupReview::from_plan(&review, all_links, 0).unwrap();
+    let review_id = view.review_id();
+    let target_row = IndexedReviewRow::target(
+        review.evidence().targets_page(None, 1).unwrap().remove(0),
+        "Selected folder and Types".into(),
+    )
+    .unwrap();
+    view.set_page(IndexedPage {
+        review_id,
+        request_id: 0,
+        revision: summary.watermark,
+        kind: IndexedPageKind::Targets,
+        offset: 0,
+        total: 1,
+        rows: vec![target_row],
+        has_previous: false,
+        has_next: false,
+    })
+    .unwrap();
+    let mut input = Input::new(false);
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    assert_eq!(
+        view.event(&mut input, &key(KeyCode::Enter)),
+        IndexedReviewEvent::Redraw
+    );
+    assert_eq!(
+        view.event(&mut input, &key(KeyCode::Enter)),
+        IndexedReviewEvent::Redraw
+    );
+    assert!(
+        folder.exists(),
+        "the default No choice must not execute cleanup"
+    );
+    view.event(&mut input, &key(KeyCode::Enter));
+    view.event(&mut input, &key(KeyCode::Char('y')));
+    view.event(&mut input, &key(KeyCode::Enter));
+    view.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+    assert_eq!(
+        view.event(&mut input, &key(KeyCode::Enter)),
+        IndexedReviewEvent::Confirm {
+            review_id,
+            request_id: 1,
+            mode: CleanupMode::Permanent,
+        }
+    );
     let review = match review.confirm("") {
         Ok(_) => panic!("empty confirmation must not authorize cleanup"),
         Err(review) => review,
@@ -585,12 +638,71 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     assert_eq!(refreshed, vec![root]);
     assert!(results.refresh_error.is_none());
     assert!(results.execution_error.is_none());
+    assert_eq!(
+        view.show_results(
+            review_id,
+            1,
+            results.execution_error.clone(),
+            results.refresh_error.clone()
+        )
+        .unwrap(),
+        IndexedReviewEvent::Page {
+            review_id,
+            request_id: 2,
+            kind: IndexedPageKind::Results,
+            direction: IndexedPageDirection::First,
+        }
+    );
+    view.set_page(IndexedPage {
+        review_id,
+        request_id: 2,
+        revision: summary.watermark,
+        kind: IndexedPageKind::Results,
+        offset: 0,
+        total: results.target_count().unwrap(),
+        rows: results
+            .items_page(None, 1)
+            .unwrap()
+            .into_iter()
+            .map(IndexedReviewRow::result)
+            .collect::<std::io::Result<_>>()
+            .unwrap(),
+        has_previous: false,
+        has_next: false,
+    })
+    .unwrap();
     let items = results.items_page(None, 1).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].outcome, Some(CleanupOutcome::Removed));
     let owner = items[0].target.owner;
     assert_eq!(results.target_count().unwrap(), 1);
     assert_eq!(results.target_member_count(owner).unwrap(), 3);
+    assert_eq!(
+        view.event(&mut input, &key(KeyCode::Char('i'))),
+        IndexedReviewEvent::Page {
+            review_id,
+            request_id: 3,
+            kind: IndexedPageKind::Names(owner),
+            direction: IndexedPageDirection::First,
+        }
+    );
+    view.set_page(IndexedPage {
+        review_id,
+        request_id: 3,
+        revision: summary.watermark,
+        kind: IndexedPageKind::Names(owner),
+        offset: 0,
+        total: results.target_member_count(owner).unwrap(),
+        rows: results
+            .names_page(owner, None, 3)
+            .unwrap()
+            .into_iter()
+            .map(IndexedReviewRow::name)
+            .collect(),
+        has_previous: false,
+        has_next: false,
+    })
+    .unwrap();
     let outcome_row = zdirstat::tui::cleanup_review::IndexedReviewRow::result(
         results.items_page(None, 1).unwrap().remove(0),
     )
