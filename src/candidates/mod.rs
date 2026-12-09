@@ -543,6 +543,52 @@ impl Report {
     }
 }
 
+/// Resolve the effective issue overlay to its nearest committed ancestors without
+/// materializing index entries. The existing scan report bounds are enforced by
+/// the index reader; callers must treat any limit/error as unavailable evidence.
+pub fn indexed_issue_ancestors(
+    read: &Read,
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HashSet<PathBuf>, index::Error> {
+    check_cancelled(cancelled)?;
+    let mut issues = read
+        .completed_scan(root)?
+        .ok_or(index::Error::Invalid("candidate scan evidence unavailable"))?
+        .issues;
+    for scan in read.completed_subtree_scans(root)? {
+        check_cancelled(cancelled)?;
+        issues.retain(|issue| !issue.path.starts_with(&scan.path));
+        issues.extend(scan.scan.issues);
+    }
+    let mut known = HashSet::new();
+    for issue in issues {
+        check_cancelled(cancelled)?;
+        for path in issue.path.ancestors() {
+            if !path.starts_with(root) {
+                break;
+            }
+            // Observations use canonical absolute paths. Noncanonical issue paths
+            // cannot equal a committed entry, matching Snapshot's exact lookup.
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                continue;
+            }
+            if read
+                .by_path(root, path)?
+                .is_some_and(|row| row.entry.path == path)
+            {
+                known.insert(path.to_path_buf());
+                break;
+            }
+        }
+    }
+    Ok(known)
+}
+
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), index::Error> {
     if cancelled() {
         return Err(

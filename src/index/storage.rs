@@ -1520,4 +1520,127 @@ mod tests {
             2
         );
     }
+    #[test]
+    fn candidate_issue_overlay_resolves_missing_paths_and_rejects_unavailable_evidence() {
+        use crate::{
+            candidates::indexed_issue_ancestors,
+            index::Index,
+            snapshot::{ScanIssue, SnapshotTimes},
+        };
+        use std::{
+            fs,
+            ops::ControlFlow,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b/nested")).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let a = read
+            .by_path(&root, &root.join("a"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        let b = read
+            .by_path(&root, &root.join("b"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        drop(read);
+        for id in [a, b] {
+            index
+                .commit(&[index
+                    .scan_subtree(&root, id, |_| ControlFlow::Continue(()))
+                    .unwrap()])
+                .unwrap();
+        }
+        let issue = |path| ScanIssue {
+            path,
+            kind: std::io::ErrorKind::PermissionDenied,
+            message: "test".into(),
+        };
+        let make = |second, issues: Vec<ScanIssue>| {
+            let time = UNIX_EPOCH + Duration::from_secs(second);
+            bincode::serialize(&Scan::new(
+                SnapshotTimes {
+                    started_at: time,
+                    finished_at: time,
+                    reference_at: time,
+                },
+                &issues,
+            ))
+            .unwrap()
+        };
+        let connection = Connection::open(&database).unwrap();
+        let key = NativePath::new(&root).0;
+        connection
+            .execute(
+                "UPDATE roots SET scan=?1 WHERE path=?2",
+                rusqlite::params![
+                    make(
+                        1,
+                        vec![
+                            issue(root.join("a/old")),
+                            issue(root.join("b/old")),
+                            issue(root.join("orphan/missing"))
+                        ]
+                    ),
+                    key
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE subtree_scans SET scan=?1 WHERE entry=?2",
+                rusqlite::params![make(2, vec![]), a.0 as i64],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE subtree_scans SET scan=?1 WHERE entry=?2",
+                rusqlite::params![
+                    make(3, vec![issue(root.join("b/nested/missing"))]),
+                    b.0 as i64
+                ],
+            )
+            .unwrap();
+        let read = index.read().unwrap();
+        let issues = indexed_issue_ancestors(&read, &root, &|| false).unwrap();
+        assert_eq!(
+            issues,
+            [root.clone(), root.join("b/nested")].into_iter().collect()
+        );
+        assert!(
+            matches!(indexed_issue_ancestors(&read,&root,&||true),Err(Error::Scan(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+        );
+        drop(read);
+        connection
+            .execute(
+                "UPDATE roots SET scan=NULL WHERE path=?1",
+                rusqlite::params![NativePath::new(&root).0],
+            )
+            .unwrap();
+        assert!(matches!(
+            indexed_issue_ancestors(&index.read().unwrap(), &root, &|| false),
+            Err(Error::Invalid("candidate scan evidence unavailable"))
+        ));
+        connection
+            .execute(
+                "UPDATE roots SET scan=zeroblob(?1) WHERE path=?2",
+                rusqlite::params![i64::from(MAX_PAYLOAD_BYTES) + 1, NativePath::new(&root).0],
+            )
+            .unwrap();
+        assert!(matches!(
+            indexed_issue_ancestors(&index.read().unwrap(), &root, &|| false),
+            Err(Error::LimitExceeded { .. })
+        ));
+    }
 }
