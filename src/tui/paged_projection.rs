@@ -168,9 +168,15 @@ impl PagedProjection {
         if self.revision.0.checked_add(1) != Some(revision.0) {
             return Err(invalid("nonconsecutive revision"));
         }
-        self.seen
+        if let Err(error) = self
+            .seen
             .execute_batch("BEGIN IMMEDIATE; DELETE FROM entries; DELETE FROM roots;")
-            .map_err(database)?;
+        {
+            // BEGIN may already have succeeded when a later statement fails.
+            // Leave the connection reusable for a retry of this revision.
+            let _ = self.seen.execute_batch("ROLLBACK");
+            return Err(database(error));
+        }
         let tracked = self.tracked.clone();
         let dirty = self.page_dirty;
         let metadata_dirty = self.metadata_dirty;

@@ -274,3 +274,132 @@ fn metadata_only_commit_requires_refresh_and_abort_is_atomic() {
     assert!(!unrelated.metadata_dirty());
     assert!(!unrelated.page_dirty());
 }
+
+#[test]
+fn actual_writer_move_and_replacement_commits_feed_the_reducer() {
+    use std::{
+        collections::HashSet,
+        time::{Duration, UNIX_EPOCH},
+    };
+    use zdirstat::{
+        index::{Change, Index, Update},
+        scan::Observation,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("real-root");
+    std::fs::create_dir(&root).unwrap();
+    let index = Index::open(temp.path().join("real-index.sqlite")).unwrap();
+    let observation = |path: PathBuf, kind: EntryKind, object: u128, at: u64| Change::Put {
+        observation: Observation {
+            path,
+            kind,
+            object: Some(ObjectId {
+                volume: 1,
+                file: object,
+            }),
+            links: Some(1),
+            bytes: ByteSizes {
+                apparent: Bytes::Known(4),
+                allocated: Bytes::Known(4),
+            },
+            observed_at: UNIX_EPOCH + Duration::from_secs(at),
+            modified_at: None,
+            created_at: None,
+        },
+        coverage: Coverage::Complete,
+    };
+    let seed = index
+        .commit(&[Update::changes(
+            root.clone(),
+            Revision(0),
+            vec![
+                observation(root.clone(), EntryKind::Directory, 1, 1),
+                observation(root.join("a"), EntryKind::File, 2, 2),
+                observation(root.join("b"), EntryKind::File, 3, 3),
+            ],
+        )])
+        .unwrap()
+        .unwrap();
+    let reader = index.read().unwrap();
+    let root_entry = reader.by_path(&root, &root).unwrap().unwrap();
+    let a = reader.by_path(&root, &root.join("a")).unwrap().unwrap();
+    let b = reader.by_path(&root, &root.join("b")).unwrap().unwrap();
+    drop(reader);
+    let mut projection = PagedProjection::new(
+        temp.path(),
+        root.clone(),
+        seed.revision,
+        root_entry.entry.id,
+        vec![a.clone(), b.clone()],
+        vec![root_entry],
+    )
+    .unwrap();
+    let moved = index
+        .commit(&[Update::changes(
+            root.clone(),
+            seed.revision,
+            vec![Change::Move {
+                from: root.join("a"),
+                to: root.join("b"),
+                at: UNIX_EPOCH + Duration::from_secs(10),
+            }],
+        )])
+        .unwrap()
+        .unwrap();
+    let mut tx = projection.begin(moved.revision).unwrap();
+    for changes in &moved.roots {
+        tx.begin_root(&changes.root).unwrap();
+        let mut seen = HashSet::new();
+        for change in &changes.entries {
+            let id = match change {
+                EntryDelta::Remove(id) => *id,
+                EntryDelta::Upsert(item) => item.entry.id,
+            };
+            assert!(
+                seen.insert(id),
+                "writer emitted repeated entry ID in a root"
+            );
+            tx.push(change).unwrap();
+        }
+        tx.end_root().unwrap();
+    }
+    tx.finish().unwrap();
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == a.entry.id && change.moved)
+    );
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == b.entry.id && change.disappeared)
+    );
+    assert!(projection.verified_entry(b.entry.id).is_none());
+}
+
+#[test]
+fn begin_failure_rolls_back_before_retry() {
+    let (temp, root, mut projection) = setup();
+    commit(&mut projection, 2, &root, &[EntryDelta::Remove(EntryId(2))]);
+    let db_path = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("zdirstat-projection-")
+        })
+        .unwrap();
+    let connection = rusqlite::Connection::open(db_path).unwrap();
+    connection.execute_batch("CREATE TRIGGER fail_seen_delete BEFORE DELETE ON entries BEGIN SELECT RAISE(FAIL, 'injected failure'); END;").unwrap();
+    assert!(projection.begin(Revision(3)).is_err());
+    assert_eq!(projection.revision(), Revision(2));
+    connection
+        .execute_batch("DROP TRIGGER fail_seen_delete;")
+        .unwrap();
+    commit(&mut projection, 3, &root, &[]);
+    assert_eq!(projection.revision(), Revision(3));
+}
