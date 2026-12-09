@@ -252,6 +252,10 @@ impl PagedFeed {
     pub fn navigate(&self, request: DirectoryRequest) {
         self.request.send_replace(request);
     }
+
+    pub fn refresh(&self) {
+        self.request.send_modify(|_| {});
+    }
 }
 
 impl Drop for PagedFeed {

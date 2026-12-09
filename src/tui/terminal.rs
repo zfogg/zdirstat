@@ -86,7 +86,7 @@ struct Workspace {
     search_source: Option<(Revision, Arc<Snapshot>)>,
     maps: HashMap<PathBuf, RootHistory>,
     tree_requests: VecDeque<DirectoryFetch>,
-    tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, String>)>>,
+    tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
     tree_search: Option<TreeSearchJob>,
     type_job: Option<(
         TypeLoadKey,
@@ -120,7 +120,23 @@ struct EditRefresh {
 struct TreeSearchJob {
     request: SearchFetch,
     cancel: Arc<AtomicBool>,
-    job: Job<Result<SearchResult, String>>,
+    job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+enum TreeWorkError {
+    Changed,
+    Other(String),
+}
+
+fn tree_work_error(error: FrameError) -> TreeWorkError {
+    if error
+        .downcast_ref::<crate::api::Error>()
+        .is_some_and(crate::api::Error::watermark_changed)
+    {
+        TreeWorkError::Changed
+    } else {
+        TreeWorkError::Other(error.to_string())
+    }
 }
 
 impl Drop for TreeSearchJob {
@@ -798,7 +814,17 @@ fn event_loop<R: FrameSource>(
                     Ok(page) => {
                         let _ = tree.accept_page(&request, page);
                     }
-                    Err(error) => {
+                    Err(TreeWorkError::Changed) => {
+                        if tree.request_is_current(&request) {
+                            tree.fail_request(&request);
+                            workspace.tree_requests.clear();
+                            if let Some(feed) = &workspace.paged {
+                                feed.refresh();
+                            }
+                            workspace.file_message = Some("Index changed; refreshing tree…".into());
+                        }
+                    }
+                    Err(TreeWorkError::Other(error)) => {
                         tree.fail_request(&request);
                         workspace.file_message = Some(format!("Tree page unavailable: {error}"));
                     }
@@ -817,11 +843,11 @@ fn event_loop<R: FrameSource>(
                     let result = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| TreeWorkError::Other(error.to_string()))
                         .and_then(|runtime| {
                             runtime
                                 .block_on(paged_live::tree_directory(&client, &request))
-                                .map_err(|error| error.to_string())
+                                .map_err(tree_work_error)
                         });
                     (request, result)
                 })?);
@@ -837,7 +863,17 @@ fn event_loop<R: FrameSource>(
                         Ok(page) => {
                             let _ = tree.accept_search(&request, page);
                         }
-                        Err(error) => {
+                        Err(TreeWorkError::Changed) => {
+                            if tree.pending_search() == Some(&request) {
+                                tree.fail_search(&request);
+                                if let Some(feed) = &workspace.paged {
+                                    feed.refresh();
+                                }
+                                workspace.file_message =
+                                    Some("Index changed; refreshing tree search…".into());
+                            }
+                        }
+                        Err(TreeWorkError::Other(error)) => {
                             if tree.pending_search() == Some(&request) {
                                 tree.fail_search(&request);
                                 workspace.file_message =
@@ -859,7 +895,7 @@ fn event_loop<R: FrameSource>(
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| TreeWorkError::Other(error.to_string()))
                         .and_then(|runtime| {
                             runtime
                                 .block_on(paged_live::tree_search(
@@ -867,7 +903,7 @@ fn event_loop<R: FrameSource>(
                                     &worker_request,
                                     &|| worker_cancel.load(Ordering::Relaxed),
                                 ))
-                                .map_err(|error| error.to_string())
+                                .map_err(tree_work_error)
                         })
                 })?;
                 workspace.tree_search = Some(TreeSearchJob {
