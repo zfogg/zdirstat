@@ -154,7 +154,7 @@ struct Workspace {
     )>,
     #[cfg(test)]
     before_multi_handoff: Option<(
-        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::SyncSender<tokio::sync::watch::Sender<PagedView>>,
         std::sync::mpsc::Receiver<()>,
     )>,
 }
@@ -3812,7 +3812,9 @@ where
             }) {
                 #[cfg(test)]
                 if let Some((entered, release)) = workspace.before_multi_handoff.take() {
-                    let _ = entered.send(());
+                    if let Some(feed) = &workspace.paged {
+                        let _ = entered.send(feed.test_updates());
+                    }
                     let _ = release.recv_timeout(Duration::from_secs(10));
                 }
                 if !multi_handoff_ready(workspace, map) {

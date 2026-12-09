@@ -2236,7 +2236,6 @@ mod paged_host_races {
             watermark: None,
         };
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
-        let updates = feed.test_updates();
         let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
         let (handoff_release, release_wait) = mpsc::channel();
         let handoff = inject_transition.then_some((handoff_entered, release_wait));
@@ -2345,7 +2344,7 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         if inject_transition {
-            handoff_wait
+            let updates = handoff_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("multi-source handoff was not reached");
             updates.send_modify(|view| {
