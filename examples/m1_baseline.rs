@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
-use termina::event::{Event, KeyCode};
 use zdirstat::{
     palette::{ColorDepth, TerminalPalette, Theme},
     scan::NativeSnapshotProvider,
@@ -204,7 +204,7 @@ fn fixture_draw(area: Rect, iterations: u16) -> Result<(), tui::FrameError> {
         // Alternate zoom in/out and sample the incremental buffer diff for each action.
         for key in ['+', '-'] {
             bytes.set(0);
-            let event = Event::Key(KeyCode::Char(key).into());
+            let event = Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
             let input_started = Instant::now();
             if app.event(event, area, 2.0)? != Outcome::Redraw {
                 return Err(io::Error::other("fixture zoom did not request a redraw").into());

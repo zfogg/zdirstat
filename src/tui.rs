@@ -1,17 +1,22 @@
 //! Read-only snapshot navigation and terminal presentation.
 
-mod input;
+mod config;
+pub mod input;
+mod map_input;
 mod renderer;
+mod search;
 mod state;
 mod terminal;
 #[cfg(unix)]
 mod terminal_input;
+mod volumes;
 mod widgets;
 
-pub use input::Outcome;
 pub use renderer::TerminalMapSource;
+pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_map};
+pub use terminal::{run, run_configured, run_map_configured, run_with_vim};
+pub use volumes::run_volumes;
 pub use widgets::MapApp;
 
 use std::borrow::Cow;
@@ -19,11 +24,19 @@ use std::borrow::Cow;
 use ratatui::style::Style;
 
 use crate::{
-    map::{CellRect, Layout, LayoutRect, StyleRole, TerminalFrame, TerminalMetrics},
+    map::{AgeSource, CellRect, Layout, LayoutRect, StyleRole, TerminalFrame, TerminalMetrics},
     snapshot::{ByteMetric, EntryId, Snapshot},
 };
 
 pub use crate::map::Glyphs;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Wait,
+    Redraw,
+    Quit,
+    Config,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -33,9 +46,19 @@ pub enum Theme {
     Monochrome,
 }
 
+impl From<crate::palette::Theme> for Theme {
+    fn from(theme: crate::palette::Theme) -> Self {
+        match theme {
+            crate::palette::Theme::Light => Self::Light,
+            crate::palette::Theme::Dark => Self::Dark,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub metric: ByteMetric,
+    pub age_source: AgeSource,
     pub glyphs: Glyphs,
     /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
@@ -46,6 +69,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             metric: ByteMetric::Allocated,
+            age_source: AgeSource::default(),
             glyphs: Glyphs::Utf8,
             theme: Theme::default(),
             mouse: true,
@@ -57,6 +81,7 @@ impl Default for Options {
 pub struct FrameRequest {
     pub root: EntryId,
     pub metric: ByteMetric,
+    pub age_source: AgeSource,
     /// Absolute terminal cells, including the map pane's screen offset.
     pub pane: CellRect,
     /// Physical height of one cell in units of its width.

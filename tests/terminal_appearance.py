@@ -179,6 +179,20 @@ def interactive(exe, root, env):
             assert QUERY not in output and DA1 not in output
 
 
+def config_route(exe, root, env):
+    settings = root / "config.toml"
+    settings.write_text("vimBindings = false\n", encoding="utf-8")
+    with Terminal([exe, "--tui", "--config", str(settings), root], env) as term:
+        term.until(QUERY)
+        term.write(b"\x1bOQ" + WHITE)
+        term.until(b"Target")
+        term.until(LIGHT)
+        term.write(b"\x1b")
+        term.until(b"F2 Config", count=2)
+        term.write(b"q")
+        assert term.finish().count(QUERY) == 1
+
+
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     env = {**os.environ, "TERM": "custom-project-terminfo", "COLORTERM": "truecolor"}
@@ -219,6 +233,7 @@ def main():
             term.until(LIGHT)
             term.write(b"q")
             assert term.finish().count(QUERY) == 1
+        config_route(executable, root, env)
     print("CLI, suppressed paths, and single-reader TUI PTY replay passed")
 
 

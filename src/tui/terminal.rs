@@ -4,136 +4,163 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::io::Write;
-
+use super::terminal_input;
+#[cfg(unix)]
+use crate::appearance::{QueryCache, known_osc_terminal};
 #[cfg(unix)]
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
-use termina::Event;
-
-#[cfg(windows)]
-use termina::Terminal as _;
-
-use super::{FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource};
-use crate::{appearance::Appearance, snapshot::Snapshot};
-
 #[cfg(unix)]
-use {
-    super::terminal_input,
-    crate::appearance::{QueryCache, known_osc_terminal},
+use std::io::Write;
+
+use super::{
+    FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource, config::ConfigView,
+};
+use crate::{
+    appearance::Appearance,
+    config::{Config, Scope},
+    palette::{TerminalPalette, Theme},
+    snapshot::Snapshot,
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
-/// Open an interactive terminal with the production map renderer and terminal appearance.
-pub fn run_map(
+/// Open an interactive terminal over an existing immutable snapshot.
+pub fn run(
     snapshot: &Snapshot,
     options: Options,
+    renderer: impl FrameSource,
+) -> Result<(), FrameError> {
+    run_with_vim(snapshot, options, renderer, false)
+}
+
+/// Open an interactive terminal with the effective Vim preference.
+pub fn run_with_vim(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    vim: bool,
+) -> Result<(), FrameError> {
+    run_app(snapshot, options, renderer, vim, None, false)
+}
+
+/// Open the local map and enable the Config route with the launch settings.
+pub fn run_configured(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    run_app(
+        snapshot,
+        options,
+        renderer,
+        vim,
+        Some((config, scope, palette)),
+        false,
+    )
+}
+
+/// Open the production map, resolving appearance before Windows native input, or
+/// alongside the sole Unix input reader.
+pub fn run_map_configured(
+    snapshot: &Snapshot,
+    options: Options,
+    config: Config,
+    scope: Scope,
     appearance: Appearance,
 ) -> Result<(), FrameError> {
-    // On Windows the native console event reader starts after the bounded
-    // query returns. Keep its result for the session without a second reader.
+    let vim = config.open(scope.clone())?.vim_bindings()?;
     #[cfg(windows)]
     let appearance = Appearance {
         theme: Some(appearance.resolve_cli()),
         ..appearance
     };
     let palette = appearance.palette(&io::stdout());
-    run_with_input(
+    let options = Options {
+        theme: super::Theme::from(palette.theme),
+        ..options
+    };
+    run_app(
         snapshot,
         options,
         TerminalMapSource::new(palette),
+        vim,
+        Some((config, scope, palette)),
         appearance.eligible(),
     )
 }
 
-/// Open an interactive terminal with a caller-supplied renderer and fixed appearance.
-pub fn run(
+fn run_app(
     snapshot: &Snapshot,
     options: Options,
     renderer: impl FrameSource,
-) -> Result<(), FrameError> {
-    run_with_input(snapshot, options, renderer, false)
-}
-
-fn run_with_input(
-    snapshot: &Snapshot,
-    options: Options,
-    renderer: impl FrameSource,
+    vim: bool,
+    configuration: Option<(Config, Scope, TerminalPalette)>,
     automatic: bool,
 ) -> Result<(), FrameError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("the disk map requires an interactive terminal").into());
-    }
-    let mut input = Inputs::new(automatic)?;
-    let mut session = Session::default();
-    session.enter(options.mouse, input.reports_focus())?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = event_loop(
-        &mut terminal,
-        &mut input,
-        MapApp::new(snapshot, options, renderer),
-    );
-    // Give an outstanding reply its original bounded window while raw input is
-    // still owned here. There is never a reader or timer left running on exit.
-    let drained = input.finish();
-    let restored = session.restore();
-    result
-        .and(drained.map_err(Into::into))
-        .and(restored.map_err(Into::into))
+    with_session("the disk map", options.mouse, automatic, |terminal| {
+        let mut input = MapInput::new(automatic)?;
+        let mut app = MapApp::new(snapshot, options, renderer);
+        app.set_vim(vim);
+        app.set_config_available(configuration.is_some());
+        let result = event_loop(terminal, &mut input, app, configuration, vim);
+        result.and(input.finish().map_err(Into::into))
+    })
 }
 
-struct Inputs {
+pub(super) fn with_terminal(
+    view: &str,
+    mouse: bool,
+    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
+    with_session(view, mouse, false, run)
+}
+
+fn with_session(
+    view: &str,
+    mouse: bool,
+    report_focus: bool,
+    run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
+) -> Result<(), FrameError> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
+    }
+    let mut session = Session::default();
+    session.enter(mouse, report_focus)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let result = run(&mut terminal);
+    let restored = session.restore();
+    result.and(restored.map_err(Into::into))
+}
+
+/// The map and its Config route share this one reader for the full session.
+struct MapInput {
     #[cfg(unix)]
     reader: terminal_input::Reader,
     #[cfg(unix)]
     cache: Option<QueryCache>,
-    #[cfg(windows)]
-    reader: termina::EventReader,
-    // The platform handle owns the original console modes and restores them on drop.
-    #[cfg(windows)]
-    _console: termina::PlatformTerminal,
 }
 
-impl Inputs {
+impl MapInput {
     fn new(_automatic: bool) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            Ok(Self {
-                reader: terminal_input::Reader::new()?,
-                cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
-            })
-        }
-        #[cfg(windows)]
-        {
-            // Use native console records for mouse and resize input.
-            let mut console =
-                termina::PlatformTerminal::with_mode(termina::windows::InputReaderMode::Legacy)?;
-            console.enter_raw_mode()?;
-            Ok(Self {
-                reader: console.event_reader(),
-                _console: console,
-            })
-        }
-    }
-
-    fn reports_focus(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.cache.is_some()
-        }
-        #[cfg(windows)]
-        {
-            false
-        }
+        Ok(Self {
+            #[cfg(unix)]
+            reader: terminal_input::Reader::new()?,
+            #[cfg(unix)]
+            cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
+        })
     }
 
     fn request(&mut self) -> io::Result<()> {
@@ -151,11 +178,7 @@ impl Inputs {
         Ok(())
     }
 
-    fn read(
-        &mut self,
-        draw_at: Option<Instant>,
-        _app: &mut MapApp<'_, impl FrameSource>,
-    ) -> io::Result<(Option<Event>, bool)> {
+    fn read(&mut self, draw_at: Option<Instant>) -> io::Result<(Option<Event>, Option<Theme>)> {
         #[cfg(unix)]
         {
             if let Some(cache) = &mut self.cache {
@@ -164,27 +187,28 @@ impl Inputs {
             let pending = self.cache.as_ref().and_then(QueryCache::pending);
             let deadline = [draw_at, pending].into_iter().flatten().min();
             match self.reader.read(deadline)? {
-                Some(terminal_input::Input::User(event)) => Ok((Some(event), false)),
+                Some(terminal_input::Input::User(event)) => {
+                    Ok((terminal_input::map_event(event), None))
+                }
                 Some(terminal_input::Input::Background(color)) => {
                     let theme = self
                         .cache
                         .as_mut()
                         .and_then(|cache| cache.reply(Instant::now(), &color));
-                    if let Some(theme) = theme {
-                        _app.set_theme(theme);
-                    }
-                    Ok((None, theme.is_some()))
+                    Ok((None, theme))
                 }
-                None => Ok((None, false)),
+                None => Ok((None, None)),
             }
         }
         #[cfg(windows)]
         {
-            let timeout = draw_at.map(|when| when.saturating_duration_since(Instant::now()));
-            if self.reader.poll(timeout, |_| true)? {
-                return Ok((Some(self.reader.read(|_| true)?), false));
+            use crossterm::event;
+            if let Some(deadline) = draw_at
+                && !event::poll(deadline.saturating_duration_since(Instant::now()))?
+            {
+                return Ok((None, None));
             }
-            Ok((None, false))
+            Ok((Some(event::read()?), None))
         }
     }
 
@@ -206,8 +230,10 @@ impl Inputs {
 
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    input: &mut Inputs,
+    input: &mut MapInput,
     mut app: MapApp<'_, impl FrameSource>,
+    mut configuration: Option<(Config, Scope, TerminalPalette)>,
+    vim: bool,
 ) -> Result<(), FrameError> {
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
@@ -215,6 +241,8 @@ fn event_loop(
     let mut dirty = true;
     let mut requested = true;
     let mut next_draw = Instant::now();
+    let mut config_view = None::<ConfigView>;
+    let mut config_open = false;
     loop {
         let now = Instant::now();
         if dirty && now >= next_draw {
@@ -224,7 +252,12 @@ fn event_loop(
                     area = current;
                     aspect = cell_aspect(area.width, area.height);
                 }
-                app.draw(frame, aspect).map_err(io::Error::other)
+                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                    view.draw(frame);
+                    Ok(())
+                } else {
+                    app.draw(frame, aspect).map_err(io::Error::other)
+                }
             })?;
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
@@ -232,29 +265,59 @@ fn event_loop(
                 input.request()?;
             }
         }
-        let (event, theme_changed) = input.read(dirty.then_some(next_draw), &mut app)?;
-        dirty |= theme_changed;
+        let (event, theme) = input.read(dirty.then_some(next_draw))?;
+        if let Some(theme) = theme {
+            app.set_theme(theme);
+            if let Some((_, _, palette)) = configuration.as_mut() {
+                palette.theme = theme;
+            }
+            if let Some(view) = config_view.as_mut() {
+                view.set_theme(theme);
+            }
+            dirty = true;
+        }
         let Some(event) = event else { continue };
-        if let Event::WindowResized(size) = event {
-            let (width, height) = (size.cols, size.rows);
+        if event == Event::FocusGained {
+            input.request()?;
+        }
+        if let Event::Resize(width, height) = event {
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
         }
-        if event == Event::FocusIn {
-            input.request()?;
+        if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+            match view.event(event) {
+                Outcome::Quit => {
+                    config_open = false;
+                    app.reset_input();
+                    dirty = true;
+                }
+                Outcome::Redraw => dirty = true,
+                _ => {}
+            }
+            app.set_vim(view.vim());
+            requested |= dirty;
+            continue;
         }
         match app.event(event, area, aspect)? {
             Outcome::Wait => {}
-            Outcome::Redraw => {
-                dirty = true;
-                requested = true;
+            Outcome::Config => {
+                if let Some((settings, scope, palette)) = &configuration {
+                    config_view.get_or_insert_with(|| {
+                        ConfigView::new(settings.clone(), scope.clone(), vim, *palette)
+                    });
+                    config_open = true;
+                    app.reset_input();
+                    dirty = true;
+                }
             }
+            Outcome::Redraw => dirty = true,
             Outcome::Quit => return Ok(()),
         }
+        requested |= dirty;
     }
 }
 
-fn cell_aspect(columns: u16, rows: u16) -> f64 {
+pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
     terminal::window_size()
         .ok()
         .filter(|size| {
@@ -275,7 +338,6 @@ fn cell_aspect(columns: u16, rows: u16) -> f64 {
 
 #[derive(Default)]
 struct Session {
-    #[cfg(unix)]
     raw: bool,
     screen: bool,
     mouse: bool,
@@ -287,11 +349,8 @@ struct Session {
 
 impl Session {
     fn enter(&mut self, mouse: bool, _report_focus: bool) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            terminal::enable_raw_mode()?;
-            self.raw = true;
-        }
+        terminal::enable_raw_mode()?;
+        self.raw = true;
         self.screen = true;
         execute!(io::stdout(), EnterAlternateScreen, Hide)?;
         #[cfg(unix)]
@@ -327,7 +386,6 @@ impl Session {
             result = result.and(execute!(io::stdout(), LeaveAlternateScreen));
             result = result.and(execute!(io::stdout(), Show));
         }
-        #[cfg(unix)]
         if std::mem::take(&mut self.raw) {
             result = result.and(terminal::disable_raw_mode());
         }

@@ -7,7 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossterm::event::{
+    Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use termina::event as vt;
 use termina::{Event, WindowSize};
 use terminal_colorsaurus::Color;
 
@@ -230,6 +235,94 @@ impl Router {
     }
 }
 
+pub(super) fn map_event(event: termina::Event) -> Option<CrosstermEvent> {
+    let modifiers = |mods: vt::Modifiers| {
+        let mut mapped = KeyModifiers::empty();
+        for (from, to) in [
+            (vt::Modifiers::SHIFT, KeyModifiers::SHIFT),
+            (vt::Modifiers::ALT, KeyModifiers::ALT),
+            (vt::Modifiers::CONTROL, KeyModifiers::CONTROL),
+            (vt::Modifiers::SUPER, KeyModifiers::SUPER),
+            (vt::Modifiers::HYPER, KeyModifiers::HYPER),
+            (vt::Modifiers::META, KeyModifiers::META),
+        ] {
+            mapped.set(to, mods.contains(from));
+        }
+        mapped
+    };
+    let button = |button| match button {
+        vt::MouseButton::Left => MouseButton::Left,
+        vt::MouseButton::Right => MouseButton::Right,
+        vt::MouseButton::Middle => MouseButton::Middle,
+    };
+    Some(match event {
+        termina::Event::Key(key) => {
+            let code = match key.code {
+                vt::KeyCode::Char(ch) => KeyCode::Char(ch),
+                vt::KeyCode::Up => KeyCode::Up,
+                vt::KeyCode::Down => KeyCode::Down,
+                vt::KeyCode::Left => KeyCode::Left,
+                vt::KeyCode::Right => KeyCode::Right,
+                vt::KeyCode::Home => KeyCode::Home,
+                vt::KeyCode::End => KeyCode::End,
+                vt::KeyCode::Enter => KeyCode::Enter,
+                vt::KeyCode::Backspace => KeyCode::Backspace,
+                vt::KeyCode::Tab => KeyCode::Tab,
+                vt::KeyCode::Escape => KeyCode::Esc,
+                vt::KeyCode::BackTab => KeyCode::BackTab,
+                vt::KeyCode::PageUp => KeyCode::PageUp,
+                vt::KeyCode::PageDown => KeyCode::PageDown,
+                vt::KeyCode::Insert => KeyCode::Insert,
+                vt::KeyCode::Delete => KeyCode::Delete,
+                vt::KeyCode::Function(number) => KeyCode::F(number),
+                _ => return None,
+            };
+            let kind = match key.kind {
+                vt::KeyEventKind::Press => KeyEventKind::Press,
+                vt::KeyEventKind::Repeat => KeyEventKind::Repeat,
+                vt::KeyEventKind::Release => KeyEventKind::Release,
+            };
+            let mut state = KeyEventState::empty();
+            for (from, to) in [
+                (vt::KeyEventState::KEYPAD, KeyEventState::KEYPAD),
+                (vt::KeyEventState::CAPS_LOCK, KeyEventState::CAPS_LOCK),
+                (vt::KeyEventState::NUM_LOCK, KeyEventState::NUM_LOCK),
+            ] {
+                state.set(to, key.state.contains(from));
+            }
+            CrosstermEvent::Key(KeyEvent::new_with_kind_and_state(
+                code,
+                modifiers(key.modifiers),
+                kind,
+                state,
+            ))
+        }
+        termina::Event::Mouse(mouse) => {
+            let kind = match mouse.kind {
+                vt::MouseEventKind::Down(btn) => MouseEventKind::Down(button(btn)),
+                vt::MouseEventKind::Up(btn) => MouseEventKind::Up(button(btn)),
+                vt::MouseEventKind::Drag(btn) => MouseEventKind::Drag(button(btn)),
+                vt::MouseEventKind::Moved => MouseEventKind::Moved,
+                vt::MouseEventKind::ScrollUp => MouseEventKind::ScrollUp,
+                vt::MouseEventKind::ScrollDown => MouseEventKind::ScrollDown,
+                vt::MouseEventKind::ScrollLeft => MouseEventKind::ScrollLeft,
+                vt::MouseEventKind::ScrollRight => MouseEventKind::ScrollRight,
+            };
+            CrosstermEvent::Mouse(MouseEvent {
+                kind,
+                row: mouse.row,
+                column: mouse.column,
+                modifiers: modifiers(mouse.modifiers),
+            })
+        }
+        termina::Event::FocusIn => CrosstermEvent::FocusGained,
+        termina::Event::FocusOut => CrosstermEvent::FocusLost,
+        termina::Event::Paste(text) => CrosstermEvent::Paste(text),
+        termina::Event::WindowResized(size) => CrosstermEvent::Resize(size.cols, size.rows),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +360,34 @@ mod tests {
             matches!(router.events.pop_front(), Some(Input::User(Event::Key(key))) if key.code == KeyCode::Char('Z'))
         );
         assert!(router.events.is_empty());
+    }
+
+    #[test]
+    fn routes_config_and_pane_navigation_keys_through_the_shared_input() {
+        let mut router = Router::default();
+        router.feed(Instant::now(), b"\x1bOQ\x1b[Z\x1b[5~\x1b[6~\x1b[3~");
+        let keys: Vec<_> = router
+            .events
+            .into_iter()
+            .filter_map(|input| match input {
+                Input::User(event) => map_event(event),
+                Input::Background(_) => None,
+            })
+            .filter_map(|event| match event {
+                CrosstermEvent::Key(key) => Some(key.code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                KeyCode::F(2),
+                KeyCode::BackTab,
+                KeyCode::PageUp,
+                KeyCode::PageDown,
+                KeyCode::Delete
+            ]
+        );
     }
 
     #[test]

@@ -4,13 +4,16 @@ use std::time::SystemTime;
 
 use crate::snapshot::{ByteMetric, Bytes, Coverage, EntryId, Snapshot};
 
+mod age;
 mod terminal;
 mod treemap;
 
+pub use age::{AgeEvidence, AgeSource, ModificationBytes};
 pub use terminal::{
     Glyphs, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
 };
-pub use treemap::{AgeEvidence, LayoutError, TileDetails, Treemap};
+pub(crate) use treemap::effective_metric;
+pub use treemap::{LayoutError, TileDetails, Treemap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId {
@@ -36,8 +39,9 @@ pub enum AgeBand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileAge {
     pub band: AgeBand,
-    /// File mtime or the newest known eligible descendant file mtime.
-    pub modified_at: Option<SystemTime>,
+    pub source: AgeSource,
+    /// Usable timestamp selected by the layout age source.
+    pub timestamp: Option<SystemTime>,
     pub coverage: Coverage,
 }
 
@@ -80,6 +84,7 @@ pub struct Tile {
 pub struct Layout {
     pub root: EntryId,
     pub metric: ByteMetric,
+    pub age_source: AgeSource,
     pub bounds: LayoutRect,
     /// Paint order, with any nested foreground tile after its containing tile.
     pub tiles: Vec<Tile>,

@@ -4,7 +4,7 @@ Your disk is full again. Is it a pile of old builds, a Docker volume everyone fo
 
 zdirstat is a planned Rust disk usage explorer for people who spend their time in a terminal. Think WinDirStat's size map over SSH, with fast search, a live index, and a shortlist of things you might actually want to remove. Raspberry Pi 5, BeaglePlay, and macOS are the first real machines it needs to feel good on. Windows is part of the cross-platform test plan.
 
-**Project status.** The read-only disk map works with a foreground scan of a local directory. The index, background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
+**Project status.** The read-only disk map works with a direct scan or a committed snapshot from the foreground server. The managed background service, search, and cleanup workflows below describe the roadmap. See the [development guide](docs/development.md) for checks and fixture handoffs.
 
 ## See where your space went
 
@@ -37,19 +37,28 @@ The biggest directory is often the one you need to keep. zdirstat should also su
 
 If a build directory can be removed as a unit, show it once. If an ordinary project directory contains a mix of build output and source files, show the matching items inside it. Inspect the evidence and flag what you want to delete. Review the selection before anything is removed.
 
-Some space problems belong in a different list. A volume or disk image can have a large footprint on the host even after you delete files inside it. The volume view should show the figures it can verify and surface candidates for compaction. Docker images, containers, and volumes should have enough context to tell whether a running or stopped container still needs them.
+Run `zdirstat --candidates PATH` for a read-only filesystem report. Use `--expand-candidates` to inspect grouped paths or repeat `--flag-candidate PATH` for a combined reclaim estimate. [Rules, thresholds and index access](docs/filesystem-candidates.md)
+
+Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
+
+Docker images, containers, and volumes should have enough context to tell whether a running or stopped container still needs them.
 
 ## Open it while the disk is busy
 
-Once the managed service and index land, selecting an indexed source will open its committed snapshot and ask the service to catch up. The local path command will continue to scan on demand.
+Run `zdirstat --view search --query TEXT` to search a committed index, `--view locate`
+for whole names or paths, or `--view list` for a filtered report. Add `--tui` to open a
+hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
+database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
 
-Watch a tree change as a build runs or a cleanup frees space. The daemon will commit changes in batches and stream them over a local WebSocket. The TUI should feel immediate while updates are coming in, with a ceiling of 60 updates per second for database writes and the live feed.
+Install the managed service or run `zdirstat server --root ~/src` in a terminal. Use `zdirstat --indexed PATH` or `zdirstat --tui --indexed PATH` to open the committed map and request a catch-up refresh. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
+
+The daemon processes watcher changes in batches. The API streams committed revisions over WebSocket and supports replay after reconnect. Database writes and stream publication each have a ceiling of 60 batches per second. Live application of incoming revisions to the open TUI is tracked in [#14](https://github.com/zfogg/zdirstat/issues/14).
 
 ## A terminal interface you can leave open
 
 The map, list, help, and status messages share a visual style. Bright accents mark things like your current selection or a warning. Labels and texture carry meaning when colors are unavailable. The terminal's background picks the light or dark palette when it can be detected, with a dark fallback and an explicit `--colorscheme light|dark` override.
 
-The planned personal TOML path is `~/.config/zdirstat/config.toml` where that layout applies. Manage settings with `zdirstat config` or the TUI's Config view. Set `vimBindings = true` in your TOML or run `zdirstat tui --vim-bindings` to use Vim bindings. Press `?` in the TUI to see the active shortcuts.
+Manage settings with `zdirstat config` or press **F2** in the TUI to open Config. Use `zdirstat config create vimBindings --value true` to add a local Vim preference, or run `zdirstat --tui --vim-bindings` to enable it for one session. Press **?** for the active shortcuts. [Configuration commands, scopes, and defaults](docs/config.md)
 
 The performance target is the experience of using `dust` or `rg`. Measure a cold scan and an indexed reopen separately. Check that live updates still feel responsive when a lot of little files change, and that the service can keep up without monopolizing a small ARM machine. Size accounting should tell you when apparent file size and bytes allocated on disk differ, because that matters when you're trying to free space.
 

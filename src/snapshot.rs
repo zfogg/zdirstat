@@ -12,17 +12,20 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub(crate) const ARCHIVE_METRIC_LABEL: &str = "Archive uncompressed bytes";
 
 /// Identifies a path entry. A producer should retain IDs for unchanged paths across revisions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct EntryId(pub u64);
 
 /// Native filesystem identity, scoped to a volume. Hard-linked paths can share this ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ObjectId {
     pub volume: u64,
+    #[serde(with = "crate::api::codec::object_id")]
     pub file: u128,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EntryKind {
     File,
     Directory,
@@ -30,7 +33,8 @@ pub enum EntryKind {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ByteMetric {
     Apparent,
     Allocated,
@@ -44,7 +48,7 @@ pub enum ByteAttribution {
     OncePerObject,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Bytes {
     Known(u64),
     /// The sum of available contributions to an incomplete total.
@@ -52,7 +56,7 @@ pub enum Bytes {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ByteSizes {
     pub apparent: Bytes,
     pub allocated: Bytes,
@@ -68,13 +72,13 @@ impl ByteSizes {
 }
 
 /// Observed descendant path counts, excluding the entry itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub files: u64,
     pub directories: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Coverage {
     Complete,
     Partial,
@@ -91,11 +95,14 @@ impl Coverage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotTimes {
+    #[serde(with = "crate::api::codec::time")]
     pub started_at: SystemTime,
+    #[serde(with = "crate::api::codec::time")]
     pub finished_at: SystemTime,
     /// Fixed reference for age calculations across all consumers.
+    #[serde(with = "crate::api::codec::time")]
     pub reference_at: SystemTime,
 }
 
@@ -113,10 +120,11 @@ impl SnapshotTimes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub id: EntryId,
     pub parent: Option<EntryId>,
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
     pub kind: EntryKind,
     pub object: Option<ObjectId>,
@@ -126,18 +134,23 @@ pub struct Entry {
     /// For a leaf this is the amount attributed to the path.
     pub subtree_bytes: ByteSizes,
     pub descendants: Counts,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub observed_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub modified_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub created_at: Option<SystemTime>,
     pub coverage: Coverage,
     /// Retained from an earlier observation after a failed or skipped refresh.
     pub stale: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanIssue {
     /// Can refer to a path that could not be added to the snapshot.
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
+    #[serde(with = "crate::api::codec::issue_kind")]
     pub kind: std::io::ErrorKind,
     pub message: String,
 }
@@ -169,6 +182,7 @@ impl std::error::Error for InvalidSnapshot {}
 pub struct Snapshot {
     root: EntryId,
     entries: BTreeMap<EntryId, Entry>,
+    children: BTreeMap<EntryId, Vec<EntryId>>,
     times: SnapshotTimes,
     attribution: ByteAttribution,
     issues: Vec<ScanIssue>,
@@ -222,6 +236,7 @@ impl Snapshot {
         }
 
         let mut paths = HashSet::with_capacity(by_id.len());
+        let mut children = BTreeMap::<_, Vec<_>>::new();
         for entry in by_id.values() {
             if !paths.insert(entry.path.as_path()) {
                 return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
@@ -241,11 +256,15 @@ impl Snapshot {
             if !valid_parent {
                 return Err(InvalidSnapshot::InvalidParent(entry.id));
             }
+            if let Some(parent) = entry.parent {
+                children.entry(parent).or_default().push(entry.id);
+            }
         }
 
         Ok(Self {
             root,
             entries: by_id,
+            children,
             times,
             attribution,
             issues,
@@ -283,6 +302,18 @@ impl Snapshot {
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    pub(crate) fn children(&self, parent: EntryId) -> impl ExactSizeIterator<Item = &Entry> {
+        self.children
+            .get(&parent)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|id| &self.entries[id])
+    }
+
+    pub(crate) fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
+        self.entries.into_values()
     }
 
     pub fn times(&self) -> SnapshotTimes {

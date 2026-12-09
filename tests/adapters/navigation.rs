@@ -1,14 +1,14 @@
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Terminal,
     backend::TestBackend,
     buffer::Buffer,
     layout::Rect,
     style::{Modifier, Style},
-};
-use termina::event::{
-    Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use zdirstat::tui::{
     FrameError, FrameRequest, FrameSource, MapApp, MapFrame, Options, TerminalMapSource,
@@ -60,7 +60,7 @@ fn row(buf: &Buffer, y: u16) -> String {
     (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-fn key(code: KeyCode, modifiers: Modifiers) -> Event {
+fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }
 
@@ -69,7 +69,7 @@ fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
         kind,
         column,
         row,
-        modifiers: Modifiers::NONE,
+        modifiers: KeyModifiers::NONE,
     })
 }
 
@@ -126,11 +126,11 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
     let selected = screen(&mut app, WIDE);
     assert!(selected[(x, y)].modifier.contains(Modifier::REVERSED));
 
-    app.event(key(KeyCode::Enter, Modifiers::NONE), wide.area, 2.0)
+    app.event(key(KeyCode::Enter, KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     let list = screen(&mut app, WIDE);
     assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));
-    app.event(key(KeyCode::Backspace, Modifiers::NONE), wide.area, 2.0)
+    app.event(key(KeyCode::Backspace, KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     screen(&mut app, WIDE);
 
@@ -158,22 +158,12 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
 
     for (width, height) in [STANDARD, SMALL_SPLIT, TOO_SMALL, STANDARD] {
         let rect = Rect::new(0, 0, width, height);
-        app.event(
-            Event::WindowResized(termina::WindowSize {
-                cols: width,
-                rows: height,
-                pixel_width: None,
-                pixel_height: None,
-            }),
-            rect,
-            2.0,
-        )
-        .unwrap();
+        app.event(Event::Resize(width, height), rect, 2.0).unwrap();
         painted.replace(None);
         for event in [
-            key(KeyCode::Char('+'), Modifiers::NONE),
-            key(KeyCode::Right, Modifiers::SHIFT),
-            key(KeyCode::Char('-'), Modifiers::NONE),
+            key(KeyCode::Char('+'), KeyModifiers::NONE),
+            key(KeyCode::Right, KeyModifiers::SHIFT),
+            key(KeyCode::Char('-'), KeyModifiers::NONE),
         ] {
             app.event(event, rect, 2.0).unwrap();
         }
@@ -196,13 +186,17 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
         app.event(mouse(kind, point), standard.area, 2.0).unwrap();
     }
     assert_eq!(app.state().selection(), Some(hit));
-    app.event(key(KeyCode::Char('?'), Modifiers::NONE), standard.area, 2.0)
-        .unwrap();
+    app.event(
+        key(KeyCode::Char('?'), KeyModifiers::NONE),
+        standard.area,
+        2.0,
+    )
+    .unwrap();
     let modal = screen(&mut app, STANDARD);
     let viewport = app.state().viewport();
-    app.event(key(KeyCode::Char('+'), Modifiers::NONE), modal.area, 2.0)
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), modal.area, 2.0)
         .unwrap();
-    app.event(key(KeyCode::Down, Modifiers::NONE), modal.area, 2.0)
+    app.event(key(KeyCode::Down, KeyModifiers::NONE), modal.area, 2.0)
         .unwrap();
     assert_eq!(app.state().viewport(), viewport);
     assert_eq!(app.state().selection(), Some(hit));
@@ -229,7 +223,7 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
         status.trim_end(),
         "Dir partial | Allocated bytes | Age reference 2027-01-15T08:00:00Z"
     );
-    app.event(key(KeyCode::Tab, Modifiers::NONE), wide.area, 2.0)
+    app.event(key(KeyCode::Tab, KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     // The entry list provides access to a directory even if child tiles cover it.
     let list = screen(&mut app, WIDE);
@@ -243,7 +237,7 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
         app.event(mouse(kind, (2, position)), list.area, 2.0)
             .unwrap();
     }
-    app.event(key(KeyCode::Enter, Modifiers::NONE), list.area, 2.0)
+    app.event(key(KeyCode::Enter, KeyModifiers::NONE), list.area, 2.0)
         .unwrap();
     assert_eq!(app.state().root(), scenarios::MIXED);
     let nested = screen(&mut app, WIDE);
@@ -282,7 +276,7 @@ fn split_map_keyboard_opens_an_unlabeled_group() {
     );
     let split = screen(&mut app, SMALL_SPLIT);
     for arrow in [KeyCode::Down, KeyCode::Right, KeyCode::Down, KeyCode::Left] {
-        app.event(key(arrow, Modifiers::NONE), split.area, 2.0)
+        app.event(key(arrow, KeyModifiers::NONE), split.area, 2.0)
             .unwrap();
         if matches!(app.state().selection(), Some(TileId::Group(_))) {
             break;
@@ -306,7 +300,7 @@ fn split_map_keyboard_opens_an_unlabeled_group() {
     };
     let highlighted = screen(&mut app, SMALL_SPLIT);
     assert!(highlighted[(x, y)].modifier.contains(Modifier::REVERSED));
-    app.event(key(KeyCode::Enter, Modifiers::NONE), split.area, 2.0)
+    app.event(key(KeyCode::Enter, KeyModifiers::NONE), split.area, 2.0)
         .unwrap();
     let list = screen(&mut app, SMALL_SPLIT);
     assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));

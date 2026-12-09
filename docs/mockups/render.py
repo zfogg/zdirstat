@@ -160,8 +160,8 @@ def shortcut_help(s, context, vim_keys):
             [
                 ("?", "", "Toggle this shortcut help modal"),
                 ("Esc", "", "Close help"),
-                ("1–5", "", "Switch view"),
-                ("/", "", "Search or filter"),
+                ("Up/Down", "k/j", "Scroll help"),
+                ("PgUp/PgDn", "Ctrl+B/F", "Page through help"),
             ],
         ),
         (
@@ -174,9 +174,16 @@ def shortcut_help(s, context, vim_keys):
                     "h j k l",
                     "Select a visible tile" if is_map else "Move focus",
                 ),
-                ("Home End", "gg G", "First or last row"),
-                ("PgUp/PgDn", "Ctrl+B/F", "Page up or down"),
-                ("Enter", "", "Open selection"),
+                (
+                    ("Enter", "", "Open selection")
+                    if is_map
+                    else ("Home End", "gg G", "First or last setting")
+                ),
+                (
+                    ("Tab", "", "Toggle entry list")
+                    if is_map
+                    else ("Tab", "", "Next field")
+                ),
             ],
         ),
     ]
@@ -214,7 +221,7 @@ def shortcut_help(s, context, vim_keys):
             ("Ctrl+Q ?", "", "Insert a literal ?"),
         ]
         if vim_keys:
-            line_editing.insert(0, ("Enter", "i", "Enter insert mode"))
+            line_editing.insert(0, ("", "i / a", "Enter insert mode"))
             line_editing.insert(3, ("Esc", "", "Return to normal mode"))
         else:
             line_editing.insert(0, ("← / →", "", "Move caret"))
@@ -227,9 +234,9 @@ def shortcut_help(s, context, vim_keys):
                     "CONFIG ACTIONS",
                     [
                         ("O", "", "Load a TOML file"),
-                        ("N", "", "Create setting or file"),
-                        ("Del", "", "Remove selected override"),
-                        ("Ctrl+S", "", "Review changes"),
+                        ("c", "", "Create setting or file"),
+                        ("d", "", "Remove selected override"),
+                        ("s", "", "Review changes"),
                     ],
                 ),
                 (54, 14, "LINE EDITING", line_editing),

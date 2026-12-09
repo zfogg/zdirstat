@@ -153,6 +153,21 @@ impl MapState {
             .is_some_and(|parent| self.go_to_ancestor(snapshot, parent))
     }
 
+    pub(super) fn jump(&mut self, snapshot: &Snapshot, id: EntryId) {
+        let Some(entry) = snapshot.entry(id) else {
+            return;
+        };
+        self.root = snapshot.root().id;
+        if let Some(parent) = entry.parent {
+            if entry.kind == EntryKind::Directory {
+                self.open_directory(snapshot, id);
+            } else {
+                self.open_directory(snapshot, parent);
+                self.select(TileId::Entry(id));
+            }
+        }
+    }
+
     pub fn go_to_ancestor(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
         let mut child = self.root;
         while let Some(parent) = snapshot.entry(child).and_then(|entry| entry.parent) {

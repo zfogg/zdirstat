@@ -1,12 +1,8 @@
-use std::{
-    collections::HashMap,
-    error::Error,
-    fmt,
-    time::{Duration, SystemTime},
-};
+use std::{collections::HashMap, error::Error, fmt};
 
+use super::age::AgeSummary;
 use super::{
-    AgeBand, GroupId, Layout, LayoutRect, LayoutRequest, MapLayout, StyleRole, Tile, TileAge,
+    AgeEvidence, AgeSource, GroupId, Layout, LayoutRect, LayoutRequest, MapLayout, StyleRole, Tile,
     TileId,
 };
 use crate::snapshot::{
@@ -37,6 +33,7 @@ impl Error for LayoutError {}
 pub struct Treemap {
     min_width: f64,
     min_height: f64,
+    age_source: AgeSource,
 }
 
 impl Default for Treemap {
@@ -44,6 +41,7 @@ impl Default for Treemap {
         Self {
             min_width: 1.0,
             min_height: 1.0,
+            age_source: AgeSource::default(),
         }
     }
 }
@@ -55,6 +53,7 @@ impl Treemap {
         Self {
             min_width: f64::from(width),
             min_height: f64::from(height),
+            age_source: AgeSource::default(),
         }
     }
 
@@ -62,7 +61,13 @@ impl Treemap {
         Self {
             min_width,
             min_height,
+            age_source: AgeSource::default(),
         }
+    }
+
+    pub fn with_age_source(mut self, source: AgeSource) -> Self {
+        self.age_source = source;
+        self
     }
 
     fn fits(self, rect: LayoutRect) -> bool {
@@ -81,6 +86,13 @@ impl LayoutRect {
 }
 
 impl Layout {
+    pub(crate) fn root_age_coverage(&self) -> Option<Coverage> {
+        self.tiles
+            .iter()
+            .find(|tile| tile.id == TileId::Entry(self.root))
+            .map(|tile| tile.age.coverage)
+    }
+
     /// Entries under this view root whose measurements are unavailable for
     /// the effective metric. Their native paths remain available for details.
     pub fn entries_without_bytes<'a>(
@@ -98,106 +110,37 @@ impl Layout {
     }
 }
 
-/// Explain the evidence behind a tile age. Directory mtimes remain on their entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgeEvidence {
-    /// When a usable maximum exists alongside missing evidence, coverage is partial.
-    pub age: TileAge,
-    /// An eligible entry has no recorded mtime.
-    pub missing_timestamp: bool,
-    /// An eligible entry has an mtime later than the snapshot reference.
-    pub future_timestamp: bool,
-    /// The scanner reported incomplete coverage for at least one contributing entry.
-    pub incomplete_scan: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct AgeSummary {
-    newest: Option<SystemTime>,
-    missing: bool,
-    future: bool,
-    incomplete: bool,
-}
-
-impl AgeSummary {
-    fn for_entry(entry: &Entry, reference: SystemTime) -> Self {
-        let mut summary = Self {
-            incomplete: entry.coverage != Coverage::Complete,
-            ..Self::default()
-        };
-        if entry.kind != EntryKind::Directory {
-            match entry.modified_at {
-                Some(time) if time <= reference => summary.newest = Some(time),
-                Some(_) => summary.future = true,
-                None => summary.missing = true,
-            }
-        }
-        summary
-    }
-
-    fn include(&mut self, other: Self) {
-        self.newest = self.newest.max(other.newest);
-        self.missing |= other.missing;
-        self.future |= other.future;
-        self.incomplete |= other.incomplete;
-    }
-
-    fn evidence(self, reference: SystemTime) -> AgeEvidence {
-        let band = match self
-            .newest
-            .and_then(|time| reference.duration_since(time).ok())
-        {
-            Some(elapsed) if elapsed < Duration::from_secs(86_400) => AgeBand::Recent,
-            Some(elapsed) if elapsed <= Duration::from_secs(30 * 86_400) => AgeBand::Middle,
-            Some(_) => AgeBand::Old,
-            None => AgeBand::Unknown,
-        };
-        let coverage = match self.newest {
-            None => Coverage::Unobserved,
-            Some(_) if self.missing || self.future || self.incomplete => Coverage::Partial,
-            Some(_) => Coverage::Complete,
-        };
-        AgeEvidence {
-            age: TileAge {
-                band,
-                modified_at: self.newest,
-                coverage,
-            },
-            missing_timestamp: self.missing,
-            future_timestamp: self.future,
-            incomplete_scan: self.incomplete,
-        }
-    }
-}
-
 struct Tree<'a> {
     snapshot: &'a Snapshot,
-    children: HashMap<EntryId, Vec<&'a Entry>>,
     ages: HashMap<EntryId, AgeSummary>,
+    age_source: AgeSource,
 }
 
 impl<'a> Tree<'a> {
-    fn new(snapshot: &'a Snapshot, root: &'a Entry) -> Self {
+    fn new(
+        snapshot: &'a Snapshot,
+        roots: impl IntoIterator<Item = &'a Entry>,
+        age_source: AgeSource,
+    ) -> Self {
         let reference = snapshot.times().reference_at;
-        let mut children = HashMap::<_, Vec<_>>::new();
-        for entry in snapshot.entries() {
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry);
-            }
-        }
-        let mut order = vec![root];
+        let mut order: Vec<_> = roots.into_iter().collect();
         let mut index = 0;
         while let Some(entry) = order.get(index) {
-            order.extend(children.get(&entry.id).into_iter().flatten().copied());
+            order.extend(snapshot.children(entry.id));
             index += 1;
         }
         let mut ages = HashMap::new();
         for entry in order.into_iter().rev() {
-            let mut summary = AgeSummary::for_entry(entry, reference);
+            let mut summary = AgeSummary::for_entry(entry, reference, age_source);
             if entry.kind == EntryKind::Directory {
-                for child in children.get(&entry.id).into_iter().flatten() {
-                    if matches!(child.kind, EntryKind::File | EntryKind::Directory) {
-                        summary.include(ages[&child.id]);
+                for child in snapshot.children(entry.id) {
+                    if age_source == AgeSource::Birth
+                        || matches!(child.kind, EntryKind::File | EntryKind::Directory)
+                    {
+                        summary.include(ages[&child.id], age_source);
+                    }
+                    if age_source == AgeSource::Birth && child.kind == EntryKind::Directory {
+                        summary.observe(child.created_at, reference, age_source);
                     }
                 }
             }
@@ -205,8 +148,8 @@ impl<'a> Tree<'a> {
         }
         Self {
             snapshot,
-            children,
             ages,
+            age_source,
         }
     }
 
@@ -216,11 +159,19 @@ impl<'a> Tree<'a> {
         } else {
             let mut summary = AgeSummary::default();
             for member in members {
-                summary.include(self.ages[member]);
+                summary.include(self.ages[member], self.age_source);
+                let entry = self.snapshot.entry(*member).unwrap();
+                if self.age_source == AgeSource::Birth && entry.kind == EntryKind::Directory {
+                    summary.observe(
+                        entry.created_at,
+                        self.snapshot.times().reference_at,
+                        self.age_source,
+                    );
+                }
             }
             summary
         };
-        summary.evidence(self.snapshot.times().reference_at)
+        summary.evidence(self.snapshot.times().reference_at, self.age_source)
     }
 }
 
@@ -237,17 +188,22 @@ pub struct TileDetails<'a> {
 
 impl TileDetails<'_> {
     pub fn for_entry(snapshot: &Snapshot, id: EntryId) -> Option<TileDetails<'_>> {
+        Self::for_entry_with_age(snapshot, id, AgeSource::default())
+    }
+
+    pub fn for_entry_with_age(
+        snapshot: &Snapshot,
+        id: EntryId,
+        age_source: AgeSource,
+    ) -> Option<TileDetails<'_>> {
         let entry = snapshot.entry(id)?;
         let (age, children) = if entry.kind == EntryKind::Directory {
-            let tree = Tree::new(snapshot, entry);
-            (
-                tree.age(id, &[]),
-                tree.children.get(&id).cloned().unwrap_or_default(),
-            )
+            let tree = Tree::new(snapshot, [entry], age_source);
+            (tree.age(id, &[]), snapshot.children(id).collect())
         } else {
             let reference = snapshot.times().reference_at;
             (
-                AgeSummary::for_entry(entry, reference).evidence(reference),
+                AgeSummary::for_entry(entry, reference, age_source).evidence(reference, age_source),
                 Vec::new(),
             )
         };
@@ -263,18 +219,28 @@ impl TileDetails<'_> {
 
 impl Tile {
     pub fn details<'a>(&self, snapshot: &'a Snapshot) -> Option<TileDetails<'a>> {
+        self.details_with_age(snapshot, self.age.source)
+    }
+
+    pub fn details_with_age<'a>(
+        &self,
+        snapshot: &'a Snapshot,
+        age_source: AgeSource,
+    ) -> Option<TileDetails<'a>> {
         match self.id {
-            TileId::Entry(id) => TileDetails::for_entry(snapshot, id),
+            TileId::Entry(id) => TileDetails::for_entry_with_age(snapshot, id, age_source),
             TileId::Group(id) => {
-                let tree = Tree::new(snapshot, snapshot.entry(id.parent)?);
                 let children = self
                     .members
                     .iter()
                     .map(|id| snapshot.entry(*id))
                     .collect::<Option<Vec<_>>>()?;
-                if children.iter().any(|entry| entry.parent != Some(id.parent)) {
+                if children.is_empty()
+                    || children.iter().any(|entry| entry.parent != Some(id.parent))
+                {
                     return None;
                 }
+                let tree = Tree::new(snapshot, children.iter().copied(), age_source);
                 let attributed = ByteSizes {
                     apparent: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.apparent)),
                     allocated: sum_bytes(
@@ -304,7 +270,18 @@ impl Tile {
     }
 }
 
-fn amount(bytes: Bytes) -> u64 {
+pub(crate) fn effective_metric(root: &Entry, requested: ByteMetric) -> ByteMetric {
+    if requested == ByteMetric::Allocated
+        && root.subtree_bytes.allocated == Bytes::Unknown
+        && root.subtree_bytes.apparent != Bytes::Unknown
+    {
+        ByteMetric::Apparent
+    } else {
+        requested
+    }
+}
+
+pub(super) fn amount(bytes: Bytes) -> u64 {
     match bytes {
         Bytes::Known(value) | Bytes::Partial(value) => value,
         Bytes::Unknown => 0,
@@ -424,11 +401,11 @@ impl Treemap {
     fn partition(
         self,
         parent: &Entry,
-        tree: &Tree<'_>,
+        snapshot: &Snapshot,
         metric: ByteMetric,
         rect: LayoutRect,
     ) -> Vec<(Part, LayoutRect)> {
-        let mut entries = tree.children.get(&parent.id).cloned().unwrap_or_default();
+        let mut entries: Vec<_> = snapshot.children(parent.id).collect();
         if entries.is_empty() {
             return Vec::new();
         }
@@ -506,17 +483,11 @@ impl MapLayout for Treemap {
         let root = snapshot
             .entry(request.root)
             .ok_or(LayoutError::MissingRoot(request.root))?;
-        let metric = if request.metric == ByteMetric::Allocated
-            && root.subtree_bytes.allocated == Bytes::Unknown
-            && root.subtree_bytes.apparent != Bytes::Unknown
-        {
-            ByteMetric::Apparent
-        } else {
-            request.metric
-        };
+        let metric = effective_metric(root, request.metric);
         let mut layout = Layout {
             root: root.id,
             metric,
+            age_source: self.age_source,
             bounds,
             tiles: Vec::new(),
         };
@@ -524,7 +495,7 @@ impl MapLayout for Treemap {
         if bounds.width() == 0.0 || bounds.height() == 0.0 || amount(weight) == 0 {
             return Ok(layout);
         }
-        let tree = Tree::new(snapshot, root);
+        let tree = Tree::new(snapshot, [root], self.age_source);
         let mut pending = vec![Tile {
             id: TileId::Entry(root.id),
             rect: bounds,
@@ -537,7 +508,8 @@ impl MapLayout for Treemap {
             if let TileId::Entry(id) = tile.id
                 && self.fits(tile.rect)
             {
-                let parts = self.partition(snapshot.entry(id).unwrap(), &tree, metric, tile.rect);
+                let parts =
+                    self.partition(snapshot.entry(id).unwrap(), snapshot, metric, tile.rect);
                 // An unbranched nested directory remains a single tile at this scale.
                 if id == root.id || parts.len() > 1 {
                     pending.extend(parts.into_iter().rev().filter_map(|(part, rect)| {

@@ -1,0 +1,150 @@
+# Indexed API and foreground server
+
+```sh
+zdirstat server --root /path/to/tree --data-dir /path/to/state
+zdirstat --indexed /path/to/tree --metric apparent
+zdirstat --indexed --tui /path/to/tree
+```
+
+Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
+refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
+and asks the server to catch up. An open without a cached snapshot waits for the first committed scan.
+The indexed TUI opens the same committed map. Live redraw is covered by [#14](https://github.com/zfogg/zdirstat/issues/14).
+Ordinary positional opens use the local scanner. Ctrl+C stops the foreground listener.
+
+The foreground state directory defaults to `$XDG_STATE_HOME/zdirstat/foreground` (or
+`~/.local/state/zdirstat/foreground`) on Linux, `~/Library/Application Support/zdirstat/foreground`
+on macOS, and `%LOCALAPPDATA%\zdirstat\foreground` on Windows. A writer holds `writer.lock`
+while it owns `index.sqlite3`. Use distinct state directories for independent writers. Keep
+the lock file and SQLite sidecars in place. The directory should be on a local filesystem
+that supports native file locks and SQLite WAL.
+
+The listener defaults to `127.0.0.1:8118` and `[::1]:8118`. An unavailable default IPv6 stack
+leaves IPv4 serving. An explicit IPv6 bind failure or a port conflict fails startup. Use
+`--address IPV4`, `--address6 IPV6`, and `--port PORT` to override the bindings.
+`--port 0` assigns one available port and prints the actual listener URLs.
+
+Connect with `--endpoint URL`, `--api-token-file PATH` and `--api-ca-file PATH`. The equivalent
+process environment or launch-directory dotenv settings are `ZDIRSTAT_ENDPOINT`,
+`ZDIRSTAT_API_TOKEN_FILE`, and `ZDIRSTAT_API_CA_FILE`. The `[api]` keys in the usual
+system/user TOML layers are `endpoint`, `token_file`, and `ca_file`. Use
+`--api-config PATH` to add a specific TOML file, such as a managed instance's settings.
+Credential paths in TOML are relative to the file. Command-line and environment paths are relative
+to the working directory. Precedence is CLI, process environment, dotenv, TOML, and finally the
+IPv4 loopback default. Select the intended root by its absolute server path when connecting
+to another host.
+
+## Access and TLS
+
+Loopback TCP limits access to the machine. For single-user access on a shared host, create a file
+with a random bearer token and pass it as `server --token-file PATH` and as the client's
+`--api-token-file PATH`. HTTP and WebSocket requests use `Authorization: Bearer …`. Restrict
+the file and data directory to the service identity and intended client account. On Unix use a
+private directory and mode 0600 on secret files. On Windows use a private profile directory or ACL
+entries for the service account and intended client. Browser-origin requests are rejected. For
+unauthenticated connections, the listener accepts only a loopback HTTP Host.
+
+An explicit non-loopback binding requires TLS and authentication. Anyone with the bearer token
+can read every committed root in that data directory, see filesystem metadata and progress, and
+queue work only for configured refresh roots. Protect the token like the underlying data.
+The client permits plaintext only on loopback. It validates the HTTPS/WSS server name and chain
+against native trust roots or an explicitly supplied PEM CA bundle.
+
+Supply both `--tls-cert CERT.pem` and `--tls-key KEY.pem`. The certificate file starts with the
+leaf followed by its intermediate chain. HTTP and WebSocket traffic share the TLS listener.
+For an encrypted PKCS#8 PEM key, use `--tls-key-password-file PATH`. An interactive launch also
+accepts `--tls-key-password SECRET`. The inline value is visible to operating system process-list
+and shell-history mechanisms. Prefer the file for unattended startup. One final LF or CRLF is
+removed from password and token files. Keep the actual secrets in access-controlled files outside
+the service definition. Managed settings store file paths in `[api]` as `tls_cert`, `tls_key`,
+`tls_key_password_file`, and `token_file`. Pair validation, decryption, and token loading run
+before binding either socket.
+
+## HTTP v1
+
+The native Rust client is `zdirstat::api::Client`. The corresponding HTTP requests and WebSocket
+events use UTF-8 JSON. Paths are strings containing `unix:` followed by the hex-encoded native
+bytes, or `utf16le:` followed by hex-encoded little-endian UTF-16 code units. Preserve these
+strings literally when sending a root back to the service. Clients that decode to native
+`PathBuf` must use a compatible path encoding. The Rust client declares its encoding in
+`x-zdirstat-path-format` and receives `incompatible_paths` when the service uses the other
+encoding. Generic clients can omit that header and interpret either tagged encoding. Timestamps
+are decimal strings of signed nanoseconds since Unix epoch. The file component of a native
+object ID is a decimal string of up to 128 bits. Entry IDs, revisions, volume IDs and byte
+counts are unsigned 64-bit JSON integers.
+
+| Method and path          | Request and committed response                                                                                                                                                                                                                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /v1/status`         | Instance PID, global watermark, configured and indexed roots with per-root revision and reference time, and current provisional progress. A configured root awaiting its first scan has revision zero.                                                                                           |
+| `POST /v1/snapshot`      | `{"root":"<native path>"}` returns the root's map snapshot and global watermark from one SQLite read. A configured root with no committed data returns a null snapshot. An unknown root returns 404. The snapshot includes whole-root and branch scan reports for clients applying later deltas. |
+| `POST /v1/query`         | `QueryRequest` contains a root, optional global watermark and a tagged query. Its result contains the pinned watermark, matching `IndexedEntry` values and an optional next entry ID.                                                                                                            |
+| `POST /v1/search`        | `SearchRequest` contains a ranked query, page limit, optional cursor and optional catch-up flag. The result contains the revision, age reference, ranked hits and optional next cursor.                                                                                                          |
+| `POST /v1/refresh`       | Request a configured root using the snapshot request shape. Returns `queued` or `already_pending` (202), `fresh` (200), or `busy` (429). An out-of-scope root returns 403. Follow status or the stream for progress.                                                                             |
+| `GET /v1/stream?after=N` | WebSocket upgrade and global journal subscription after revision N.                                                                                                                                                                                                                              |
+
+The `query.op` value is `entry` with `id`, `by_path` with `path`, `ancestry` with `id`,
+or `page` with `after`, `limit`, and `filter`. Ancestry starts with the hit and walks toward
+the root. Pages range from 1 to 512 entries in ascending ID order. The filter is
+`{"kind":"all"}`, `{"kind":"no_extension"}`, or `{"kind":"extension","suffix":"<native suffix>"}`.
+Pass the prior page's `next` as the exclusive `after` and its watermark as the next request's
+expected watermark. A changed watermark returns 409 with `watermark_changed`. Restart the
+query across all affected roots. [The index read contract](index.md) describes data and scope.
+
+`/v1/search` runs the same matching, sorting, candidate filtering and paging as the
+read-only local index adapter. The request fields are `query`, `limit` (1 to 1000),
+`cursor` (null on the first page), and optional `catch_up` (defaults to false).
+The query contains `view` (`search`, `locate`, or `list`), `text` and optional
+`scope` using the native path string encoding, `metric` (`allocated` or `apparent`),
+and `filters`. The returned `next` binds the query to its committed revision.
+Restart from the first page on `409 watermark_changed`. With `catch_up` on a first
+page, the server queues eligible configured roots after reading. A configured scope
+awaiting its first scan returns `503 first_scan`. Dropping the request cancels the
+ranked read at the next cancellation check. [Query semantics and CLI options](indexed-search.md)
+
+## WebSocket v1
+
+Load a snapshot and retain its global watermark. Subscribe with `after` equal to that watermark.
+`{"type":"ready","watermark":N}` reports the database watermark on connection. Apply each
+`{"type":"commit","commit":{...}}` atomically, and advance the resume watermark only after
+applying it successfully. A commit for other roots still advances the global watermark.
+After receiving and validating a complete commit frame, send `{"ack":N}` with its revision.
+This is a cumulative receipt acknowledgment. Resume from the last **applied** revision.
+For example, if a client acknowledges revision 5 and has applied through revision 4,
+reconnecting with `after=4` delivers revision 5 again. The Rust `Subscription` acknowledges
+receipt automatically.
+Each commit contains changed roots, entry post-images and removals, a reference time, and
+changed scan reports. The whole-root report replaces earlier whole-root and subtree reports.
+Discard branch reports whose entry is removed, moved, or replaced. Overlay the surviving
+branch reports in completion order, starting with the whole-root issues.
+
+`{"type":"progress","roots":[...]}` is a coalesced view of provisional refreshes. Progress
+does not change the resume watermark or imply a write committed. A connection starts with the
+current progress view. Reconnect from your last applied revision after disconnection. A
+`resnapshot` event followed by close means the resume point is ahead, a journal revision is
+missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB in the journal
+or on the wire. Open a fresh
+snapshot in those cases. Also resnapshot if the client observes a nonconsecutive revision.
+
+The SQLite journal carries replay without an in-memory payload queue per client. A stream pauses
+delivery at eight unacknowledged revisions or once unacknowledged frame bytes reach 512 KiB.
+The frame crossing that threshold can take the total above it, up to the per-frame limit.
+The service closes a
+connection after ten seconds without acknowledging its oldest outstanding frame, or after a
+socket write blocks for two seconds. Streams use a ping/pong heartbeat and have bounded
+connection admission. The index writer's publish callback advances a monotonic gate only for
+successful commits. A commit can be read by HTTP before its scheduled WebSocket publication
+and the snapshot watermark still includes that transaction. Each stream starts delivering as
+soon as the commit is eligible, then spaces sends by the shared minimum interval, including
+during replay. See [batching](batching.md) for write and publication scheduling.
+
+## Runtime integration
+
+The managed runtime and the foreground process use the same `WriterLease`, `Api`,
+`ListenerConfig`, `BoundApi`, and client. Acquire the lease before opening the index, provide
+canonical configured roots and nonblocking admission through `api::Refresh`, and call
+`Api::publish` from the `IndexWriter` publication callback. Send provisional progress separately
+with `Api::progress`. Validate listener settings and bind before reporting readiness.
+`BoundApi::addresses` and `BoundApi::scheme` expose the effective listeners. Supervisors can call
+`Client::status` and compare its PID to the process they started. Pass a shutdown future to
+`BoundApi::serve` and drain the managed writer under the runtime's supervision.
+Service install and watcher policy are covered by [#6](https://github.com/zfogg/zdirstat/issues/6).

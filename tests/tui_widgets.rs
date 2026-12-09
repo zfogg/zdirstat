@@ -5,15 +5,15 @@ mod snapshot;
 
 use std::{borrow::Cow, path::Path, time::Duration};
 
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Terminal,
     backend::TestBackend,
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier},
-};
-use termina::event::{
-    Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use zdirstat::{
     map::{AgeBand, CellRect, CellTile, TerminalFrame, TileId},
@@ -125,7 +125,7 @@ fn line(buf: &Buffer, row: u16) -> String {
 }
 
 fn key(code: KeyCode) -> Event {
-    Event::Key(KeyEvent::new(code, Modifiers::NONE))
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
@@ -133,7 +133,7 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
         kind,
         column,
         row,
-        modifiers: Modifiers::NONE,
+        modifiers: KeyModifiers::NONE,
     })
 }
 
@@ -216,22 +216,94 @@ fn shortcut_help_highlights_keys_in_each_theme() {
         app.event(key(KeyCode::Char('?')), area, 2.0).unwrap();
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
-        let row = line(buf, 9);
-        assert!(row.starts_with("Tab  List entries    D  Details"));
-        let second_key = row.find("D  Details").unwrap() as u16;
+        let row_number = (0..24)
+            .find(|y| line(buf, *y).contains("Toggle this shortcut"))
+            .unwrap();
+        let row = line(buf, row_number);
+        let key_column = row.find('?').unwrap() as u16;
+        let label_column = row.find("Toggle").unwrap() as u16;
         let accent = match theme {
             Theme::Dark => Color::Rgb(89, 242, 223),
             Theme::Light => Color::Rgb(0, 105, 93),
             Theme::Monochrome => Color::Reset,
         };
-        for column in [0, second_key] {
-            assert_eq!(buf[(column, 9)].fg, accent);
-            assert!(buf[(column, 9)].modifier.contains(Modifier::BOLD));
-            assert_eq!(buf[(column, 9)].bg, buf[(5, 9)].bg);
-        }
-        assert!(!buf[(5, 9)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(5, 9)].fg == accent, theme == Theme::Monochrome);
+        let key = &buf[(key_column, row_number)];
+        let label = &buf[(label_column, row_number)];
+        assert_eq!(key.fg, accent);
+        assert!(key.modifier.contains(Modifier::BOLD));
+        assert_eq!(key.bg, label.bg);
+        assert!(!label.modifier.contains(Modifier::BOLD));
+        assert_eq!(label.fg == accent, theme == Theme::Monochrome);
     }
+}
+
+#[test]
+fn map_help_captures_keys_and_pointer_and_restores_the_view_after_resize() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let wide = Rect::new(0, 0, 120, 40);
+    let narrow = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(wide.width, wide.height)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    app.set_vim(true);
+    app.set_config_available(true);
+    draw(&mut app, &mut terminal);
+    app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
+    let viewport = app.state().viewport();
+    let root = app.state().root();
+    let selection = app.state().selection();
+    for close in [KeyCode::Char('?'), KeyCode::Esc] {
+        app.event(key(KeyCode::Char('?')), wide, 2.0).unwrap();
+        let events = [
+            key(KeyCode::Char('+')),
+            key(KeyCode::Char('h')),
+            key(KeyCode::Backspace),
+            key(KeyCode::Enter),
+            key(KeyCode::F(2)),
+            key(KeyCode::Char('q')),
+            mouse(MouseEventKind::ScrollUp, 4, 5),
+            mouse(MouseEventKind::Down(MouseButton::Left), 4, 5),
+            mouse(MouseEventKind::Drag(MouseButton::Left), 8, 5),
+            mouse(MouseEventKind::Up(MouseButton::Left), 8, 5),
+            Event::Paste("?+-q".to_owned()),
+        ];
+        for event in events {
+            assert_ne!(app.event(event, wide, 2.0).unwrap(), Outcome::Quit);
+            assert_eq!(app.state().viewport(), viewport);
+            assert_eq!(app.state().root(), root);
+            assert_eq!(app.state().selection(), selection);
+        }
+        let repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.event(repeat, wide, 2.0).unwrap(), Outcome::Wait);
+        terminal.backend_mut().resize(narrow.width, narrow.height);
+        app.event(Event::Resize(narrow.width, narrow.height), narrow, 2.0)
+            .unwrap();
+        draw(&mut app, &mut terminal);
+        assert!(line(terminal.backend().buffer(), 11).contains("? / Esc Close help"));
+        assert_eq!(app.event(key(close), narrow, 2.0).unwrap(), Outcome::Redraw);
+        assert_eq!(app.state().viewport(), viewport);
+        assert_eq!(app.state().root(), root);
+        assert_eq!(app.state().selection(), selection);
+        draw(&mut app, &mut terminal);
+        let footer = line(terminal.backend().buffer(), 11);
+        for hint in ["+/- Zoom", "Shift+Arrows Pan", "? Help"] {
+            assert!(footer.contains(hint), "{footer}");
+        }
+        terminal.backend_mut().resize(wide.width, wide.height);
+        app.event(Event::Resize(wide.width, wide.height), wide, 2.0)
+            .unwrap();
+    }
+    assert_eq!(
+        app.event(key(KeyCode::F(2)), wide, 2.0).unwrap(),
+        Outcome::Config
+    );
+    assert_eq!(
+        app.event(key(KeyCode::Esc), wide, 2.0).unwrap(),
+        Outcome::Quit
+    );
 }
 
 #[test]
@@ -292,7 +364,7 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
     );
     app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
     app.event(
-        Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::SHIFT)),
+        Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)),
         area,
         2.0,
     )
@@ -308,21 +380,12 @@ fn keyboard_opens_directory_and_restores_view_without_mouse() {
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
     assert_eq!(app.state().viewport(), parent);
-    app.event(
-        Event::WindowResized(termina::WindowSize {
-            cols: 40,
-            rows: 12,
-            pixel_width: None,
-            pixel_height: None,
-        }),
-        Rect::new(0, 0, 40, 12),
-        1.0,
-    )
-    .unwrap();
+    app.event(Event::Resize(40, 12), Rect::new(0, 0, 40, 12), 1.0)
+        .unwrap();
     assert_eq!(app.state().viewport(), parent);
     assert_eq!(
         app.event(
-            Event::Key(KeyEvent::new(KeyCode::Char('c'), Modifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             area,
             2.0
         )
@@ -459,17 +522,7 @@ fn queued_wheel_drag_and_resize_pick_only_painted_targets() {
     assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
     app.event(mouse(down, 40, 5), wide, 2.0).unwrap();
     app.event(mouse(drag, 30, 5), wide, 2.0).unwrap();
-    app.event(
-        Event::WindowResized(termina::WindowSize {
-            cols: 40,
-            rows: 12,
-            pixel_width: None,
-            pixel_height: None,
-        }),
-        split,
-        2.0,
-    )
-    .unwrap();
+    app.event(Event::Resize(40, 12), split, 2.0).unwrap();
     for event in [
         mouse(up, 30, 5),
         mouse(down, 38, 5),
@@ -501,19 +554,9 @@ fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
     draw(&mut app, &mut terminal);
     for _ in 0..16 {
         app.event(key(KeyCode::Char('+')), wide, 2.0).unwrap();
-        let pan = Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::SHIFT));
+        let pan = Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         app.event(pan, wide, 2.0).unwrap();
-        app.event(
-            Event::WindowResized(termina::WindowSize {
-                cols: 40,
-                rows: 12,
-                pixel_width: None,
-                pixel_height: None,
-            }),
-            split,
-            1.0,
-        )
-        .unwrap();
+        app.event(Event::Resize(40, 12), split, 1.0).unwrap();
         app.event(
             mouse(MouseEventKind::Down(MouseButton::Left), 38, 5),
             split,
@@ -527,17 +570,7 @@ fn alternating_input_keeps_identity_and_ignores_pre_resize_hit_targets() {
         )
         .unwrap();
         app.event(key(KeyCode::Char('-')), split, 1.0).unwrap();
-        app.event(
-            Event::WindowResized(termina::WindowSize {
-                cols: 80,
-                rows: 24,
-                pixel_width: None,
-                pixel_height: None,
-            }),
-            wide,
-            2.0,
-        )
-        .unwrap();
+        app.event(Event::Resize(80, 24), wide, 2.0).unwrap();
     }
     draw(&mut app, &mut terminal);
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
@@ -655,6 +688,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
                 FrameRequest {
                     root: snapshot.root().id,
                     metric: ByteMetric::Allocated,
+                    age_source: Default::default(),
                     pane,
                     cell_aspect: 2.0,
                     viewport: app.state().viewport(),
@@ -718,23 +752,13 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
 
         app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
         app.event(
-            Event::Key(KeyEvent::new(KeyCode::Left, Modifiers::SHIFT)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)),
             area,
             2.0,
         )
         .unwrap();
         let split = Rect::new(0, 0, 40, 12);
-        app.event(
-            Event::WindowResized(termina::WindowSize {
-                cols: 40,
-                rows: 12,
-                pixel_width: None,
-                pixel_height: None,
-            }),
-            split,
-            2.0,
-        )
-        .unwrap();
+        app.event(Event::Resize(40, 12), split, 2.0).unwrap();
         terminal.backend_mut().resize(40, 12);
         draw(&mut app, &mut terminal);
         let buffer = terminal.backend().buffer();
@@ -752,17 +776,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         }
 
         let tall = Rect::new(0, 0, 80, 24);
-        app.event(
-            Event::WindowResized(termina::WindowSize {
-                cols: 80,
-                rows: 24,
-                pixel_width: None,
-                pixel_height: None,
-            }),
-            tall,
-            2.0,
-        )
-        .unwrap();
+        app.event(Event::Resize(80, 24), tall, 2.0).unwrap();
         terminal.backend_mut().resize(80, 24);
         app.event(key(KeyCode::Char('d')), tall, 2.0).unwrap();
         draw(&mut app, &mut terminal);
@@ -828,7 +842,8 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
             .join("\n")
     };
     let directory = screen(&terminal);
-    assert!(directory.contains("Newest file mtime 1800000000 UTC epoch s (partial)"));
+    assert!(directory.contains("Newest indexed file modification"));
+    assert!(directory.contains("1800000000 UTC epoch s (partial)"));
     assert!(directory.contains("Age evidence: mtime after age reference, incomplete scan"));
     for code in [KeyCode::Backspace, KeyCode::End, KeyCode::Enter] {
         production.event(key(code), area, 2.0).unwrap();
@@ -860,7 +875,8 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     sample.event(key(KeyCode::Char('d')), area, 2.0).unwrap();
     draw(&mut sample, &mut terminal);
     let group = screen(&terminal);
-    assert!(group.contains("Newest file mtime unavailable (unobserved)"));
+    assert!(group.contains("Newest indexed file modification"));
+    assert!(group.contains("unavailable (unobserved)"));
     assert!(
         group.contains("Age evidence: missing mtime, mtime after age reference, incomplete scan")
     );

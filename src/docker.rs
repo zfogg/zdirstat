@@ -1,0 +1,229 @@
+//! Read-only Docker cleanup discovery and pre-execution revalidation.
+
+mod context;
+mod engine;
+mod inventory;
+mod ssh;
+mod tls;
+mod transport;
+
+use std::fmt;
+use std::time::SystemTime;
+
+use engine::Engine;
+pub use engine::{DockerEngine, DockerError, DockerErrorKind};
+
+/// The effective Docker context and Engine at observation time.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DockerContext {
+    name: String,
+    endpoint: context::Endpoint,
+    daemon_id: String,
+    rootless: bool,
+}
+
+impl DockerContext {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The endpoint scheme, for example `ssh`, `tcp`, `unix` or `npipe`.
+    pub fn transport(&self) -> Option<&str> {
+        let (scheme, _) = self.endpoint.host.split_once("://")?;
+        matches!(scheme, "ssh" | "tcp" | "http" | "https" | "unix" | "npipe").then_some(scheme)
+    }
+
+    pub fn rootless(&self) -> bool {
+        self.rootless
+    }
+}
+
+impl fmt::Debug for DockerContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DockerContext")
+            .field("name", &self.name)
+            .field("transport", &self.transport())
+            .field("rootless", &self.rootless)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DockerKind {
+    Container,
+    Image,
+    Volume,
+}
+
+/// A selection token scoped to one context, endpoint and daemon. Volume names
+/// are reusable, so the token also retains Docker's creation evidence.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DockerObjectRef {
+    context: DockerContext,
+    kind: DockerKind,
+    id: String,
+    volume: Option<inventory::VolumeIdentity>,
+    image_names: Vec<String>,
+}
+
+impl DockerObjectRef {
+    pub fn context(&self) -> &DockerContext {
+        &self.context
+    }
+
+    pub fn kind(&self) -> DockerKind {
+        self.kind
+    }
+
+    /// Full container/image ID or exact volume name, as reported by Docker.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl fmt::Debug for DockerObjectRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DockerObjectRef")
+            .field("context", &self.context)
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerActivity {
+    Active,
+    Stopped,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerReference {
+    pub id: String,
+    pub names: Vec<String>,
+    pub activity: DockerActivity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerDisposition {
+    StoppedContainer,
+    DanglingImage,
+    UnusedImage,
+    UnusedVolume,
+    InUse,
+    Unknown,
+}
+
+impl DockerDisposition {
+    pub fn is_candidate(self) -> bool {
+        matches!(
+            self,
+            Self::StoppedContainer | Self::DanglingImage | Self::UnusedImage | Self::UnusedVolume
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerReclaim {
+    /// Standalone Docker accounting estimate in bytes. Shared image storage
+    /// and host allocation are not included in the estimate.
+    Estimated(u64),
+    Unknown,
+    Ineligible,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerObject {
+    pub object_ref: DockerObjectRef,
+    /// Container names, or image tags and repository digests.
+    pub names: Vec<String>,
+    pub disposition: DockerDisposition,
+    pub activity: Option<DockerActivity>,
+    pub containers: Vec<ContainerReference>,
+    pub dependent_images: Vec<String>,
+    /// Docker may report additional references beyond the listed containers.
+    pub daemon_references: Option<u64>,
+    /// Docker's writable-layer, image, or volume size in bytes.
+    pub size: Option<u64>,
+    pub shared_image_bytes: Option<u64>,
+    pub reclaim: DockerReclaim,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerInventory {
+    pub context: DockerContext,
+    pub observed_at: SystemTime,
+    pub objects: Vec<DockerObject>,
+    /// Size accounting can fail independently of object discovery.
+    pub disk_usage_error: Option<DockerError>,
+    /// Docker warned about incomplete volume discovery.
+    pub volume_warnings: bool,
+}
+
+impl DockerInventory {
+    pub fn candidates(&self) -> impl Iterator<Item = &DockerObject> {
+        self.objects
+            .iter()
+            .filter(|row| row.disposition.is_candidate())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DockerRevalidation {
+    Eligible(Box<DockerObject>),
+    Blocked(Box<DockerObject>),
+    ContextChanged,
+    ObjectChanged,
+    Gone,
+}
+
+impl DockerEngine {
+    /// Inventory the selected context, or Docker's effective context with `None`.
+    pub fn inventory(&self, context: Option<&str>) -> Result<DockerInventory, DockerError> {
+        self.run(|engine| {
+            inventory::read(engine, context, None).map(|inventory| {
+                inventory.expect("context cannot mismatch without an expected identity")
+            })
+        })
+    }
+
+    /// Refresh dependencies and compare identity immediately before a selected
+    /// operation. This check has no side effects and does not reserve the object.
+    pub fn revalidate(
+        &self,
+        selected: &DockerObjectRef,
+    ) -> Result<DockerRevalidation, DockerError> {
+        self.run(|engine| revalidate(engine, selected))
+    }
+}
+
+fn revalidate(
+    engine: &impl Engine,
+    selected: &DockerObjectRef,
+) -> Result<DockerRevalidation, DockerError> {
+    let Some(now) = inventory::read(engine, Some(selected.context.name()), Some(selected))? else {
+        return Ok(DockerRevalidation::ContextChanged);
+    };
+    let Some(row) = now
+        .objects
+        .into_iter()
+        .find(|row| row.object_ref.kind == selected.kind && row.object_ref.id == selected.id)
+    else {
+        if selected.kind == DockerKind::Volume && now.volume_warnings {
+            return Err(DockerError::new(
+                DockerErrorKind::Incomplete,
+                "find selected volume",
+            ));
+        }
+        return Ok(DockerRevalidation::Gone);
+    };
+    if &row.object_ref != selected {
+        return Ok(DockerRevalidation::ObjectChanged);
+    }
+    Ok(if row.disposition.is_candidate() {
+        DockerRevalidation::Eligible(Box::new(row))
+    } else {
+        DockerRevalidation::Blocked(Box::new(row))
+    })
+}

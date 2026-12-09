@@ -1,6 +1,6 @@
 # Read-only disk map
 
-Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **D** opens scrollable details and **Tab** lists entries, including paths with no measurable area.
+Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **Tab** lists entries, including paths with no measurable area.
 
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
@@ -10,8 +10,13 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Return to an ancestor     | **Backspace**                                       | Click a breadcrumb ancestor             |
-| Show shortcuts            | **?**                                               |                                         |
-| Quit                      | **Q**, **Esc**, or **Ctrl+C**                       |                                         |
+| Switch tile age texture   | **a**                                               |                                         |
+| Toggle shortcuts          | **?**                                               |                                         |
+| Quit                      | **q**, **Esc**, or **Ctrl+C**                       |                                         |
+
+Use **?** or **Esc** to close shortcut help and return to the same pane. Use arrows and Page Up/Page Down to scroll the shortcuts. The modal captures keyboard and mouse input while open.
+
+Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
 An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
 
@@ -32,6 +37,12 @@ Set `ZDIRSTAT_FIXTURE_NO_MOUSE=1` for the keyboard-only path or `ZDIRSTAT_FIXTUR
 `tui::run` accepts a snapshot, options, and a `FrameSource`. Use `TerminalMapSource::new(palette)` with the resolved `TerminalPalette` for production. The source builds the treemap at the requested zoom and cell aspect, quantizes once, and passes that frame to `TerminalText::paint`. The widget uses the same clipped rectangles for style, directional focus, and picking. Other fixture tests use sample geometry to isolate input and viewport behavior. [Layout and terminal text #13](https://github.com/zfogg/zdirstat/issues/13) [Palette #15](https://github.com/zfogg/zdirstat/issues/15)
 
 The map header and details use the snapshot's UTC age reference. Details also show the scan finish time under its own label.
+
+The default texture uses each file's modification time and the newest indexed file modification in each subtree. Press **a** to switch to filesystem birth time. A subtree then uses its earliest known descendant creation time. Directory details show the directory's own birth time alongside its modification time. Unix ctime records status changes. Missing or future timestamps use the unknown texture, and a subtree with a usable timestamp and incomplete evidence reports partial age coverage in details.
+
+Select a directory and press **d** to see its bytes by file modification age. Each bucket uses the current map's byte metric, including any whole-view fallback, and the same hard-link attribution as tile area. The breakdown lists measured bytes with unknown modification times and measured directory overhead or other non-file bytes separately. Partial totals count the observed bytes and flag incomplete sizes. The breakdown stays on modification age when the texture switches to birth time.
+
+Use `--age birth` to start the TUI with birth-time texture or to select it for stdout, text files, and PNG exports. The legend identifies the active source.
 
 `zdirstat --tui [PATH]` opens a local snapshot without a daemon. Omit the path to open the working directory. Add `--no-mouse` for keyboard-only input. Invalid roots and foreground permission denials fail before the terminal session opens. [Integration #27](https://github.com/zfogg/zdirstat/issues/27)
 

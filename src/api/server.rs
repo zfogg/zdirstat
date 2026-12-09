@@ -1,0 +1,817 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{self, Write},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Query as Parameters, Request, State, WebSocketUpgrade,
+        rejection::JsonRejection,
+        ws::{Message, WebSocket},
+    },
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use tokio::{
+    sync::{Semaphore, watch},
+    time::{Instant, sleep_until, timeout},
+};
+
+use super::{
+    Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
+    QueryResult, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
+    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
+    listener::Token,
+};
+use crate::{
+    index::{self, Commit, Index, Read, Revision},
+    query as report,
+    utils::batcher::MIN_BATCH_INTERVAL,
+};
+
+const REPLAY_LIMIT: u64 = 2048;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_UNACKED: usize = 8;
+const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(15);
+pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Api {
+    inner: Arc<Shared>,
+}
+
+struct Shared {
+    index: Index,
+    refresh: Arc<dyn Refresh>,
+    published: watch::Sender<Revision>,
+    progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
+    shutdown: watch::Sender<bool>,
+    streams: Arc<Semaphore>,
+    readers: Arc<Semaphore>,
+    #[cfg(test)]
+    search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("index publication must follow committed revisions in order")]
+pub struct PublishError;
+
+impl Api {
+    pub fn new(index: Index, refresh: Arc<dyn Refresh>) -> Result<Self, index::Error> {
+        let watermark = index.read()?.watermark();
+        Ok(Self {
+            inner: Arc::new(Shared {
+                index,
+                refresh,
+                published: watch::channel(watermark).0,
+                progress: watch::channel(BTreeMap::new()).0,
+                shutdown: watch::channel(false).0,
+                streams: Arc::new(Semaphore::new(32)),
+                readers: Arc::new(Semaphore::new(16)),
+                #[cfg(test)]
+                search_probe: std::sync::Mutex::default(),
+            }),
+        })
+    }
+
+    /// Advance the delivery gate from the IndexWriter publication callback.
+    /// The durable journal holds the payload. Repeating an accepted prefix is safe.
+    pub fn publish(&self, commits: &[Commit]) -> Result<(), PublishError> {
+        if commits
+            .windows(2)
+            .any(|pair| pair[0].revision >= pair[1].revision)
+        {
+            return Err(PublishError);
+        }
+        let mut result = Ok(());
+        self.inner.published.send_if_modified(|current| {
+            let mut next = *current;
+            for commit in commits {
+                if commit.revision <= *current {
+                    continue;
+                }
+                if next.0.checked_add(1) != Some(commit.revision.0) {
+                    result = Err(PublishError);
+                    return false;
+                }
+                next = commit.revision;
+            }
+            let changed = next != *current;
+            *current = next;
+            changed
+        });
+        result
+    }
+
+    /// Replace provisional progress for a configured root without changing the index.
+    pub fn progress(&self, progress: Progress) {
+        self.inner.progress.send_modify(|roots| {
+            roots.insert(progress.root.clone(), Arc::new(progress));
+        });
+    }
+
+    pub(super) fn stop(&self) {
+        self.inner.shutdown.send_replace(true);
+    }
+
+    pub(super) fn routes(&self, token: Option<Token>) -> Router {
+        Router::new()
+            .route("/v1/status", get(status))
+            .route("/v1/snapshot", post(snapshot))
+            .route("/v1/query", post(query))
+            .route(
+                "/v1/search",
+                post(search).layer(DefaultBodyLimit::max(384 * 1024)),
+            )
+            .route("/v1/refresh", post(refresh))
+            .route("/v1/stream", get(upgrade))
+            .with_state(self.clone())
+            .layer(DefaultBodyLimit::max(128 * 1024))
+            .layer(middleware::from_fn_with_state(token, require_token))
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Read) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let index = self.inner.index.clone();
+        let permit = self
+            .inner
+            .readers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::Internal)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(index.read()?)
+        })
+        .await
+        .map_err(|_| Failure::Internal)?
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error("invalid indexed API request")]
+    BadRequest,
+    #[error("root is absent from this index")]
+    MissingRoot,
+    #[error("root is outside the configured refresh scope")]
+    RefreshScope,
+    #[error("index watermark changed; restart the query")]
+    Changed,
+    #[error("{0}")]
+    SearchInput(&'static str),
+    #[error("the first committed scan is pending; retry after the root is indexed")]
+    FirstScan,
+    #[error("index read failed")]
+    Internal,
+}
+
+impl From<index::Error> for Failure {
+    fn from(error: index::Error) -> Self {
+        if matches!(error, index::Error::Invalid(_)) {
+            return Self::BadRequest;
+        }
+        eprintln!("zdirstat API: {error:?}");
+        Self::Internal
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
+            Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
+            Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
+            Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
+            Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
+            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "index_read_failed"),
+        };
+        (
+            status,
+            Json(serde_json::json!({ "code": code, "message": self.to_string() })),
+        )
+            .into_response()
+    }
+}
+
+async fn require_token(
+    State(token): State<Option<Token>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // This API is for native clients. Reject browser-origin requests, including
+    // cross-site WebSocket upgrades, and DNS rebinding to an unauthenticated listener.
+    let headers = request.headers();
+    if headers.contains_key(header::ORIGIN)
+        || (token.is_none() && !local_host(headers.get(header::HOST)))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if headers
+        .get(PATH_FORMAT_HEADER)
+        .is_some_and(|format| format.as_bytes() != FORMAT.as_bytes())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "incompatible_paths",
+                "message": format!("this index uses {FORMAT} native paths; use a client with the same path encoding")
+            })),
+        ).into_response();
+    }
+    if token
+        .as_ref()
+        .is_some_and(|token| !token.authorizes(request.headers().get(header::AUTHORIZATION)))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({ "code": "unauthorized", "message": "valid API bearer token required" })),
+        ).into_response();
+    }
+    let Ok(mut response) = timeout(Duration::from_secs(30), next.run(request)).await else {
+        return StatusCode::REQUEST_TIMEOUT.into_response();
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        PATH_FORMAT_HEADER,
+        axum::http::HeaderValue::from_static(FORMAT),
+    );
+    response
+}
+
+fn local_host(host: Option<&axum::http::HeaderValue>) -> bool {
+    let host = host.and_then(|value| value.to_str().ok());
+    let authority = host.and_then(|value| value.parse::<axum::http::uri::Authority>().ok());
+    authority.is_some_and(|authority| {
+        let host = authority.host();
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        host.eq_ignore_ascii_case("localhost")
+            || ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+async fn status(State(api): State<Api>) -> Result<Json<Status>, Failure> {
+    let configured = api.inner.refresh.roots();
+    let progress = api
+        .inner
+        .progress
+        .borrow()
+        .values()
+        .map(|progress| progress.as_ref().clone())
+        .collect();
+    let status = api
+        .read(move |read| {
+            let paths: BTreeSet<_> = read.roots()?.into_iter().chain(configured).collect();
+            let roots = paths
+                .into_iter()
+                .map(|root| {
+                    Ok(RootStatus {
+                        revision: read.root_revision(&root)?,
+                        reference_at: read.root_reference(&root)?,
+                        root,
+                    })
+                })
+                .collect::<Result<_, index::Error>>()?;
+            Ok(Status {
+                pid: std::process::id(),
+                watermark: read.watermark(),
+                roots,
+                progress,
+            })
+        })
+        .await?;
+    Ok(Json(status))
+}
+
+async fn snapshot(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<Response, Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    let configured = api.inner.refresh.roots().contains(&root);
+    api.read(move |read| {
+        let snapshot = read.snapshot(&root)?;
+        let snapshot = match snapshot {
+            Some(snapshot) => Some(SnapshotData::from_snapshot(
+                snapshot,
+                read.completed_scan(&root)?,
+                read.completed_subtree_scans(&root)?,
+            )),
+            None if configured => None,
+            None => return Err(Failure::MissingRoot),
+        };
+        // Release the pinned SQLite read before serializing the response.
+        let response = SnapshotResponse {
+            watermark: read.watermark(),
+            snapshot,
+        };
+        drop(read);
+        let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    })
+    .await
+}
+
+async fn query(
+    State(api): State<Api>,
+    request: Result<Json<QueryRequest>, JsonRejection>,
+) -> Result<Json<QueryResult>, Failure> {
+    let Json(QueryRequest {
+        root,
+        watermark,
+        query,
+    }) = request.map_err(|_| Failure::BadRequest)?;
+    let result = api
+        .read(move |read| {
+            if watermark.is_some_and(|value| value != read.watermark()) {
+                return Err(Failure::Changed);
+            }
+            if read.root_revision(&root)? == Revision(0) {
+                return Err(Failure::MissingRoot);
+            }
+            let mut next = None;
+            let entries = match query {
+                Query::Entry { id } => read.entry(&root, id)?.into_iter().collect(),
+                Query::ByPath { path } => read.by_path(&root, &path)?.into_iter().collect(),
+                Query::Ancestry { id } => read.ancestry(&root, id)?,
+                Query::Page {
+                    after,
+                    limit,
+                    filter,
+                } => {
+                    if !(1..=MAX_QUERY_PAGE).contains(&limit) {
+                        return Err(Failure::BadRequest);
+                    }
+                    let mut entries = match filter {
+                        PageFilter::All => read.entries_after(&root, after, limit + 1)?,
+                        PageFilter::NoExtension => {
+                            read.entries_by_extension(&root, None, after, limit + 1)?
+                        }
+                        PageFilter::Extension { suffix } => read.entries_by_extension(
+                            &root,
+                            Some(suffix.as_os_str()),
+                            after,
+                            limit + 1,
+                        )?,
+                    };
+                    if entries.len() > limit as usize {
+                        entries.pop();
+                        next = entries.last().map(|entry| entry.entry.id);
+                    }
+                    entries
+                }
+            };
+            Ok(QueryResult {
+                watermark: read.watermark(),
+                entries,
+                next,
+            })
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+struct CancelSearch(Arc<AtomicBool>);
+
+impl Drop for CancelSearch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn search(
+    State(api): State<Api>,
+    request: Result<Json<SearchRequest>, JsonRejection>,
+) -> Result<Json<report::Page>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let mut roots = api.inner.refresh.roots();
+    if let Some(scope) = &request.query.scope {
+        roots = roots
+            .into_iter()
+            .filter(|root| report::scope_in_root(scope, root).is_some())
+            .max_by_key(|root| root.components().count())
+            .into_iter()
+            .collect();
+    }
+    let configured = roots.clone();
+    let scoped = request.query.scope.is_some();
+    let catch_up = request.catch_up && request.cursor.is_none();
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    #[cfg(test)]
+    let probe = api.inner.search_probe.lock().unwrap().take();
+    let (page, first_scan) = api
+        .read(move |read| {
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.hold_until_cancelled(&stop);
+            }
+            let page = report::page(
+                &read,
+                &request.query,
+                request.limit,
+                request.cursor.as_deref(),
+                &|| stop.load(Ordering::Relaxed),
+            );
+            let first_scan = !configured.is_empty()
+                && configured.iter().try_fold(true, |pending, root| {
+                    read.root_revision(root)
+                        .map(|revision| pending && revision == Revision(0))
+                })?;
+            let first_scan = if first_scan
+                && let (Some(scope), Some(owner)) = (&request.query.scope, configured.first())
+            {
+                // An uncommitted configured root owns its scope ahead of a
+                // less-specific committed root.
+                !read.roots()?.into_iter().any(|root| {
+                    root.components().count() >= owner.components().count()
+                        && report::scope_in_root(scope, &root).is_some()
+                })
+            } else {
+                first_scan
+            };
+            Ok((page, first_scan))
+        })
+        .await?;
+    if catch_up && matches!(page, Ok(_) | Err(report::Error::Unindexed(_))) {
+        for root in roots {
+            request_refresh(&api, root);
+        }
+    }
+    if first_scan && matches!(&page, Ok(page) if scoped || page.revision == Revision(0)) {
+        return Err(Failure::FirstScan);
+    }
+    match page {
+        Ok(page) => Ok(Json(page)),
+        Err(report::Error::Changed { .. } | report::Error::Restart) => Err(Failure::Changed),
+        Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
+        Err(report::Error::Unindexed(_)) if first_scan => Err(Failure::FirstScan),
+        Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
+        Err(error) => {
+            eprintln!("zdirstat API search: {error:?}");
+            Err(Failure::Internal)
+        }
+    }
+}
+
+async fn refresh(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    if !api.inner.refresh.roots().contains(&root) {
+        return Err(Failure::RefreshScope);
+    }
+    let reply = request_refresh(&api, root);
+    let code = match reply {
+        RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
+        RefreshReply::Fresh => StatusCode::OK,
+        RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
+    };
+    Ok((code, Json(reply)))
+}
+
+fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
+    let prior = api.inner.progress.borrow().get(&root).cloned();
+    let reply = api.inner.refresh.request(&root);
+    if reply == RefreshReply::Queued {
+        api.inner.progress.send_if_modified(|roots| {
+            let unchanged = match (prior.as_ref(), roots.get(&root)) {
+                (None, None) => true,
+                (Some(prior), Some(current)) => Arc::ptr_eq(prior, current),
+                _ => false,
+            };
+            if unchanged {
+                roots.insert(
+                    root.clone(),
+                    Arc::new(Progress {
+                        root,
+                        phase: RefreshPhase::Queued,
+                        observed: 0,
+                        issues: 0,
+                        message: None,
+                    }),
+                );
+            }
+            unchanged
+        });
+    }
+    reply
+}
+
+#[derive(Deserialize)]
+struct Resume {
+    after: u64,
+}
+
+async fn upgrade(
+    State(api): State<Api>,
+    Parameters(Resume { after }): Parameters<Resume>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(1024)
+        .max_frame_size(1024)
+        .max_write_buffer_size(MAX_STREAM_MESSAGE + 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            if let Err(error) = stream(socket, api, Revision(after)).await {
+                // A failed peer write or close is recoverable via the durable journal.
+                if matches!(error, StreamError::Read(_)) {
+                    eprintln!("zdirstat API stream: {error}");
+                }
+            }
+        })
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StreamError {
+    #[error(transparent)]
+    Read(#[from] Failure),
+    #[error(transparent)]
+    Encoding(#[from] serde_json::Error),
+    #[error("stream closed or peer write timed out")]
+    Transport,
+}
+
+async fn send(socket: &mut WebSocket, message: Message) -> Result<(), StreamError> {
+    timeout(WRITE_TIMEOUT, socket.send(message))
+        .await
+        .map_err(|_| StreamError::Transport)?
+        .map_err(|_| StreamError::Transport)
+}
+
+async fn event(socket: &mut WebSocket, event: StreamEvent) -> Result<(), StreamError> {
+    send(socket, Message::Text(serde_json::to_string(&event)?.into())).await
+}
+
+async fn resnapshot(
+    socket: &mut WebSocket,
+    watermark: Revision,
+    reason: Gap,
+) -> Result<(), StreamError> {
+    event(socket, StreamEvent::Resnapshot { watermark, reason }).await?;
+    send(socket, Message::Close(None)).await
+}
+
+struct CommitFrame(Vec<u8>);
+
+impl Write for CommitFrame {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_STREAM_MESSAGE - self.0.len() {
+            return Err(io::Error::other(
+                "commit exceeds the WebSocket message limit",
+            ));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_commit_frame(
+    read: Read,
+    cursor: Revision,
+) -> Result<(Revision, Result<String, Gap>), Failure> {
+    let watermark = read.watermark();
+    let expected = Revision(cursor.0 + 1);
+    let Some(size) = read.commit_size(expected)? else {
+        return Ok((watermark, Err(Gap::Missing)));
+    };
+    if size > MAX_STREAM_MESSAGE as i64 {
+        return Ok((watermark, Err(Gap::OversizedCommit)));
+    }
+    let Some(commit) = read
+        .commits_after(cursor, 1)?
+        .pop()
+        .filter(|commit| commit.revision == expected)
+    else {
+        return Ok((watermark, Err(Gap::Missing)));
+    };
+    drop(read);
+    let mut message = CommitFrame(Vec::new());
+    match serde_json::to_writer(&mut message, &StreamEvent::Commit { commit }) {
+        Ok(()) => {
+            let json = String::from_utf8(message.0).map_err(|_| Failure::Internal)?;
+            Ok((watermark, Ok(json)))
+        }
+        Err(error) if error.is_io() => Ok((watermark, Err(Gap::OversizedCommit))),
+        Err(_) => Err(Failure::Internal),
+    }
+}
+
+async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result<(), StreamError> {
+    let mut published = api.inner.published.subscribe();
+    let mut progress = api.inner.progress.subscribe();
+    let mut shutdown = api.inner.shutdown.subscribe();
+    let watermark = api.read(|read| Ok(read.watermark())).await?;
+    if cursor > watermark {
+        return resnapshot(&mut socket, watermark, Gap::Ahead).await;
+    }
+    event(&mut socket, StreamEvent::Ready { watermark }).await?;
+    let mut next_commit = Instant::now();
+    let mut next_progress = Instant::now();
+    let mut pending_progress = true;
+    let mut ping = Instant::now() + HEARTBEAT;
+    let mut awaiting_pong = false;
+    let mut unacked = VecDeque::<(Revision, usize, Instant)>::new();
+    let mut unacked_bytes = 0;
+
+    loop {
+        let available = *published.borrow_and_update();
+        if *shutdown.borrow() {
+            return send(&mut socket, Message::Close(None)).await;
+        }
+        if available.0.saturating_sub(cursor.0) > REPLAY_LIMIT {
+            return resnapshot(&mut socket, available, Gap::ReplayLimit).await;
+        }
+        let ack_deadline = unacked.front().map(|&(_, _, deadline)| deadline);
+        tokio::select! {
+            _ = shutdown.changed() => {}
+            _ = published.changed() => {}
+            _ = progress.changed() => { pending_progress = true; }
+            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD => {
+                let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
+                let json = match frame {
+                    Ok(json) => json,
+                    Err(reason) => return resnapshot(&mut socket, watermark, reason).await,
+                };
+                let size = json.len();
+                send(&mut socket, Message::Text(json.into())).await?;
+                cursor.0 += 1;
+                unacked_bytes += size;
+                unacked.push_back((cursor, size, Instant::now() + ACK_TIMEOUT));
+                next_commit = Instant::now() + MIN_BATCH_INTERVAL;
+            }
+            _ = sleep_until(next_progress), if pending_progress => {
+                let roots = progress.borrow_and_update().values().map(|progress| progress.as_ref().clone()).collect();
+                event(&mut socket, StreamEvent::Progress { roots }).await?;
+                pending_progress = false;
+                next_progress = Instant::now() + MIN_BATCH_INTERVAL;
+            }
+            _ = sleep_until(ping) => {
+                if awaiting_pong {
+                    return Err(StreamError::Transport);
+                }
+                send(&mut socket, Message::Ping(Default::default())).await?;
+                awaiting_pong = true;
+                ping = Instant::now() + HEARTBEAT;
+            }
+            _ = sleep_until(ack_deadline.unwrap_or(ping)), if ack_deadline.is_some() => {
+                return send(&mut socket, Message::Close(None)).await;
+            }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(StreamAck { ack }) = serde_json::from_str(text.as_str()) else {
+                        return send(&mut socket, Message::Close(None)).await;
+                    };
+                    if ack > cursor {
+                        return send(&mut socket, Message::Close(None)).await;
+                    }
+                    while unacked.front().is_some_and(|&(revision, _, _)| revision <= ack) {
+                        let (_, bytes, _) = unacked.pop_front().expect("an acknowledged revision");
+                        unacked_bytes -= bytes;
+                    }
+                }
+                Some(Ok(Message::Pong(_))) => awaiting_pong = false,
+                Some(Ok(Message::Ping(data))) => {
+                    send(&mut socket, Message::Pong(data)).await?;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
+                Some(Ok(_)) => return send(&mut socket, Message::Close(None)).await,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, thread};
+    use tokio::sync::{Notify, oneshot};
+
+    pub(super) struct SearchProbe {
+        started: Arc<Notify>,
+        result: oneshot::Sender<bool>,
+    }
+
+    impl SearchProbe {
+        pub(super) fn hold_until_cancelled(self, stop: &AtomicBool) {
+            self.started.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = self.result.send(stop.load(Ordering::Relaxed));
+        }
+    }
+
+    struct NoRoots;
+    impl Refresh for NoRoots {
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            unreachable!("no configured roots")
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_ranked_request_releases_the_only_reader() {
+        use crate::{
+            api::{Client, ListenerConfig},
+            snapshot::ByteMetric,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let _held = api.inner.readers.acquire_many(15).await.unwrap();
+        let started = Arc::new(Notify::new());
+        let (result, cancelled) = oneshot::channel();
+        *api.inner.search_probe.lock().unwrap() = Some(SearchProbe {
+            started: started.clone(),
+            result,
+        });
+        let listener = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let addr = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+        let req = SearchRequest {
+            query: report::Query {
+                view: report::View::List,
+                text: "".into(),
+                scope: None,
+                metric: ByteMetric::Allocated,
+                filters: report::Filters::default(),
+            },
+            limit: 1,
+            cursor: None,
+            catch_up: false,
+        };
+        let pending = tokio::spawn({
+            let client = client.clone();
+            let req = req.clone();
+            async move { client.search(&req).await }
+        });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(api.inner.readers.available_permits(), 0);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let quick = timeout(Duration::from_secs(3), client.search(&req))
+            .await
+            .expect("first query kept the only reader")
+            .unwrap();
+        assert!(quick.hits.is_empty());
+        assert!(
+            cancelled.await.unwrap(),
+            "slow scan reached its uncancelled deadline"
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}

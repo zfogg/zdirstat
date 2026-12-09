@@ -7,23 +7,29 @@ use std::{
 };
 
 use clap_builder::{
-    Arg, ArgAction, ArgMatches, Command,
+    Arg, ArgAction, ArgGroup, ArgMatches, Command,
     builder::{PathBufValueParser, PossibleValuesParser},
     error::ContextValue,
 };
 use zdirstat::{
     appearance::Appearance,
     map::{
-        CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame, TerminalMetrics,
-        TerminalText, TerminalViewport, Treemap,
+        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
+        TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     tui::{self, FrameError},
+    volumes,
 };
 
+mod api_cli;
+mod candidate_cli;
+mod config_cli;
+mod daemon_cli;
 mod local_input;
+mod query_cli;
 
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
@@ -36,6 +42,11 @@ fn command() -> Command {
 
     Command::new("zdirstat")
         .about("Explore disk usage with a read-only local scan.")
+        .subcommand(api_cli::command())
+        .subcommand(config_cli::command())
+        .subcommand(daemon_cli::command())
+        .subcommand_precedence_over_arg(true)
+        .args(query_cli::args())
         .args([
             Arg::new("path")
                 .value_name("PATH")
@@ -50,12 +61,27 @@ fn command() -> Command {
             Arg::new("tui")
                 .long("tui")
                 .action(ArgAction::SetTrue)
-                .help("Open a keyboard-driven disk map in your terminal"),
+                .help("Open an interactive view in your terminal"),
+            Arg::new("volumes")
+                .long("volumes")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["path", "scan", "output-file", "format", "width", "height", "metric", "age"])
+                .help("Inspect mounted filesystems and disk images"),
+            Arg::new("disk-image")
+                .long("disk-image")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires("volumes")
+                .help("Inspect an additional local backing image (repeatable)"),
             Arg::new("no-mouse")
                 .long("no-mouse")
                 .action(ArgAction::SetTrue)
                 .requires("tui")
                 .help("Use the interactive map without enabling mouse capture"),
+            config_cli::vim_flag(false).requires("tui"),
+            config_cli::selector(false).requires("tui"),
+            config_cli::trust_repo(false).requires("tui"),
             Arg::new("output-file")
                 .long("output-file")
                 .visible_alias("output")
@@ -81,6 +107,7 @@ fn command() -> Command {
                 .conflicts_with("tui")
                 .help("PNG height in pixels [default: 1000]"),
             choices("metric", ["allocated", "apparent"], "allocated", "Bytes used to size tiles"),
+            choices("age", ["mtime", "birth"], "mtime", "Timestamp used for the tile texture"),
             choices("glyphs", ["utf8", "ascii"], "utf8", "Terminal and text-file characters"),
             Arg::new("colorscheme")
                 .long("colorscheme")
@@ -93,7 +120,10 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png")
+        .args(candidate_cli::arguments())
+        .args(api_cli::indexed_args())
+        .group(ArgGroup::new("indexed-selection").args(["indexed", "view"]).multiple(true))
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -254,12 +284,13 @@ fn render(
     snapshot: &Snapshot,
     output: Output<'_>,
     metric: ByteMetric,
+    age_source: AgeSource,
     glyphs: Glyphs,
     appearance: Appearance,
 ) -> Result<(), FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
-        let layout = Treemap::default().layout(
+        let layout = Treemap::default().with_age_source(age_source).layout(
             snapshot,
             LayoutRequest {
                 root,
@@ -299,7 +330,7 @@ fn render(
         right: width,
         bottom: height,
     };
-    let layout = metrics.treemap().layout(
+    let layout = metrics.treemap().with_age_source(age_source).layout(
         snapshot,
         LayoutRequest {
             root,
@@ -358,6 +389,7 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
+    let tls_password = api_cli::redact_password(&mut args);
     normalize_compatibility(&mut args);
     let appearance = appearance(&args);
     let stdout = io::stdout();
@@ -409,19 +441,76 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(("config", config)) = matches.subcommand() {
+        return config_cli::finish(config, |message| {
+            diagnostic(appearance, StyleRole::Error, message)
+        });
+    }
+    if let Some(("server", server)) = matches.subcommand() {
+        return finish(api_cli::server(server, tls_password), appearance);
+    }
+    if let Some(("daemon", daemon)) = matches.subcommand() {
+        return finish(daemon_cli::run(daemon), appearance);
+    }
     let options = &matches;
     let root = options
         .get_one::<PathBuf>("path")
         .or_else(|| options.get_one::<PathBuf>("scan"))
         .map_or_else(|| Path::new("."), PathBuf::as_path);
+    if options.get_flag("candidates") {
+        let result =
+            candidate_cli::report(options, root, |snapshot| report_scan(snapshot, appearance))
+                .and_then(|report| candidate_cli::write(options, &report, &mut stdout.lock()));
+        return finish(result, appearance);
+    }
     let metric = match options.get_one::<String>("metric").map(String::as_str) {
         Some("apparent") => ByteMetric::Apparent,
         _ => ByteMetric::Allocated,
+    };
+    let age_source = match options.get_one::<String>("age").map(String::as_str) {
+        Some("birth") => AgeSource::Birth,
+        _ => AgeSource::Modification,
     };
     let glyphs = match options.get_one::<String>("glyphs").map(String::as_str) {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    let map_options = tui::Options {
+        metric,
+        age_source,
+        glyphs,
+        mouse: !options.get_flag("no-mouse"),
+        ..tui::Options::default()
+    };
+    if options.contains_id("view") {
+        return finish(
+            query_cli::run(options, map_options, output_palette),
+            appearance,
+        );
+    }
+    if options.get_flag("volumes") {
+        let paths: Vec<_> = options
+            .get_many::<PathBuf>("disk-image")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let report = volumes::inspect(&paths);
+        let result = if options.get_flag("tui") {
+            config_cli::startup(options).and_then(|config| {
+                let vim = config.open(config_cli::scope(options))?.vim_bindings()?;
+                tui::run_volumes(&report, glyphs, output_palette, vim)
+            })
+        } else {
+            let mut stdout = stdout.lock();
+            report
+                .lines(glyphs)
+                .into_iter()
+                .try_for_each(|line| writeln!(stdout, "{line}"))
+                .map_err(Into::into)
+        };
+        return finish(result, appearance);
+    }
     let output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
@@ -437,38 +526,63 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let result = local_input::open(root).and_then(|snapshot| {
-        if let Some(archive) = snapshot.archive()
-            && let Some(Output::Text(path) | Output::Png(path, _)) = &output
-            && std::fs::canonicalize(path)
-                .is_ok_and(|destination| destination == archive.container())
-        {
-            return Err(format!("output path {path:?} refers to the input archive").into());
+    let config = if options.get_flag("indexed") {
+        match config_cli::startup(options) {
+            Ok(config) => Some(config),
+            Err(error) => return finish(Err(error), appearance),
         }
-        let appearance = if matches!(output, Some(Output::Stdout)) {
-            Appearance {
-                theme: Some(appearance.resolve_cli()),
-                ..appearance
+    } else {
+        None
+    };
+    let snapshot = if options.get_flag("indexed") {
+        api_cli::open(config.as_ref().expect("indexed config"), options, root)
+    } else {
+        local_input::open(root).map(|snapshot| (snapshot, None))
+    };
+    let result = snapshot.and_then(|(snapshot, catch_up)| {
+        let rendered = || -> Result<(), FrameError> {
+            if let Some(archive) = snapshot.archive()
+                && let Some(Output::Text(path) | Output::Png(path, _)) = &output
+                && std::fs::canonicalize(path)
+                    .is_ok_and(|destination| destination == archive.container())
+            {
+                return Err(format!("output path {path:?} refers to the input archive").into());
             }
-        } else {
-            appearance
+            let appearance = if matches!(output, Some(Output::Stdout)) {
+                Appearance {
+                    theme: Some(appearance.resolve_cli()),
+                    ..appearance
+                }
+            } else {
+                appearance
+            };
+            report_scan(&snapshot, appearance);
+            if let Some(output) = output {
+                render(&snapshot, output, metric, age_source, glyphs, appearance)
+            } else {
+                tui::run_map_configured(
+                    &snapshot,
+                    map_options,
+                    config.map_or_else(|| config_cli::startup(options), Ok)?,
+                    config_cli::scope(options),
+                    appearance,
+                )
+            }
         };
-        report_scan(&snapshot, appearance);
-        if let Some(output) = output {
-            render(&snapshot, output, metric, glyphs, appearance)
+        let result = rendered();
+        if let Some(catch_up) = catch_up {
+            // Publish cached stdout before waiting for the background admission.
+            let flushed = stdout.lock().flush();
+            catch_up.finish();
+            result.and(flushed.map_err(Into::into))
         } else {
-            tui::run_map(
-                &snapshot,
-                tui::Options {
-                    metric,
-                    glyphs,
-                    mouse: !options.get_flag("no-mouse"),
-                    ..tui::Options::default()
-                },
-                appearance,
-            )
+            result
         }
     });
+    finish(result, appearance)
+}
+
+fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
