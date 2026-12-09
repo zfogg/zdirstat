@@ -19,6 +19,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, MapState, Options, Outcome, TerminalMapSource,
+    cleanup::{Candidates, Review, flagged_ids, toggle_path},
     config::ConfigView,
     input::{Action, Context, Input},
     live::{LiveFeed, LiveView},
@@ -26,7 +27,9 @@ use super::{
 };
 use crate::{
     api::Client,
+    cleanup::CleanupSelection,
     config::{Config, Scope},
+    index::Revision,
     palette::TerminalPalette,
     query::{self, Query, View},
     snapshot::Snapshot,
@@ -42,7 +45,55 @@ struct Workspace {
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
+    local: bool,
+    selection: CleanupSelection,
+    candidates: Option<Candidates>,
+    candidates_open: bool,
+    review: Option<Review>,
+    search_source: Option<(Revision, Arc<Snapshot>)>,
     maps: HashMap<PathBuf, (MapState, Arc<Snapshot>)>,
+}
+
+impl Workspace {
+    fn open_review<R: FrameSource>(
+        &mut self,
+        app: Option<&mut MapApp<'_, R>>,
+        vim: bool,
+    ) -> Result<(), FrameError> {
+        let mut selection = self.selection.clone();
+        let (revision, snapshot) = match app {
+            Some(map) => {
+                if map.types.is_some() {
+                    map.prepare_types();
+                }
+                if let Some(types) = &map.types
+                    && let Some(selected) = types.review_selection([])
+                {
+                    for id in selected.entries {
+                        if let Some(mark) = crate::cleanup::FilesystemMark::from_snapshot(
+                            &map.snapshot,
+                            id,
+                            vec!["Marked file type".into()],
+                        ) {
+                            selection.flag_filesystem(mark);
+                        }
+                    }
+                }
+                map.reset_input();
+                (map.revision, Some(map.shared_snapshot()))
+            }
+            None => self
+                .search_source
+                .as_ref()
+                .map_or((None, None), |(revision, snapshot)| {
+                    (Some(*revision), Some(snapshot.clone()))
+                }),
+        };
+        self.review = Some(Review::open(
+            selection, snapshot, revision, self.local, vim,
+        )?);
+        Ok(())
+    }
 }
 
 pub(super) fn run_query(
@@ -66,7 +117,7 @@ pub(super) fn run_query(
             None,
             options,
             None,
-            Some((workspace, TerminalMapSource::new(palette), palette)),
+            Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
             vim,
             fps,
         )
@@ -127,15 +178,21 @@ pub fn run_configured_at(
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     with_terminal("the disk map", options.mouse, |terminal| {
-        let mut app = MapApp::new(snapshot, options, renderer);
+        let mut app = MapApp::shared(Arc::new(snapshot.clone()), options, renderer);
         app.set_vim(vim);
         app.set_config_available(true);
+        app.input.set_types_available(true);
+        app.input.set_workspace_available(true, false);
+        let workspace = Workspace {
+            local: snapshot.archive().is_none(),
+            ..Workspace::default()
+        };
         event_loop(
             terminal,
             Some(app),
             options,
             Some((config, scope, palette)),
-            None,
+            Some((workspace, None, palette)),
             vim,
             fps,
         )
@@ -174,7 +231,7 @@ pub fn run_indexed(
             None,
             options,
             Some((config, scope, palette)),
-            Some((workspace, renderer, palette)),
+            Some((workspace, Some(renderer), palette)),
             vim,
             fps,
         )
@@ -202,13 +259,13 @@ fn event_loop<R: FrameSource>(
     mut app: Option<MapApp<'_, R>>,
     options: Options,
     configuration: Option<(Config, Scope, TerminalPalette)>,
-    workspace: Option<(Workspace, R, TerminalPalette)>,
+    workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
     mut vim: bool,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     let interval = frame_interval(fps);
     let (mut workspace, mut live_renderer, palette) = match workspace {
-        Some((workspace, renderer, palette)) => (Some(workspace), Some(renderer), Some(palette)),
+        Some((workspace, renderer, palette)) => (Some(workspace), renderer, Some(palette)),
         None => (None, None, None),
     };
     let mut live_state = LiveView::default();
@@ -230,13 +287,51 @@ fn event_loop<R: FrameSource>(
             live_state = feed.view.borrow_and_update().clone();
             dirty = true;
         }
+        if let Some(workspace) = &mut workspace {
+            if let Some(review) = &mut workspace.review {
+                let (changed, refreshed) = review.poll(&mut workspace.selection)?;
+                if changed
+                    && !review.busy()
+                    && let Some(candidates) = &mut workspace.candidates
+                {
+                    candidates.invalidate_docker();
+                }
+                if let Some(snapshot) = refreshed
+                    && let Some(map) = &mut app
+                {
+                    map.replace_snapshot(snapshot);
+                }
+                dirty |= changed;
+            }
+            if let Some(candidates) = &mut workspace.candidates {
+                let snapshot = workspace
+                    .candidates_open
+                    .then(|| app.as_ref().map(MapApp::shared_snapshot))
+                    .flatten();
+                dirty |= candidates.update(snapshot)?;
+            }
+        }
         if let Some(workspace) = &mut workspace
             && let Some(search) = &mut workspace.search
         {
             dirty |= search.poll()?;
             if workspace.search_open
+                && workspace.review.is_none()
+                && let Some((revision, selected, snapshot)) = search.take_flag()
+            {
+                toggle_path(
+                    &mut workspace.selection,
+                    &snapshot,
+                    selected,
+                    vec!["Indexed search result".into()],
+                );
+                workspace.search_source = Some((revision, Arc::new(snapshot)));
+                dirty = true;
+            }
+            if workspace.search_open
+                && workspace.review.is_none()
                 && !config_open
-                && let Some((root, _, selected, snapshot)) = search.take_jump()
+                && let Some((root, revision, selected, snapshot)) = search.take_jump()
             {
                 let snapshot = Arc::new(snapshot);
                 let same_root = app
@@ -251,6 +346,7 @@ fn event_loop<R: FrameSource>(
                     )?);
                     live_state = LiveView {
                         snapshot: Some(snapshot.clone()),
+                        revision: Some(revision),
                         catching_up: true,
                         ..LiveView::default()
                     };
@@ -293,9 +389,11 @@ fn event_loop<R: FrameSource>(
                         .set_workspace_available(true, workspace.client.is_some());
                     map.set_vim(vim);
                     map.set_config_available(configuration.is_some());
+                    map.input.set_types_available(true);
                     app = Some(map);
                 }
                 if let Some(map) = &mut app {
+                    map.revision = live_state.revision.or(Some(revision));
                     map.jump(selected);
                 }
                 workspace.search_open = false;
@@ -311,12 +409,30 @@ fn event_loop<R: FrameSource>(
             if let Some(snapshot) = live_state.snapshot.clone() {
                 if let Some(app) = &mut app {
                     app.replace_snapshot(snapshot);
+                    app.revision = live_state.revision;
                 } else if let Some(renderer) = live_renderer.take() {
                     let mut map = MapApp::shared(snapshot, options, renderer);
                     map.set_vim(vim);
                     map.set_config_available(configuration.is_some());
                     map.input.set_workspace_available(true, true);
+                    map.input.set_types_available(true);
+                    map.revision = live_state.revision;
                     app = Some(map);
+                }
+            }
+            if let Some(workspace) = &mut workspace {
+                if let Some(map) = &mut app {
+                    map.flags = flagged_ids(&workspace.selection, &map.snapshot);
+                }
+                if let Some(search) = &mut workspace.search {
+                    search.set_flags(
+                        workspace
+                            .selection
+                            .filesystem()
+                            .iter()
+                            .map(|mark| mark.path().into())
+                            .collect(),
+                    );
                 }
             }
             terminal.try_draw(|frame| {
@@ -336,7 +452,15 @@ fn event_loop<R: FrameSource>(
                     );
                     frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
                     }
-                    if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
+                    if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
+                        review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
+                        Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.candidates_open) {
+                        if let Some(candidates) = &mut workspace.candidates {
+                            candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
+                        }
+                        Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
                         if let (Some(search), Some(palette)) = (&mut workspace.search, palette) {
                             search.draw(frame, body, palette, options.glyphs);
                         }
@@ -357,18 +481,22 @@ fn event_loop<R: FrameSource>(
         }
         let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
         let delay = if endpoint.is_some()
-            || workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace.search_open)
-        {
+            || workspace.as_ref().is_some_and(|workspace| {
+                workspace.search_open
+                    || workspace.review.as_ref().is_some_and(Review::busy)
+                    || workspace
+                        .candidates
+                        .as_ref()
+                        .is_some_and(Candidates::pending)
+            }) {
             Some(delay.map_or(BACKGROUND_POLL, |delay| delay.min(BACKGROUND_POLL)))
         } else {
             delay
         };
-        if let Some(delay) = delay {
-            if !event::poll(delay)? {
-                continue;
-            }
+        if let Some(delay) = delay
+            && !event::poll(delay)?
+        {
+            continue;
         }
         let event = event::read()?;
         if let Event::Resize(width, height) = event {
@@ -400,16 +528,51 @@ fn event_loop<R: FrameSource>(
             }
             continue;
         }
+        if let Some(workspace) = &mut workspace
+            && let Some(review) = &mut workspace.review
+        {
+            let outcome = review.event(&event)?;
+            if outcome == Outcome::Quit {
+                workspace.review = None;
+            }
+            dirty |= outcome != Outcome::Wait;
+            continue;
+        }
+        if let Some(workspace) = workspace
+            .as_mut()
+            .filter(|workspace| workspace.candidates_open)
+        {
+            if let Some(candidates) = &mut workspace.candidates {
+                let outcome = candidates.event(&event, &mut workspace.selection)?;
+                match outcome {
+                    Outcome::Quit => {
+                        workspace.candidates_open = false;
+                        if let Some(map) = &mut app {
+                            map.reset_input();
+                        }
+                    }
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim)?,
+                    _ => {}
+                }
+                dirty |= outcome != Outcome::Wait;
+            }
+            continue;
+        }
         if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
-            if let Some(search) = &mut workspace.search
-                && search.event(&event) == Outcome::Quit
-            {
-                if let Some(app) = &mut app {
-                    workspace.search_open = false;
-                    search.reset_input();
-                    app.reset_input();
-                } else {
-                    return Ok(());
+            if let Some(search) = &mut workspace.search {
+                match search.event(&event) {
+                    Outcome::Quit => {
+                        if let Some(app) = &mut app {
+                            workspace.search_open = false;
+                            search.reset_input();
+                            app.reset_input();
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    Outcome::Flag => search.flag_selected(),
+                    Outcome::Review => workspace.open_review(app.as_mut(), vim)?,
+                    _ => {}
                 }
             }
             dirty = true;
@@ -449,6 +612,37 @@ fn event_loop<R: FrameSource>(
                 }
             }
             Outcome::Redraw => dirty = true,
+            Outcome::Candidates => {
+                if let Some(workspace) = &mut workspace {
+                    workspace
+                        .candidates
+                        .get_or_insert_with(|| Candidates::new(vim));
+                    workspace.candidates_open = true;
+                    if let Some(map) = &mut app {
+                        map.reset_input();
+                    }
+                    dirty = true;
+                }
+            }
+            Outcome::Flag => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &app)
+                    && let Some(entry) = map.active_entry()
+                {
+                    toggle_path(
+                        &mut workspace.selection,
+                        &map.snapshot,
+                        entry.id,
+                        vec!["Selected path".into()],
+                    );
+                    dirty = true;
+                }
+            }
+            Outcome::Review => {
+                if let Some(workspace) = &mut workspace {
+                    workspace.open_review(app.as_mut(), vim)?;
+                    dirty = true;
+                }
+            }
             Outcome::Search | Outcome::Quit
                 if workspace
                     .as_ref()

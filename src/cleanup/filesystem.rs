@@ -68,11 +68,15 @@ impl FilesystemMark {
             && self.root_identity == snapshot.root().object
     }
 
-    fn matches(&self, entry: &Entry) -> bool {
+    pub(crate) fn matches(&self, entry: &Entry) -> bool {
         self.kind == entry.kind
             && self.object.is_some()
             && self.object == entry.object
             && self.created == entry.created_at
+    }
+
+    pub(crate) fn matches_in(&self, snapshot: &Snapshot, entry: &Entry) -> bool {
+        self.in_scope(snapshot) && self.path == entry.path && self.matches(entry)
     }
 }
 
@@ -400,6 +404,7 @@ fn estimate(objects: impl IntoIterator<Item = Reclaim>) -> Bytes {
 pub(super) fn review(
     marks: &[FilesystemMark],
     local_snapshot: Option<&Snapshot>,
+    local: bool,
 ) -> (Vec<CleanupRow>, Bytes) {
     let paths: BTreeMap<_, _> = local_snapshot
         .into_iter()
@@ -449,6 +454,14 @@ pub(super) fn review(
                             parent.reasons.push(reason.clone());
                         }
                     }
+                    continue;
+                }
+                if !local {
+                    row.blocked = Some("filesystem execution requires a local scan");
+                    if checked.members[0].kind == EntryKind::Directory {
+                        directories.insert(mark.path().into(), rows.len());
+                    }
+                    rows.push(row);
                     continue;
                 }
                 match checked.validate() {

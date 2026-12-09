@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     ops::Deref,
     sync::Arc,
@@ -21,8 +21,11 @@ use super::{
     panels::{Pane, Panels},
     tree::TreeWidget,
     tree_host::TreeHost,
+    types::{TypePaint, TypePanel},
 };
 use crate::{
+    file_type::{FileTypeIndex, SuffixRules},
+    index::Revision,
     map::{
         AgeEvidence, AgeSource, CellRect, ModificationBytes, StyleRole, TerminalFrame, Tile,
         TileDetails, TileId, effective_metric, escape_label,
@@ -51,6 +54,10 @@ pub struct MapApp<'a, R> {
     pub(super) drag: Option<super::map_input::Drag>,
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
+    pub(super) types: Option<TypePanel>,
+    pub(super) revision: Option<Revision>,
+    types_dirty: bool,
+    pub(super) flags: HashSet<EntryId>,
 }
 
 pub(super) enum MapSnapshot<'a> {
@@ -92,6 +99,7 @@ pub(super) struct Painted {
     pub ancestors: Vec<(Rect, EntryId)>,
     pub rows: Vec<(Rect, EntryId)>,
     pub tree_rows: Vec<(Rect, EntryId)>,
+    pub types: Rect,
 }
 
 pub(super) struct EntryList {
@@ -131,6 +139,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             drag: None,
             panels: Panels::default(),
             tree: TreeHost::default(),
+            types: None,
+            revision: None,
+            types_dirty: true,
+            flags: HashSet::new(),
         }
     }
 
@@ -147,6 +159,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.cached = None;
         self.detail_cache = None;
         self.reconcile_group = matches!(self.state.selection(), Some(TileId::Group(_)));
+        self.types_dirty = true;
         if old_root != self.state.root() {
             self.drag = None;
         }
@@ -193,6 +206,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.detail_cache = None;
         self.groups.clear();
         self.tree = TreeHost::default();
+        self.types_dirty = true;
         self.list = None;
         self.overlay = None;
         self.reconcile_group = true;
@@ -217,6 +231,41 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 _ => None,
             })
             .and_then(|id| self.snapshot.entry(id))
+    }
+
+    pub(super) fn prepare_types(&mut self) {
+        let root = self.state.root();
+        if !self.types_dirty
+            && self
+                .types
+                .as_ref()
+                .is_some_and(|types| types.index().scope().root == root)
+        {
+            return;
+        }
+        let Some(index) =
+            FileTypeIndex::from_snapshot(&self.snapshot, root, self.revision, SuffixRules)
+        else {
+            return;
+        };
+        let metric = effective_metric(self.snapshot.entry(root).unwrap(), self.options.metric);
+        if let Some(panel) = &mut self.types {
+            panel.replace_index(index, metric);
+        } else {
+            self.types = Some(TypePanel::new(index, metric));
+        }
+        self.types_dirty = false;
+    }
+
+    pub(super) fn shared_snapshot(&self) -> Arc<Snapshot> {
+        match &self.snapshot {
+            MapSnapshot::Borrowed(snapshot) => Arc::new((*snapshot).clone()),
+            MapSnapshot::Shared(snapshot) => Arc::clone(snapshot),
+        }
+    }
+
+    pub(super) fn type_pane(&self, area: Rect) -> Rect {
+        Regions::new(area, self.panels).types
     }
 
     pub(super) fn jump(&mut self, id: EntryId) {
@@ -359,6 +408,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             area: Some(area),
             root: Some(self.state.root()),
             pane: regions.map,
+            types: regions.types,
             ..Painted::default()
         };
         let mut colors = Colors::new(self.options.theme);
@@ -373,6 +423,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if area.is_empty() {
             self.painted = painted;
             return Ok(());
+        }
+        if !regions.types.is_empty() && self.list.is_none() {
+            self.prepare_types();
         }
         if self.list.is_none() && self.overlay.is_none() {
             self.map(area, cell_aspect)?;
@@ -489,8 +542,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
-                let marked = |id| self.tree.marks.contains(&id);
-                let highlighted = |_| false;
+                let marked = |id| self.tree.marks.contains(&id) || self.flags.contains(&id);
+                let highlighted = |id| {
+                    self.panels.focus() == Pane::Types
+                        && self
+                            .types
+                            .as_ref()
+                            .is_some_and(|types| types.highlighted(id))
+                };
                 let widget = TreeWidget {
                     state: tree,
                     snapshot: &self.snapshot,
@@ -548,6 +607,23 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             area.width,
             area.bottom() - regions.body.y,
         );
+        if self.list.is_none()
+            && self.overlay.is_none()
+            && let Some(panel) = &mut self.types
+        {
+            panel.draw(
+                frame,
+                regions.types,
+                TypePaint {
+                    focused: self.panels.focus() == Pane::Types,
+                    glyphs: self.options.glyphs,
+                    nerd_font: false,
+                    panel: colors.panel,
+                    focus: colors.focus,
+                },
+            );
+        }
+        let buf = frame.buffer_mut();
         self.draw_tree_modal(regions.body, buf, colors.panel, colors.focus);
         self.help
             .draw(help_area, buf, colors.panel, &self.input, context);
@@ -619,7 +695,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .tiles
             .iter()
             .map(|tile| {
-                let style = if selection == Some(tile.id) {
+                let type_match = self.panels.focus() == Pane::Types
+                    && self.types.as_ref().is_some_and(|types| match tile.id {
+                        TileId::Entry(id) => types.highlighted(id),
+                        TileId::Group(_) => tile.members.iter().any(|id| types.highlighted(*id)),
+                    });
+                let style = if selection == Some(tile.id) || type_match {
                     self.style(StyleRole::Selection, colors.focus)
                         .add_modifier(Modifier::REVERSED)
                 } else {
@@ -634,10 +715,17 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             }
         }
         let marker = selection.and_then(|id| visible.first_cell(id));
+        let marks = self
+            .flags
+            .iter()
+            .filter_map(|id| visible.first_cell(TileId::Entry(*id)))
+            .collect::<HashSet<_>>();
         for (y, row) in (regions.map.top()..regions.map.bottom()).zip(&map.symbols) {
             for (x, symbol) in (regions.map.left()..regions.map.right()).zip(row) {
                 if marker == Some((x, y)) {
                     buf[(x, y)].set_symbol(">");
+                } else if marks.contains(&(x, y)) {
+                    buf[(x, y)].set_symbol("*");
                 } else if !symbol.is_empty() {
                     buf[(x, y)].set_symbol(symbol);
                 }
@@ -963,6 +1051,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 struct Regions {
     body: Rect,
     tree: Rect,
+    types: Rect,
     map: Rect,
     details: Rect,
     legend: Option<Rect>,
@@ -1015,6 +1104,7 @@ impl Regions {
         Self {
             body,
             tree: layout.tree,
+            types: layout.types,
             map,
             details,
             legend,

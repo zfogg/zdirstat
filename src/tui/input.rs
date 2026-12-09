@@ -71,6 +71,9 @@ pub enum Action {
     Filter,
     OpenSearch,
     OpenCandidates,
+    SwitchCandidates,
+    ChoosePermanent,
+    ChooseTrash,
     Create,
     Edit,
     Delete,
@@ -183,6 +186,15 @@ const OPEN_CANDIDATES: Binding =
     binding!(OpenCandidates, "Open cleanup candidates", "F5" => [key(KeyCode::F(5))]);
 const FLAG: Binding = binding!(ToggleMark, "Toggle path flag", "Space" => [key(Char(' '))]);
 const REVIEW: Binding = binding!(ReviewCleanup, "Review flagged paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
+const REVIEW_MODES: &[Binding] = &[
+    binding!(ChoosePermanent, "Preview permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Preview Trash", "t" => [key(Char('t'))]),
+];
+const CANDIDATE_ACTIONS: &[Binding] = &[
+    FLAG,
+    REVIEW,
+    binding!(SwitchCandidates, "Switch filesystem / Docker candidates", "F6" => [key(KeyCode::F(6))]),
+];
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -315,8 +327,9 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[OPEN_CANDIDATES]),
         ],
         CleanupReview => &[
-            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
+            (Group::Global, REVIEW_MODES),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -363,9 +376,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             ),
         ],
         Cleanup => &[
+            (Group::Global, QUIT),
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
-            (Group::Global, &[FLAG, REVIEW]),
+            (Group::Global, CANDIDATE_ACTIONS),
         ],
         Context::Config | ConfigReview | FilePicker => &[
             (Group::Navigation, NAVIGATION),

@@ -6,6 +6,7 @@ use super::{
     input::{Action, Context},
     panels::Pane,
     tree::{TreeAction, TreeWidget},
+    types::TypeIntent,
     widgets::{EntryList, Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
@@ -30,6 +31,9 @@ enum Hit {
 impl<R: FrameSource> MapApp<'_, R> {
     pub fn set_vim(&mut self, enabled: bool) {
         self.input.set_vim(enabled);
+        if let Some(types) = &mut self.types {
+            types.set_vim(enabled);
+        }
         if let Some(editor) = &mut self.tree.editor {
             editor.set_vim(enabled);
         }
@@ -50,7 +54,15 @@ impl<R: FrameSource> MapApp<'_, R> {
         } else if self.list.is_some() {
             Context::Entries
         } else {
-            self.tree_context().unwrap_or(Context::Map)
+            self.tree_context().unwrap_or_else(|| {
+                if self.panels.focus() == Pane::Types {
+                    self.types
+                        .as_ref()
+                        .map_or(Context::Types, |panel| panel.context())
+                } else {
+                    Context::Map
+                }
+            })
         }
     }
 
@@ -87,7 +99,24 @@ impl<R: FrameSource> MapApp<'_, R> {
                 None => Ok(Outcome::Wait),
             },
             Event::Resize(_, _) => Ok(Outcome::Redraw),
+            Event::Paste(text) if self.panels.focus() == Pane::Types => {
+                if self.types.as_mut().is_some_and(|types| types.paste(&text)) {
+                    Ok(Outcome::Redraw)
+                } else {
+                    Ok(Outcome::Wait)
+                }
+            }
             Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .painted
+                        .types
+                        .contains(Position::new(mouse.column, mouse.row))
+                {
+                    self.panels.set_focus(Pane::Types);
+                    self.reset_input();
+                    return Ok(Outcome::Redraw);
+                }
                 Ok(self.mouse(mouse))
             }
             _ => Ok(Outcome::Wait),
@@ -153,6 +182,13 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
                 self.reset_input();
             }
+            Action::ToggleTypes => {
+                self.panels.toggle(Pane::Types);
+                if self.panels.visible(Pane::Types) {
+                    self.prepare_types();
+                }
+                self.reset_input();
+            }
             Action::FocusNext | Action::FocusPrevious => {
                 self.panels.cycle(action == Action::FocusPrevious);
                 self.reset_input();
@@ -166,6 +202,32 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
             }
             _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
+            Action::Escape if self.context() == Context::Types => {
+                self.panels.set_focus(Pane::Map);
+                self.reset_input();
+            }
+            _ if self.panels.focus() == Pane::Types => {
+                let pane = self.type_pane(area);
+                let vim = self.input.vim();
+                let intent = self.types.as_mut().map_or(TypeIntent::Unhandled, |types| {
+                    types.action(action, vim, pane)
+                });
+                return Ok(match intent {
+                    TypeIntent::Unhandled => Outcome::Wait,
+                    TypeIntent::RevealEntry(id) => {
+                        self.select(TileId::Entry(id));
+                        if !self.panels.visible(Pane::Tree) {
+                            self.panels.toggle(Pane::Tree);
+                        }
+                        self.panels.set_focus(Pane::Tree);
+                        self.reveal_map_selection(TreeWidget::row_capacity(self.tree_pane(area)));
+                        self.reset_input();
+                        Outcome::Redraw
+                    }
+                    TypeIntent::ReviewCleanup => Outcome::Review,
+                    _ => Outcome::Redraw,
+                });
+            }
             Action::Escape => return Ok(Outcome::Quit),
             Action::Parent => {
                 if !self.state.back(&self.snapshot) {

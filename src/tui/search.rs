@@ -196,6 +196,8 @@ pub(super) struct SearchPane {
     view: Search,
     worker: Worker,
     jump: Option<(PathBuf, Revision, EntryId, Snapshot)>,
+    flag_pending: bool,
+    flag: Option<(Revision, EntryId, Snapshot)>,
 }
 
 impl SearchPane {
@@ -224,6 +226,8 @@ impl SearchPane {
             view,
             worker,
             jump: None,
+            flag_pending: false,
+            flag: None,
         })
     }
 
@@ -248,8 +252,13 @@ impl SearchPane {
         let Some(reply) = self.worker.reply()? else {
             return Ok(false);
         };
-        if let Some(jump) = self.view.receive(reply) {
-            self.jump = Some(jump);
+        let flag = std::mem::take(&mut self.flag_pending);
+        if let Some((root, revision, selected, snapshot)) = self.view.receive(reply) {
+            if flag {
+                self.flag = Some((revision, selected, snapshot));
+            } else {
+                self.jump = Some((root, revision, selected, snapshot));
+            }
         }
         Ok(true)
     }
@@ -262,8 +271,26 @@ impl SearchPane {
         }
     }
 
-    pub fn active_hit(&self) -> Option<&Hit> {
-        self.view.page.as_ref()?.hits.get(self.view.selection)
+    pub fn flag_selected(&mut self) {
+        if !self.view.pending
+            && let Some(page) = &self.view.page
+            && let Some(hit) = page.hits.get(self.view.selection)
+        {
+            self.view.start(
+                &self.worker,
+                Request::Jump(Box::new(hit.clone()), page.revision),
+                "Checking indexed path",
+            );
+            self.flag_pending = self.view.pending;
+        }
+    }
+
+    pub fn take_flag(&mut self) -> Option<(Revision, EntryId, Snapshot)> {
+        if self.view.help.is_open() {
+            None
+        } else {
+            self.flag.take()
+        }
     }
 
     pub fn set_flags(&mut self, flags: HashSet<PathBuf>) {
