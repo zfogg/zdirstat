@@ -20,7 +20,7 @@ use std::{
 
 use crate::{
     api::Client,
-    cleanup::FilesystemMark,
+    cleanup::{FilesystemMark, IndexedMarks, IndexedScopeMarks},
     index::Revision,
     snapshot::{Entry, EntryId, ObjectId},
     tui::{paged_live::PagedFeed, paged_projection::MAX_TRACKED},
@@ -241,25 +241,64 @@ pub(super) struct ProofFence {
 pub(super) struct ProofWorker {
     fence: ProofFence,
     cancel: Arc<AtomicBool>,
-    reply: Receiver<Result<Vec<VerifiedMarkScope>, String>>,
+    reply: Receiver<Result<Vec<IndexedScopeMarks>, String>>,
 }
 
 /// Admission remains occupied until all child feeds have stopped, even after
 /// a caller cancels or drops its nonblocking handle.
 #[derive(Clone, Default)]
-pub(super) struct ProofAdmission(Arc<AtomicBool>);
+pub(super) struct ProofAdmission {
+    busy: Arc<AtomicBool>,
+    #[cfg(test)]
+    gate: Option<Arc<TestTeardownGate>>,
+}
+
+#[cfg(test)]
+struct TestTeardownGate {
+    started: mpsc::SyncSender<()>,
+    entered: mpsc::SyncSender<()>,
+    release: std::sync::Mutex<Receiver<()>>,
+}
 
 impl ProofAdmission {
     fn acquire(&self) -> io::Result<AdmissionLease> {
-        self.0
+        self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| AdmissionLease(self.0.clone()))
+            .map(|_| AdmissionLease(self.busy.clone()))
             .map_err(|_| io::Error::other("a source proof is still stopping"))
     }
 
     #[cfg(test)]
     pub fn is_busy(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.busy.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn with_teardown_gate() -> (Self, Receiver<()>, Receiver<()>, mpsc::SyncSender<()>) {
+        let (started, start_rx) = mpsc::sync_channel(1);
+        let (entered, enter_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                busy: Arc::new(AtomicBool::new(false)),
+                gate: Some(Arc::new(TestTeardownGate {
+                    started,
+                    entered,
+                    release: std::sync::Mutex::new(release_rx),
+                })),
+            },
+            start_rx,
+            enter_rx,
+            release,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn without_teardown_gate(&self) -> Self {
+        Self {
+            busy: self.busy.clone(),
+            gate: None,
+        }
     }
 }
 
@@ -279,6 +318,7 @@ impl ProofWorker {
         inputs: ProofInputs,
         fence: ProofFence,
         admission: &ProofAdmission,
+        directory: PathBuf,
         interval: Duration,
         timeout: Duration,
     ) -> io::Result<Self> {
@@ -287,6 +327,8 @@ impl ProofWorker {
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
         let target = fence.revision;
+        #[cfg(test)]
+        let gate = admission.gate.clone();
         thread::Builder::new()
             .name("zdirstat-source-proofs".into())
             .spawn(move || {
@@ -299,18 +341,35 @@ impl ProofWorker {
                     timeout,
                     &stopped,
                 ) {
-                    Ok(mut proofs) => loop {
-                        if stopped.load(Ordering::Acquire) {
-                            break Err("source proof cancelled".into());
+                    Ok(mut proofs) => {
+                        #[cfg(test)]
+                        if let Some(gate) = &gate {
+                            let _ = gate.started.send(());
                         }
-                        match proofs.poll() {
-                            Ok(Some(scopes)) => break Ok(scopes),
-                            Ok(None) => thread::sleep(Duration::from_millis(10)),
-                            Err(error) => {
-                                break Err(format!("source proof unavailable: {error:?}"));
+                        loop {
+                            if stopped.load(Ordering::Acquire) {
+                                #[cfg(test)]
+                                if let Some(gate) = &gate {
+                                    let _ = gate.entered.send(());
+                                    let _ = gate
+                                        .release
+                                        .lock()
+                                        .unwrap()
+                                        .recv_timeout(Duration::from_secs(10));
+                                }
+                                break Err("source proof cancelled".into());
+                            }
+                            match proofs.poll() {
+                                Ok(Some(scopes)) => {
+                                    break stage_scopes(scopes, &directory, &stopped);
+                                }
+                                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                                Err(error) => {
+                                    break Err(format!("source proof unavailable: {error:?}"));
+                                }
                             }
                         }
-                    },
+                    }
                     Err(error) => Err(error.to_string()),
                 };
                 if !stopped.load(Ordering::Acquire) {
@@ -329,7 +388,7 @@ impl ProofWorker {
         current: &ProofFence,
         applied: Revision,
         received: Revision,
-    ) -> io::Result<Option<Result<Vec<VerifiedMarkScope>, String>>> {
+    ) -> io::Result<Option<Result<Vec<IndexedScopeMarks>, String>>> {
         if current != &self.fence
             || applied != self.fence.revision
             || received != self.fence.revision
@@ -343,6 +402,34 @@ impl ProofWorker {
             Err(TryRecvError::Disconnected) => Err(io::Error::other("source proof worker stopped")),
         }
     }
+}
+
+fn stage_scopes(
+    scopes: Vec<VerifiedMarkScope>,
+    directory: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<IndexedScopeMarks>, String> {
+    let mut staged = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("source proof cancelled".into());
+        }
+        let mut marks = IndexedMarks::new(directory, &scope.root.path, scope.revision)
+            .map_err(|error| error.to_string())?;
+        for page in scope.marks.chunks(128) {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("source proof cancelled".into());
+            }
+            marks
+                .append_with_reasons(&scope.root.path, scope.revision, page)
+                .map_err(|error| error.to_string())?;
+        }
+        staged.push(IndexedScopeMarks {
+            root: scope.root,
+            marks,
+        });
+    }
+    Ok(staged)
 }
 
 impl Drop for ProofWorker {

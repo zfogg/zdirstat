@@ -3021,6 +3021,7 @@ mod paged_host_races {
                 inputs,
                 fence.clone(),
                 &admission,
+                temp.path().to_path_buf(),
                 Duration::from_millis(16),
                 Duration::from_secs(20),
             )
@@ -3036,10 +3037,10 @@ mod paged_host_races {
             .await
             .expect("mark proof did not finish");
             assert_eq!(scopes.len(), 2);
-            assert_eq!(scopes[0].revision, target);
-            assert_eq!(scopes[0].marks[0].mark.path, selected);
-            assert_eq!(scopes[1].revision, target);
-            assert_eq!(scopes[1].marks[0].mark.path, other_marked);
+            assert_eq!(scopes[0].marks.watermark(), target);
+            assert_eq!(scopes[0].marks.page(0, 128).unwrap()[0].path, selected);
+            assert_eq!(scopes[1].marks.watermark(), target);
+            assert_eq!(scopes[1].marks.page(0, 128).unwrap()[0].path, other_marked);
             drop(coordinator);
 
             // Hold a real provider connection open: rejecting a changed fence
@@ -3054,12 +3055,14 @@ mod paged_host_races {
                 let _ = release_rx.recv_timeout(Duration::from_secs(10));
             });
             let delayed_client = Client::new(&format!("http://{address}"), None, None).unwrap();
-            let delayed_admission = super::source_proofs::ProofAdmission::default();
+            let (delayed_admission, worker_started, teardown_entered, teardown_release) =
+                super::source_proofs::ProofAdmission::with_teardown_gate();
             let delayed = super::source_proofs::ProofWorker::start(
                 delayed_client.clone(),
                 make_inputs(),
                 fence.clone(),
                 &delayed_admission,
+                temp.path().to_path_buf(),
                 Duration::from_millis(16),
                 Duration::from_secs(10),
             )
@@ -3067,12 +3070,16 @@ mod paged_host_races {
             accept_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("delayed provider was not contacted");
+            worker_started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("proof worker did not start");
             assert!(
                 super::source_proofs::ProofWorker::start(
-                    delayed_client,
+                    delayed_client.clone(),
                     make_inputs(),
                     fence.clone(),
                     &delayed_admission,
+                    temp.path().to_path_buf(),
                     Duration::from_millis(16),
                     Duration::from_secs(10)
                 )
@@ -3084,6 +3091,24 @@ mod paged_host_races {
             assert!(delayed.poll(&changed, target, target).is_err());
             drop(delayed);
             assert!(started.elapsed() < Duration::from_secs(1));
+            teardown_entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("child teardown did not start");
+            for _ in 0..20 {
+                assert!(
+                    super::source_proofs::ProofWorker::start(
+                        delayed_client.clone(),
+                        make_inputs(),
+                        fence.clone(),
+                        &delayed_admission,
+                        temp.path().to_path_buf(),
+                        Duration::from_millis(16),
+                        Duration::from_secs(10)
+                    )
+                    .is_err()
+                );
+            }
+            teardown_release.send(()).unwrap();
             release.send(()).unwrap();
             provider.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -3097,7 +3122,8 @@ mod paged_host_races {
                 client,
                 make_inputs(),
                 fence,
-                &delayed_admission,
+                &delayed_admission.without_teardown_gate(),
+                temp.path().to_path_buf(),
                 Duration::from_millis(16),
                 Duration::from_secs(10),
             )
