@@ -15,7 +15,7 @@ mod extensive {
     };
     use zdirstat::{
         api::{Api, Client, ListenerConfig, Refresh, RefreshReply},
-        cleanup::{CleanupMode, IndexedMarks, NativeCleanupRoot},
+        cleanup::{CleanupMode, IndexedMarkWithReasons, IndexedMarks, NativeCleanupRoot},
         docker::{DockerDisposition, DockerEngine, DockerKind},
         index::{Index, selection::SelectionMark},
         tui::{
@@ -127,14 +127,17 @@ mod extensive {
         let revision = read.watermark();
         let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
         marks
-            .append(
+            .append_with_reasons(
                 &root,
                 revision,
-                &[SelectionMark {
-                    path: entry.path,
-                    object: entry.object,
-                    kind: entry.kind,
-                    created: entry.created_at,
+                &[IndexedMarkWithReasons {
+                    mark: SelectionMark {
+                        path: entry.path,
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    },
+                    reasons: vec!["Old cache candidate".into(), "Selected type".into()],
                 }],
             )
             .unwrap();
@@ -177,6 +180,17 @@ mod extensive {
             _ => panic!("expected review page"),
         };
         widget.set_page(page).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 180, 20);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        widget.draw(
+            area,
+            &mut buffer,
+            ratatui::style::Style::default(),
+            zdirstat::map::Glyphs::Utf8,
+        );
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("Old cache candidate"));
+        assert!(rendered.contains("Selected type"));
         let mut input = Input::new(false);
         worker
             .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
