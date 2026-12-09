@@ -516,6 +516,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         .collect();
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "http.route") == Some("unmatched")
+            && span.name == "zdirstat.http.server.GET unmatched"
             && span.parent_span_id.is_empty()
     }));
     assert!(spans.iter().any(|span| {
@@ -525,6 +526,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
     }));
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "db.system.name") == Some("sqlite")
+            && span.name.starts_with("zdirstat.")
             && span
                 .attributes
                 .iter()
