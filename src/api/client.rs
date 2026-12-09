@@ -95,6 +95,7 @@ type Socket = Box<dyn Transport>;
 
 #[derive(Clone)]
 pub struct Client {
+    identity: Arc<()>,
     authority: Authority,
     host: String,
     port: u16,
@@ -147,6 +148,7 @@ impl Client {
         });
         let tls = secure.then(|| build_tls(ca_file)).transpose()?;
         Ok(Self {
+            identity: Arc::new(()),
             authority,
             host,
             port,
@@ -158,6 +160,10 @@ impl Client {
     pub async fn status(&self) -> Result<Status, Error> {
         self.request(Method::GET, "/v1/status", Bytes::new(), false)
             .await
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
     }
 
     pub fn endpoint(&self) -> String {

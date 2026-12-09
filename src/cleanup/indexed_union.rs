@@ -41,6 +41,8 @@ fn merge_page<T>(
 
 /// One review of disjoint indexed source scopes and the frozen Docker marks.
 /// A caller must normalize overlapping source roots before constructing it.
+/// Active scopes must come from clones of the same API client so equal entry
+/// IDs cannot be mistaken for one another across independently opened sources.
 pub struct IndexedReviewUnion {
     scopes: Vec<IndexedReview>,
     docker: IndexedDockerMarks,
@@ -58,15 +60,16 @@ impl IndexedReviewUnion {
         if !docker.is_frozen() {
             return Err(io::Error::other("Docker selection is incomplete"));
         }
-        let endpoint = scopes[0].source_endpoint();
         let mut roots: Vec<PathBuf> = Vec::with_capacity(scopes.len());
         let mut resolved_roots: Vec<PathBuf> = Vec::with_capacity(scopes.len());
         for scope in &scopes {
             if scope.evidence().watermark() != revision
                 || scope.mode() != CleanupMode::Trash
-                || scope.source_endpoint() != endpoint
+                || !scope.same_source(&scopes[0])
             {
-                return Err(io::Error::other("indexed union revisions or modes differ"));
+                return Err(io::Error::other(
+                    "indexed union sources, revisions, or modes differ",
+                ));
             }
             let root = scope
                 .source_root()
@@ -662,13 +665,22 @@ mod tests {
         .await
         .unwrap();
         let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let independent =
+            Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
         let server = tokio::spawn(bound.serve(std::future::pending()));
         let mut scope_sets = Vec::new();
         let mut sessions = Vec::new();
-        for _ in 0..3 {
+        for set_index in 0..4 {
             let mut scopes = Vec::new();
-            for (root, (root_entry, entries)) in roots.iter().zip(entries.iter().cloned()) {
-                let session = client
+            for (root_index, (root, (root_entry, entries))) in
+                roots.iter().zip(entries.iter().cloned()).enumerate()
+            {
+                let scope_client = if set_index == 3 && root_index == 1 {
+                    &independent
+                } else {
+                    &client
+                };
+                let session = scope_client
                     .selection_start(&SelectionStart {
                         root: root.clone(),
                         root_identity: root_entry.object,
@@ -676,7 +688,7 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                client
+                scope_client
                     .selection_append(&SelectionAppend {
                         session: session.session.clone(),
                         offset: 0,
@@ -692,9 +704,9 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                let summary = client.selection_finish(&session).await.unwrap();
+                let summary = scope_client.selection_finish(&session).await.unwrap();
                 let evidence =
-                    IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+                    IndexedEvidence::from_session(temp.path(), scope_client, &session, &summary)
                         .await
                         .unwrap();
                 scopes.push(
@@ -712,6 +724,10 @@ mod tests {
         let scopes = scope_sets.remove(0);
         let other_scopes = scope_sets.remove(0);
         let cancel_scopes = scope_sets.remove(0);
+        let different_source_scopes = scope_sets.remove(0);
+        let mut different_docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        different_docker.freeze(0).unwrap();
+        assert!(IndexedReviewUnion::new(different_source_scopes, different_docker).is_err());
         let mut other_docker = IndexedDockerMarks::new(temp.path()).unwrap();
         other_docker.freeze(0).unwrap();
         let other = IndexedReviewUnion::new(other_scopes, other_docker)
