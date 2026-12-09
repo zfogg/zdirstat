@@ -181,6 +181,9 @@ impl RemoteCandidates {
         if let Some(event) = self.worker.try_result() {
             changed |= self.pane.apply(event);
         }
+        if self.worker.is_finished() {
+            return Err(io::Error::other("candidate worker stopped").into());
+        }
         if self.show_docker {
             changed |= self.docker.update(None, None)?;
         }
@@ -272,6 +275,17 @@ impl RemoteCandidates {
             _ => return Ok(Outcome::Wait),
         };
         if let Some(navigation) = navigation {
+            if navigation == Nav::Back {
+                if let Some(request) = self
+                    .pane
+                    .group_back_request(self.scope.clone(), Default::default())
+                {
+                    let generation = self.worker.request_refresh(request);
+                    self.pane.begin(generation, &self.scope);
+                    return Ok(Outcome::Redraw);
+                }
+                return Ok(Outcome::Wait);
+            }
             if let Some(rank) = self.pane.navigate(navigation) {
                 self.request(rank);
             }

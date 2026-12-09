@@ -62,6 +62,7 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     let root = temp.path().join("root");
     fs::create_dir_all(root.join(".pytest_cache")).unwrap();
     fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    fs::write(root.join("ordinary.txt"), b"ordinary").unwrap();
     let root = fs::canonicalize(root).unwrap();
     let db = Index::open(temp.path().join("index.sqlite")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -121,8 +122,48 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
         crate::tui::Outcome::Flag
     );
     assert!(selection.filesystem().is_empty());
+    pane.event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(selection.filesystem()[0].path().ends_with("item.pyc"));
+    pane.event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    pane.event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem()[0].path(), root.join(".pytest_cache"));
     let source = snapshot.root().clone();
-    let category = tokio::task::spawn_blocking(move || {
+    let (category, sorted) = tokio::task::spawn_blocking(move || {
         let backend = crate::tui::paged_live::PagedSearchBackend::new(
             search_client,
             &source,
@@ -130,7 +171,7 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
             Revision(1),
         )
         .unwrap();
-        crate::query::Backend::page(
+        let category = crate::query::Backend::page(
             &backend,
             &crate::query::Query {
                 view: crate::query::View::Search,
@@ -147,7 +188,26 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
             None,
             &|| false,
         )
-        .unwrap()
+        .unwrap();
+        let sorted = crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::List,
+                text: "".into(),
+                scope: Some(source.path.clone()),
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: crate::query::Filters {
+                    sort: crate::query::Sort::Category,
+                    hidden: true,
+                    ..Default::default()
+                },
+            },
+            50,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        (category, sorted)
     })
     .await
     .unwrap();
@@ -157,6 +217,13 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
             .hits
             .iter()
             .all(|hit| hit.candidate_category.is_some())
+    );
+    assert!(
+        sorted
+            .hits
+            .iter()
+            .any(|hit| hit.indexed.entry.path.ends_with("ordinary.txt")
+                && hit.candidate_category.is_none())
     );
     server.abort();
 }
