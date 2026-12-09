@@ -9,6 +9,7 @@ use std::{
 
 const APPLICATION_ID: i64 = 0x5a44_5354;
 const VERSION: i64 = 2;
+const EXTENSION_SCHEMA_VERSION: i64 = 2;
 const SUBTREE_SCANS: &str = "
 CREATE TABLE subtree_scans (
     root BLOB NOT NULL REFERENCES roots(path),
@@ -834,7 +835,7 @@ impl Read {
         root: &Path,
         browse: Option<EntryId>,
     ) -> Result<Option<(Snapshot, crate::file_type::FileTypeIndex)>, Error> {
-        use crate::file_type::{FileTypeIndex, TypeKey};
+        use crate::file_type::{FileTypeIndex, SuffixRules, TypeKey};
         use std::collections::HashMap;
 
         let Some(snapshot) = self.snapshot(root)? else {
@@ -842,6 +843,11 @@ impl Read {
         };
         let browse = browse.unwrap_or(snapshot.root().id);
         let revision = self.root_revision(root)?;
+        if schema_version(&self.connection)? < EXTENSION_SCHEMA_VERSION {
+            let types =
+                FileTypeIndex::from_snapshot(&snapshot, browse, Some(revision), SuffixRules);
+            return Ok(types.map(|types| (snapshot, types)));
+        }
         let root = NativePath::new(&normalized(root)?);
         let mut statement = self.connection.prepare_cached(
             "SELECT id,extension FROM entries INDEXED BY files_by_extension
@@ -1087,6 +1093,7 @@ impl Read {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_type::SuffixRules;
 
     #[test]
     fn migrates_v1_extensions_and_replays_existing_commits() {
@@ -1094,6 +1101,7 @@ mod tests {
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("book.PDF"), b"pdf").unwrap();
+        std::fs::write(root.join("backup.TAR.GZ"), b"tarball").unwrap();
         std::fs::write(root.join(".profile"), b"profile").unwrap();
         let database = temp.path().join("index.sqlite");
         let index = Index::open(&database).unwrap();
@@ -1144,7 +1152,15 @@ mod tests {
             };
             let candidates = Report::from_index(&read, &root, &rules).unwrap().unwrap();
             assert_eq!(candidates.revision, Some(original.revision));
-            assert_eq!(candidates.candidates().len(), 2);
+            assert_eq!(candidates.candidates().len(), 3);
+            let (snapshot, types) = read.snapshot_with_file_types(&root, None).unwrap().unwrap();
+            assert_eq!(types.scope().revision, Some(original.revision));
+            for file in ["book.PDF", "backup.TAR.GZ", ".profile"] {
+                let key = SuffixRules.classify(Path::new(file));
+                let members = types.members(&key);
+                assert_eq!(members.len(), 1, "{file}");
+                assert_eq!(snapshot.entry(members[0]).unwrap().path, root.join(file));
+            }
             assert_eq!(schema_version(&read.connection).unwrap(), 1);
         }
         let migrated = Index::open(&database).unwrap();

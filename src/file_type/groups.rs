@@ -120,6 +120,7 @@ pub struct FileTypeRow {
     pub mime_hint: Option<&'static str>,
     pub icon: FileIcon,
     members: Vec<EntryId>,
+    directories: HashSet<EntryId>,
 }
 
 /// A breakdown over regular paths in one browse subtree at a fixed revision.
@@ -131,7 +132,6 @@ pub struct FileTypeIndex {
     coverage: Coverage,
     groups: BTreeMap<TypeKey, FileTypeRow>,
     entries: HashMap<EntryId, TypeKey>,
-    directory_types: HashMap<EntryId, HashSet<TypeKey>>,
 }
 
 impl FileTypeIndex {
@@ -177,7 +177,6 @@ impl FileTypeIndex {
             coverage: directory.coverage,
             groups: BTreeMap::new(),
             entries: HashMap::new(),
-            directory_types: HashMap::new(),
         };
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
@@ -195,6 +194,7 @@ impl FileTypeIndex {
                                 files: 0,
                                 sizes: entry.subtree_bytes,
                                 members: Vec::new(),
+                                directories: HashSet::new(),
                             }
                         });
                         if row.files != 0 {
@@ -211,16 +211,10 @@ impl FileTypeIndex {
                         }
                         row.files += 1;
                         row.members.push(entry.id);
-                        index.entries.insert(entry.id, key.clone());
+                        index.entries.insert(entry.id, key);
                         let mut parent = Some(id);
                         while let Some(ancestor) = parent {
-                            if !index
-                                .directory_types
-                                .entry(ancestor)
-                                .or_default()
-                                .insert(key.clone())
-                                || ancestor == root
-                            {
+                            if !row.directories.insert(ancestor) || ancestor == root {
                                 break;
                             }
                             parent = snapshot.entry(ancestor).and_then(|entry| entry.parent);
@@ -275,9 +269,8 @@ impl FileTypeIndex {
     pub fn contains(&self, key: &TypeKey, entry: EntryId) -> bool {
         self.key_for(entry) == Some(key)
             || self
-                .directory_types
-                .get(&entry)
-                .is_some_and(|keys| keys.contains(key))
+                .row(key)
+                .is_some_and(|row| row.directories.contains(&entry))
     }
 }
 

@@ -93,6 +93,8 @@ impl TypePanel {
 
     pub fn replace_index(&mut self, index: FileTypeIndex, metric: ByteMetric) {
         let selected = self.selected().cloned();
+        let scope = index.scope();
+        self.marks.retain(|old, _| old.matches_revision(scope));
         self.metric = display_metric(&index, metric);
         self.index = index;
         self.rebuild_rows(selected.as_ref());
@@ -177,6 +179,7 @@ impl TypePanel {
                 return TypeIntent::Redraw;
             }
             Action::Escape if has_search => self.set_search(String::new()),
+            Action::ClearQuery => self.set_search(String::new()),
             Action::SortPane => {
                 self.sort = match self.sort {
                     TypeSort::Size => TypeSort::Type,
@@ -414,6 +417,21 @@ impl TypePanel {
                 .min(usize::from(area.width.saturating_sub(1)));
             frame.set_cursor_position((area.x + (x as u16).min(area.width - 1), y));
         }
+    }
+}
+
+impl MarkScope {
+    fn matches_revision(&self, scope: &TypeScope) -> bool {
+        // Newly made marks can be reviewed in their original observation.
+        // Replacing that observation requires verified directory identities.
+        if self.source_object.is_none() || self.browse_object.is_none() {
+            return false;
+        }
+        if self.source != scope.source {
+            return true;
+        }
+        self.source_object == scope.source_object
+            && (self.browse_path != scope.browse_path || self.browse_object == scope.browse_object)
     }
 }
 

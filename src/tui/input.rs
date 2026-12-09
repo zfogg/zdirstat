@@ -50,6 +50,7 @@ pub enum Action {
     ToggleEntries,
     ToggleTypes,
     SortPane,
+    ClearQuery,
     PreviousMatch,
     NextMatch,
     ToggleMark,
@@ -173,6 +174,7 @@ const TOGGLE_FILE_TYPES: Binding =
     binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]);
 const FILE_TYPES: &[Binding] = &[
     binding!(Filter, "Search file types", "/" => [key(Char('/'))]),
+    binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
     binding!(NextMatch, "Next type match", "n" => [key(Char('n'))]),
     binding!(PreviousMatch, "Previous type match", "N" => [key(Char('N'))]),
     binding!(SortPane, "Sort by size / type / count", "s" => [key(Char('s'))]),
@@ -350,6 +352,7 @@ pub struct Input {
     pending: Option<(&'static Binding, Key)>,
     quote_next: bool,
     config: bool,
+    types: bool,
 }
 
 impl Input {
@@ -375,6 +378,11 @@ impl Input {
         self.config = available;
     }
 
+    /// A host enables F3 once it can display and dispatch to the type pane.
+    pub fn set_types_available(&mut self, available: bool) {
+        self.types = available;
+    }
+
     /// Clear transient input when a widget loses focus, including switches
     /// between different widgets with the same binding context.
     pub fn clear(&mut self) {
@@ -384,7 +392,7 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(context, self.vim, self.config).map(|(group, row)| Shortcut {
+        active_bindings(context, self.vim, self.config, self.types).map(|(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
@@ -427,10 +435,12 @@ impl Input {
             return Some(binding.action);
         }
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
-        for (_, row) in active_bindings(context, self.vim, self.config) {
+        for (_, row) in active_bindings(context, self.vim, self.config, self.types) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
-                if matches!(row.action, ToggleHelp | Escape | QuoteNext)
-                    && event.kind != KeyEventKind::Press
+                if matches!(
+                    row.action,
+                    ToggleHelp | Escape | QuoteNext | ToggleTypes | ToggleMark | ReviewCleanup
+                ) && event.kind != KeyEventKind::Press
                 {
                     return None;
                 }
@@ -458,8 +468,13 @@ fn active_bindings(
     context: Context,
     vim: bool,
     config: bool,
+    types: bool,
 ) -> impl Iterator<Item = (Group, &'static Binding)> {
-    bindings(context, vim).filter(move |(_, row)| row.action != Config || config)
+    bindings(context, vim).filter(move |(_, row)| match row.action {
+        Config => config,
+        ToggleTypes => types,
+        _ => true,
+    })
 }
 
 fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
