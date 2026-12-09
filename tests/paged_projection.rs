@@ -120,7 +120,14 @@ fn disappearance_and_replacement_survive_coalesced_frames() {
         .unwrap();
     assert!(change.disappeared && change.replaced);
     assert!(projection.verified_entry(EntryId(2)).is_none());
-    projection.acknowledge_identity_changes();
+    assert!(!projection.acknowledge_identity_changes_at(Revision(2)));
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == EntryId(2) && change.disappeared && change.replaced)
+    );
+    assert!(projection.acknowledge_identity_changes_at(Revision(3)));
     assert!(projection.verified_entry(EntryId(2)).is_none());
 }
 
@@ -214,4 +221,56 @@ fn large_revision_is_streamed_and_rolls_back_on_invalid_end() {
     assert!(tx.finish().is_err());
     assert!(projection.entry(EntryId(2)).is_some());
     assert_eq!(projection.revision(), Revision(2));
+}
+
+#[test]
+fn metadata_only_commit_requires_refresh_and_abort_is_atomic() {
+    use std::{io::ErrorKind, time::UNIX_EPOCH};
+    use zdirstat::{
+        index::{CompletedScan, CompletedSubtreeScan, RootDelta},
+        snapshot::{ScanIssue, SnapshotTimes},
+    };
+    let (_temp, root, mut projection) = setup();
+    let scan = CompletedScan {
+        times: SnapshotTimes {
+            started_at: UNIX_EPOCH,
+            finished_at: UNIX_EPOCH,
+            reference_at: UNIX_EPOCH,
+        },
+        issues: vec![ScanIssue {
+            path: root.join("blocked"),
+            kind: ErrorKind::PermissionDenied,
+            message: "unreadable".into(),
+        }],
+    };
+    let delta = RootDelta {
+        root: root.clone(),
+        entries: vec![],
+        reference_at: UNIX_EPOCH,
+        completed_scan: Some(scan.clone()),
+        subtree_scans: vec![CompletedSubtreeScan {
+            entry: EntryId(1),
+            path: root.clone(),
+            scan,
+        }],
+    };
+    {
+        let mut transaction = projection.begin(Revision(2)).unwrap();
+        transaction.begin_root(&delta.root).unwrap();
+        transaction.end_root().unwrap();
+        // Aborted metadata must not leak into the committed projection.
+    }
+    assert!(!projection.metadata_dirty());
+    assert!(!projection.page_dirty());
+    commit(&mut projection, 2, &delta.root, &delta.entries);
+    assert_eq!(projection.revision(), Revision(2));
+    assert!(projection.metadata_dirty());
+    assert!(projection.page_dirty());
+    assert!(projection.identity_changes().is_empty());
+    let (_temp, root, mut unrelated) = setup();
+    let other = root.with_file_name("other");
+    commit(&mut unrelated, 2, &other, &[]);
+    assert_eq!(unrelated.revision(), Revision(2));
+    assert!(!unrelated.metadata_dirty());
+    assert!(!unrelated.page_dirty());
 }
