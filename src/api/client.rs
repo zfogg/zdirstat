@@ -187,6 +187,13 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn sorted_directory(
+        &self,
+        request: &super::SortedDirectoryRequest,
+    ) -> Result<super::SortedDirectoryPage, Error> {
+        self.post("/v1/sorted-directory", request, false).await
+    }
+
     pub async fn type_summary(
         &self,
         request: &super::TypeSummaryRequest,

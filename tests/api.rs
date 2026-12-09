@@ -944,6 +944,107 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     }
 }
 
+#[tokio::test]
+async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
+    use zdirstat::api::{DirectorySort, SortedDirectoryRequest};
+    use zdirstat::snapshot::ByteMetric;
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..300 {
+        fs::write(root.join(format!("file-{i:03}")), vec![0; i % 7]).unwrap();
+    }
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let observe = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[observe()]).unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let first = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(Revision(1)),
+        })
+        .await
+        .unwrap();
+    let mut request = SortedDirectoryRequest {
+        root: root.clone(),
+        directory: first.directory.entry.id,
+        watermark: Revision(1),
+        sort: DirectorySort::Name,
+        metric: ByteMetric::Apparent,
+        after: None,
+        before: None,
+        last: false,
+        limit: 64,
+    };
+    for sort in [
+        DirectorySort::Name,
+        DirectorySort::Size,
+        DirectorySort::Modified,
+        DirectorySort::Created,
+    ] {
+        request.sort = sort;
+        request.after = None;
+        let mut entries = Vec::new();
+        loop {
+            let page = client.sorted_directory(&request).await.unwrap();
+            assert_eq!(page.total, 300);
+            assert!(page.children.len() <= 64);
+            entries.extend(page.children.iter().map(|e| e.entry.id));
+            request.after = page.next;
+            if request.after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(entries.len(), 300);
+        let unique: std::collections::HashSet<_> = entries.iter().collect();
+        assert_eq!(unique.len(), 300);
+        request.after = None;
+        request.last = true;
+        let last = client.sorted_directory(&request).await.unwrap();
+        assert_eq!(
+            last.children.iter().map(|e| e.entry.id).collect::<Vec<_>>(),
+            entries[236..]
+        );
+        request.last = false;
+        request.before = last.previous;
+        let prior = client.sorted_directory(&request).await.unwrap();
+        assert_eq!(
+            prior
+                .children
+                .iter()
+                .map(|e| e.entry.id)
+                .collect::<Vec<_>>(),
+            entries[172..236]
+        );
+        request.before = None;
+    }
+    fs::write(root.join("new"), b"new").unwrap();
+    index.commit(&[observe()]).unwrap();
+    assert!(matches!(
+        client.sorted_directory(&request).await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    server.abort();
+}
+
 mod extensive {
     use super::*;
     use futures_util::StreamExt;

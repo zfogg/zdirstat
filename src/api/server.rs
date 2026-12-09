@@ -155,6 +155,7 @@ impl Api {
             .route("/v1/query", post(query))
             .route("/v1/directory", post(directory_page))
             .route("/v1/type-summary", post(type_summary))
+            .route("/v1/sorted-directory", post(sorted_directory))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
             .route(
@@ -407,6 +408,29 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn sorted_directory(
+    State(api): State<Api>,
+    request: Result<Json<super::SortedDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::SortedDirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+        || (request.last && (request.after.is_some() || request.before.is_some()))
+    {
+        return Err(Failure::BadRequest);
+    }
+    Ok(Json(
+        api.read(move |read| {
+            if request.watermark != read.watermark() {
+                return Err(Failure::Changed);
+            }
+            super::sorted_directory::sorted_directory(&read, &request)?
+                .ok_or(Failure::MissingDirectory)
+        })
+        .await?,
+    ))
 }
 
 async fn type_summary(

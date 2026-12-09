@@ -5,7 +5,9 @@ pub(crate) mod codec;
 mod foreground;
 mod listener;
 mod server;
+mod sorted_directory;
 mod type_summary;
+pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
 pub use type_summary::{
     AgeBuckets, TypeCohort, TypeKey, TypeMember, TypeMembers, TypeMembersRequest, TypeSummary,
     TypeSummaryRequest,
