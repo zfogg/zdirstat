@@ -33,6 +33,14 @@ fn terminal_approval_rejects_stale_interest_and_unresolved_marks() {
     let mut visible = InterestSnapshot {
         source: PathBuf::from("root-a"),
         displayed: Revision(4),
+        page: zdirstat::api::DirectoryRequest {
+            root: PathBuf::from("root-a"),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
         token: fence.token(),
         entries: vec![],
         unresolved_marks: 0,
@@ -75,6 +83,14 @@ async fn stage_approval_waits_for_terminal_and_cancels_on_interest_change() {
     let snapshot = InterestSnapshot {
         source: PathBuf::from("root"),
         displayed: Revision(1),
+        page: zdirstat::api::DirectoryRequest {
+            root: PathBuf::from("root"),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
         token: fence.token(),
         entries: vec![],
         unresolved_marks: 0,

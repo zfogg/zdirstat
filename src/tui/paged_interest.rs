@@ -43,6 +43,8 @@ pub struct InterestToken(u64);
 pub struct InterestSnapshot {
     pub source: PathBuf,
     pub displayed: Revision,
+    /// The exact displayed page, including its exclusive cursor.
+    pub page: crate::api::DirectoryRequest,
     pub token: InterestToken,
     pub entries: Vec<Entry>,
     pub unresolved_marks: usize,
@@ -133,6 +135,10 @@ impl StageSender {
 }
 
 impl StageReceiver {
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> bool {
+        !self.0.is_empty()
+    }
     /// Called only by the terminal event loop using its current visible state.
     pub fn resolve_next(&mut self, snapshot: &InterestSnapshot, fence: &InterestFence) -> bool {
         let Ok(offer) = self.0.try_recv() else {
