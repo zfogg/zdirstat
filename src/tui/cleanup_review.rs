@@ -7,8 +7,8 @@ pub use indexed::{
     IndexedReviewRow,
 };
 pub use worker::{
-    MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply,
-    UnstagedMixedWorkerConfig,
+    MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply, RefreshCallback,
+    UnstagedMixedWorkerConfig, indexed_refresh_callback,
 };
 
 use std::path::PathBuf;
