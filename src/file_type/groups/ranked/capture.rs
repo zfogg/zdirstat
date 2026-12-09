@@ -2,7 +2,7 @@ use std::path::{Component, PathBuf};
 
 use crate::{
     api::{Client, Query, QueryRequest},
-    cleanup::{FilesystemMark, IndexedMarks},
+    cleanup::{FilesystemMark, IndexedMarkWithReasons, IndexedMarks},
     index::Revision,
     snapshot::{Entry, EntryKind},
 };
@@ -162,11 +162,15 @@ pub(super) async fn capture(
             .map(|mark| {
                 mark.indexed_evidence(&scope.source)
                     .filter(|evidence| evidence.object.is_some())
+                    .map(|evidence| IndexedMarkWithReasons {
+                        mark: evidence,
+                        reasons: mark.reasons().to_vec(),
+                    })
                     .ok_or(RemoteTypeError::IncompleteScope)
             })
             .collect::<Result<Vec<_>, _>>()?;
         marks
-            .append(&scope.source.path, scope.watermark, &evidence)
+            .append_with_reasons(&scope.source.path, scope.watermark, &evidence)
             .map_err(RemoteTypeError::ReviewStorage)?;
         tokio::task::yield_now().await;
     }

@@ -20,6 +20,7 @@ pub use indexed_docker::{
     ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
     MixedDockerState, MixedIndexedResults, MixedIndexedReview,
 };
+pub(crate) use indexed_evidence::MAX_REASON_BYTES;
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
     IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,

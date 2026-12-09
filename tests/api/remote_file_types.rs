@@ -51,6 +51,8 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
     for number in 0..260 {
         fs::write(browse_path.join(format!("item-{number:04}.txt")), b"T").unwrap();
     }
+    let bin = browse_path.join("item.bin");
+    fs::write(&bin, b"B").unwrap();
     let original = browse_path.join("item-0000.txt");
     let alias = root.join("outside-alias.bin");
     fs::hard_link(&original, &alias).unwrap();
@@ -68,8 +70,16 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
     let browse = entry(&browse_path);
     let watermark = read.watermark();
     let marked_file = entry(&original);
-    let path_marks = [marked_file.clone(), entry(&alias)]
-        .map(|entry| FilesystemMark::from_indexed(&source, &entry, Vec::new()).unwrap());
+    let path_marks = [
+        FilesystemMark::from_indexed(
+            &source,
+            &marked_file,
+            vec!["Cache candidate".into(), "Marked file type (.txt)".into()],
+        )
+        .unwrap(),
+        FilesystemMark::from_indexed(&source, &entry(&alias), vec!["Marked from tree".into()])
+            .unwrap(),
+    ];
     drop(read);
     let scope = IndexedCaptureScope::new(&source, &browse, watermark).unwrap();
     let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
@@ -98,6 +108,7 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
         panic!("expected path-only capture without a Types lease")
     };
     assert_eq!(paths.marks.len(), 2);
+    assert_eq!(paths.marks.reasons(&alias).unwrap(), ["Marked from tree"]);
     drop(paths);
 
     let generation = worker.request_window(RankedTypeRequest {
@@ -107,7 +118,7 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
         spec: TypeRankSpec {
             metric: ByteMetric::Apparent,
             sort: TypeRankSort::Type,
-            search: ".txt".into(),
+            search: String::new(),
             after: None,
             before: None,
             last: false,
@@ -120,7 +131,10 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
         panic!("expected ranked Types")
     };
     let mut panel = TypePanel::new(window.index, ByteMetric::Apparent);
-    panel.action(Action::ToggleMark, false, Rect::new(0, 0, 60, 20));
+    let area = Rect::new(0, 0, 60, 20);
+    panel.action(Action::ToggleMark, false, area);
+    panel.action(Action::Move(zdirstat::tui::Direction::Down), false, area);
+    panel.action(Action::ToggleMark, false, area);
     let frozen = || panel.freeze_ranked_marks().unwrap();
     let generation = worker.request_indexed_capture(capture(path_marks.to_vec(), frozen()));
     let event = ranked_worker_result(&worker).await;
@@ -130,14 +144,45 @@ async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages()
     };
     assert!(captured.scope.matches(&source, &browse, watermark));
     assert_eq!(captured.marks.watermark(), watermark);
-    assert_eq!(captured.marks.len(), 261);
+    assert_eq!(captured.marks.len(), 262);
     let rows = captured.marks.page(0, 512).unwrap();
     assert_eq!(rows.iter().filter(|row| row.path == original).count(), 1);
     assert!(
         rows.iter()
             .any(|row| row.path == alias && row.object == marked_file.object)
     );
+    assert_eq!(
+        captured.marks.reasons(&original).unwrap(),
+        ["Cache candidate", "Marked file type (.txt)"]
+    );
+    assert_eq!(
+        captured
+            .marks
+            .reasons(&browse_path.join("item-0259.txt"))
+            .unwrap(),
+        ["Marked file type (.txt)"]
+    );
+    assert_eq!(
+        captured.marks.reasons(&bin).unwrap(),
+        ["Marked file type (.bin)"]
+    );
+    assert_eq!(
+        captured.marks.reasons(&alias).unwrap(),
+        ["Marked from tree"]
+    );
     drop(captured);
+
+    let invalid_reasons =
+        FilesystemMark::from_indexed(&source, &marked_file, vec![String::new()]).unwrap();
+    worker.request_indexed_capture(capture(
+        vec![path_marks[1].clone(), invalid_reasons],
+        frozen(),
+    ));
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::ReviewStorage(_)))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
 
     let mut wrong_root_identity = source.clone();
     wrong_root_identity.object.as_mut().unwrap().file ^= 1;
@@ -201,8 +246,9 @@ async fn cancelling_capture_drops_the_private_union_while_final_scope_check_is_s
     let watermark = read.watermark();
     let scope =
         IndexedCaptureScope::new(&pinned_root.entry, &pinned_root.entry, watermark).unwrap();
-    let filesystem =
-        vec![FilesystemMark::from_indexed(scope.source(), &child, Vec::new()).unwrap()];
+    let filesystem = vec![
+        FilesystemMark::from_indexed(scope.source(), &child, vec!["Manual flag".into()]).unwrap(),
+    ];
     let final_check = Arc::new(tokio::sync::Notify::new());
     let checks = AtomicUsize::new(0);
     let router = Router::new().route(

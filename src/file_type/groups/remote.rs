@@ -1,6 +1,6 @@
 use crate::{
     api::{self, Client, TypeMember, TypeMembers, TypeMembersRequest, TypeSummaryRequest},
-    cleanup::IndexedMarks,
+    cleanup::{IndexedMarks, MAX_REASON_BYTES},
     index::{Revision, native_path_key},
     snapshot::Entry,
     telemetry::Outcome,
@@ -273,8 +273,17 @@ impl RemoteTypeReview {
             .append(&self.scope.source, self.watermark, &[])
             .map_err(RemoteTypeError::ReviewStorage)?;
         self.resolve_pages(client, |page| {
+            let reasons: Vec<_> = page
+                .entries
+                .iter()
+                .map(|member| {
+                    vec![type_reason(
+                        &SuffixRules.classify(&member.indexed.entry.path),
+                    )]
+                })
+                .collect();
             marks
-                .append_type_members(&self.scope.source, &page)
+                .append_type_members_with_reasons(&self.scope.source, &page, &reasons)
                 .map_err(RemoteTypeError::ReviewStorage)
         })
         .await?;
@@ -398,6 +407,24 @@ impl RemoteTypeReview {
             return Err(RemoteTypeError::IncompleteScope);
         }
         Ok(())
+    }
+}
+
+fn type_reason(key: &TypeKey) -> String {
+    // Valid text is escaped later by the terminal renderer. An extension
+    // with invalid text needs a lossless display label to retain its bytes.
+    let label = match key {
+        TypeKey::Extension(extension) => extension.to_str().map_or_else(
+            || key.label(Glyphs::Utf8).into_owned(),
+            |extension| format!(".{extension}"),
+        ),
+        TypeKey::NoExtension => key.label(Glyphs::Utf8).into_owned(),
+    };
+    let reason = format!("Marked file type ({label})");
+    if reason.len() <= MAX_REASON_BYTES {
+        reason
+    } else {
+        "Marked file type".to_owned()
     }
 }
 

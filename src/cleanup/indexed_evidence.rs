@@ -53,7 +53,7 @@ impl NativeCleanupRoot {
 
 const PAGE_LIMIT: usize = 512;
 const MAX_REASONS_PER_PATH: usize = 32;
-const MAX_REASON_BYTES: usize = 1024;
+pub(crate) const MAX_REASON_BYTES: usize = 1024;
 
 /// One path and its original selection reasons for a bounded append.
 #[derive(Debug, Clone)]
