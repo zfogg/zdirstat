@@ -231,6 +231,7 @@ impl SourceProofs {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ProofFence {
     pub generation: u64,
+    pub types_generation: Option<u64>,
     pub revision: Revision,
     pub source: PathBuf,
     pub source_object: Option<ObjectId>,
@@ -445,6 +446,7 @@ mod tests {
     fn fence() -> ProofFence {
         ProofFence {
             generation: 4,
+            types_generation: None,
             revision: Revision(8),
             source: PathBuf::from("/source"),
             source_object: None,

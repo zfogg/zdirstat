@@ -320,6 +320,17 @@ fn invalidate_unready_multi_modal<R: FrameSource>(
         && workspace.source_jump.is_none()
         && workspace.selection_generation == fence.generation
         && map.is_some_and(|map| {
+            map.types
+                .as_ref()
+                .map(super::types::TypePanel::mark_generation)
+                == fence.types_generation
+                && map.type_recovery.unresolved_count() == 0
+                && !map
+                    .types
+                    .as_ref()
+                    .is_some_and(super::types::TypePanel::has_noncurrent_mark)
+        })
+        && map.is_some_and(|map| {
             map.revision == Some(fence.revision)
                 && map.snapshot.root().path == fence.source
                 && map.snapshot.root().object == fence.source_object
@@ -1028,6 +1039,10 @@ impl Workspace {
         }
         let fence = source_proofs::ProofFence {
             generation: self.selection_generation,
+            types_generation: map
+                .types
+                .as_ref()
+                .map(super::types::TypePanel::mark_generation),
             revision,
             source: map.snapshot.root().path.clone(),
             source_object: map.snapshot.root().object,
@@ -3624,6 +3639,10 @@ where
                 .map(|feed| feed.view.borrow().clone());
             let current = browse.map(|browse| source_proofs::ProofFence {
                 generation: workspace.selection_generation,
+                types_generation: map
+                    .types
+                    .as_ref()
+                    .map(super::types::TypePanel::mark_generation),
                 revision: map.revision.unwrap_or(Revision(u64::MAX)),
                 source: map.snapshot.root().path.clone(),
                 source_object: map.snapshot.root().object,
@@ -3635,6 +3654,11 @@ where
                 && !workspace.page_loading
                 && workspace.source_jump.is_none()
                 && !workspace.interest_blocked
+                && map.type_recovery.unresolved_count() == 0
+                && !map
+                    .types
+                    .as_ref()
+                    .is_some_and(super::types::TypePanel::has_noncurrent_mark)
                 && workspace
                     .paged
                     .as_ref()

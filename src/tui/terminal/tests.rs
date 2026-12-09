@@ -3047,6 +3047,7 @@ mod paged_host_races {
                 .unwrap();
             let fence = super::source_proofs::ProofFence {
                 generation: 1,
+                types_generation: None,
                 revision: target,
                 source: root.clone(),
                 source_object: first.snapshot.root().object,
@@ -4230,6 +4231,7 @@ mod paged_host_races {
                 .unwrap();
         let fence = source_proofs::ProofFence {
             generation: 0,
+            types_generation: None,
             revision: Revision(1),
             source: root,
             source_object: source.root().object,
