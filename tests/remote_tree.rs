@@ -1373,6 +1373,8 @@ fn unknown_invalidated_path_requires_a_tree_rebuild() {
         unresolved: false,
     }]));
     assert!(tree.action(TreeAction::ToggleMark, 10).is_none());
+    assert!(tree.pending_requests().is_empty());
+    assert!(tree.pending_search().is_none());
 }
 
 #[test]

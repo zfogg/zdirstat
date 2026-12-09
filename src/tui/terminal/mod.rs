@@ -112,6 +112,7 @@ struct Workspace {
     tree_requests: VecDeque<DirectoryFetch>,
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
     tree_search: Option<TreeSearchJob>,
+    tree_rebuild_after: Option<Revision>,
     type_worker: Option<crate::file_type::RankedTypeWorker>,
     type_pending: Option<TypePending>,
     type_cursors: Option<(Option<crate::api::TypeKey>, Option<crate::api::TypeKey>)>,
@@ -128,7 +129,7 @@ struct Workspace {
     #[cfg(test)]
     observed_path: Option<PathBuf>,
     #[cfg(test)]
-    observer: Option<std::sync::mpsc::SyncSender<LoopObservation>>,
+    observer: Option<std::sync::mpsc::Sender<LoopObservation>>,
     #[cfg(test)]
     after_flag: Option<(
         std::sync::mpsc::SyncSender<()>,
@@ -137,7 +138,7 @@ struct Workspace {
 }
 
 #[cfg(test)]
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
     revision: Option<Revision>,
     observed: Option<Revision>,
@@ -146,6 +147,7 @@ struct LoopObservation {
     marks: usize,
     tracked: usize,
     quarantined: usize,
+    history_forward: bool,
     capture_open: bool,
     review_open: bool,
     review_closed: bool,
@@ -1486,6 +1488,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.search_revision = None;
         workspace.tree_requests.clear();
         workspace.tree_page = None;
+        workspace.tree_rebuild_after = None;
         if let Some(search) = workspace.tree_search.take() {
             search.cancel.store(true, Ordering::Relaxed);
         }
@@ -1637,6 +1640,7 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         .map(|(_, entry)| entry.clone())
         .collect();
     let valid_tree = match map.remote_tree.as_ref() {
+        Some(_) if workspace.tree_rebuild_after.is_some() => true,
         Some(tree) if tree.revision() == revision => match tree.cursor_interests() {
             Ok(cursor) => {
                 entries.extend(cursor);
@@ -1724,18 +1728,41 @@ fn accept_paged_view<R: FrameSource>(
         && !tree.invalidate_identities(&next.identity_changes)
         && let Some(revision) = next.transition_revision
     {
-        begin_untrusted_reset(
-            workspace,
-            app,
-            live_state,
-            (revision, next.transition_epoch),
-            dirty,
-        );
-        if let Some(feed) = &workspace.paged {
-            feed.acknowledge_identities(revision, next.transition_epoch);
+        let browse = map.snapshot.entry(map.state.browse_root());
+        let invalid_root = next.identity_changes.iter().any(|change| {
+            (change.disappeared || change.replaced || change.unresolved)
+                && (change.id == map.state.browse_root()
+                    || browse.is_some_and(|root| {
+                        map.snapshot
+                            .entry(change.id)
+                            .is_some_and(|entry| root.path.starts_with(&entry.path))
+                    }))
+        });
+        if invalid_root {
+            begin_untrusted_reset(
+                workspace,
+                app,
+                live_state,
+                (revision, next.transition_epoch),
+                dirty,
+            );
+            if let Some(feed) = &workspace.paged {
+                feed.acknowledge_identities(revision, next.transition_epoch);
+            }
+            workspace.paged_view = next;
+            return Ok(true);
         }
-        workspace.paged_view = next;
-        return Ok(true);
+        workspace.tree_rebuild_after = Some(
+            workspace
+                .tree_rebuild_after
+                .map_or(revision, |old| old.max(revision)),
+        );
+        workspace.tree_requests.clear();
+        workspace.tree_page = None;
+        if let Some(search) = workspace.tree_search.take() {
+            search.cancel.store(true, Ordering::Relaxed);
+        }
+        *dirty = true;
     }
     if let Some(map) = app.as_mut()
         && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
@@ -2309,6 +2336,10 @@ where
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     let mut previous_pane = None;
+    #[cfg(test)]
+    let mut previous_observation = None::<LoopObservation>;
+    #[cfg(test)]
+    let mut next_observation = Instant::now();
     metrics::viewport(area.width, area.height);
     loop {
         requested |= dirty;
@@ -2379,7 +2410,7 @@ where
         if let Some(workspace) = &workspace
             && let Some(observer) = &workspace.observer
         {
-            let _ = observer.try_send(LoopObservation {
+            let observation = LoopObservation {
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -2397,6 +2428,10 @@ where
                 } else {
                     workspace.quarantined_marks.len()
                 },
+                history_forward: workspace
+                    .page_history
+                    .target(super::HistoryDirection::Forward, Revision(0))
+                    .is_ok(),
                 capture_open: workspace.indexed_capture.is_some(),
                 review_open: workspace.indexed_review.is_some(),
                 review_closed: workspace
@@ -2417,7 +2452,14 @@ where
                     .and_then(|modal| modal.host.terminal_test_state()),
                 message: workspace.file_message.clone(),
                 interest: workspace.paged.as_ref().and_then(PagedFeed::interest_token),
-            });
+            };
+            if previous_observation.as_ref() != Some(&observation)
+                || Instant::now() >= next_observation
+            {
+                previous_observation = Some(observation.clone());
+                next_observation = Instant::now() + Duration::from_millis(100);
+                let _ = observer.send(observation);
+            }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
@@ -3187,18 +3229,27 @@ where
                 {
                     map.remote_types_ready = false;
                 }
-                if let Some(tree) = &mut map.remote_tree {
-                    if tree.revision() != revision {
-                        let _ = tree.reset_revision(browse, revision);
-                        workspace.tree_requests.clear();
+                if workspace
+                    .tree_rebuild_after
+                    .is_some_and(|required| revision >= required)
+                {
+                    map.remote_tree = None;
+                    workspace.tree_rebuild_after = None;
+                }
+                if workspace.tree_rebuild_after.is_none() {
+                    if let Some(tree) = &mut map.remote_tree {
+                        if tree.revision() != revision {
+                            let _ = tree.reset_revision(browse, revision);
+                            workspace.tree_requests.clear();
+                        }
+                    } else if let Ok(tree) = super::tree::remote::RemoteTree::new_in_root(
+                        map.snapshot.root().path.clone(),
+                        browse,
+                        revision,
+                        options.metric,
+                    ) {
+                        map.remote_tree = Some(tree);
                     }
-                } else if let Ok(tree) = super::tree::remote::RemoteTree::new_in_root(
-                    map.snapshot.root().path.clone(),
-                    browse,
-                    revision,
-                    options.metric,
-                ) {
-                    map.remote_tree = Some(tree);
                 }
             }
             if let Some(workspace) = &mut workspace {

@@ -251,7 +251,7 @@ mod paged_host_races {
         };
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let (events, input) = std::sync::mpsc::channel();
-        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let (observations, output) = std::sync::mpsc::channel();
         let (flagged, flag_seen) = std::sync::mpsc::sync_channel(1);
         let (release, released) = std::sync::mpsc::channel();
         let palette = TerminalPalette {
@@ -318,7 +318,10 @@ mod paged_host_races {
                 .send(key(KeyCode::Backspace, KeyModifiers::NONE))
                 .unwrap();
             wait(&|state| {
-                state.directory.as_ref() == Some(&root) && state.marks == 1 && state.tracked == 1
+                state.directory.as_ref() == Some(&root)
+                    && state.marks == 1
+                    && state.tracked == 1
+                    && state.history_forward
             });
         }
         fs::write(&replacement, b"new object").unwrap();
@@ -334,7 +337,14 @@ mod paged_host_races {
         if pause_after_flag {
             release.send(()).unwrap();
         }
-        wait(&|state| state.marks == 1 && state.quarantined == 1);
+        wait(&|state| {
+            state.marks == 1
+                && state.quarantined == 1
+                && (pause_after_flag
+                    || (state.directory.as_ref() == Some(&root)
+                        && state.revision.is_some()
+                        && state.history_forward))
+        });
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
@@ -382,7 +392,7 @@ mod paged_host_races {
         let newer = frame(&replacement, EntryId(1), 2);
         let (feed, _, updates) = PagedFeed::fixture(request(EntryId(1)));
         let (events, input) = std::sync::mpsc::channel();
-        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let (observations, output) = std::sync::mpsc::channel();
         let (flagged, flag_seen) = std::sync::mpsc::sync_channel(1);
         let (release, released) = std::sync::mpsc::channel();
         let mut map = app(source);
@@ -467,10 +477,11 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
         loop {
             let state = output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
+                .unwrap_or_else(|error| panic!("waiting for review block: {error}; last {last:?}"));
             if state
                 .message
                 .as_deref()
@@ -479,6 +490,7 @@ mod paged_host_races {
             {
                 break;
             }
+            last = Some(state);
         }
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
@@ -588,7 +600,7 @@ mod paged_host_races {
         )
         .unwrap();
         let (events, input) = std::sync::mpsc::channel();
-        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let (observations, output) = std::sync::mpsc::channel();
         let palette = TerminalPalette {
             theme: Theme::Dark,
             depth: ColorDepth::TrueColor,
@@ -623,13 +635,17 @@ mod paged_host_races {
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
             loop {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("event loop observation");
+                    .unwrap_or_else(|error| {
+                        panic!("event loop observation: {error}; last {last:?}")
+                    });
                 if predicate(&state) {
                     break state;
                 }
+                last = Some(state);
             }
         };
         wait(&|state| {

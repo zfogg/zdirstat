@@ -183,6 +183,7 @@ pub struct RemoteTree {
     saved_expanded: Vec<Identity>,
     saved_cursor: Vec<Identity>,
     invalidated: BTreeMap<EntryId, Option<PathBuf>>,
+    untrusted: bool,
     saved_revision: Option<Revision>,
 }
 
@@ -239,6 +240,7 @@ impl RemoteTree {
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
             invalidated: BTreeMap::new(),
+            untrusted: false,
             saved_revision: None,
         })
     }
@@ -272,7 +274,8 @@ impl RemoteTree {
     }
 
     fn invalid_entry(&self, id: EntryId) -> bool {
-        self.invalidated.values().any(Option::is_none)
+        self.untrusted
+            || self.invalidated.values().any(Option::is_none)
             || self.invalidated.contains_key(&id)
             || self.entries.get(&id).is_some_and(|entry| {
                 self.invalidated.values().any(|path| {
@@ -292,6 +295,7 @@ impl RemoteTree {
             .filter(|change| change.disappeared || change.replaced || change.unresolved)
         {
             if !self.invalidated.contains_key(&change.id) && self.invalidated.len() == MAX_TRACKED {
+                self.untrusted = true;
                 return false;
             }
             self.invalidated.insert(
@@ -434,7 +438,9 @@ impl RemoteTree {
     }
 
     pub fn pending_search(&self) -> Option<&SearchFetch> {
-        self.search_request.as_ref()
+        self.search_request
+            .as_ref()
+            .filter(|_| !self.invalid_entry(self.root))
     }
 
     pub fn search_failed(&self) -> bool {
@@ -492,7 +498,10 @@ impl RemoteTree {
         request: &SearchFetch,
         page: SearchResult,
     ) -> Result<(), FetchError> {
-        if self.search_request.as_ref() != Some(request) || page.revision != self.revision {
+        if self.invalid_entry(self.root)
+            || self.search_request.as_ref() != Some(request)
+            || page.revision != self.revision
+        {
             return Err(FetchError::Stale);
         }
         if self.search_origin.is_some_and(|id| id != self.selected) {
@@ -654,7 +663,7 @@ impl RemoteTree {
     /// requests alone, allowing a host to bound its worker concurrency.
     pub fn pending_requests(&mut self) -> Vec<DirectoryFetch> {
         let mut requests = Vec::new();
-        if !self.query.text.is_empty() {
+        if self.invalid_entry(self.root) || !self.query.text.is_empty() {
             return requests;
         }
         let mut candidates = BTreeSet::new();
