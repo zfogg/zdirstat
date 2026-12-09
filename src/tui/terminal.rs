@@ -3,7 +3,10 @@ use std::{
     io::{self, IsTerminal},
     num::NonZeroU16,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,7 +35,7 @@ use super::{
     native_open, paged_live,
     search::SearchPane,
     terminal_metrics as metrics,
-    tree::remote::{DirectoryFetch, DirectoryResult},
+    tree::remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchResult},
     volumes::VolumeView,
     widgets::RootHistory,
 };
@@ -79,12 +82,24 @@ struct Workspace {
     maps: HashMap<PathBuf, RootHistory>,
     tree_requests: VecDeque<DirectoryFetch>,
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, String>)>>,
-    tree_page_failed: bool,
+    tree_search: Option<TreeSearchJob>,
 }
 
 struct EditRefresh {
     snapshot: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     message: String,
+}
+
+struct TreeSearchJob {
+    request: SearchFetch,
+    cancel: Arc<AtomicBool>,
+    job: Job<Result<SearchResult, String>>,
+}
+
+impl Drop for TreeSearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Workspace {
@@ -727,31 +742,78 @@ fn event_loop<R: FrameSource>(
                     }
                     Err(error) => {
                         tree.fail_request(&request);
-                        workspace.tree_page_failed = true;
                         workspace.file_message = Some(format!("Tree page unavailable: {error}"));
                     }
                 }
                 dirty = true;
             }
-            if !workspace.tree_page_failed {
-                workspace.tree_requests.extend(tree.pending_requests());
-                if workspace.tree_page.is_none()
-                    && let Some(request) = workspace.tree_requests.pop_front()
-                    && let Some(client) = workspace.client.clone()
-                {
-                    workspace.tree_page = Some(Job::start(move || {
-                        let result = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|error| error.to_string())
-                            .and_then(|runtime| {
-                                runtime
-                                    .block_on(paged_live::tree_directory(&client, &request))
-                                    .map_err(|error| error.to_string())
-                            });
-                        (request, result)
-                    })?);
+            workspace.tree_requests.extend(tree.pending_requests());
+            if workspace.tree_page.is_none()
+                && let Some(request) = workspace.tree_requests.pop_front()
+                && let Some(client) = workspace.client.clone()
+            {
+                workspace.tree_page = Some(Job::start(move || {
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())
+                        .and_then(|runtime| {
+                            runtime
+                                .block_on(paged_live::tree_directory(&client, &request))
+                                .map_err(|error| error.to_string())
+                        });
+                    (request, result)
+                })?);
+            }
+            if let Some(search) = &workspace.tree_search {
+                if tree.pending_search() != Some(&search.request) {
+                    search.cancel.store(true, Ordering::Relaxed);
                 }
+                if let Some(result) = search.job.poll()? {
+                    let request = search.request.clone();
+                    workspace.tree_search = None;
+                    match result {
+                        Ok(page) => {
+                            let _ = tree.accept_search(&request, page);
+                        }
+                        Err(error) => {
+                            if tree.pending_search() == Some(&request) {
+                                tree.fail_search(&request);
+                                workspace.file_message =
+                                    Some(format!("Tree search unavailable: {error}"));
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if workspace.tree_search.is_none()
+                && let Some(request) = tree.pending_search().cloned()
+                && let Some(client) = workspace.client.clone()
+            {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_request = request.clone();
+                let job = Job::start(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())
+                        .and_then(|runtime| {
+                            runtime
+                                .block_on(paged_live::tree_search(
+                                    &client,
+                                    &worker_request,
+                                    &|| worker_cancel.load(Ordering::Relaxed),
+                                ))
+                                .map_err(|error| error.to_string())
+                        })
+                })?;
+                workspace.tree_search = Some(TreeSearchJob {
+                    request,
+                    cancel,
+                    job,
+                });
             }
         }
         if let Some(workspace) = &mut workspace {
@@ -1027,6 +1089,7 @@ fn event_loop<R: FrameSource>(
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
                     || workspace.tree_page.is_some()
+                    || workspace.tree_search.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
