@@ -1146,7 +1146,7 @@ async fn indexed_docker_only_review_keeps_provider_marks_read_only() {
     let preview = review_text(review, &mut terminal, palette);
     assert!(preview.contains("f5-docker-fixture"));
     assert!(preview.contains("f6-docker-fixture"));
-    assert!(preview.contains("read-only preview"));
+    assert!(preview.contains("Read-only preview"));
     assert_eq!(review.plan().rows().len(), 2);
     assert!(
         review
