@@ -196,13 +196,15 @@ def config_route(exe, root, env):
 
 def multiple_roots(exe, root, env):
     with tempfile.TemporaryDirectory(prefix="second-appearance-root-") as second:
+        marker = "ZZZZZZZZ"
+        (Path(second) / marker).write_text("second root", encoding="utf-8")
         with Terminal([exe, "--tui", "--root", root, "--root", second], env) as term:
             term.until(QUERY)
             term.write(WHITE)
             term.until(LIGHT)
             term.until(b"Root [2 selected]")
             term.write(b"]")
-            term.until(b"second-appearance-root-")
+            term.until(marker.encode("ascii"))
             term.write(b"q")
             term.finish()
 
