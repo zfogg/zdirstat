@@ -893,12 +893,22 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
         }
         if context == Context::Types {
-            return format!(
+            let controls = format!(
                 "{} Mark | {} Review | {} Search | {help}",
                 key(Action::ToggleMark),
                 key(Action::ReviewCleanup),
                 key(Action::Filter)
             );
+            let pane = key(Action::FocusNext)
+                .split(" / ")
+                .next()
+                .unwrap_or_default();
+            let with_pane = format!("{pane} Pane | {controls}");
+            return if with_pane.len() <= usize::from(width) {
+                with_pane
+            } else {
+                controls
+            };
         }
         if context == Context::Tree {
             let next = key(Action::FocusNext);
@@ -918,11 +928,23 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
         let search = key(Action::OpenSearch);
-        if !search.is_empty() && width >= 36 {
-            return format!(
-                "{zoom} | {pan} Pan | {search} Search | {} Cleanup | {help}",
-                key(Action::OpenCandidates)
-            );
+        if !search.is_empty() {
+            let navigation = format!("{zoom} | {pan} Pan | {help}");
+            let mut footer = navigation;
+            for control in [
+                &mark,
+                &panes,
+                &format!("{search} Search"),
+                &format!("{} Cleanup", key(Action::OpenCandidates)),
+            ] {
+                if footer.len() + control.len() + 3 <= usize::from(width) {
+                    footer.push_str(" | ");
+                    footer.push_str(control);
+                }
+            }
+            if footer.len() <= usize::from(width) {
+                return footer;
+            }
         }
         if width < 36 {
             let toggle = key(Action::ToggleHelp);
