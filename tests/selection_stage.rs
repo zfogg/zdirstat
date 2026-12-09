@@ -380,6 +380,7 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     use zdirstat::{
         api::{
             Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
+            TypeKey, TypeMembersRequest,
         },
         cleanup::{
             CleanupMode, CleanupOutcome, IndexedEvidence, IndexedMarks, IndexedNameState,
@@ -453,12 +454,6 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
             .is_err()
     );
     assert_eq!(union.len(), 2, "a rejected batch leaves no partial marks");
-    union.append(&root, Revision(1), &[a_mark, b_mark]).unwrap();
-    assert_eq!(
-        union.len(),
-        3,
-        "same path deduplicates and hard-link names remain distinct"
-    );
     assert!(union.page(0, 513).is_err());
     drop(read);
     let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
@@ -471,6 +466,28 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     .unwrap();
     let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
     let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut types = TypeMembersRequest {
+        root: root.clone(),
+        browse_id: root_entry.id,
+        watermark: Revision(1),
+        keys: vec![TypeKey::NoExtension],
+        after: None,
+        limit: 1,
+    };
+    loop {
+        let page = client.type_members(&types).await.unwrap();
+        assert!(page.entries.len() <= 1);
+        union.append_type_members(&root, &page).unwrap();
+        match page.next {
+            Some(next) => types.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        union.len(),
+        3,
+        "same path deduplicates and hard-link names remain distinct"
+    );
     let session = client
         .selection_start(&SelectionStart {
             root: root.clone(),
