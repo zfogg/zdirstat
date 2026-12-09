@@ -117,7 +117,13 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     fs::create_dir_all(root.join("nested")).unwrap();
     let root = fs::canonicalize(root).unwrap();
     for number in 0..257 {
-        fs::write(root.join("nested").join(format!("file-{number:03}")), b"a").unwrap();
+        let suffix = if number % 2 == 0 { "one" } else { "two" };
+        fs::write(
+            root.join("nested")
+                .join(format!("file-{number:03}.{suffix}")),
+            b"a",
+        )
+        .unwrap();
     }
     let db = Index::open(temp.path().join("index.sqlite")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -256,6 +262,32 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         preferred: None,
     };
     assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+    let panel = paged_app.types.as_mut().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Next);
+    let last = panel.selected().cloned().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Previous);
+    assert_ne!(panel.selected(), Some(&last));
+    let replacement = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: Some(last.clone()),
+    };
+    assert!(paged_app.install_remote_types_for_navigation(replacement.index, Some(&navigation)));
+    assert_eq!(paged_app.types.as_ref().unwrap().selected(), Some(&last));
     paged_app.panels.toggle(crate::tui::panels::Pane::Types);
     paged_app.panels.set_focus(crate::tui::panels::Pane::Types);
     paged_app
@@ -541,7 +573,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
-    fs::remove_file(root.join("nested/file-256")).unwrap();
+    fs::remove_file(root.join("nested/file-256.one")).unwrap();
     fs::remove_file(root.join("nested/new-file")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     api.publish(

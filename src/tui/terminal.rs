@@ -100,6 +100,7 @@ struct Workspace {
     type_pending: Option<TypePending>,
     type_cursors: Option<(Option<crate::api::TypeKey>, Option<crate::api::TypeKey>)>,
     type_failed: Option<TypeLoadKey>,
+    type_retry: Option<TypeLoadKey>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
     selection_current: Option<SelectionKey>,
@@ -1372,6 +1373,7 @@ fn event_loop_inner<R: FrameSource>(
             {
                 match event.outcome {
                     crate::file_type::RankedTypeOutcome::Window(Ok(window)) if key.matches(map) => {
+                        workspace.type_retry = None;
                         let cursors = (window.previous, window.next);
                         if map.install_remote_types_for_navigation(window.index, Some(&navigation))
                         {
@@ -1379,15 +1381,24 @@ fn event_loop_inner<R: FrameSource>(
                         }
                     }
                     crate::file_type::RankedTypeOutcome::Window(Err(error)) if key.matches(map) => {
-                        workspace.type_failed = Some(key);
                         map.remote_types_ready = false;
-                        if matches!(error, crate::file_type::RemoteTypeError::Changed) {
+                        if matches!(
+                            error,
+                            crate::file_type::RemoteTypeError::SessionUnavailable
+                                | crate::file_type::RemoteTypeError::RankUnavailable
+                        ) && workspace.type_retry.as_ref() != Some(&key)
+                        {
+                            workspace.type_retry = Some(key);
+                            map.ranked_navigation = Some(navigation);
+                        } else if matches!(error, crate::file_type::RemoteTypeError::Changed) {
+                            workspace.type_failed = Some(key);
                             if let Some(feed) = &workspace.paged {
                                 feed.refresh();
                             }
                             map.remote_types_message =
                                 Some("Index changed; refreshing file types…".into());
                         } else {
+                            workspace.type_failed = Some(key);
                             map.remote_types_message =
                                 Some(format!("File types unavailable: {error}"));
                         }
@@ -1416,6 +1427,22 @@ fn event_loop_inner<R: FrameSource>(
                 {
                     workspace.type_failed = None;
                 }
+                if workspace
+                    .type_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry != &key)
+                {
+                    workspace.type_retry = None;
+                }
+                let same_scope = map.types.as_ref().is_some_and(|panel| {
+                    let scope = panel.index().scope();
+                    panel.index().is_ranked()
+                        && scope.root == browse.id
+                        && scope.source == source.path
+                        && scope.source_object == source.object
+                        && scope.browse_path == browse.path
+                        && scope.browse_object == browse.object
+                });
                 let current = map.types.as_ref().is_some_and(|panel| {
                     let scope = panel.index().scope();
                     panel.index().is_ranked()
@@ -1439,55 +1466,71 @@ fn event_loop_inner<R: FrameSource>(
                         && workspace.type_failed.as_ref() != Some(&key))
                     .then_some(super::types::RankedTypeNavigation {
                         page: super::types::RankedTypePage::First,
-                        preferred: None,
+                        preferred: same_scope
+                            .then(|| {
+                                map.types
+                                    .as_ref()
+                                    .and_then(|panel| panel.selected().cloned())
+                            })
+                            .flatten(),
                     })
                 });
                 if let Some(navigation) = navigation {
                     use super::types::RankedTypePage;
                     let (previous, next) = workspace.type_cursors.clone().unwrap_or_default();
-                    let (after, before, last) = match navigation.page {
-                        RankedTypePage::First => (None, None, false),
-                        RankedTypePage::Previous if previous.is_some() => (None, previous, false),
-                        RankedTypePage::Next if next.is_some() => (next, None, false),
-                        RankedTypePage::Last => (None, None, true),
-                        _ => continue,
-                    };
-                    let sort = map
-                        .types
-                        .as_ref()
-                        .map_or(crate::file_type::TypeSort::default(), |panel| panel.sort());
-                    let search = map
-                        .types
-                        .as_ref()
-                        .map_or_else(String::new, |panel| panel.search().to_owned());
-                    let metric = crate::map::effective_metric(&browse, options.metric);
-                    let request = crate::file_type::RankedTypeRequest {
-                        source,
-                        browse,
-                        watermark: revision,
-                        spec: crate::index::type_stage::TypeRankSpec {
-                            metric,
-                            sort: sort.into(),
-                            search,
-                            after,
-                            before,
-                            last,
-                            limit: 256,
-                        },
-                    };
-                    let worker = match &mut workspace.type_worker {
-                        Some(worker) => worker,
-                        slot @ None => {
-                            slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
+                    let target = match navigation.page {
+                        RankedTypePage::First => Some((None, None, false)),
+                        RankedTypePage::Previous if previous.is_some() => {
+                            Some((None, previous, false))
+                        }
+                        RankedTypePage::Next if next.is_some() => Some((next, None, false)),
+                        RankedTypePage::Last => Some((None, None, true)),
+                        _ => {
+                            if let Some(panel) = &mut map.types {
+                                panel.clamp_ranked_edge(navigation.page);
+                            }
+                            dirty = true;
+                            None
                         }
                     };
-                    let generation = worker.request_window(request);
-                    workspace.type_pending = Some(TypePending {
-                        generation,
-                        key,
-                        navigation,
-                    });
-                    map.remote_types_ready = false;
+                    if let Some((after, before, last)) = target {
+                        let sort = map
+                            .types
+                            .as_ref()
+                            .map_or(crate::file_type::TypeSort::default(), |panel| panel.sort());
+                        let search = map
+                            .types
+                            .as_ref()
+                            .map_or_else(String::new, |panel| panel.search().to_owned());
+                        let metric = crate::map::effective_metric(&browse, options.metric);
+                        let request = crate::file_type::RankedTypeRequest {
+                            source,
+                            browse,
+                            watermark: revision,
+                            spec: crate::index::type_stage::TypeRankSpec {
+                                metric,
+                                sort: sort.into(),
+                                search,
+                                after,
+                                before,
+                                last,
+                                limit: 256,
+                            },
+                        };
+                        let worker = match &mut workspace.type_worker {
+                            Some(worker) => worker,
+                            slot @ None => {
+                                slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
+                            }
+                        };
+                        let generation = worker.request_window(request);
+                        workspace.type_pending = Some(TypePending {
+                            generation,
+                            key,
+                            navigation,
+                        });
+                        map.remote_types_ready = false;
+                    }
                 }
             }
         }

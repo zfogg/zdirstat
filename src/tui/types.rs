@@ -164,6 +164,14 @@ impl TypePanel {
         self.cursor.and_then(|cursor| self.rows.get(cursor))
     }
 
+    pub(super) fn clamp_ranked_edge(&mut self, page: RankedTypePage) {
+        match page {
+            RankedTypePage::Previous => self.move_to(0),
+            RankedTypePage::Next => self.move_to(self.rows.len().saturating_sub(1)),
+            RankedTypePage::First | RankedTypePage::Last => {}
+        }
+    }
+
     pub fn highlighted(&self, entry: EntryId) -> bool {
         self.selected()
             .is_some_and(|key| self.index.contains(key, entry))
