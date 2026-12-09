@@ -89,6 +89,19 @@ impl crate::query::Backend for PagedSearchBackend {
                 result = self.client.scoped_search(&request) => {
                     let result = result.map_err(|error| if error.watermark_changed() { crate::query::Error::Restart } else { crate::query::Error::Source(Box::new(error)) })?;
                     if result.revision != self.revision { return Err(crate::query::Error::Changed { expected: self.revision, actual: result.revision }); }
+                    let mut seen = std::collections::HashSet::new();
+                    if result.hits.len() > limit as usize || result.hits.iter().any(|item| {
+                        let entry = &item.hit.indexed.entry;
+                        item.hit.root != self.root || !seen.insert(entry.id)
+                            || !item.ancestry.first().is_some_and(|first| {
+                                first.entry.id == entry.id && first.entry.path == entry.path
+                                    && first.entry.kind == entry.kind && first.entry.object == entry.object
+                            })
+                            || !item.ancestry.last().is_some_and(|last| last.entry.id == self.browse)
+                            || item.ancestry.windows(2).any(|pair| pair[0].entry.parent != Some(pair[1].entry.id))
+                    }) {
+                        return Err(crate::query::Error::Source("inconsistent scoped search evidence".into()));
+                    }
                     Ok(crate::query::Page { revision: result.revision, reference_at: result.reference_at, hits: result.hits.into_iter().map(|hit| hit.hit).collect(), next: result.next })
                 }
             }
