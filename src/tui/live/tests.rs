@@ -247,16 +247,17 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
     time::timeout(WAIT, async {
         loop {
             feed.poll_stage();
-            let view = feed.view.borrow();
-            if view
-                .identity_changes
-                .iter()
-                .any(|change| change.id == removed && change.disappeared && change.replaced)
-                && view
-                    .identity_changes
+            let replayed = {
+                let view = feed.view.borrow();
+                view.identity_changes
                     .iter()
-                    .any(|change| change.id == marked_id && change.moved)
-            {
+                    .any(|change| change.id == removed && change.disappeared && change.replaced)
+                    && view
+                        .identity_changes
+                        .iter()
+                        .any(|change| change.id == marked_id && change.moved)
+            };
+            if replayed {
                 break;
             }
             time::sleep(Duration::from_millis(5)).await;
