@@ -5,15 +5,54 @@
 //! token to the single event loop. The event loop checks it before publishing
 //! or acknowledging a revision and discards/replays stale results. An interest
 //! selected from an older displayed revision must replay from that revision.
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+use crate::{index::Revision, snapshot::Entry};
 
 #[derive(Clone, Default)]
 pub struct InterestFence(Arc<AtomicU64>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterestToken(u64);
+
+/// Identities captured from the frame the terminal is actually displaying.
+/// Missing marked-path evidence blocks approval until it is resolved or the
+/// terminal explicitly enters the unresolved recovery flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterestSnapshot {
+    pub source: PathBuf,
+    pub displayed: Revision,
+    pub token: InterestToken,
+    pub entries: Vec<Entry>,
+    pub unresolved_marks: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedRevision {
+    pub source: PathBuf,
+    pub displayed: Revision,
+    pub revision: Revision,
+    pub token: InterestToken,
+}
+
+impl StagedRevision {
+    /// Evaluate on the terminal event loop immediately before approving a
+    /// staged worker result. Approval does not itself acknowledge the stream.
+    pub fn matches(&self, snapshot: &InterestSnapshot, fence: &InterestFence) -> bool {
+        self.source == snapshot.source
+            && self.displayed == snapshot.displayed
+            && self.revision > self.displayed
+            && self.token == snapshot.token
+            && fence.current(self.token)
+            && snapshot.unresolved_marks == 0
+            && snapshot.entries.len() <= super::paged_projection::MAX_TRACKED
+    }
+}
 impl InterestFence {
     pub fn token(&self) -> InterestToken {
         InterestToken(self.0.load(Ordering::SeqCst))

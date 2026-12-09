@@ -21,3 +21,42 @@ fn changing_interest_while_worker_stages_invalidates_its_result() {
     assert!(!fence.current(old));
     assert!(fence.current(next));
 }
+
+#[test]
+fn terminal_approval_rejects_stale_interest_and_unresolved_marks() {
+    use std::path::PathBuf;
+    use zdirstat::{
+        index::Revision,
+        tui::paged_interest::{InterestSnapshot, StagedRevision},
+    };
+    let fence = InterestFence::default();
+    let mut visible = InterestSnapshot {
+        source: PathBuf::from("root-a"),
+        displayed: Revision(4),
+        token: fence.token(),
+        entries: vec![],
+        unresolved_marks: 0,
+    };
+    let staged = StagedRevision {
+        source: visible.source.clone(),
+        displayed: visible.displayed,
+        revision: Revision(5),
+        token: visible.token,
+    };
+    assert!(staged.matches(&visible, &fence));
+    visible.unresolved_marks = 1;
+    assert!(!staged.matches(&visible, &fence));
+    visible.unresolved_marks = 0;
+    visible.token = fence.advance().unwrap();
+    assert!(!staged.matches(&visible, &fence));
+    let updated = StagedRevision {
+        token: visible.token,
+        ..staged
+    };
+    assert!(updated.matches(&visible, &fence));
+    visible.source = PathBuf::from("root-b");
+    assert!(!updated.matches(&visible, &fence));
+    visible.source = PathBuf::from("root-a");
+    visible.displayed = Revision(5);
+    assert!(!updated.matches(&visible, &fence));
+}
