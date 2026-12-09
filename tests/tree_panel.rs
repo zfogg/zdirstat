@@ -137,6 +137,17 @@ fn five_noncontiguous_marks_survive_search_collapse_sort_and_paging() {
     assert_eq!(tree.match_count(), 512);
     assert!(!marks.contains(&tree.cursor().unwrap()));
     let first = tree.cursor();
+    let parent = first
+        .and_then(|id| snapshot.entry(id))
+        .and_then(|entry| entry.parent);
+    apply(&mut tree, &snapshot, TreeAction::Move(TreeMotion::Left));
+    assert_eq!(tree.cursor(), parent);
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::Move(TreeMotion::NextMatch),
+    );
+    assert_eq!(tree.cursor(), first);
     apply(
         &mut tree,
         &snapshot,
