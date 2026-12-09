@@ -1289,7 +1289,18 @@ fn with_terminal_appearance(
             }
             let mut session = Session {
                 automatic,
-                ..Session::default()
+                #[cfg(not(windows))]
+                raw: false,
+                #[cfg(windows)]
+                console: None,
+                screen: false,
+                mouse: false,
+                #[cfg(unix)]
+                paste: false,
+                #[cfg(unix)]
+                keyboard_active: false,
+                #[cfg(unix)]
+                focus: false,
             };
             #[cfg(windows)]
             {
