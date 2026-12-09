@@ -2,6 +2,7 @@
 //!
 //! This store is review evidence only. It never authorizes filesystem mutation.
 use crate::{
+    api::{Client, SelectionInventoryRequest, SelectionPageRequest, SelectionSession},
     index::{
         Revision,
         selection::{
@@ -14,6 +15,14 @@ use rusqlite::{Connection, params};
 use std::{io, path::Path};
 
 const PAGE_LIMIT: usize = 512;
+
+#[derive(Debug, thiserror::Error)]
+pub enum IndexedEvidenceError {
+    #[error(transparent)]
+    Api(#[from] crate::api::Error),
+    #[error(transparent)]
+    Store(#[from] io::Error),
+}
 
 fn error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -36,6 +45,7 @@ pub struct IndexedEvidence {
     connection: Connection,
     _file: tempfile::TempPath,
     watermark: Revision,
+    summary: SelectionResult,
     marks: u64,
     expected_marks: u64,
     inventory_cursor: Option<EntryId>,
@@ -44,6 +54,48 @@ pub struct IndexedEvidence {
 }
 
 impl IndexedEvidence {
+    /// Consume the staged session's complete inventory. The caller owns the
+    /// session and must close it after this operation succeeds or fails.
+    pub async fn from_session(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+    ) -> Result<Self, IndexedEvidenceError> {
+        let mut evidence = Self::new(directory, summary)?;
+        let mut offset = 0;
+        loop {
+            let page = client
+                .selection_page(&SelectionPageRequest {
+                    session: session.session.clone(),
+                    offset,
+                    limit: PAGE_LIMIT as u32,
+                })
+                .await?;
+            evidence.append_marks(offset, &page)?;
+            match page.next {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let mut after = None;
+        loop {
+            let page = client
+                .selection_inventory(&SelectionInventoryRequest {
+                    session: session.session.clone(),
+                    after,
+                    limit: PAGE_LIMIT as u32,
+                })
+                .await?;
+            evidence.append_inventory(after, &page)?;
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        Ok(evidence)
+    }
+
     /// The summary must be the final result of the same staged selection.
     pub fn new(directory: &Path, result: &SelectionResult) -> io::Result<Self> {
         if !result.identities_resolved || result.unresolved != 0 || result.marks == 0 {
@@ -64,6 +116,7 @@ impl IndexedEvidence {
             connection,
             _file: file,
             watermark: result.watermark,
+            summary: result.clone(),
             marks: 0,
             expected_marks: result.marks,
             inventory_cursor: None,
@@ -74,6 +127,11 @@ impl IndexedEvidence {
 
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+
+    /// Indexed byte totals describe observed usage, not guaranteed reclaim.
+    pub fn summary(&self) -> &SelectionResult {
+        &self.summary
     }
 
     /// Append the next selection page. Any rejected page leaves the store unchanged.
