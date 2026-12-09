@@ -42,8 +42,7 @@ impl Refresh {
     pub fn prepare(
         old: Vec<Record>,
         snapshot: &Snapshot,
-        direct: &HashMap<PathBuf, Coverage>,
-        links: &HashMap<PathBuf, Option<u64>>,
+        observations: &HashMap<EntryId, (Coverage, Option<u64>)>,
         subtree: Option<EntryId>,
         parent: Option<EntryId>,
     ) -> Self {
@@ -65,12 +64,16 @@ impl Refresh {
             }
             let path = NativePath::new(&entry.path);
             let previous = old.remove(&path);
+            let (direct, observed_links) = observations
+                .get(&entry.id)
+                .copied()
+                .unwrap_or((entry.coverage, None));
             let links = if entry.stale {
                 previous
                     .as_ref()
                     .and_then(|record| record.data.metadata.links)
             } else {
-                links.get(&entry.path).copied().flatten()
+                observed_links
             };
             let metadata = Metadata {
                 kind: entry.kind,
@@ -85,7 +88,7 @@ impl Refresh {
                 direct: if entry.stale {
                     Coverage::Unobserved
                 } else {
-                    direct.get(&entry.path).copied().unwrap_or(entry.coverage)
+                    direct
                 },
             };
             entries.push(RefreshedEntry {

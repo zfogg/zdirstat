@@ -88,7 +88,8 @@ Statement labels come from the checked-in queries. Bind values and SQL text stay
 
 Managed scans stage observed nodes and the pending directory queue in a
 temporary SQLite file beside the index. The staging writer flushes every 1,024
-observations. Native identity and directory-boundary checks still determine
+observations. The compatibility reconciler opens the prior tree after traversal
+and releases its read transaction before preparing the write. Native identity and directory-boundary checks still determine
 which observations can be reconciled. The staging file is disposable. A failed
 scan leaves the last committed index visible.
 

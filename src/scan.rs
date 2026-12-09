@@ -4,6 +4,7 @@ mod native;
 pub(crate) use native::observe as observe_file;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fs, io,
     ops::ControlFlow,
@@ -62,6 +63,25 @@ pub enum ScanEvent<'a> {
     },
 }
 
+pub(crate) struct ScanTree {
+    pub snapshot: Snapshot,
+    pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
+}
+
+pub(crate) enum PriorSnapshot<'a> {
+    Ready(Option<&'a Snapshot>),
+    Deferred(&'a mut dyn FnMut() -> io::Result<Option<Snapshot>>),
+}
+
+impl<'a> PriorSnapshot<'a> {
+    fn load(self) -> io::Result<Option<Cow<'a, Snapshot>>> {
+        match self {
+            Self::Ready(snapshot) => Ok(snapshot.map(Cow::Borrowed)),
+            Self::Deferred(load) => Ok(load()?.map(Cow::Owned)),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeSnapshotProvider;
 
@@ -84,18 +104,26 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
-        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, None, on_event)
+        self.scan_with_ancestors(
+            root,
+            PriorSnapshot::Ready(previous),
+            &[],
+            MAX_WORKERS,
+            None,
+            on_event,
+        )
+        .map(|tree| tree.snapshot)
     }
 
     pub(crate) fn scan_with_ancestors(
         &self,
         root: &Path,
-        previous: Option<&Snapshot>,
+        previous: PriorSnapshot<'_>,
         ancestors: &[Entry],
         worker_limit: usize,
         staging_directory: Option<&Path>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
         if !telemetry::enabled() {
             return self.scan_impl(
                 root,
@@ -156,7 +184,8 @@ impl NativeSnapshotProvider {
                 std::slice::from_ref(&scope),
             );
         }
-        if let Ok(snapshot) = &result {
+        if let Ok(tree) = &result {
+            let snapshot = &tree.snapshot;
             issue_count = snapshot.issues().len() as u64;
             let root = snapshot.root();
             for (metric, bytes) in [
@@ -197,15 +226,16 @@ impl NativeSnapshotProvider {
     fn scan_impl(
         &self,
         root: &Path,
-        previous: Option<&Snapshot>,
+        previous: PriorSnapshot<'_>,
         ancestors: &[Entry],
         worker_limit: usize,
         staging_directory: Option<&Path>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
         let started_at = SystemTime::now();
         let root = absolute_root(root)?;
-        if previous.is_some_and(|snapshot| snapshot.root().path != root) {
+        if matches!(&previous, PriorSnapshot::Ready(Some(snapshot)) if snapshot.root().path != root)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "previous snapshot is for a different scan root",
@@ -218,6 +248,7 @@ impl NativeSnapshotProvider {
         scan.enclosing = ancestors;
         scan.stage = staging_directory.map(DiskTree::new).transpose()?;
         scan.emit(ScanEvent::Started(&root));
+        let mut root_error = None;
         if !scan.cancelled {
             match native::observe(&root) {
                 Ok((observation, issues)) => {
@@ -226,9 +257,7 @@ impl NativeSnapshotProvider {
                 }
                 Err(error) => {
                     scan.issue(&root, &error);
-                    if previous.is_none() && !scan.cancelled {
-                        return Err(error);
-                    }
+                    root_error = Some(error);
                 }
             }
         }
@@ -238,14 +267,19 @@ impl NativeSnapshotProvider {
                 return Err(error);
             }
             scan.issue(&root, &error);
-            if scan.nodes.is_empty() && previous.is_none() {
-                return Err(error);
-            }
+            root_error = Some(error);
+        }
+        let previous = previous.load()?;
+        if previous.is_none()
+            && let Some(error) = root_error
+            && (!scan.cancelled || scan.nodes.is_empty())
+        {
+            return Err(error);
         }
         for ancestor in ancestors {
             check_directory(ancestor)?;
         }
-        scan.finish(previous, started_at)
+        scan.finish(previous.as_deref(), started_at)
     }
 }
 
@@ -264,6 +298,7 @@ fn absolute_root(root: &Path) -> io::Result<PathBuf> {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Node {
     entry: Entry,
+    links: Option<u64>,
     parent: Option<usize>,
     retain_missing: bool,
 }
@@ -358,6 +393,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         }
         let node = Node {
             entry,
+            links: observation.links,
             parent,
             retain_missing,
         };
@@ -590,7 +626,8 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         mut self,
         previous: Option<&Snapshot>,
         started_at: SystemTime,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
+        let staged = self.stage.is_some();
         if let Some(stage) = self.stage.take() {
             self.nodes = stage.into_snapshot_nodes()?;
         }
@@ -598,10 +635,19 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             self.retain(previous);
         }
         assign_ids(&mut self.nodes, previous)?;
+        let observations = if staged {
+            self.nodes
+                .iter()
+                .filter(|node| !node.entry.stale)
+                .map(|node| (node.entry.id, (node.entry.coverage, node.links)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         account(&mut self.nodes);
         let finished_at = SystemTime::now();
         let root = self.nodes[0].entry.id;
-        Snapshot::new(
+        let snapshot = Snapshot::new(
             root,
             self.nodes.into_iter().map(|node| node.entry),
             SnapshotTimes {
@@ -612,7 +658,11 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             ByteAttribution::OncePerObject,
             self.issues,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+        Ok(ScanTree {
+            snapshot,
+            observations,
+        })
     }
 
     fn retain(&mut self, previous: &Snapshot) {
@@ -649,6 +699,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             current.insert(entry.path.clone(), self.nodes.len());
             self.nodes.push(Node {
                 entry,
+                links: None,
                 parent,
                 retain_missing: true,
             });
@@ -820,7 +871,7 @@ mod tests {
                 node.entry.coverage = Coverage::Complete;
                 node.retain_missing = false;
             }
-            scan.finish(previous, SystemTime::now()).unwrap()
+            scan.finish(previous, SystemTime::now()).unwrap().snapshot
         };
         let forward = make_snapshot(&["a", "z"], None);
         let backward = make_snapshot(&["z", "a"], None);
@@ -882,7 +933,7 @@ mod tests {
         );
         assert_eq!(scan.directories, [0]);
         scan.nodes[0].entry.coverage = Coverage::Complete;
-        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
         assert_eq!(
             completed,
             [
@@ -951,7 +1002,7 @@ mod tests {
             },
             vec![],
         );
-        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
         let entry = snapshot.root();
         assert_eq!(entry.coverage, Coverage::Complete);
         assert_eq!(entry.subtree_bytes.apparent, Bytes::Partial(7));
@@ -986,7 +1037,10 @@ mod tests {
         assert!(!scan.record_child(0, (listed.clone(), result)));
         scan.nodes[0].entry.coverage = Coverage::Partial;
         scan.nodes[0].retain_missing = false;
-        let snapshot = scan.finish(Some(&previous), SystemTime::now()).unwrap();
+        let snapshot = scan
+            .finish(Some(&previous), SystemTime::now())
+            .unwrap()
+            .snapshot;
         assert!(events.contains(&(listed.clone(), io::ErrorKind::NotFound)));
         let entry = snapshot
             .entries()
