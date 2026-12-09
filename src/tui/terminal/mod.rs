@@ -96,8 +96,6 @@ struct Workspace {
     starts_in_search: bool,
     local: bool,
     local_file_root: Option<PathBuf>,
-    local_cleanup_root: Option<PathBuf>,
-    #[expect(dead_code, reason = "Consumed by the multi-source review host")]
     trusted_cleanup_roots: Vec<crate::cleanup::NativeCleanupRoot>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
@@ -1436,7 +1434,6 @@ fn run_indexed_inner(
                 client: Some(client),
                 paged: Some(feed),
                 local_file_root,
-                local_cleanup_root,
                 trusted_cleanup_roots,
                 ..Workspace::default()
             };
@@ -3384,7 +3381,11 @@ where
                             client: client.clone(),
                             marks: captured.marks,
                             root_identity: captured.scope.source().object,
-                            local_root: None,
+                            local_root: workspace
+                                .trusted_cleanup_roots
+                                .iter()
+                                .find(|root| root.matches_indexed(captured.scope.source()))
+                                .cloned(),
                             docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
                             expected_docker,
                             engine: crate::docker::DockerEngine::default(),
@@ -3397,13 +3398,8 @@ where
                             #[cfg(test)]
                             test_probe: None,
                         };
-                        let worker = if let Some(root) = workspace.local_cleanup_root.clone() {
-                            super::cleanup_review::MixedReviewWorker::start_from_local_marks(
-                                config, root,
-                            )?
-                        } else {
-                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?
-                        };
+                        let worker =
+                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?;
                         let host = super::cleanup_review::IndexedReviewHost::with_initial_mode(
                             worker,
                             pending.mode,
