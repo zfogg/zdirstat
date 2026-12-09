@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use super::{
     Client, Entry, RankedTypeMarks, RankedTypeSession, RankedTypeWindow, RemoteTypeError, Revision,
-    TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
+    TypeKey, TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
 };
 
 /// The complete identity and query for one ranked window.
@@ -38,7 +38,7 @@ pub enum RankedTypeOutcome {
 
 #[derive(Clone)]
 enum Work {
-    Window(Arc<RankedTypeRequest>),
+    Window(Arc<RankedTypeRequest>, Option<TypeKey>),
     Review(Arc<RankedTypeMarks>),
     Close,
 }
@@ -81,7 +81,17 @@ impl RankedTypeWorker {
     }
 
     pub fn request_window(&mut self, request: RankedTypeRequest) -> u64 {
-        self.submit(Work::Window(Arc::new(request)))
+        self.submit(Work::Window(Arc::new(request), None))
+    }
+
+    /// Refresh a first-page query around the previous selection, or fall
+    /// back to the first window when the selection is no longer eligible.
+    pub fn request_window_preserving_focus(
+        &mut self,
+        request: RankedTypeRequest,
+        preferred: TypeKey,
+    ) -> u64 {
+        self.submit(Work::Window(Arc::new(request), Some(preferred)))
     }
 
     /// Resolve the frozen marks through exact lookup and all member pages.
@@ -139,9 +149,15 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
             Command::Job(generation, work) => (generation, work),
         };
         let outcome = match &work {
-            Work::Window(request) => window(&client, &mut session, &mut updates, request)
-                .await
-                .map(RankedTypeOutcome::Window),
+            Work::Window(request, preferred) => window(
+                &client,
+                &mut session,
+                &mut updates,
+                request,
+                preferred.as_ref(),
+            )
+            .await
+            .map(RankedTypeOutcome::Window),
             Work::Review(marks) => {
                 current_only(&mut updates, review(&client, session.as_ref(), marks))
                     .await
@@ -174,6 +190,7 @@ async fn window(
     session: &mut Option<RankedTypeSession>,
     updates: &mut watch::Receiver<Command>,
     request: &RankedTypeRequest,
+    preferred: Option<&TypeKey>,
 ) -> Option<Result<RankedTypeWindow, RemoteTypeError>> {
     if !session
         .as_ref()
@@ -222,7 +239,14 @@ async fn window(
         }
     }
     let ranked = session.as_mut().expect("scope has a completed session");
-    let result = current_only(updates, ranked.rank(client, request.spec.clone())).await;
+    let result = current_only(updates, async {
+        let spec = request.spec.clone();
+        match preferred {
+            Some(key) => ranked.rank_preserving_focus(client, spec, key).await,
+            None => ranked.rank(client, spec).await,
+        }
+    })
+    .await;
     if matches!(
         &result,
         Some(Err(

@@ -542,14 +542,77 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
         review.members[0].indexed.entry.path,
         root.join("file.type0000")
     );
+    let preferred = TypeKey::Extension("type1100".into());
+    assert_eq!(keys(&window.index).last(), Some(&preferred));
+    fs::remove_file(root.join("file.type0000")).unwrap();
+    let (new_source, newer) = scan();
+    let request = |search: &str| RankedTypeRequest {
+        source: new_source.clone(),
+        browse: new_source.clone(),
+        watermark: newer,
+        spec: TypeRankSpec {
+            search: search.into(),
+            limit: 256,
+            ..base.clone()
+        },
+    };
+    let generation = worker.request_window_preserving_focus(request(""), preferred.clone());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::Window(Ok(window)) = event.outcome else {
+        panic!("expected the window containing the preserved selection");
+    };
+    assert_eq!(window.index.scope().revision, Some(newer));
+    assert_eq!(keys(&window.index), [preferred.clone()]);
+    assert_eq!(
+        window.previous.as_ref(),
+        Some(&zdirstat::api::TypeKey::Extension("type1100".into()))
+    );
+    assert!(window.next.is_none());
+
+    worker.request_window_preserving_focus(request(""), expected.clone());
+    let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome else {
+        panic!("expected the first window after the selected cohort disappeared");
+    };
+    assert_eq!(keys(&window.index).len(), 256);
+    assert_eq!(
+        keys(&window.index).first(),
+        Some(&TypeKey::Extension("pdf".into()))
+    );
+    assert!(window.previous.is_none() && window.next.is_some());
+
+    for (search, preferred, expected) in [
+        (
+            "APPLICATION/PDF",
+            preferred,
+            vec![TypeKey::Extension("pdf".into())],
+        ),
+        (
+            "type0001",
+            TypeKey::Extension("type0001".into()),
+            vec![TypeKey::Extension("type0001".into())],
+        ),
+        (
+            "no matching cohort",
+            TypeKey::Extension("type0001".into()),
+            Vec::new(),
+        ),
+    ] {
+        worker.request_window_preserving_focus(request(search), preferred);
+        let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome
+        else {
+            panic!("expected a complete window for the current search");
+        };
+        assert_eq!(keys(&window.index), expected);
+        assert!(window.previous.is_none() && window.next.is_none());
+    }
+
     let closed_generation = worker.close();
     let event = ranked_worker_result(&worker).await;
     assert_eq!(event.generation, closed_generation);
     assert!(matches!(event.outcome, RankedTypeOutcome::Closed(Ok(()))));
     drop(worker);
 
-    fs::remove_file(root.join("file.type0000")).unwrap();
-    let (new_source, newer) = scan();
     assert!(matches!(
         session.rank(&client, base.clone()).await,
         Err(RemoteTypeError::Changed)
@@ -656,6 +719,156 @@ async fn ranked_worker_result(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn ranked_worker_reopens_the_same_revision_after_a_session_expires() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::{
+        api::{AgeBuckets, TypeClosed, TypeRankStart, TypeRankToken, TypeSession},
+        file_type::{RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{
+            BuiltTypes, RankedTypes, TypeBuildPage, TypeRankPage, TypeRankSort, TypeRankSpec,
+        },
+        snapshot::Bytes,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("empty");
+    fs::create_dir(&root).unwrap();
+    let index = Index::open(temp.path().join("expiry.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap().unwrap();
+    let read = index.read().unwrap();
+    let watermark = read.watermark();
+    let directory = read.by_path(&root, &root).unwrap().unwrap();
+    let source = directory.entry.clone();
+    let age = |metric| AgeBuckets {
+        metric,
+        total: Bytes::Known(0),
+        coverage: Coverage::Complete,
+        recent: 0,
+        middle: 0,
+        old: 0,
+        unknown_mtime: 0,
+        other: 0,
+        files_with_incomplete_sizes: 0,
+        unattributed: 0,
+    };
+    let page = TypeBuildPage {
+        watermark,
+        next: None,
+        complete: true,
+        summary: Some(BuiltTypes {
+            watermark,
+            directory,
+            reference_at: std::time::SystemTime::UNIX_EPOCH,
+            files: 0,
+            apparent_age: age(ByteMetric::Apparent),
+            allocated_age: age(ByteMetric::Allocated),
+        }),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post({
+                let starts = starts.clone();
+                move || {
+                    let id = starts.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        Json(TypeSession {
+                            session: id.to_string(),
+                            watermark,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post(move || {
+                let page = page.clone();
+                async move { Json(page) }
+            }),
+        )
+        .route(
+            "/v1/type-session/rank-start",
+            post(move |Json(request): Json<TypeRankStart>| async move {
+                if request.session == "0" {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "code": "missing_type_session", "message": "expired"
+                        })),
+                    )
+                        .into_response();
+                }
+                assert_eq!(request.session, "1");
+                Json(TypeRankToken {
+                    watermark,
+                    token: 1,
+                })
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/type-session/rank",
+            post(move || async move {
+                Json(TypeRankPage {
+                    watermark,
+                    next_offset: None,
+                    result: Some(RankedTypes {
+                        cohorts: Vec::new(),
+                        previous: None,
+                        next: None,
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post(move || async move {
+                Json(TypeClosed {
+                    watermark,
+                    closed: true,
+                })
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let request = || RankedTypeRequest {
+        source: source.clone(),
+        browse: source.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            metric: ByteMetric::Apparent,
+            sort: TypeRankSort::Type,
+            search: String::new(),
+            after: None,
+            before: None,
+            last: false,
+            limit: 256,
+        },
+    };
+    worker.request_window(request());
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Window(Err(RemoteTypeError::SessionUnavailable))
+    ));
+    let generation = worker.request_window(request());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    assert!(matches!(event.outcome, RankedTypeOutcome::Window(Ok(_))));
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    worker.close();
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Closed(Ok(()))
+    ));
+    server.abort();
 }
 
 #[tokio::test]
