@@ -40,19 +40,29 @@ pub(super) struct ProofInput {
 impl ProofInput {
     pub fn new(
         saved: &SavedSource,
-        marks: Vec<FilesystemMark>,
-        mut evidence: HashMap<PathBuf, (Revision, Entry)>,
-        mut quarantined: HashSet<PathBuf>,
+        marks: &[FilesystemMark],
+        evidence: &HashMap<PathBuf, (Revision, Entry)>,
+        quarantined: &HashSet<PathBuf>,
     ) -> io::Result<Self> {
         if marks.is_empty() || marks.len() > MAX_TRACKED {
             return Err(io::Error::other("invalid number of source marks"));
         }
-        let selected: HashSet<_> = marks.iter().map(|mark| mark.path().to_path_buf()).collect();
-        evidence.retain(|path, _| selected.contains(path));
-        quarantined.retain(|path| selected.contains(path));
+        let evidence = marks
+            .iter()
+            .filter_map(|mark| {
+                evidence
+                    .get(mark.path())
+                    .map(|value| (mark.path().to_path_buf(), value.clone()))
+            })
+            .collect();
+        let quarantined = marks
+            .iter()
+            .filter(|mark| quarantined.contains(mark.path()))
+            .map(|mark| mark.path().to_path_buf())
+            .collect();
         Ok(Self {
             saved: saved.proof_copy(),
-            marks,
+            marks: marks.to_vec(),
             evidence,
             quarantined,
         })
@@ -207,6 +217,13 @@ pub(super) struct ProofWorker {
 pub(super) struct ProofAdmission(Arc<AtomicBool>);
 
 impl ProofAdmission {
+    fn acquire(&self) -> io::Result<AdmissionLease> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| AdmissionLease(self.0.clone()))
+            .map_err(|_| io::Error::other("a source proof is still stopping"))
+    }
+
     #[cfg(test)]
     pub fn is_busy(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -232,14 +249,7 @@ impl ProofWorker {
         interval: Duration,
         timeout: Duration,
     ) -> io::Result<Self> {
-        if admission
-            .0
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(io::Error::other("a source proof is still stopping"));
-        }
-        let lease = AdmissionLease(admission.0.clone());
+        let lease = admission.acquire()?;
         let (send, reply) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -338,5 +348,25 @@ mod tests {
             assert!(worker.poll(&current, applied, received).is_err());
             assert!(cancel.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn cancelled_worker_retains_admission_until_teardown_finishes() {
+        let admission = ProofAdmission::default();
+        let lease = admission.acquire().unwrap();
+        let (release, wait) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _lease = lease;
+            entered.send(()).unwrap();
+            wait.recv().unwrap(); // Controlled stand-in for child-feed teardown.
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..100 {
+            assert!(admission.acquire().is_err());
+        }
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(admission.acquire().is_ok());
     }
 }

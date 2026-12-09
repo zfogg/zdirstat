@@ -2988,30 +2988,30 @@ mod paged_host_races {
         if !replace {
             let delayed_input = super::source_proofs::ProofInput::new(
                 &saved,
-                vec![mark.clone()],
-                evidence.clone(),
-                HashSet::new(),
+                std::slice::from_ref(&mark),
+                &evidence,
+                &HashSet::new(),
             )
             .unwrap();
             let retry_input = super::source_proofs::ProofInput::new(
                 &saved,
-                vec![mark.clone()],
-                evidence.clone(),
-                HashSet::new(),
+                std::slice::from_ref(&mark),
+                &evidence,
+                &HashSet::new(),
             )
             .unwrap();
             let input = super::source_proofs::ProofInput::new(
                 &saved,
-                vec![mark.clone()],
-                evidence.clone(),
-                HashSet::new(),
+                std::slice::from_ref(&mark),
+                &evidence,
+                &HashSet::new(),
             )
             .unwrap();
             let second_input = super::source_proofs::ProofInput::new(
                 &second_saved,
-                vec![second_mark],
-                HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
-                HashSet::new(),
+                std::slice::from_ref(&second_mark),
+                &HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
+                &HashSet::new(),
             )
             .unwrap();
             let fence = super::source_proofs::ProofFence {
@@ -3100,9 +3100,13 @@ mod paged_host_races {
             })
             .await
             .expect("cancelled proof worker did not exit");
-            let retry_input =
-                super::source_proofs::ProofInput::new(&saved, vec![mark], evidence, HashSet::new())
-                    .unwrap();
+            let retry_input = super::source_proofs::ProofInput::new(
+                &saved,
+                std::slice::from_ref(&mark),
+                &evidence,
+                &HashSet::new(),
+            )
+            .unwrap();
             let retry = super::source_proofs::ProofWorker::start(
                 client,
                 vec![retry_input],
