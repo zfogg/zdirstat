@@ -312,6 +312,24 @@ fn same_revision_sort_restores_entries_without_object_ids() {
 }
 
 #[test]
+fn revision_does_not_restore_objectless_child_under_stable_root() {
+    use zdirstat::snapshot::ObjectId;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut root = snapshot.root().clone();
+    root.object = Some(ObjectId { volume: 1, file: 1 });
+    let child = snapshot.entry(fixture::DOCS).unwrap().clone();
+    assert!(child.object.is_none());
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![child.clone()], None);
+    tree.action(TreeAction::Reveal(child.id), 4);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![child], None);
+    assert_eq!(tree.cursor(), root.id);
+}
+
+#[test]
 fn oversized_search_ancestry_is_rejected_without_replacing_the_view() {
     use zdirstat::snapshot::EntryId;
     use zdirstat::tui::tree::TreeQuery;
