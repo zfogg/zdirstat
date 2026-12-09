@@ -474,6 +474,7 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         after: None,
         limit: 1,
     };
+    let mut identity_tested = false;
     loop {
         let page = client.type_members(&types).await.unwrap();
         assert!(page.entries.len() <= 1);
@@ -494,6 +495,21 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
             assert!(union.append_type_members(&root, &wrong_id).is_err());
             assert_eq!(union.len(), before);
             union.append_type_members(&root, &page).unwrap();
+            if !identity_tested {
+                let mut probe = IndexedMarks::new(temp.path(), &root, Revision(1)).unwrap();
+                probe.append_type_members(&root, &page).unwrap();
+                let mut fresh = page.entries[0].clone();
+                fresh.indexed.entry.id = zdirstat::snapshot::EntryId(u64::MAX - 1);
+                fresh.indexed.entry.path = root.join("new-path");
+                let mut mixed = page.clone();
+                mixed.entries = vec![fresh.clone(), wrong_path.entries[0].clone()];
+                assert!(probe.append_type_members(&root, &mixed).is_err());
+                assert_eq!(probe.len(), 1);
+                fresh.indexed.entry.path = root.join("other-new-path");
+                mixed.entries = vec![fresh];
+                probe.append_type_members(&root, &mixed).unwrap();
+                identity_tested = true;
+            }
         }
         match page.next {
             Some(next) => types.after = Some(next),
