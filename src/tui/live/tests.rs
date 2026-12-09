@@ -281,6 +281,111 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
 }
 
 #[tokio::test]
+async fn missing_paged_baseline_enters_unresolved_recovery() {
+    let (_temp, root, db, _) = indexed_tree();
+    let api = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&format!("http://{address}"), None, None).unwrap(),
+        request,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let initial = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut evicted = initial.request.clone();
+    evicted.after = Some(EntryId(u64::MAX));
+    feed.update_interest(
+        root.clone(),
+        initial.page.watermark,
+        evicted,
+        Vec::new(),
+        0,
+        true,
+    );
+    let unresolved = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.identity_changes.iter().any(|change| change.unresolved) {
+                break view;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        unresolved
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("unresolved")
+    );
+    let revision = unresolved.transition_revision.unwrap();
+    feed.invalidate_interest();
+    feed.acknowledge_identities(revision, unresolved.transition_epoch);
+    let fresh = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view.frame.filter(|frame| !Arc::ptr_eq(frame, &initial)) {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    feed.update_interest(
+        root,
+        fresh.page.watermark,
+        fresh.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    );
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().connected {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
