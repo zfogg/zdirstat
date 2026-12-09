@@ -1301,9 +1301,7 @@ fn accept_paged_view<R: FrameSource>(
                 map.remote_tree = None;
                 map.list = None;
                 map.overlay = None;
-                map.types = None;
-                map.remote_types_ready = false;
-                map.ranked_navigation = None;
+                map.invalidate_types_history();
                 map.revision = None;
                 map.reset_input();
             }
@@ -2228,14 +2226,10 @@ fn event_loop_inner<R: FrameSource>(
                         }
                     };
                     if let Some((after, before, last)) = target {
-                        let sort = map
-                            .types
-                            .as_ref()
-                            .map_or(crate::file_type::TypeSort::default(), |panel| panel.sort());
-                        let search = map
-                            .types
-                            .as_ref()
-                            .map_or_else(String::new, |panel| panel.search().to_owned());
+                        let (sort, search) = map.types.as_ref().map_or_else(
+                            || map.type_recovery.preferences(&source, &browse),
+                            |panel| (panel.sort(), panel.search().to_owned()),
+                        );
                         let metric = crate::map::effective_metric(&browse, options.metric);
                         let request = crate::file_type::RankedTypeRequest {
                             source,

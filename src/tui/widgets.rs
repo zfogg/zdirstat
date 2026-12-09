@@ -93,6 +93,7 @@ pub struct MapApp<'a, R> {
     pub(super) remote_types_ready: bool,
     pub(super) remote_types_message: Option<String>,
     pub(super) ranked_navigation: Option<super::types::RankedTypeNavigation>,
+    pub(super) type_recovery: super::types::TypeRecovery,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -204,6 +205,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             remote_types_ready: false,
             remote_types_message: None,
             ranked_navigation: None,
+            type_recovery: Default::default(),
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -476,6 +478,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.types_dirty = false;
     }
 
+    pub(super) fn invalidate_types_history(&mut self) {
+        if let Some(panel) = self.types.take() {
+            self.type_recovery.suspend(panel);
+        }
+        self.remote_types_ready = false;
+        self.ranked_navigation = None;
+    }
+
     pub(super) fn mark_indexed_page(&mut self) {
         self.indexed_page = true;
     }
@@ -509,7 +519,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 panel.replace_index(index, metric);
             }
         } else {
-            self.types = Some(TypePanel::new(index, metric));
+            let mut panel = TypePanel::new(index, metric);
+            self.type_recovery.restore_draft(&mut panel);
+            self.types = Some(panel);
         }
         self.remote_types = true;
         self.remote_types_ready = true;

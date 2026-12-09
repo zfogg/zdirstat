@@ -17,8 +17,8 @@ mod paged_host_races {
         api::{DirectoryPage, DirectoryRequest},
         index::IndexedEntry,
         snapshot::{
-            ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
-            ObjectId, SnapshotTimes,
+            ByteAttribution, ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId,
+            EntryKind, ObjectId, SnapshotTimes,
         },
         tui::{HistoryDirection, paged_refresh::PagedRefresh},
     };
@@ -434,6 +434,17 @@ mod paged_host_races {
             };
             let mut prior = app(old.clone());
             prior.state.select(crate::map::TileId::Entry(EntryId(3)));
+            let index = crate::file_type::FileTypeIndex::from_snapshot(
+                &old,
+                old.root().id,
+                Some(Revision(1)),
+                crate::file_type::SuffixRules,
+            )
+            .unwrap();
+            let mut types = crate::tui::types::TypePanel::new(index, ByteMetric::Apparent);
+            types.action(Action::ToggleMark, false, Rect::new(0, 0, 40, 15));
+            assert_eq!(types.marked_keys().count(), 1);
+            prior.types = Some(types);
             workspace.page_history.record(&prior.state, &old).unwrap();
             assert!(
                 workspace
@@ -497,6 +508,9 @@ mod paged_host_races {
                 assert_eq!(map.state.root(), old.root().id);
                 assert_eq!(map.state.selection(), None);
                 assert_eq!(map.revision, None);
+                assert!(map.types.is_none());
+                assert!(!map.remote_types_ready);
+                assert_eq!(map.type_recovery.unresolved_count(), 1);
             }
             let replacement = Arc::new(
                 Snapshot::new(
@@ -542,6 +556,8 @@ mod paged_host_races {
                     map.state.selection(),
                     Some(crate::map::TileId::Entry(EntryId(3)))
                 );
+                assert!(map.types.is_none());
+                assert_eq!(map.type_recovery.unresolved_count(), 1);
             }
         }
     }

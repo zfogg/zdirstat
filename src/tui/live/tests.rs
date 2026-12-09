@@ -608,6 +608,70 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         crate::tui::types::RankedTypePage::Last
     );
     session.close(&client).await.unwrap();
+    {
+        use crate::tui::input::{Action, Context, Mode};
+        let area = Rect::new(0, 0, 50, 15);
+        let panel = paged_app.types.as_mut().unwrap();
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_some());
+        panel.action(Action::SortPane, false, area);
+        let sort = panel.sort();
+        panel.action(Action::Filter, false, area);
+        assert!(panel.paste("o"));
+        panel.action(Action::Activate, false, area);
+        panel.action(Action::Filter, false, area);
+        assert!(panel.paste("ne"));
+        panel.action(Action::Move(crate::tui::Direction::Left), false, area);
+        panel.action(Action::Move(crate::tui::Direction::Left), false, area);
+
+        paged_app.invalidate_types_history();
+        assert!(paged_app.types.is_none());
+        assert!(!paged_app.remote_types_ready);
+        assert_eq!(paged_app.type_recovery.unresolved_count(), 1);
+        let preferences = paged_app.type_recovery.preferences(source, source);
+        assert_eq!(preferences, (sort, "o".into()));
+
+        // Even a fresh session pinned to the exact former directory identity
+        // and revision cannot prove continuity through the missing history.
+        let mut fresh = crate::file_type::RankedTypeSession::open(
+            &client,
+            source,
+            source,
+            first.page.watermark,
+        )
+        .await
+        .unwrap();
+        let window = fresh
+            .rank(
+                &client,
+                crate::index::type_stage::TypeRankSpec {
+                    metric: crate::snapshot::ByteMetric::Apparent,
+                    sort: preferences.0.into(),
+                    search: preferences.1,
+                    after: None,
+                    before: None,
+                    last: false,
+                    limit: 256,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+        assert_eq!(paged_app.type_recovery.unresolved_count(), 1);
+        let panel = paged_app.types.as_mut().unwrap();
+        assert_eq!(panel.marked_keys().count(), 0);
+        assert!(panel.freeze_ranked_marks().unwrap().is_none());
+        assert_eq!(panel.sort(), sort);
+        assert_eq!(panel.search(), "o");
+        assert_eq!(panel.context(), Context::Editor(Mode::Modeless));
+        assert!(panel.paste("x"));
+        panel.action(Action::Activate, false, area);
+        assert_eq!(panel.search(), "oxne");
+        panel.action(Action::ClearQuery, false, area);
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_some());
+        fresh.close(&client).await.unwrap();
+    }
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);

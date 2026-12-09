@@ -18,7 +18,7 @@ use crate::{
         TypeSort,
     },
     map::Glyphs,
-    snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
+    snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, ObjectId},
     telemetry::{self, Outcome},
 };
 
@@ -78,6 +78,73 @@ struct MarkScope {
     browse_object: Option<ObjectId>,
 }
 
+/// Sparse marks captured before an irrecoverable history gap. They need
+/// ordered continuity evidence; installing a new window cannot activate them.
+#[derive(Default)]
+pub(super) struct TypeRecovery {
+    unresolved: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    drafts: HashMap<MarkScope, TypeDraft>,
+}
+
+struct TypeDraft {
+    sort: TypeSort,
+    search: String,
+    editor: Option<LineEditor>,
+}
+
+impl TypeRecovery {
+    pub(super) fn suspend(&mut self, panel: TypePanel) {
+        let key = panel.mark_scope();
+        let TypePanel {
+            marks,
+            sort,
+            search,
+            editor,
+            ..
+        } = panel;
+        for (scope, keys) in marks {
+            if scope.source_object.is_some() && scope.browse_object.is_some() && !keys.is_empty() {
+                self.unresolved.entry(scope).or_default().extend(keys);
+            }
+        }
+        self.drafts.insert(
+            key,
+            TypeDraft {
+                sort,
+                search,
+                editor,
+            },
+        );
+    }
+
+    pub(super) fn preferences(&self, source: &Entry, browse: &Entry) -> (TypeSort, String) {
+        let key = MarkScope {
+            source: source.path.clone(),
+            source_object: source.object,
+            browse_path: browse.path.clone(),
+            browse_object: browse.object,
+        };
+        self.drafts.get(&key).map_or_else(
+            || (TypeSort::default(), String::new()),
+            |draft| (draft.sort, draft.search.clone()),
+        )
+    }
+
+    pub(super) fn restore_draft(&mut self, panel: &mut TypePanel) {
+        if let Some(draft) = self.drafts.remove(&panel.mark_scope()) {
+            panel.sort = draft.sort;
+            panel.search = draft.search;
+            panel.editor = draft.editor;
+            panel.rebuild_rows(None);
+        }
+        panel.unresolved_marks = self.unresolved_count();
+    }
+
+    pub(super) fn unresolved_count(&self) -> usize {
+        self.unresolved.values().map(BTreeSet::len).sum()
+    }
+}
+
 pub struct TypePanel {
     index: FileTypeIndex,
     metric: ByteMetric,
@@ -89,6 +156,7 @@ pub struct TypePanel {
     before_search: Option<TypeKey>,
     editor: Option<LineEditor>,
     marks: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    unresolved_marks: usize,
 }
 
 impl TypePanel {
@@ -105,6 +173,7 @@ impl TypePanel {
             before_search: None,
             editor: None,
             marks: HashMap::new(),
+            unresolved_marks: 0,
         };
         panel.rebuild_rows(None);
         panel
@@ -483,7 +552,12 @@ impl TypePanel {
         };
         let buf = frame.buffer_mut();
         buf.set_style(area, paint.panel);
-        let header = format!("{heading} | {metric}{coverage}");
+        let unresolved = match self.unresolved_marks {
+            0 => String::new(),
+            1 => " | 1 unresolved mark".into(),
+            count => format!(" | {count} unresolved marks"),
+        };
+        let header = format!("{heading} | {metric}{coverage}{unresolved}");
         buf.set_line(
             area.x,
             area.y,
