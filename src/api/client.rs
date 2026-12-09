@@ -462,7 +462,7 @@ impl Client {
         let Some(root) = status
             .roots
             .into_iter()
-            .find(|registered| registered.configured != Some(false) && registered.root == root)
+            .find(|registered| registered.configured == Some(true) && registered.root == root)
         else {
             return Err(Error::Reconcile(
                 "cleanup root is outside the server's configured scope".into(),

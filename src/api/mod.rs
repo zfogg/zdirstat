@@ -376,4 +376,58 @@ mod root_status_tests {
         let decoded: RootStatus = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.configured, None);
     }
+
+    #[tokio::test]
+    async fn reconcile_refuses_old_status_without_configured_evidence() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let status = Status {
+            pid: 1,
+            watermark: Revision(1),
+            progress: Vec::new(),
+            roots: vec![RootStatus {
+                root: root.clone(),
+                configured: None,
+                revision: Revision(1),
+                reference_at: None,
+            }],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let app = Router::new()
+            .route(
+                "/v1/status",
+                get(move || {
+                    let status = status.clone();
+                    async move { Json(status) }
+                }),
+            )
+            .route(
+                "/v1/reconcile",
+                post(move || {
+                    let requests = requests.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        Json(ReconcileReply::Complete)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        assert!(client.reconcile_after_mutation(&root).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
 }
