@@ -6,7 +6,7 @@ use std::{
 
 use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
 use zdirstat::{
-    api::ClientOverrides,
+    api::{ClientOverrides, Error as ApiError},
     candidates::{Report, Rules},
     cleanup::{CleanupMode, CleanupOutcome, CleanupSelection, FilesystemMark},
     config::Config,
@@ -278,12 +278,17 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
         writeln!(out, "Cleanup cancelled.")?;
         return Ok(());
     };
+    let mut pending_index = None;
     let results = confirmed.execute(&docker, |root| {
         let scanned = local_input::open(root);
         let requested = index.as_ref().map(|(client, runtime)| {
-            runtime
-                .block_on(client.reconcile_after_mutation(root))
-                .map_err(|error| error.to_string())
+            match runtime.block_on(client.reconcile_after_mutation(root)) {
+                Err(ApiError::ReconcileStillRunning) => {
+                    pending_index = Some(root.to_owned());
+                    Ok(())
+                }
+                result => result.map_err(|error| error.to_string()),
+            }
         });
         scanned.map_err(|error| error.to_string())?;
         requested.transpose()?;
@@ -309,7 +314,9 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
                 out,
                 "Rescanned {:?}{}",
                 refresh.root,
-                if index.is_some() {
+                if pending_index.as_ref() == Some(&refresh.root) {
+                    " and queued indexed reconciliation, which is still running"
+                } else if index.is_some() {
                     " and reconciled the committed index"
                 } else {
                     ""

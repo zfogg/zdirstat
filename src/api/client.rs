@@ -53,6 +53,8 @@ pub enum Error {
     Timeout,
     #[error("post-mutation reconciliation: {0}")]
     Reconcile(String),
+    #[error("post-mutation reconciliation is still running")]
+    ReconcileStillRunning,
     #[error("API protocol: {0}")]
     Protocol(String),
     #[error("API returned {status}: {message}")]
@@ -168,7 +170,8 @@ impl Client {
 
     /// Request a full scan after a local mutation and wait for its committed
     /// completion. On a long scan, the server keeps working after reporting
-    /// that reconciliation is still running.
+    /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
+    /// and verify the affected paths against a later committed snapshot.
     pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
         let status = self.status().await?;
         let Some(root) = status
@@ -186,11 +189,7 @@ impl Client {
             match self.post("/v1/reconcile", &request, false).await? {
                 ReconcileReply::Complete => return Ok(()),
                 ReconcileReply::Failed(error) => return Err(Error::Reconcile(error)),
-                ReconcileReply::StillRunning => {
-                    return Err(Error::Reconcile(
-                        "full scan was queued and remains in progress".into(),
-                    ));
-                }
+                ReconcileReply::StillRunning => return Err(Error::ReconcileStillRunning),
                 ReconcileReply::Busy if tokio::time::Instant::now() < admission_deadline => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
