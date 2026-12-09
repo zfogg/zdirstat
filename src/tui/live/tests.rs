@@ -204,6 +204,8 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         root: root.clone(),
         directory: nested,
         after: None,
+        before: None,
+        last: false,
         sort: crate::tui::tree::TreeSort::Name,
         metric: crate::snapshot::ByteMetric::Apparent,
         limit: 256,
@@ -213,6 +215,14 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap();
     assert_eq!(tree_page.children.len(), 256);
     assert!(tree_page.next.is_some());
+    assert_eq!(tree_page.total, 257);
+    let mut last_tree_request = tree_request.clone();
+    last_tree_request.last = true;
+    let last_tree_page = paged_live::tree_directory(&client, &last_tree_request)
+        .await
+        .unwrap();
+    assert_eq!(last_tree_page.children.len(), 256);
+    assert!(last_tree_page.previous.is_some());
     let search_request = crate::tui::tree::remote::SearchFetch {
         generation: 1,
         revision: first.page.watermark,

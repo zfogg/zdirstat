@@ -94,8 +94,8 @@ pub(super) async fn tree_directory(
             sort,
             metric: request.metric,
             after: request.after,
-            before: None,
-            last: false,
+            before: request.before,
+            last: request.last,
             limit: request.limit,
         })
         .await?;
@@ -107,6 +107,8 @@ pub(super) async fn tree_directory(
         directory: page.directory.entry,
         children: page.children.into_iter().map(|item| item.entry).collect(),
         next: page.next,
+        previous: page.previous,
+        total: page.total,
     })
 }
 
