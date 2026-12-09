@@ -74,15 +74,22 @@ struct DirectoryView {
 }
 
 pub struct MapState {
+    scan_root: EntryId,
     root: EntryId,
     views: HashMap<EntryId, DirectoryView>,
-    promotions: Vec<(EntryId, EntryId)>,
+    promotions: Vec<BrowsePromotion>,
+}
+
+struct BrowsePromotion {
+    root: EntryId,
+    previous_view: EntryId,
 }
 
 impl MapState {
     pub fn new(snapshot: &Snapshot) -> Self {
         let root = snapshot.root().id;
         Self {
+            scan_root: root,
             root,
             views: HashMap::from([(root, DirectoryView::default())]),
             promotions: Vec::new(),
@@ -91,6 +98,13 @@ impl MapState {
 
     pub fn root(&self) -> EntryId {
         self.root
+    }
+
+    /// The effective browse root survives ordinary descent within the map.
+    pub fn browse_root(&self) -> EntryId {
+        self.promotions
+            .last()
+            .map_or(self.scan_root, |promotion| promotion.root)
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -164,17 +178,26 @@ impl MapState {
                 Some((directory.id, view))
             })
             .collect();
+        self.scan_root = after.root().id;
+        for promotion in std::mem::take(&mut self.promotions) {
+            let outer = self.browse_root();
+            let Some(root) = remap(promotion.root)
+                .filter(|root| root.id != outer && under(after, root.id, outer))
+            else {
+                break;
+            };
+            let previous_view = remap(promotion.previous_view)
+                .filter(|view| under(after, view.id, outer))
+                .map_or(outer, |view| view.id);
+            self.promotions.push(BrowsePromotion {
+                root: root.id,
+                previous_view,
+            });
+        }
+        if !under(after, self.root, self.browse_root()) {
+            self.root = self.browse_root();
+        }
         self.views.entry(self.root).or_default();
-        self.promotions = self
-            .promotions
-            .iter()
-            .filter_map(|&(from, to)| {
-                let from = remap(from)?;
-                let to = remap(to)?;
-                (from.id != to.id && to.path.starts_with(&from.path)).then_some((from.id, to.id))
-            })
-            .collect();
-        self.prune_promotions(after);
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -221,11 +244,13 @@ impl MapState {
     }
 
     pub fn back(&mut self, snapshot: &Snapshot) -> bool {
-        if let Some(&(from, to)) = self.promotions.last()
-            && to == self.root
-        {
-            self.promotions.pop();
-            return self.go_to_ancestor(snapshot, from);
+        if self.root == self.browse_root() {
+            let Some(previous) = self.promotions.pop() else {
+                return false;
+            };
+            self.root = previous.previous_view;
+            self.views.entry(self.root).or_default();
+            return true;
         }
         snapshot
             .entry(self.root)
@@ -234,13 +259,20 @@ impl MapState {
     }
 
     pub(super) fn promote(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
-        let previous = self.root;
-        let selection = self.selection();
-        if !self.open_directory(snapshot, id) {
+        if id == self.browse_root()
+            || !snapshot
+                .entry(id)
+                .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            || !under(snapshot, id, self.browse_root())
+        {
             return false;
         }
-        self.views.get_mut(&previous).unwrap().selected = selection;
-        self.promotions.push((previous, id));
+        self.promotions.push(BrowsePromotion {
+            root: id,
+            previous_view: self.root,
+        });
+        self.root = id;
+        self.views.entry(id).or_default();
         true
     }
 
@@ -248,7 +280,10 @@ impl MapState {
         let Some(entry) = snapshot.entry(id) else {
             return;
         };
-        self.root = snapshot.root().id;
+        if !under(snapshot, id, self.browse_root()) {
+            self.promotions.clear();
+        }
+        self.root = self.browse_root();
         if let Some(parent) = entry.parent {
             if entry.kind == EntryKind::Directory {
                 self.open_directory(snapshot, id);
@@ -257,10 +292,12 @@ impl MapState {
                 self.select(TileId::Entry(id));
             }
         }
-        self.prune_promotions(snapshot);
     }
 
     pub fn go_to_ancestor(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
+        if !under(snapshot, id, self.browse_root()) {
+            return false;
+        }
         let mut child = self.root;
         while let Some(parent) = snapshot.entry(child).and_then(|entry| entry.parent) {
             if parent == id {
@@ -269,7 +306,6 @@ impl MapState {
                     ..DirectoryView::default()
                 });
                 self.root = parent;
-                self.prune_promotions(snapshot);
                 return true;
             }
             child = parent;
@@ -277,20 +313,18 @@ impl MapState {
         false
     }
 
-    fn prune_promotions(&mut self, snapshot: &Snapshot) {
-        let root = snapshot.entry(self.root).unwrap();
-        self.promotions.retain(|(_, to)| {
-            snapshot
-                .entry(*to)
-                .is_some_and(|entry| root.path.starts_with(&entry.path))
-        });
-    }
-
     fn current(&mut self) -> &mut DirectoryView {
         self.views
             .get_mut(&self.root)
             .expect("current directory view")
     }
+}
+
+fn under(snapshot: &Snapshot, entry: EntryId, root: EntryId) -> bool {
+    snapshot
+        .entry(entry)
+        .zip(snapshot.entry(root))
+        .is_some_and(|(entry, root)| entry.path.starts_with(&root.path))
 }
 
 /// Bounds of the frontmost cells that a viewer can actually select. A fully

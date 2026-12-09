@@ -262,7 +262,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn prepare_types(&mut self) {
-        let root = self.state.root();
+        let root = self.state.browse_root();
         if !self.types_dirty
             && let Some(types) = &mut self.types
             && types.index().scope().root == root
@@ -481,7 +481,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         } else {
             "> "
         };
-        let root = self.snapshot.root();
+        let root = self.snapshot.entry(self.state.browse_root()).unwrap();
         let root_path = self.label(self.snapshot.display_path(root).as_os_str());
         if area.height == 1 {
             let (root_area, active_area) = if area.width >= 12 && root_path != path {
@@ -587,7 +587,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             self.draw_map(buf, &regions, colors, &mut painted);
-            if let Some(tree) = self.tree.states.get(&self.state.root())
+            if let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
@@ -762,6 +762,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let mut trail = vec![current];
         while let Some(entry) = trail
             .last()
+            .filter(|entry| entry.id != self.state.browse_root())
             .and_then(|entry| entry.parent)
             .and_then(|id| self.snapshot.entry(id))
         {
@@ -1016,6 +1017,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.label(path.file_name().unwrap_or(path.as_os_str()))
     }
 
+    fn selection_path(&self, entry: &Entry) -> String {
+        let scope = self.state.browse_root();
+        if scope != self.snapshot.root().id
+            && let Some(root) = self.snapshot.entry(scope)
+            && let Ok(relative) = entry.path.strip_prefix(&root.path)
+        {
+            if relative.as_os_str().is_empty() {
+                return ".".into();
+            }
+            return self.label(relative.as_os_str());
+        }
+        self.label(self.snapshot.display_path(entry).as_os_str())
+    }
+
     fn listed_entry(&self) -> Option<EntryId> {
         self.list
             .as_ref()
@@ -1084,9 +1099,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     fn details(&self) -> (String, Vec<String>) {
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
-            && let Some(state) = self.tree.states.get(&self.state.root())
+            && let Some(state) = self.tree.states.get(&self.state.browse_root())
         {
-            let path = self.label(self.snapshot.display_path(entry).as_os_str());
+            let path = self.selection_path(entry);
             let widget = TreeWidget {
                 state,
                 snapshot: &self.snapshot,
@@ -1106,10 +1121,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             && let Some(group) = evidence
             && let Some(parent) = self.snapshot.entry(id.parent)
         {
-            let path = format!(
-                "{} / Other items",
-                self.label(self.snapshot.display_path(parent).as_os_str())
-            );
+            let path = format!("{} / Other items", self.selection_path(parent));
             let mut info = vec![
                 format!(
                     "Apparent {} | Allocated {}",
@@ -1196,10 +1208,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         {
             info.push("Selection outside visible map".into());
         }
-        (
-            self.label(self.snapshot.display_path(entry).as_os_str()),
-            info,
-        )
+        (self.selection_path(entry), info)
     }
 }
 

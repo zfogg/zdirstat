@@ -36,6 +36,20 @@ fn id(snapshot: &Snapshot, path: &Path) -> EntryId {
         .id
 }
 
+fn screen(app: &mut MapApp<'_, TerminalMapSource>) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(WIDE.width, WIDE.height)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(WIDE.width))
+        .map(|line| line.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
 #[test]
 fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     let temp = tempfile::tempdir().unwrap();
@@ -98,6 +112,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
         Outcome::Redraw
     );
     assert_eq!(app.state().root(), nested_id);
+    assert_eq!(app.state().browse_root(), nested_id);
     assert_eq!(app.panels.focus(), Pane::Tree);
     assert_eq!(
         key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT),
@@ -107,13 +122,42 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(app.panels.focus(), Pane::Map);
     app.select(TileId::Entry(child_id));
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.state().root(), child_id);
+    assert_eq!(app.state().browse_root(), nested_id);
+    let rendering = screen(&mut app);
+    assert!(rendering[0].starts_with(&format!(
+        "Root {}",
+        escape_label(nested.as_os_str(), app.options.glyphs)
+    )));
+    assert_eq!(rendering[1].trim_end(), "> next");
+    assert!(!rendering[2].contains("middle"));
+    let updated = scanner
+        .scan(&root, Some(&source), |_| ControlFlow::Continue(()))
+        .unwrap();
+    app.replace_snapshot(Arc::new(updated));
+    assert_eq!(app.state().browse_root(), nested_id);
+    let rendering_after = screen(&mut app);
+    assert_eq!(rendering[0], rendering_after[0]);
+    assert_eq!(rendering[1], rendering_after[1]);
+    key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(app.state().root(), nested_id);
+    app.select(TileId::Entry(child_id));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(app.state().root(), child_id);
+    assert!(screen(&mut app)[0].starts_with(&format!(
+        "Root {}",
+        escape_label(child.as_os_str(), app.options.glyphs)
+    )));
     let (_, first_history) = app.switch_root(second.clone(), None).unwrap();
     app.select(TileId::Entry(id(&second, &other.join("folder"))));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(app.snapshot.root().path, other);
     assert_ne!(app.state().root(), second.root().id);
+    assert!(screen(&mut app)[0].starts_with(&format!(
+        "Root {}",
+        escape_label(other.join("folder").as_os_str(), app.options.glyphs)
+    )));
     app.switch_root(source.clone(), Some(first_history))
         .unwrap();
     app.sync_selection(&marks);
@@ -122,6 +166,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_eq!(app.state().root(), nested_id);
     key(&mut app, KeyCode::Char('['), KeyModifiers::CONTROL);
     assert_eq!(app.state().root(), source.root().id);
+    assert_eq!(app.state().browse_root(), source.root().id);
     assert_eq!(app.state().viewport(), original);
     assert_eq!(app.state().selection(), Some(TileId::Entry(keep_id)));
     assert!(app.flags.contains(&keep_id));

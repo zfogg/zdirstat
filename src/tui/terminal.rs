@@ -824,13 +824,20 @@ fn event_loop<R: FrameSource>(
                     || outcome == Outcome::Search =>
             {
                 if let Some(workspace) = &mut workspace {
-                    if workspace.search.is_none()
-                        && let (Some(client), Some(map)) = (&workspace.client, &app)
+                    if let (Some(client), Some(map)) = (&workspace.client, &app)
+                        && let Some(scope) = map
+                            .snapshot
+                            .entry(map.state.browse_root())
+                            .map(|entry| &entry.path)
+                        && (workspace.search.is_none()
+                            || !workspace.starts_in_search
+                                && workspace.search.as_ref().and_then(SearchPane::scope)
+                                    != Some(scope.as_path()))
                     {
                         let query = Query {
                             view: View::Search,
                             text: Default::default(),
-                            scope: Some(map.snapshot.root().path.clone()),
+                            scope: Some(scope.clone()),
                             metric: map.options.metric,
                             filters: Default::default(),
                         };

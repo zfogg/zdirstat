@@ -161,7 +161,7 @@ impl TreeHost {
 impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn tree_cursor(&self) -> Option<EntryId> {
         (self.panels.focus() == Pane::Tree)
-            .then(|| self.tree.states.get(&self.state.root())?.cursor())
+            .then(|| self.tree.states.get(&self.state.browse_root())?.cursor())
             .flatten()
     }
 
@@ -188,15 +188,19 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn prepare_tree(&mut self, page: usize) -> &mut TreeState {
-        self.tree
-            .prepare(&self.snapshot, self.state.root(), self.options.metric, page)
+        self.tree.prepare(
+            &self.snapshot,
+            self.state.browse_root(),
+            self.options.metric,
+            page,
+        )
     }
 
     pub(super) fn reveal_map_selection(&mut self, page: usize) {
         let Some(selection) = self.state.selection() else {
             return;
         };
-        let root = self.state.root();
+        let root = self.state.browse_root();
         if self.tree.revealed == Some((root, selection)) {
             return;
         }
@@ -237,9 +241,12 @@ impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn apply_tree(&mut self, action: TreeAction, page: usize) -> Outcome {
         self.tree.message = None;
         let snapshot = &self.snapshot;
-        let state = self
-            .tree
-            .prepare(snapshot, self.state.root(), self.options.metric, page);
+        let state = self.tree.prepare(
+            snapshot,
+            self.state.browse_root(),
+            self.options.metric,
+            page,
+        );
         match state.action(snapshot, action, page) {
             Ok(Some(PaneIntent::ToggleMark(MarkTarget::Entry(_))))
                 if self.input.workspace_available() =>

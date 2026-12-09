@@ -1,7 +1,7 @@
 use std::{
     io,
     num::NonZeroU16,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -201,6 +201,10 @@ pub(super) struct SearchPane {
 }
 
 impl SearchPane {
+    pub fn scope(&self) -> Option<&Path> {
+        self.view.query.scope.as_deref()
+    }
+
     pub fn open(
         backend: Box<dyn Backend>,
         query: Query,

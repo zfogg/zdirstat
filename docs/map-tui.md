@@ -42,7 +42,7 @@ Press **F2** to show or hide the tree above the map. Use **F8** and **Shift+Tab*
 
 Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and navigate the hierarchy, **Backspace** to select the parent, and **\*** or **_** to expand or collapse recursively. **s** cycles size, name, modification, and creation sort. **/** searches names and paths through collapsed branches. Add `glob:` to use the shared wildcard matcher. **n/N** cycle matches and **c** clears the search and restores the prior cursor and expansion.
 
-Tree navigation preserves the active browse root. Use **Shift+Enter** on a directory in the tree or map to browse that directory, and use the map's **Backspace** or **Ctrl+[** to return to the previous root and viewport. Modified Enter requires a terminal that distinguishes the modifiers.
+Tree navigation preserves the active browse root. Use **Shift+Enter** on a directory in the tree or map to set a new browse root. The Root header, tree, file types, and relative selection follow that root as you move around the map. At the promoted root, **Backspace** or **Ctrl+[** restores the prior root and viewport. Modified Enter requires a terminal that reports the modifiers.
 
 The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. The timestamp columns show whole seconds in UTC. **d** shows both byte metrics, coverage, and the entry's full native modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
