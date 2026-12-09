@@ -436,6 +436,15 @@ mod paged_host_races {
             Some(file_entry.id)
         );
         map.panels.set_focus(Pane::Tree);
+        let mut preview = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        preview.draw(|frame| map.draw(frame, 2.0).unwrap()).unwrap();
+        let (tree_row, _) = map
+            .painted
+            .tree_rows
+            .iter()
+            .find(|(_, id)| *id == file_entry.id)
+            .expect("painted stale tree row");
+        let tree_click = (tree_row.x, tree_row.y);
         let initial = frame(&snapshot, root_entry.id, 1);
         let mut req = request(root_entry.id);
         req.root = root.clone();
@@ -533,9 +542,20 @@ mod paged_host_races {
         });
         assert_eq!(state.marks, 0);
         assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+        events
+            .send(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: tree_click.0,
+                row: tree_click.1,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        let state = wait(&|state| state.processed_inputs >= 6);
+        assert!(state.active.is_none());
+        assert_eq!(state.marks, 0);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        let state = wait(&|state| state.processed_inputs >= 7 && state.marks == 1);
+        let state = wait(&|state| state.processed_inputs >= 8 && state.marks == 1);
         assert_eq!(state.active.as_ref(), Some(&file));
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
