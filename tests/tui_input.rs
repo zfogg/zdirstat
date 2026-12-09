@@ -175,6 +175,17 @@ fn map_and_config_commands_respect_the_focused_widget() {
     assert_eq!(input.resolve(f4, Context::Map), None);
     input.set_config_available(true);
     assert_eq!(input.resolve(f4, Context::Map), Some(Action::Config));
+    assert_eq!(input.key_label(Context::Map, Action::Config), "F4");
+    assert_eq!(input.key_label(Context::Map, Action::ToggleEntries), "e");
+    assert_eq!(input.key_label(Context::Map, Action::ToggleTree), "F2");
+    assert_eq!(
+        input.resolve(key(KeyCode::Tab), Context::Tree),
+        Some(Action::FocusNext)
+    );
+    assert_eq!(
+        input.resolve(key(KeyCode::BackTab), Context::Tree),
+        Some(Action::FocusPrevious)
+    );
     assert_eq!(input.resolve(f4, Context::Editor(Mode::Modeless)), None);
     for (c, action) in [
         ('/', Action::Filter),
@@ -206,6 +217,35 @@ fn map_and_config_commands_respect_the_focused_widget() {
     ] {
         assert_eq!(input.resolve(delete_file, context), None);
     }
+}
+
+#[test]
+fn pane_focus_sequences_use_shared_context_and_capabilities() {
+    let mut input = Input::new(true);
+    let prefix = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    for (key, direction) in [
+        ('h', Direction::Left),
+        ('j', Direction::Down),
+        ('k', Direction::Up),
+        ('l', Direction::Right),
+    ] {
+        assert_eq!(input.resolve(prefix, Context::Tree), None);
+        assert_eq!(
+            input.resolve(char_key(key), Context::Tree),
+            Some(Action::FocusPane(direction))
+        );
+    }
+    assert_eq!(input.resolve(prefix, Context::Tree), None);
+    assert_eq!(
+        input.resolve(char_key('h'), Context::Map),
+        Some(Action::Move(Direction::Left))
+    );
+
+    let f3 = key(KeyCode::F(3));
+    assert_eq!(input.resolve(f3, Context::Map), None);
+    input.set_types_available(true);
+    assert_eq!(input.resolve(f3, Context::Map), Some(Action::ToggleTypes));
+    assert_eq!(input.resolve(f3, Context::Editor(Mode::Insert)), None);
 }
 
 #[test]

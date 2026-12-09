@@ -1,6 +1,7 @@
 //! Read-only snapshot navigation and terminal presentation.
 
 mod cleanup;
+pub mod cleanup_job;
 pub mod cleanup_review;
 mod config;
 pub mod input;

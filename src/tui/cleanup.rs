@@ -1,11 +1,4 @@
-use std::{
-    collections::HashSet,
-    io,
-    ops::ControlFlow,
-    path::Path,
-    sync::{Arc, mpsc},
-    thread,
-};
+use std::{collections::HashSet, io, ops::ControlFlow, path::Path, sync::Arc};
 
 use crossterm::event::Event;
 use ratatui::{
@@ -33,31 +26,10 @@ use crate::{
 
 use super::{
     Direction, Outcome,
+    cleanup_job::CleanupJob as Job,
     input::{Action, Context, Input, ShortcutHelp},
     widgets::path_header,
 };
-
-pub(super) struct Job<T>(mpsc::Receiver<T>);
-
-impl<T: Send + 'static> Job<T> {
-    pub fn start(work: impl FnOnce() -> T + Send + 'static) -> io::Result<Self> {
-        let (send, receive) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("zdirstat-view".into())
-            .spawn(move || {
-                let _ = send.send(work());
-            })?;
-        Ok(Self(receive))
-    }
-
-    pub fn poll(&self) -> io::Result<Option<T>> {
-        match self.0.try_recv() {
-            Ok(result) => Ok(Some(result)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(error) => Err(io::Error::other(error)),
-        }
-    }
-}
 
 pub(super) fn toggle_path(
     selection: &mut CleanupSelection,
@@ -532,7 +504,7 @@ fn escaped_lines(value: &str, glyphs: Glyphs) -> String {
 }
 
 enum ReviewState {
-    Planning(Job<(CleanupPlan, CleanupPlan)>),
+    Planning(Job<CleanupPlan>),
     Ready,
     Executing(Job<Execution>),
 }
@@ -559,12 +531,9 @@ impl Review {
         vim: bool,
     ) -> io::Result<Self> {
         let source = snapshot.clone();
-        let work = Job::start(move || {
-            let plan = |mode| match (&source, local) {
-                (Some(source), false) => selection.preview_indexed(source, mode),
-                _ => selection.plan(source.as_deref(), mode),
-            };
-            (plan(CleanupMode::Trash), plan(CleanupMode::Permanent))
+        let work = Job::start(move || match (&source, local) {
+            (Some(source), false) => selection.preview_indexed(source, CleanupMode::Trash),
+            _ => selection.plan(source.as_deref(), CleanupMode::Trash),
         })?;
         Ok(Self {
             snapshot,
@@ -583,14 +552,10 @@ impl Review {
     ) -> io::Result<(bool, Option<Arc<Snapshot>>)> {
         match &self.state {
             ReviewState::Planning(work) => {
-                let Some((trash, permanent)) = work.poll()? else {
+                let Some(plan) = work.poll()? else {
                     return Ok((false, None));
                 };
-                self.view = Some(super::cleanup_review::CleanupReview::new(
-                    trash,
-                    permanent,
-                    CleanupMode::Trash,
-                ));
+                self.view = Some(super::cleanup_review::CleanupReview::new(plan));
                 self.state = ReviewState::Ready;
                 Ok((true, None))
             }

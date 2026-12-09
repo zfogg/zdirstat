@@ -5,8 +5,11 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::Style,
+    text::Line,
     widgets::{Clear, Paragraph, Widget, Wrap},
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     cleanup::{CleanupMode, CleanupPlan, CleanupResults, CleanupTarget, ConfirmedCleanup},
@@ -27,10 +30,7 @@ pub enum ReviewEvent {
 }
 
 pub struct CleanupReview {
-    // Both plans are captured from the same selection and snapshot when review
-    // opens. Changing mode never adds targets from a more recent revision.
-    trash: Option<CleanupPlan>,
-    permanent: Option<CleanupPlan>,
+    plan: Option<CleanupPlan>,
     mode: CleanupMode,
     editor: Option<LineEditor>,
     results: Option<CleanupResults>,
@@ -38,13 +38,21 @@ pub struct CleanupReview {
     scroll: usize,
     limit: usize,
     page: usize,
+    display: Option<ReviewLines>,
+}
+
+struct ReviewLines {
+    width: u16,
+    glyphs: Glyphs,
+    title: String,
+    rows: Vec<String>,
 }
 
 impl CleanupReview {
-    pub fn new(trash: CleanupPlan, permanent: CleanupPlan, mode: CleanupMode) -> Self {
+    pub fn new(plan: CleanupPlan) -> Self {
+        let mode = plan.mode();
         Self {
-            trash: Some(trash),
-            permanent: Some(permanent),
+            plan: Some(plan),
             mode,
             editor: None,
             results: None,
@@ -52,15 +60,18 @@ impl CleanupReview {
             scroll: 0,
             limit: 0,
             page: 1,
+            display: None,
         }
     }
 
     pub fn context(&self) -> Context {
-        self.editor
-            .as_ref()
-            .map_or(Context::CleanupReview, |editor| {
-                Context::Editor(editor.mode())
-            })
+        if let Some(editor) = &self.editor {
+            Context::Editor(editor.mode())
+        } else if self.results.is_some() {
+            Context::CleanupResults
+        } else {
+            Context::CleanupReview
+        }
     }
 
     pub fn set_vim(&mut self, enabled: bool) {
@@ -69,27 +80,17 @@ impl CleanupReview {
         }
     }
 
-    fn plan_slot(&mut self) -> &mut Option<CleanupPlan> {
-        match self.mode {
-            CleanupMode::Trash => &mut self.trash,
-            CleanupMode::Permanent => &mut self.permanent,
-        }
-    }
-
     pub fn plan(&self) -> Option<&CleanupPlan> {
-        match self.mode {
-            CleanupMode::Trash => self.trash.as_ref(),
-            CleanupMode::Permanent => self.permanent.as_ref(),
-        }
+        self.plan.as_ref()
     }
 
     pub fn finish(&mut self, results: CleanupResults) {
-        self.trash = None;
-        self.permanent = None;
+        self.plan = None;
         self.editor = None;
         self.results = Some(results);
         self.scroll = 0;
         self.limit = 0;
+        self.display = None;
     }
 
     pub fn event(&mut self, input: &mut Input, event: &Event) -> ReviewEvent {
@@ -109,21 +110,18 @@ impl CleanupReview {
             match action {
                 Some(Action::Activate) => {
                     let phrase = editor.text().to_owned();
-                    let slot = self.plan_slot();
-                    let Some(plan) = slot.take() else {
+                    let Some(plan) = self.plan.take() else {
                         return ReviewEvent::Wait;
                     };
                     match plan.confirm(&phrase) {
                         Ok(confirmed) => {
                             self.editor = None;
-                            self.trash = None;
-                            self.permanent = None;
                             self.message = None;
                             input.clear();
                             return ReviewEvent::Confirmed(confirmed);
                         }
                         Err(plan) => {
-                            *slot = Some(plan);
+                            self.plan = Some(plan);
                             self.message = Some("Confirmation phrase does not match");
                         }
                     }
@@ -149,8 +147,10 @@ impl CleanupReview {
                 } else {
                     CleanupMode::Permanent
                 };
+                self.plan = self.plan.take().map(|plan| plan.with_mode(self.mode));
                 self.scroll = 0;
                 self.message = None;
+                self.display = None;
             }
             Some(Action::Activate)
                 if self
@@ -178,6 +178,45 @@ impl CleanupReview {
         }
         Clear.render(area, buf);
         buf.set_style(area, style);
+        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        let cached = self.display.take();
+        if self.editor.is_some() {
+            let (title, lines) = self.content(glyphs);
+            render_title(&title, area, buf, style);
+            Paragraph::new(lines.join("\n"))
+                .style(style)
+                .wrap(Wrap { trim: false })
+                .render(body, buf);
+            self.display = cached;
+            return;
+        }
+        let display = cached
+            .filter(|display| display.width == area.width && display.glyphs == glyphs)
+            .unwrap_or_else(|| {
+                let (title, rows) = self.content(glyphs);
+                ReviewLines {
+                    width: area.width,
+                    glyphs,
+                    title,
+                    rows: wrap_rows(rows, usize::from(area.width)),
+                }
+            });
+        render_title(&display.title, area, buf, style);
+        self.page = usize::from(body.height).max(1);
+        self.limit = display.rows.len().saturating_sub(self.page);
+        self.scroll = self.scroll.min(self.limit);
+        let visible = display
+            .rows
+            .iter()
+            .skip(self.scroll)
+            .take(self.page)
+            .map(|line| Line::raw(line.as_str()))
+            .collect::<Vec<_>>();
+        Paragraph::new(visible).style(style).render(body, buf);
+        self.display = Some(display);
+    }
+
+    fn content(&self, glyphs: Glyphs) -> (String, Vec<String>) {
         let title = match self.mode {
             CleanupMode::Trash => "Trash",
             CleanupMode::Permanent => "Permanent deletion",
@@ -243,26 +282,33 @@ impl CleanupReview {
         if let Some(message) = self.message {
             lines.insert(0, message.into());
         }
-        Paragraph::new(header)
-            .style(style)
-            .render(Rect::new(area.x, area.y, area.width, 1), buf);
-        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-        self.page = usize::from(body.height).max(1);
-        self.limit = lines.len().saturating_sub(1);
-        self.scroll = self.scroll.min(self.limit);
-        Paragraph::new(
-            lines
-                .iter()
-                .skip(self.scroll)
-                .take(self.page)
-                .map(|line| line.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .style(style)
-        .wrap(Wrap { trim: false })
-        .render(body, buf);
+        (header, lines)
     }
+}
+
+fn render_title(title: &str, area: Rect, buf: &mut Buffer, style: Style) {
+    Line::raw(title)
+        .style(style)
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+}
+
+fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in lines {
+        let mut cells = 0;
+        let mut start = 0;
+        for (offset, grapheme) in line.grapheme_indices(true) {
+            let next = grapheme.width();
+            if cells + next > width && offset > start {
+                rows.push(line[start..offset].to_owned());
+                start = offset;
+                cells = 0;
+            }
+            cells += next;
+        }
+        rows.push(line[start..].to_owned());
+    }
+    rows
 }
 
 fn target(target: &CleanupTarget, glyphs: Glyphs) -> String {

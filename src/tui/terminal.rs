@@ -19,7 +19,8 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, MapState, Options, Outcome, TerminalMapSource,
-    cleanup::{Candidates, Job, Review, flagged_ids, toggle_path},
+    cleanup::{Candidates, Review, flagged_ids, toggle_path},
+    cleanup_job::CleanupJob as Job,
     config::ConfigView,
     input::{Action, Context, Input},
     live::{LiveFeed, LiveView},

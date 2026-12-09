@@ -461,10 +461,14 @@ impl<R: FrameSource> MapApp<'_, R> {
                 if !self.state.go_to_ancestor(&self.snapshot, id) {
                     return Outcome::Wait;
                 }
+                self.panels.set_focus(Pane::Map);
                 self.overlay = None;
                 self.close_list();
             }
-            Hit::Open(id) => return self.open(id),
+            Hit::Open(id) => {
+                self.panels.set_focus(Pane::Map);
+                return self.open(id);
+            }
             Hit::Row(id) => {
                 let Some(list) = &mut self.list else {
                     return Outcome::Wait;
