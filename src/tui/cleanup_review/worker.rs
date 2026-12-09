@@ -1633,6 +1633,145 @@ mod tests {
         exercise_gap(true).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_root_gap_after_mutation_keeps_result_and_stops_docker() {
+        use crate::tui::cleanup_review::IndexedReviewHost;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        let revision = read.watermark();
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        marks
+            .append(
+                &root,
+                revision,
+                &[SelectionMark {
+                    path: entry.path,
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        drop(read);
+        let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered_refresh = entered.clone();
+        let barrier_refresh = barrier.clone();
+        let docker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let docker_capture = docker_calls.clone();
+        let worker = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            marks,
+            root_identity: root_entry.object,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image("single-gap")]),
+            expected_docker: 1,
+            engine: DockerEngine::default(),
+            refresh: Box::new(move |_| {
+                entered_refresh.notify_one();
+                barrier_refresh.wait();
+                Ok(())
+            }),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: Some(Box::new(move |_| {
+                docker_capture.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::cleanup::CleanupOutcome::Removed
+            })),
+            test_probe: None,
+        })
+        .unwrap();
+        let mut host = IndexedReviewHost::with_initial_mode(worker, Some(CleanupMode::Permanent));
+        let mut input = Input::new(false);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                host.poll();
+                if host
+                    .terminal_test_state()
+                    .is_some_and(|state| state.0 && state.1 == CleanupMode::Permanent && !state.2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for event in [
+            key(KeyCode::Enter),
+            key(KeyCode::Char('y')),
+            key(KeyCode::Enter),
+            Event::Paste("DELETE PERMANENTLY".into()),
+            key(KeyCode::Enter),
+        ] {
+            host.event(&mut input, &event);
+        }
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert!(!file.exists());
+        assert!(host.invalidate_scope(&mut input));
+        barrier.wait();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                host.poll();
+                if host.context() == crate::tui::input::Context::IndexedCleanupResults
+                    && host.terminal_test_state().is_some_and(|state| state.0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("single-root result page remains available");
+        let area = ratatui::layout::Rect::new(0, 0, 120, 25);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        host.draw(
+            area,
+            &mut buffer,
+            ratatui::style::Style::default(),
+            crate::map::Glyphs::Ascii,
+        );
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("Removed"));
+        assert_eq!(docker_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        host.event(&mut input, &key(KeyCode::Esc));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                host.poll();
+                if host.terminal_test_closed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
     async fn exercise_gap(after_first_root: bool) {
         use crate::tui::cleanup_review::{IndexedReviewHost, IndexedReviewHostEvent};
         struct Roots(Vec<PathBuf>);

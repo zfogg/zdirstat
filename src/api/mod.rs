@@ -430,4 +430,67 @@ mod root_status_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         server.abort();
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_reconcile_accepts_only_verbatim_spelling_of_configured_root() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+        let temp = tempfile::tempdir().unwrap();
+        let native = std::fs::canonicalize(temp.path()).unwrap();
+        let configured = dunce::canonicalize(temp.path()).unwrap();
+        assert_ne!(native, configured);
+        let status = Status {
+            pid: 1,
+            watermark: Revision(1),
+            progress: Vec::new(),
+            roots: vec![RootStatus {
+                root: configured.clone(),
+                configured: Some(true),
+                revision: Revision(1),
+                reference_at: None,
+            }],
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v1/status",
+                get(move || {
+                    let status = status.clone();
+                    async move { Json(status) }
+                }),
+            )
+            .route(
+                "/v1/reconcile",
+                post(move |Json(request): Json<ReconcileRequest>| {
+                    let requests = requests.clone();
+                    async move {
+                        requests.lock().unwrap().push(request.root);
+                        Json(ReconcileReply::Complete)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        assert!(client.reconcile_after_mutation(&native).await.is_err());
+        client
+            .reconcile_after_local_mutation(&native)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .reconcile_after_local_mutation(&native.join("unrelated"))
+                .await
+                .is_err()
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![configured]);
+        server.abort();
+    }
 }

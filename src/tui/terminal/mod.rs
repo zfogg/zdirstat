@@ -1782,10 +1782,10 @@ fn run_indexed_inner(
         return Err("local file actions require a loopback indexed endpoint".into());
     }
     let mut authorized_paths = trusted_cleanup_roots;
-    if let Some(root) = &local_cleanup_root {
-        if !authorized_paths.contains(root) {
-            authorized_paths.push(root.clone());
-        }
+    if let Some(root) = &local_cleanup_root
+        && !authorized_paths.contains(root)
+    {
+        authorized_paths.push(root.clone());
     }
     let trusted_cleanup_roots = authorized_paths
         .iter()
