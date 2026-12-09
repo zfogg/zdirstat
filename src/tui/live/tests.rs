@@ -438,7 +438,7 @@ async fn evicted_paged_baseline_enters_unresolved_recovery() {
     .await
     .unwrap();
     let initial = frame.clone();
-    for _ in 0..16 {
+    for page_index in 0..16 {
         feed.update_interest(
             root.clone(),
             frame.page.watermark,
@@ -458,7 +458,10 @@ async fn evicted_paged_baseline_enters_unresolved_recovery() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let view = feed.view.borrow().clone();
+            panic!("page {page_index}: interest replay timed out: {error}; displayed={:?}; observed={:?}; ready={:?}; token={:?}; connected={}; refreshing={}; problem={:?}; transition={:?}; pending_stage={}", frame.request, view.observed, view.interest_ready, feed.interest_token(), view.connected, view.refreshing, view.problem, view.transition_revision, feed.stage_pending())
+        });
         let mut next = frame.request.clone();
         next.after = Some(frame.page.next.expect("more pages in fixture"));
         feed.navigate(next.clone());

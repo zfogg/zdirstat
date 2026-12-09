@@ -460,11 +460,17 @@ async fn status(State(api): State<Api>) -> Result<Json<Status>, Failure> {
         .collect();
     let status = api
         .read(move |read| {
-            let paths: BTreeSet<_> = read.roots()?.into_iter().chain(configured).collect();
+            let configured: BTreeSet<_> = configured.into_iter().collect();
+            let paths: BTreeSet<_> = read
+                .roots()?
+                .into_iter()
+                .chain(configured.iter().cloned())
+                .collect();
             let roots = paths
                 .into_iter()
                 .map(|root| {
                     Ok(RootStatus {
+                        configured: Some(configured.contains(&root)),
                         revision: read.root_revision(&root)?,
                         reference_at: read.root_reference(&root)?,
                         root,

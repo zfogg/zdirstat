@@ -435,11 +435,12 @@ impl IndexedReview {
     pub(super) fn resolved_root(&self) -> Option<&Path> {
         self.resolved_root.as_deref()
     }
-    pub(super) fn source_endpoint(&self) -> Option<String> {
-        self.evidence
-            .source
-            .as_ref()
-            .map(|(client, _)| client.endpoint())
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        match (&self.evidence.source, &other.evidence.source) {
+            (Some((left, _)), Some((right, _))) => left.same_source(right),
+            (None, None) => true,
+            _ => false,
+        }
     }
     pub(super) fn accept_validated(self) -> ConfirmedIndexedReview {
         ConfirmedIndexedReview(self)
@@ -1703,6 +1704,25 @@ impl ConfirmedIndexedReview {
             })
         {
             return Err(error("indexed selection is unresolved").into());
+        }
+        let status = tokio::select! {
+            biased;
+            _ = &mut signal => return Err(io::Error::new(io::ErrorKind::Interrupted, "cleanup review cancelled").into()),
+            status = client.status() => status?,
+        };
+        check_cancelled(cancelled)?;
+        let root = self
+            .0
+            .evidence
+            .root
+            .as_ref()
+            .ok_or_else(|| error("indexed root is unavailable"))?;
+        if status.watermark != page.watermark
+            || !status.roots.iter().any(|registered| {
+                registered.configured == Some(true) && registered.root == root.path
+            })
+        {
+            return Err(error("indexed root is not an exact configured refresh scope").into());
         }
         Ok(page.watermark)
     }
