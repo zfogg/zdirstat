@@ -136,6 +136,53 @@ pub(super) async fn tree_directory(
     })
 }
 
+/// Find a page starting at a still-existing direct child without assuming an
+/// unloaded page means that the child was deleted.
+pub(super) async fn seek_child(
+    client: &Client,
+    root: &std::path::Path,
+    directory: EntryId,
+    selected: EntryId,
+    revision: Revision,
+) -> Result<Option<DirectoryRequest>, FrameError> {
+    let result = client
+        .query(&QueryRequest {
+            root: root.to_path_buf(),
+            watermark: Some(revision),
+            query: Query::Entry { id: selected },
+        })
+        .await?;
+    let Some(entry) = result
+        .entries
+        .into_iter()
+        .find(|item| item.entry.id == selected)
+    else {
+        return Ok(None);
+    };
+    if entry.entry.parent != Some(directory) {
+        return Ok(None);
+    }
+    let preceding = client
+        .directory(&DirectoryRequest {
+            root: root.to_path_buf(),
+            directory: Some(directory),
+            after: None,
+            before: Some(selected),
+            limit: 1,
+            watermark: Some(revision),
+        })
+        .await?;
+    let after = preceding.children.last().map(|item| item.entry.id);
+    Ok(Some(DirectoryRequest {
+        root: root.to_path_buf(),
+        directory: Some(directory),
+        after,
+        before: None,
+        limit: 256,
+        watermark: None,
+    }))
+}
+
 /// Resolve a bounded result window, replaying cursor pages when needed.
 pub(super) async fn tree_search(
     client: &Client,
