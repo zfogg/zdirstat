@@ -3,6 +3,8 @@
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
 mod queries;
+mod replay;
+pub(crate) mod staging;
 mod storage;
 mod writer;
 
@@ -420,7 +422,11 @@ impl Index {
             previous.as_ref(),
             &ancestors,
             worker_limit,
-            false,
+            Some(
+                self.database
+                    .parent()
+                    .ok_or(Error::Invalid("index has no staging directory"))?,
+            ),
             |event| {
                 scan_bytes += match &event {
                     ScanEvent::Observed(observation) => observation.path.as_os_str().len(),

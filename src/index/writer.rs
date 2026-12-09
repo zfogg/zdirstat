@@ -189,11 +189,7 @@ pub(super) fn commit<'a>(
             .build()
             .execute(&tx)?;
     }
-    InsertCommit::builder()
-        .revision(next)
-        .data(&encode_payload("commit journal", &journal)?)
-        .build()
-        .execute(&tx)?;
+    super::replay::write(&tx, next, &journal)?;
     let result = commit_record(revision, journal)?;
     tx.commit()?;
     Ok((Some(result), rejected))
