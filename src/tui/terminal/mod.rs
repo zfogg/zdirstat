@@ -3579,6 +3579,8 @@ where
                     let entry = snapshot.entry(selected).cloned();
                     let same_root = app.as_ref().is_some_and(|map| {
                         map.snapshot.root().path == root && map.revision == Some(revision)
+                    }) && entry.as_ref().is_none_or(|item| {
+                        item.kind != crate::snapshot::EntryKind::Directory || item.parent.is_none()
                     });
                     if let (true, Some(entry), Some(client)) =
                         (same_root, entry.clone(), workspace.client.clone())
