@@ -1,0 +1,217 @@
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use zdirstat::{
+    index::{EntryDelta, IndexedEntry, Revision},
+    snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, ObjectId},
+    tui::paged_projection::PagedProjection,
+};
+
+fn indexed(root: &Path, id: u64, parent: Option<u64>) -> IndexedEntry {
+    let directory = parent.is_none();
+    let path = if directory {
+        root.to_owned()
+    } else {
+        root.join(format!("entry-{id:04}"))
+    };
+    let bytes = ByteSizes {
+        apparent: Bytes::Known(id),
+        allocated: Bytes::Known(id),
+    };
+    IndexedEntry {
+        entry: Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path,
+            kind: if directory {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            object: Some(ObjectId {
+                volume: 1,
+                file: id.into(),
+            }),
+            observed_bytes: bytes,
+            subtree_bytes: bytes,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Complete,
+            stale: false,
+        },
+        links: Some(1),
+        direct_coverage: Coverage::Complete,
+        newest_file_mtime: None,
+        earliest_file_birth: None,
+    }
+}
+fn setup() -> (TempDir, PathBuf, PagedProjection) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let page = (2..258).map(|id| indexed(&root, id, Some(1))).collect();
+    let projection = PagedProjection::new(
+        temp.path(),
+        root.clone(),
+        Revision(1),
+        EntryId(1),
+        page,
+        vec![indexed(&root, 1, None)],
+    )
+    .unwrap();
+    (temp, root, projection)
+}
+fn commit(projection: &mut PagedProjection, revision: u64, root: &Path, deltas: &[EntryDelta]) {
+    let mut tx = projection.begin(Revision(revision)).unwrap();
+    tx.begin_root(root).unwrap();
+    for delta in deltas {
+        tx.push(delta).unwrap();
+    }
+    tx.end_root().unwrap();
+    tx.finish().unwrap();
+}
+fn put(entry: IndexedEntry) -> EntryDelta {
+    EntryDelta::Upsert(Box::new(entry))
+}
+
+#[test]
+fn off_page_insert_delete_move_and_reorder_invalidate_bounded_page() {
+    let (_temp, root, mut projection) = setup();
+    let mut changed = indexed(&root, 2, Some(1));
+    changed.entry.subtree_bytes.apparent = Bytes::Known(9999);
+    let mut moved = indexed(&root, 3, Some(1));
+    moved.entry.path = root.join("moved");
+    commit(
+        &mut projection,
+        2,
+        &root,
+        &[
+            put(indexed(&root, 301, Some(1))),
+            EntryDelta::Remove(EntryId(299)),
+            put(changed.clone()),
+            put(moved),
+        ],
+    );
+    assert!(projection.page_dirty());
+    assert_eq!(projection.entry(EntryId(2)), Some(&changed));
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == EntryId(3) && change.moved && !change.replaced)
+    );
+    assert_eq!(projection.revision(), Revision(2));
+}
+
+#[test]
+fn disappearance_and_replacement_survive_coalesced_frames() {
+    let (_temp, root, mut projection) = setup();
+    commit(&mut projection, 2, &root, &[EntryDelta::Remove(EntryId(2))]);
+    let mut replacement = indexed(&root, 2, Some(1));
+    replacement.entry.object = Some(ObjectId {
+        volume: 1,
+        file: 777,
+    });
+    commit(&mut projection, 3, &root, &[put(replacement)]);
+    let change = projection
+        .identity_changes()
+        .into_iter()
+        .find(|change| change.id == EntryId(2))
+        .unwrap();
+    assert!(change.disappeared && change.replaced);
+    assert!(projection.verified_entry(EntryId(2)).is_none());
+    projection.acknowledge_identity_changes();
+    assert!(projection.verified_entry(EntryId(2)).is_none());
+}
+
+#[test]
+fn rejected_streams_roll_back_and_unrelated_roots_do_not_dirty() {
+    let (_temp, root, mut projection) = setup();
+    assert!(projection.begin(Revision(3)).is_err());
+    {
+        let mut tx = projection.begin(Revision(2)).unwrap();
+        tx.begin_root(&root).unwrap();
+        tx.push(&EntryDelta::Remove(EntryId(2))).unwrap();
+        assert!(tx.push(&EntryDelta::Remove(EntryId(2))).is_err());
+        assert!(tx.finish().is_err());
+    }
+    assert_eq!(projection.revision(), Revision(1));
+    assert!(!projection.page_dirty());
+    assert!(projection.entry(EntryId(2)).is_some());
+    let other = root.with_file_name("other");
+    commit(
+        &mut projection,
+        2,
+        &other,
+        &[put(indexed(&other, 300, Some(1)))],
+    );
+    assert_eq!(projection.revision(), Revision(2));
+    assert!(!projection.page_dirty());
+    {
+        let mut tx = projection.begin(Revision(3)).unwrap();
+        tx.begin_root(&root).unwrap();
+        assert!(tx.push(&put(indexed(&other, 300, Some(1)))).is_err());
+    }
+    assert_eq!(projection.revision(), Revision(2));
+}
+
+#[test]
+fn aborted_revision_can_replay_after_interest_change() {
+    let (temp, root, mut projection) = setup();
+    {
+        let mut tx = projection.begin(Revision(2)).unwrap();
+        tx.begin_root(&root).unwrap();
+        tx.push(&EntryDelta::Remove(EntryId(2))).unwrap();
+        // Dropping an incomplete transaction is the host's cancellation path.
+    }
+    assert_eq!(projection.revision(), Revision(1));
+    assert!(projection.entry(EntryId(2)).is_some());
+    let newly_focused = indexed(&root, 299, Some(1));
+    let page = (2..258).map(|id| indexed(&root, id, Some(1))).collect();
+    let mut replacement = PagedProjection::new(
+        temp.path(),
+        root.clone(),
+        Revision(1),
+        EntryId(1),
+        page,
+        vec![indexed(&root, 1, None), newly_focused],
+    )
+    .unwrap();
+    commit(
+        &mut replacement,
+        2,
+        &root,
+        &[
+            EntryDelta::Remove(EntryId(2)),
+            EntryDelta::Remove(EntryId(299)),
+        ],
+    );
+    assert!(
+        replacement
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == EntryId(299) && change.disappeared)
+    );
+}
+
+#[test]
+fn large_revision_is_streamed_and_rolls_back_on_invalid_end() {
+    let (_temp, root, mut projection) = setup();
+    let start = std::time::Instant::now();
+    let mut tx = projection.begin(Revision(2)).unwrap();
+    tx.begin_root(&root).unwrap();
+    for id in 300..10_300 {
+        tx.push(&put(indexed(&root, id, Some(1)))).unwrap();
+    }
+    tx.end_root().unwrap();
+    tx.finish().unwrap();
+    eprintln!("10,000 streamed events staged in {:?}", start.elapsed());
+    assert!(projection.page_dirty());
+    assert_eq!(projection.revision(), Revision(2));
+    let mut tx = projection.begin(Revision(3)).unwrap();
+    tx.begin_root(&root).unwrap();
+    tx.push(&EntryDelta::Remove(EntryId(2))).unwrap();
+    assert!(tx.finish().is_err());
+    assert!(projection.entry(EntryId(2)).is_some());
+    assert_eq!(projection.revision(), Revision(2));
+}
