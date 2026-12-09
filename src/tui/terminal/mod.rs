@@ -68,6 +68,8 @@ mod tests;
 mod saved_sources;
 mod source_proofs;
 mod type_marks;
+#[allow(dead_code, reason = "Replay is not yet connected to cleanup review")]
+mod type_replay;
 
 #[derive(Default)]
 struct Workspace {
