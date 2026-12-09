@@ -22,8 +22,8 @@ pub use indexed_docker::{
 };
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
-    IndexedEvidence, IndexedEvidenceError, IndexedMarks, IndexedNameState, IndexedReview,
-    NativeCleanupRoot,
+    IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
+    IndexedReview, NativeCleanupRoot,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -137,6 +137,7 @@ impl CleanupSelection {
             mode,
             rows,
             filesystem_estimate,
+            read_only: false,
         }
     }
 }
@@ -179,6 +180,7 @@ pub struct CleanupPlan {
     mode: CleanupMode,
     rows: Vec<CleanupRow>,
     filesystem_estimate: Bytes,
+    read_only: bool,
 }
 
 impl CleanupPlan {
@@ -196,6 +198,9 @@ impl CleanupPlan {
         self.mode = mode;
         for row in &mut self.rows {
             row.apply_mode(mode);
+            if self.read_only && row.blocked.is_none() {
+                row.blocked = Some("read-only preview; execution unavailable");
+            }
         }
         self
     }
@@ -206,9 +211,22 @@ impl CleanupPlan {
         self.filesystem_estimate
     }
 
+    /// Keep every selected row visible while permanently disabling execution
+    /// for this plan, including after switching cleanup modes.
+    pub fn into_read_only_preview(mut self) -> Self {
+        self.read_only = true;
+        for row in &mut self.rows {
+            if row.blocked.is_none() {
+                row.blocked = Some("read-only preview; execution unavailable");
+            }
+        }
+        self
+    }
+
     pub fn confirm(self, input: &str) -> Result<ConfirmedCleanup, Self> {
-        let accepted =
-            input == self.mode.confirmation() && self.rows.iter().any(|row| row.blocked.is_none());
+        let accepted = !self.read_only
+            && input == self.mode.confirmation()
+            && self.rows.iter().any(|row| row.blocked.is_none());
         instrumentation::confirmation(self.mode, accepted, input.is_empty());
         if accepted {
             Ok(ConfirmedCleanup(self))

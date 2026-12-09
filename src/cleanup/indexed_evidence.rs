@@ -52,6 +52,15 @@ impl NativeCleanupRoot {
 }
 
 const PAGE_LIMIT: usize = 512;
+const MAX_REASONS_PER_PATH: usize = 32;
+const MAX_REASON_BYTES: usize = 1024;
+
+/// One path and its original selection reasons for a bounded append.
+#[derive(Debug, Clone)]
+pub struct IndexedMarkWithReasons {
+    pub mark: SelectionMark,
+    pub reasons: Vec<String>,
+}
 
 /// Disk-backed union of marks from paged sources at one root and revision.
 ///
@@ -82,7 +91,8 @@ impl IndexedMarks {
         let connection = Connection::open(&file).map_err(database)?;
         connection.execute_batch(
             "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL);
-             CREATE TABLE type_entries (id BLOB PRIMARY KEY, path BLOB UNIQUE NOT NULL);",
+             CREATE TABLE type_entries (id BLOB PRIMARY KEY, path BLOB UNIQUE NOT NULL);
+             CREATE TABLE mark_reasons (path BLOB NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(path, reason));",
         ).map_err(database)?;
         Ok(Self {
             connection,
@@ -115,6 +125,50 @@ impl IndexedMarks {
         if page.entries.len() > PAGE_LIMIT {
             return Err(error("mark page exceeds the limit"));
         }
+        self.append_type_inner(root, page, None)
+    }
+
+    /// Preserve the reason shared by one bounded Types page.
+    pub fn append_type_members_with_reason(
+        &mut self,
+        root: &Path,
+        page: &crate::api::TypeMembers,
+        reason: &str,
+    ) -> io::Result<()> {
+        if reason.is_empty() || reason.len() > MAX_REASON_BYTES || page.entries.len() > PAGE_LIMIT {
+            return Err(error("invalid Types reason page"));
+        }
+        let reasons = vec![vec![reason.to_owned()]; page.entries.len()];
+        self.append_type_members_with_reasons(root, page, &reasons)
+    }
+
+    /// Add per-member reasons while retaining Types ID/path validation.
+    pub fn append_type_members_with_reasons(
+        &mut self,
+        root: &Path,
+        page: &crate::api::TypeMembers,
+        reasons: &[Vec<String>],
+    ) -> io::Result<()> {
+        if page.entries.len() > PAGE_LIMIT || reasons.len() != page.entries.len() {
+            return Err(error("invalid Types reason page"));
+        }
+        if reasons.iter().any(|items| {
+            items.len() > MAX_REASONS_PER_PATH
+                || items
+                    .iter()
+                    .any(|reason| reason.is_empty() || reason.len() > MAX_REASON_BYTES)
+        }) {
+            return Err(error("invalid selection reasons"));
+        }
+        self.append_type_inner(root, page, Some(reasons))
+    }
+
+    fn append_type_inner(
+        &mut self,
+        root: &Path,
+        page: &crate::api::TypeMembers,
+        reasons: Option<&[Vec<String>]>,
+    ) -> io::Result<()> {
         let marks: Vec<_> = page
             .entries
             .iter()
@@ -133,7 +187,7 @@ impl IndexedMarks {
             .iter()
             .map(|member| member.indexed.entry.id)
             .collect();
-        self.append_inner(root, page.watermark, &marks, Some(&ids))
+        self.append_inner(root, page.watermark, &marks, Some(&ids), reasons)
     }
 
     /// Add one bounded source page atomically.
@@ -143,7 +197,45 @@ impl IndexedMarks {
         watermark: Revision,
         marks: &[SelectionMark],
     ) -> io::Result<()> {
-        self.append_inner(root, watermark, marks, None)
+        self.append_inner(root, watermark, marks, None, None)
+    }
+
+    /// Add bounded marks and preserve all supplied reasons atomically. Each
+    /// entry accepts at most 32 reasons, and each path at most 32 distinct
+    /// reasons, each of at most 1024 bytes.
+    pub fn append_with_reasons(
+        &mut self,
+        root: &Path,
+        watermark: Revision,
+        entries: &[IndexedMarkWithReasons],
+    ) -> io::Result<()> {
+        if entries.len() > PAGE_LIMIT {
+            return Err(error("mark page exceeds the limit"));
+        }
+        if entries.iter().any(|entry| {
+            entry.reasons.len() > MAX_REASONS_PER_PATH
+                || entry
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.is_empty() || reason.len() > MAX_REASON_BYTES)
+        }) {
+            return Err(error("invalid selection reasons"));
+        }
+        let marks: Vec<_> = entries.iter().map(|entry| entry.mark.clone()).collect();
+        let reasons: Vec<_> = entries.iter().map(|entry| entry.reasons.clone()).collect();
+        self.append_inner(root, watermark, &marks, None, Some(&reasons))
+    }
+
+    /// Read all bounded, deduplicated reasons for one native path.
+    pub fn reasons(&self, path: &Path) -> io::Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT reason FROM mark_reasons WHERE path = ?1 ORDER BY reason")
+            .map_err(database)?;
+        let rows = statement
+            .query_map([crate::index::native_path_key(path)], |row| row.get(0))
+            .map_err(database)?;
+        rows.map(|row| row.map_err(database)).collect()
     }
 
     fn append_inner(
@@ -152,6 +244,7 @@ impl IndexedMarks {
         watermark: Revision,
         marks: &[SelectionMark],
         ids: Option<&[EntryId]>,
+        reasons: Option<&[Vec<String>]>,
     ) -> io::Result<()> {
         if root != self.root || watermark != self.watermark {
             return Err(error("mark page has a different root or revision"));
@@ -221,21 +314,46 @@ impl IndexedMarks {
                 {
                     return Err(error("duplicate path has conflicting identity"));
                 }
-                continue;
+            } else {
+                if count >= i64::MAX as u64 {
+                    return Err(error("too many selection marks"));
+                }
+                let position = count as i64;
+                transaction
+                    .execute(
+                        "INSERT INTO marks(position, path, data) VALUES (?1, ?2, ?3)",
+                        params![position, path, encode(mark)?],
+                    )
+                    .map_err(database)?;
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| error("too many selection marks"))?;
             }
-            if count >= i64::MAX as u64 {
-                return Err(error("too many selection marks"));
+            if let Some(reasons) = reasons
+                && !reasons[index].is_empty()
+            {
+                for reason in &reasons[index] {
+                    if reason.is_empty() || reason.len() > MAX_REASON_BYTES {
+                        return Err(error("invalid selection reason"));
+                    }
+                    transaction
+                        .execute(
+                            "INSERT OR IGNORE INTO mark_reasons(path, reason) VALUES (?1, ?2)",
+                            params![&path, reason],
+                        )
+                        .map_err(database)?;
+                }
+                let reason_count: i64 = transaction
+                    .query_row(
+                        "SELECT count(*) FROM mark_reasons WHERE path = ?1",
+                        [&path],
+                        |row| row.get(0),
+                    )
+                    .map_err(database)?;
+                if reason_count as usize > MAX_REASONS_PER_PATH {
+                    return Err(error("too many selection reasons"));
+                }
             }
-            let position = count as i64;
-            transaction
-                .execute(
-                    "INSERT INTO marks(position, path, data) VALUES (?1, ?2, ?3)",
-                    params![position, path, encode(mark)?],
-                )
-                .map_err(database)?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| error("too many selection marks"))?;
         }
         transaction.commit().map_err(database)?;
         self.count = count;
@@ -1791,6 +1909,85 @@ mod execution_tests {
     }
 
     #[test]
+    fn cancellation_after_first_removal_keeps_results_and_refreshes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a"), b"a").unwrap();
+        fs::write(folder.join("b"), b"b").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+            .unwrap()
+            .with_mode(CleanupMode::Permanent);
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        let mut refreshed = 0;
+        let results = ConfirmedIndexedReview(review)
+            .execute_with_cancellable(
+                summary.watermark,
+                |_| {
+                    refreshed += 1;
+                    Ok(())
+                },
+                |_| {},
+                |_| {
+                    calls += 1;
+                    if calls == 2 {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                },
+                &|| cancelled.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert!(results.mutation_attempted);
+        assert!(results.execution_error.is_none());
+        assert_eq!(refreshed, 1);
+        assert!(!folder.exists());
+        let names = results.names_page(entry.id, None, 10).unwrap();
+        assert_eq!(names.len(), 3);
+        assert!(
+            names
+                .iter()
+                .all(|name| name.state == IndexedNameState::Changed)
+        );
+    }
+
+    #[test]
     fn partial_removal_retains_results_and_refreshes_after_new_descendant() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap().join("root");
@@ -2010,5 +2207,105 @@ mod execution_tests {
         ));
         assert_eq!(fs::read(folder.join("old")).unwrap(), b"original");
         assert_eq!(fs::read(folder.join("new")).unwrap(), b"unreviewed");
+    }
+}
+
+#[cfg(test)]
+mod mark_reason_tests {
+    use super::*;
+
+    #[test]
+    fn reasons_union_deduplicates_and_rejected_batches_roll_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let revision = Revision(7);
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        let mark = SelectionMark {
+            path: root.join("a"),
+            object: None,
+            kind: EntryKind::File,
+            created: None,
+        };
+        marks
+            .append_with_reasons(
+                &root,
+                revision,
+                &[IndexedMarkWithReasons {
+                    mark: mark.clone(),
+                    reasons: vec!["Old cache".into(), "Large file".into()],
+                }],
+            )
+            .unwrap();
+        marks
+            .append_with_reasons(
+                &root,
+                revision,
+                &[IndexedMarkWithReasons {
+                    mark: mark.clone(),
+                    reasons: vec!["Old cache".into(), "Selected type".into()],
+                }],
+            )
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            marks.reasons(&mark.path).unwrap(),
+            ["Large file", "Old cache", "Selected type"]
+        );
+        let other = SelectionMark {
+            path: root.join("b"),
+            ..mark.clone()
+        };
+        let mut conflict = mark.clone();
+        conflict.kind = EntryKind::Directory;
+        assert!(
+            marks
+                .append_with_reasons(
+                    &root,
+                    revision,
+                    &[
+                        IndexedMarkWithReasons {
+                            mark: other.clone(),
+                            reasons: vec!["Other".into()]
+                        },
+                        IndexedMarkWithReasons {
+                            mark: conflict,
+                            reasons: vec!["Conflict".into()]
+                        },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(marks.len(), 1);
+        assert!(marks.reasons(&other.path).unwrap().is_empty());
+        let oversized = vec!["x".repeat(MAX_REASON_BYTES + 1)];
+        assert!(
+            marks
+                .append_with_reasons(
+                    &root,
+                    revision,
+                    &[IndexedMarkWithReasons {
+                        mark: other.clone(),
+                        reasons: oversized
+                    }]
+                )
+                .is_err()
+        );
+        let too_many = (0..=MAX_REASONS_PER_PATH)
+            .map(|n| format!("reason-{n}"))
+            .collect();
+        assert!(
+            marks
+                .append_with_reasons(
+                    &root,
+                    revision,
+                    &[IndexedMarkWithReasons {
+                        mark: other.clone(),
+                        reasons: too_many
+                    }]
+                )
+                .is_err()
+        );
+        assert_eq!(marks.len(), 1);
+        assert!(marks.reasons(&other.path).unwrap().is_empty());
     }
 }

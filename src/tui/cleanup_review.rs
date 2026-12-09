@@ -420,3 +420,49 @@ fn target(target: &CleanupTarget, glyphs: Glyphs) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod provider_preview_tests {
+    use super::*;
+    use crate::{
+        cleanup::{CleanupMode, CleanupSelection, CleanupTarget},
+        docker::DockerObject,
+    };
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn docker_only_preview_preserves_marks_and_cannot_confirm_after_mode_changes() {
+        let object = DockerObject::dangling_test_image("provider-fixture");
+        let expected = object.object_ref.clone();
+        let mut selection = CleanupSelection::default();
+        selection.flag_docker(object);
+        let plan = selection
+            .plan(None, CleanupMode::Permanent)
+            .into_read_only_preview();
+        assert_eq!(plan.rows().len(), 1);
+        assert!(
+            matches!(&plan.rows()[0].target, CleanupTarget::Docker(target) if **target == expected)
+        );
+        let plan = plan
+            .with_mode(CleanupMode::Trash)
+            .with_mode(CleanupMode::Permanent);
+        assert!(plan.rows()[0].blocked.is_some());
+        let plan = match plan.confirm(CleanupMode::Permanent.confirmation()) {
+            Ok(_) => panic!("read-only preview authorized cleanup"),
+            Err(plan) => plan,
+        };
+        let mut widget = CleanupReview::new(plan);
+        let area = Rect::new(0, 0, 180, 20);
+        let mut buffer = Buffer::empty(area);
+        widget.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("provider-fixture"));
+        assert!(rendered.contains("read-only preview"));
+        let mut input = Input::new(false);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!matches!(
+            widget.event(&mut input, &enter),
+            ReviewEvent::Confirmed(_)
+        ));
+    }
+}
