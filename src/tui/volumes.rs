@@ -12,7 +12,7 @@ use crate::{
 use super::{
     Direction, FrameError, Outcome,
     input::{Action, Context, Input, ShortcutHelp},
-    terminal::with_terminal,
+    terminal::{event_kind, input, render, with_terminal},
 };
 
 pub fn run_volumes(
@@ -21,12 +21,15 @@ pub fn run_volumes(
     palette: TerminalPalette,
     vim: bool,
 ) -> Result<(), FrameError> {
-    with_terminal("the volume inspector", false, |terminal| {
+    with_terminal("the volume inspector", "volumes", false, |terminal| {
         let mut view = View::new(report.lines(glyphs), vim);
         loop {
-            terminal.draw(|frame| view.draw(frame, palette))?;
+            render("volumes", || {
+                terminal.draw(|frame| view.draw(frame, palette))
+            })?;
             loop {
-                match view.event(&event::read()?) {
+                let event = event::read()?;
+                match input("volumes", event_kind(&event), || view.event(&event)) {
                     Outcome::Quit => return Ok(()),
                     Outcome::Redraw => break,
                     Outcome::Wait | Outcome::Config => {}

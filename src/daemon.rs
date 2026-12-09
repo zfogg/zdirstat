@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle, ScopedJoinHandle, Thread},
@@ -23,8 +23,10 @@ use notify::{
 
 use crate::{
     index::{Change, Commit, Error, Index, IndexWriter, Read, Submission, Update},
+    operation_metrics::{Count, Distribution, InFlight, Level, measured},
     scan::{ScanEvent, check_directory, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
+    telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
 pub mod service;
@@ -34,6 +36,17 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 const WATCH_CHECK: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
+static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
+pub(crate) static QUEUE_WAIT: Distribution = Distribution::seconds("zdirstat.refresh.queue.wait");
+static DEBOUNCE_DURATION: Distribution = Distribution::seconds("zdirstat.daemon.debounce.duration");
+static FRESHNESS: Level = Level::new("zdirstat.index.freshness", "s");
+static RETRIES: Count = Count::new("zdirstat.daemon.retries", "{job}");
+static COALESCED: Count = Count::new("zdirstat.daemon.coalesced", "{job}");
+static SCHEDULED: Count = Count::new("zdirstat.daemon.jobs", "{job}");
+static WATCHED: Count = Count::new("zdirstat.daemon.watcher.events", "{event}");
+static DROPPED: Count = Count::new("zdirstat.daemon.watcher.dropped", "{event}");
+static OBSERVATIONS: Count = Count::new("zdirstat.daemon.observations", "{observation}");
+static ACTIVE: InFlight = InFlight::new("zdirstat.daemon.active", "{job}");
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -84,18 +97,33 @@ struct RootState {
     reconcile_at: Instant,
     active: bool,
     last_completed: Option<SystemTime>,
+    request_parent: Option<Context>,
 }
 
 impl RootState {
     fn enqueue(&mut self, root: &Path, branch: PathBuf, now: Instant) {
         if self.pending.iter().any(|path| branch.starts_with(path)) {
+            COALESCED.add(1, &[KeyValue::new("daemon.reason", "covered")]);
             return;
         }
         if self.pending.is_empty() {
             self.ready_at = now + DEBOUNCE;
+            DEBOUNCE_DURATION.record(DEBOUNCE.as_secs_f64(), &[]);
         }
+        let before = self.pending.len();
         self.pending.retain(|path| !path.starts_with(&branch));
+        let removed = before - self.pending.len();
+        if removed > 0 {
+            COALESCED.add(
+                removed as u64,
+                &[KeyValue::new("daemon.reason", "ancestor")],
+            );
+        }
         if self.pending.len() >= MAX_DIRTY_BRANCHES {
+            COALESCED.add(
+                self.pending.len() as u64,
+                &[KeyValue::new("daemon.reason", "queue_limit")],
+            );
             self.pending.clear();
             self.pending.insert(root.to_path_buf());
         } else {
@@ -112,6 +140,7 @@ impl RootState {
         }
         self.retries.retain(|path, _| !path.starts_with(&branch));
         self.retries.insert(branch, at);
+        RETRIES.add(1, &[]);
     }
 }
 
@@ -175,6 +204,7 @@ impl RefreshHandle {
                     reconcile_at: now,
                     active: false,
                     last_completed: None,
+                    request_parent: None,
                 };
                 (root, state)
             })
@@ -211,6 +241,7 @@ impl RefreshHandle {
         }
         state.enqueue(root, root.to_path_buf(), now);
         state.ready_at = now;
+        state.request_parent = telemetry::enabled().then(Context::current);
         drop(states);
         self.0.wake();
         RefreshRequest::Queued
@@ -285,6 +316,7 @@ struct RootWatch {
     path: PathBuf,
     current: Option<(Option<ObjectId>, RecommendedWatcher)>,
     overflow: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
     reported_error: bool,
     initialized: bool,
 }
@@ -311,10 +343,15 @@ impl RootWatch {
 
         self.current = None;
         self.overflow.store(false, Ordering::Release);
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            DROPPED.add(dropped, &[]);
+        }
         if let Some(identity) = identity {
             let sender = sender.clone();
             let shared = Arc::clone(shared);
             let overflow = Arc::clone(&self.overflow);
+            let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
             let watch = notify::recommended_watcher(move |event: notify::Result<Event>| {
                 match event {
@@ -338,10 +375,14 @@ impl RootWatch {
                             sender.try_send((root_id, event)),
                             Err(TrySendError::Full(_))
                         ) {
+                            dropped.fetch_add(1, Ordering::Relaxed);
                             overflow.store(true, Ordering::Release);
                         }
                     }
-                    _ => overflow.store(true, Ordering::Release),
+                    _ => {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                        overflow.store(true, Ordering::Release);
+                    }
                 }
                 shared.wake();
             })
@@ -503,6 +544,7 @@ fn work(
             path,
             current: None,
             overflow: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicU64::new(0)),
             reported_error: false,
             initialized: false,
         })
@@ -512,19 +554,23 @@ fn work(
     let pacer = Pacer::new(settings.observations_per_second);
     let mut watch_at = Instant::now();
     thread::scope(|scope| {
-        type Task<'scope> = (Progress, ScopedJoinHandle<'scope, ScanOutcome>);
+        type Task<'scope> = (Progress, Operation, ScopedJoinHandle<'scope, ScanOutcome>);
         let mut active: [Option<Task<'_>>; 2] = [None, None];
         let mut last_roots = [None, None];
         loop {
             for slot in &mut active {
-                if slot.as_ref().is_some_and(|(_, task)| task.is_finished()) {
-                    let (started, task) = slot.take().unwrap();
+                if slot.as_ref().is_some_and(|(_, _, task)| task.is_finished()) {
+                    let (started, operation, task) = slot.take().unwrap();
                     let outcome = task.join().unwrap_or_else(|_| ScanOutcome {
                         status: started,
                         retries: BTreeSet::new(),
                         update: Err(Error::Invalid("index refresh worker panicked")),
                     });
-                    finish_scan(outcome, settings, shared, &mut writer, &publish, &progress);
+                    let attached = operation.attach();
+                    let result =
+                        finish_scan(outcome, settings, shared, &mut writer, &publish, &progress);
+                    drop(attached);
+                    operation.finish(result);
                 }
             }
             if shared.stopping() {
@@ -539,6 +585,7 @@ fn work(
                 for (id, watch) in watches.iter_mut().enumerate() {
                     watch.check(&sender, id, shared, settings.state_directory.as_deref());
                 }
+                sample_state(shared, now);
                 watch_at = now + WATCH_CHECK;
             }
             apply_events(index, &events, &watches, shared);
@@ -549,7 +596,8 @@ fn work(
                 if active[slot].is_some() {
                     continue;
                 }
-                let Some(started) = take_job(shared, last_roots[slot].as_deref(), now, class)
+                let Some((started, parent)) =
+                    take_job(shared, last_roots[slot].as_deref(), now, class)
                 else {
                     continue;
                 };
@@ -558,7 +606,11 @@ fn work(
                 let mut status = started.clone();
                 let pacer = &pacer;
                 let progress = &progress;
+                let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
+                let context = operation.context().clone();
                 let task = scope.spawn(move || {
+                    let _active = ACTIVE.enter();
+                    let _attached = context.attach();
                     let mut retries = BTreeSet::new();
                     let update = refresh(
                         index,
@@ -576,17 +628,54 @@ fn work(
                         update,
                     }
                 });
-                active[slot] = Some((started, task));
+                active[slot] = Some((started, operation, task));
             }
             thread::park_timeout(IDLE_WAIT);
         }
     });
+    let result = measured("daemon.writer.drain", || {
+        drain_writer(&mut writer, &publish)
+    });
+    if let Err(error) = result {
+        eprintln!("could not drain index writer: {error}");
+    }
+}
+
+fn drain_writer(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunResult) -> RunResult {
     writer.close();
     while !writer.is_finished() {
-        if let Err(error) = drive(&mut writer, &publish) {
-            eprintln!("could not drain index writer: {error}");
-            break;
-        }
+        drive(writer, publish)?;
+    }
+    Ok(())
+}
+
+fn sample_state(shared: &Shared, now: Instant) {
+    if !telemetry::enabled() {
+        return;
+    }
+    let states = shared.roots.lock().unwrap();
+    let pending = states
+        .values()
+        .map(|state| state.pending.len() as u64)
+        .sum();
+    let retry = states
+        .values()
+        .map(|state| state.retries.len() as u64)
+        .sum();
+    let reconciliation = states
+        .values()
+        .filter(|state| !state.active && state.reconcile_at <= now)
+        .count() as u64;
+    QUEUE_DEPTH.record(pending, &[KeyValue::new("queue.kind", "pending")]);
+    QUEUE_DEPTH.record(retry, &[KeyValue::new("queue.kind", "retry")]);
+    QUEUE_DEPTH.record(reconciliation, &[KeyValue::new("queue.kind", "reconcile")]);
+    if let Some(oldest) = states
+        .values()
+        .filter_map(|state| state.last_completed)
+        .min()
+        && let Ok(age) = SystemTime::now().duration_since(oldest)
+    {
+        FRESHNESS.record(age.as_secs(), &[]);
     }
 }
 
@@ -597,12 +686,14 @@ fn finish_scan(
     writer: &mut IndexWriter,
     publish: &impl Fn(&[Commit]) -> RunResult,
     progress: &impl Fn(Progress),
-) {
+) -> Outcome {
     let ScanOutcome {
         mut status,
         mut retries,
         update,
     } = outcome;
+    let cancelled = matches!(&update, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+        && shared.stopping();
     let result = update.map_err(service::RunError::from).and_then(|update| {
         status.committing = true;
         progress(status.clone());
@@ -635,7 +726,20 @@ fn finish_scan(
             state.retry(&status.root, path, retry_at);
         }
     }
+    OBSERVATIONS.add(
+        status.observed,
+        &[KeyValue::new("observation.kind", "observed")],
+    );
+    OBSERVATIONS.add(status.issues, &[KeyValue::new("observation.kind", "issue")]);
+    let outcome = if cancelled {
+        Outcome::Cancelled
+    } else if status.error.is_some() {
+        Outcome::Error
+    } else {
+        Outcome::Success
+    };
     progress(status);
+    outcome
 }
 
 fn apply_events(
@@ -651,8 +755,13 @@ fn apply_events(
     } else {
         None
     };
+    let mut total = 0;
     for (id, event) in batch {
+        total += 1;
         watches[id].record(event, shared, read.as_ref());
+    }
+    if total > 0 {
+        WATCHED.add(total, &[]);
     }
 }
 
@@ -661,7 +770,7 @@ fn take_job(
     last_root: Option<&Path>,
     now: Instant,
     class: ScanClass,
-) -> Option<Progress> {
+) -> Option<(Progress, Context)> {
     let mut states = shared.roots.lock().unwrap();
     let eligible = |state: &RootState| {
         !state.active
@@ -680,33 +789,46 @@ fn take_job(
         .0
         .clone();
     let state = states.get_mut(&root).unwrap();
-    let path = match class {
+    let (path, ready_at, kind) = match class {
         ScanClass::Reconcile => {
             state.pending.clear();
-            root.clone()
+            (root.clone(), state.reconcile_at, "reconcile")
         }
-        ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => {
-            state.pending.pop_first().unwrap()
-        }
+        ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
+            state.pending.pop_first().unwrap(),
+            state.ready_at,
+            "changed",
+        ),
         ScanClass::Changed => state
             .retries
             .iter()
-            .find(|(_, deadline)| **deadline <= now)?
-            .0
-            .clone(),
+            .find(|(_, deadline)| **deadline <= now)
+            .map(|(path, ready_at)| (path.clone(), *ready_at, "retry"))?,
     };
     state.retries.retain(|branch, _| !branch.starts_with(&path));
     state.active = true;
-    Some(Progress {
-        root,
-        path,
-        active: true,
-        committing: false,
-        observed: 0,
-        issues: 0,
-        last_completed: state.last_completed,
-        error: None,
-    })
+    let labels = [
+        KeyValue::new("refresh.runtime", "daemon"),
+        KeyValue::new("refresh.class", kind),
+    ];
+    SCHEDULED.add(1, &labels);
+    QUEUE_WAIT.record(
+        now.saturating_duration_since(ready_at).as_secs_f64(),
+        &labels,
+    );
+    Some((
+        Progress {
+            root,
+            path,
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: state.last_completed,
+            error: None,
+        },
+        state.request_parent.take().unwrap_or_default(),
+    ))
 }
 
 fn refresh(

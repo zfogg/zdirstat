@@ -8,7 +8,7 @@ use std::{
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{self, Event};
@@ -28,16 +28,18 @@ use crate::{
     palette::TerminalPalette,
     query::{self, Backend, Filters, Hit, Page, Query, View},
     snapshot::{EntryId, EntryKind, Snapshot},
+    telemetry::{self, Context as TraceContext},
 };
 
 use super::{
     Direction, FrameError, MapApp, MapState, Options, Outcome, TerminalMapSource,
     input::{Action, Context, Input, LineEditor, ShortcutHelp},
-    terminal::{cell_aspect, with_terminal},
+    terminal::{cell_aspect, enter_pane, event_kind, input, render, with_terminal},
     widgets::path_header,
 };
 
 const POLL: Duration = Duration::from_millis(24);
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 type Result<T> = std::result::Result<T, query::Error>;
 
 pub fn run_search(
@@ -54,7 +56,7 @@ pub fn run_search(
             "interactive query text must be Unicode; use a pattern for native names".into(),
         );
     }
-    with_terminal("indexed search", options.mouse, |terminal| {
+    with_terminal("indexed search", "search", options.mouse, |terminal| {
         let worker = Worker::start(backend)?;
         let mut view = Search::new(query, filter_text, limit, vim);
         let mut maps = HashMap::new();
@@ -70,14 +72,19 @@ pub fn run_search(
                 let state = maps
                     .remove(&root)
                     .and_then(|(previous, state)| (previous == revision).then_some(state));
+                enter_pane("search_map");
                 let state = map(terminal, &snapshot, id, state, options, palette, vim)?;
+                enter_pane("search");
                 maps.insert(root, (revision, state));
             }
-            terminal.draw(|frame| view.draw(frame, palette, options.glyphs))?;
+            render("search", || {
+                terminal.draw(|frame| view.draw(frame, palette, options.glyphs))
+            })?;
             if view.pending && !event::poll(POLL)? {
                 continue;
             }
-            if view.event(&event::read()?, &worker) {
+            let event = event::read()?;
+            if input("search", event_kind(&event), || view.event(&event, &worker)) {
                 return Ok(());
             }
         }
@@ -95,14 +102,14 @@ enum Reply {
 }
 
 struct Worker {
-    jobs: Sender<Request>,
+    jobs: Option<Sender<(Request, TraceContext)>>,
     results: Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Worker {
     fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
-        let (jobs, next) = mpsc::channel();
+        let (jobs, next) = mpsc::channel::<(Request, TraceContext)>();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -110,7 +117,8 @@ impl Worker {
             .name("zdirstat-query".into())
             .spawn(move || {
                 let cancelled = || stop.load(Ordering::Relaxed);
-                while let Ok(job) = next.recv() {
+                while let Ok((job, context)) = next.recv() {
+                    let _attached = context.attach();
                     let reply = match job {
                         Request::Page(query, limit, cursor) => {
                             Reply::Page(backend.page(&query, limit, cursor.as_deref(), &cancelled))
@@ -129,7 +137,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            jobs,
+            jobs: Some(jobs),
             results,
             cancelled,
         })
@@ -137,7 +145,11 @@ impl Worker {
 
     fn submit(&self, command: Request) -> io::Result<()> {
         self.cancelled.store(false, Ordering::Relaxed);
-        self.jobs.send(command).map_err(io::Error::other)
+        self.jobs
+            .as_ref()
+            .expect("the search worker is open until drop")
+            .send((command, TraceContext::current()))
+            .map_err(io::Error::other)
     }
 
     fn cancel(&self) {
@@ -156,6 +168,21 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel();
+        drop(self.jobs.take());
+        if telemetry::enabled() {
+            // Allow a cancelled query to finish its spans before terminal
+            // teardown and provider shutdown, even when the reply is unused.
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            while Instant::now() < deadline {
+                if self
+                    .results
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -723,10 +750,15 @@ fn map(
     loop {
         let size = terminal.size()?;
         let aspect = cell_aspect(size.width, size.height);
-        let drawn = terminal.try_draw(|frame| app.draw(frame, aspect).map_err(io::Error::other))?;
+        let drawn = render("search_map", || {
+            terminal.try_draw(|frame| app.draw(frame, aspect).map_err(io::Error::other))
+        })?;
         let area = drawn.area;
         loop {
-            match app.event(event::read()?, area, aspect)? {
+            let event = event::read()?;
+            match input("search_map", event_kind(&event), || {
+                app.event(event, area, aspect)
+            })? {
                 Outcome::Quit => return Ok(app.state),
                 Outcome::Redraw => break,
                 Outcome::Wait | Outcome::Config => {}

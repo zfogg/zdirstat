@@ -1,0 +1,31 @@
+name: zdirstat-telemetry
+
+services:
+  spaniel:
+    image: ${ZDIRSTAT_SPANIEL_IMAGE:-ghcr.io/zfogg/spaniel:latest}
+    command:
+      - --db-path
+      - /data/spaniel.duckdb
+      - --no-browser
+      - --dashboards-dir
+      - /etc/spaniel/dashboards
+      - --alerts-dir
+      - /etc/spaniel/alerts
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:29461:8080"
+      - "127.0.0.1:29462:4318"
+      - "127.0.0.1:29463:4317"
+    volumes:
+      - spaniel-data:/data
+      - ./.spaniel/dashboards:/etc/spaniel/dashboards:ro
+      - ./.spaniel/alerts:/etc/spaniel/alerts:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  spaniel-data:
