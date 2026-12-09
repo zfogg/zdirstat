@@ -48,7 +48,9 @@ impl fmt::Debug for DockerContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum DockerKind {
     Container,
     Image,
@@ -78,6 +80,60 @@ impl DockerObjectRef {
     /// Full container/image ID or exact volume name, as reported by Docker.
     pub fn id(&self) -> &str {
         &self.id
+    }
+}
+
+// Private on-disk representation for a frozen cleanup selection. Unlike the
+// Docker context configuration format, this retains the native TLS path.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredObjectRef {
+    context_name: String,
+    host: String,
+    skip_tls_verify: bool,
+    #[serde(with = "crate::api::codec::optional_path")]
+    tls_dir: Option<std::path::PathBuf>,
+    daemon_id: String,
+    rootless: bool,
+    kind: DockerKind,
+    id: String,
+    volume: Option<inventory::VolumeIdentity>,
+    image_names: Vec<String>,
+}
+
+impl DockerObjectRef {
+    pub(crate) fn encode_frozen(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&StoredObjectRef {
+            context_name: self.context.name.clone(),
+            host: self.context.endpoint.host.clone(),
+            skip_tls_verify: self.context.endpoint.skip_tls_verify,
+            tls_dir: self.context.endpoint.tls_dir.clone(),
+            daemon_id: self.context.daemon_id.clone(),
+            rootless: self.context.rootless,
+            kind: self.kind,
+            id: self.id.clone(),
+            volume: self.volume.clone(),
+            image_names: self.image_names.clone(),
+        })
+    }
+
+    pub(crate) fn decode_frozen(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let stored: StoredObjectRef = serde_json::from_slice(bytes)?;
+        Ok(Self {
+            context: DockerContext {
+                name: stored.context_name,
+                endpoint: context::Endpoint {
+                    host: stored.host,
+                    skip_tls_verify: stored.skip_tls_verify,
+                    tls_dir: stored.tls_dir,
+                },
+                daemon_id: stored.daemon_id,
+                rootless: stored.rootless,
+            },
+            kind: stored.kind,
+            id: stored.id,
+            volume: stored.volume,
+            image_names: stored.image_names,
+        })
     }
 }
 
@@ -321,5 +377,20 @@ impl DockerObject {
             shared_image_bytes: None,
             reclaim: DockerReclaim::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod frozen_token_tests {
+    use super::*;
+
+    #[test]
+    fn frozen_token_retains_context_and_tls_path() {
+        let mut object = DockerObject::dangling_test_image("sha256:test").object_ref;
+        object.context.endpoint.tls_dir = Some(std::path::PathBuf::from("local tls directory"));
+        object.context.endpoint.skip_tls_verify = true;
+        object.image_names = vec!["test:tag".into(), "test@sha256:digest".into()];
+        let bytes = object.encode_frozen().unwrap();
+        assert_eq!(DockerObjectRef::decode_frozen(&bytes).unwrap(), object);
     }
 }

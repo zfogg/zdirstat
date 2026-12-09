@@ -18,7 +18,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     cleanup::{
-        CleanupMode, IndexedCleanupItem, IndexedCleanupName, IndexedNameState, IndexedReview,
+        CleanupMode, FrozenDockerMark, IndexedCleanupItem, IndexedCleanupName, IndexedNameState,
+        IndexedReview, MixedDockerResult, MixedIndexedReview,
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
@@ -35,8 +36,10 @@ use super::super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexedPageKind {
     Targets,
+    DockerTargets,
     Members(EntryId),
     Results,
+    DockerResults,
     Names(EntryId),
 }
 
@@ -58,6 +61,36 @@ pub struct IndexedReviewRow {
 }
 
 impl IndexedReviewRow {
+    /// A Docker row uses its frozen store position as the page cursor.
+    pub fn docker(mark: FrozenDockerMark) -> Self {
+        let detail = if mark.candidate {
+            format!(
+                "{}; eligible in permanent mode; Trash unavailable",
+                mark.reason
+            )
+        } else {
+            format!("{}; eligibility not established", mark.reason)
+        };
+        Self {
+            id: EntryId(mark.position),
+            label: format!(
+                "{}: {:?} {}",
+                mark.object.context().name(),
+                mark.object.kind(),
+                mark.object.id()
+            )
+            .into(),
+            detail: Some(detail),
+            member_count: None,
+        }
+    }
+
+    pub fn docker_result(item: MixedDockerResult) -> Self {
+        let state = format!("{:?}", item.state);
+        let mut row = Self::docker(item.mark);
+        row.detail = Some(state);
+        row
+    }
     /// A target row derived from the reviewed evidence, including its exact
     /// grouped-name count and any visible selection reason.
     pub fn target(member: InventoryEntry, reason: String) -> io::Result<Self> {
@@ -175,6 +208,7 @@ pub struct IndexedCleanupReview {
     estimate: Bytes,
     blocked: Option<String>,
     docker_marks: u64,
+    mixed: bool,
     page: Option<IndexedPage>,
     expected: IndexedPageKind,
     target_count: u64,
@@ -204,6 +238,21 @@ impl IndexedCleanupReview {
             docker_marks,
             plan.evidence().target_count()?,
         )
+    }
+
+    /// Construct from the actual frozen composite, never from a count alone.
+    pub fn from_mixed_plan(plan: &MixedIndexedReview, estimate: Bytes) -> io::Result<Self> {
+        let filesystem = plan.filesystem();
+        let mut review = Self::new(
+            filesystem.evidence().watermark(),
+            filesystem.mode(),
+            estimate,
+            filesystem.blocked_reason().map(str::to_owned),
+            plan.docker().len(),
+            filesystem.evidence().target_count()?,
+        )?;
+        review.mixed = true;
+        Ok(review)
     }
 
     fn new(
@@ -236,6 +285,7 @@ impl IndexedCleanupReview {
             estimate,
             blocked,
             docker_marks,
+            mixed: false,
             page: None,
             expected: IndexedPageKind::Targets,
             target_count,
@@ -265,7 +315,7 @@ impl IndexedCleanupReview {
             Context::Editor(editor.mode())
         } else if matches!(
             self.expected,
-            IndexedPageKind::Results | IndexedPageKind::Names(_)
+            IndexedPageKind::Results | IndexedPageKind::DockerResults | IndexedPageKind::Names(_)
         ) {
             Context::IndexedCleanupResults
         } else {
@@ -330,7 +380,10 @@ impl IndexedCleanupReview {
                 .any(|row| row.member_count.is_none_or(|count| count == 0)))
             || (matches!(
                 page.kind,
-                IndexedPageKind::Results | IndexedPageKind::Names(_)
+                IndexedPageKind::Results
+                    | IndexedPageKind::DockerTargets
+                    | IndexedPageKind::DockerResults
+                    | IndexedPageKind::Names(_)
             ) && page
                 .rows
                 .iter()
@@ -595,6 +648,28 @@ impl IndexedCleanupReview {
         };
         let selected = page.rows.get(self.selected).map(|row| row.id);
         match action {
+            Some(Action::FocusNext) if self.mixed => {
+                let kind = match page.kind {
+                    IndexedPageKind::Targets | IndexedPageKind::Members(_) => {
+                        IndexedPageKind::DockerTargets
+                    }
+                    IndexedPageKind::DockerTargets => IndexedPageKind::Targets,
+                    IndexedPageKind::Results | IndexedPageKind::Names(_) => {
+                        IndexedPageKind::DockerResults
+                    }
+                    IndexedPageKind::DockerResults => IndexedPageKind::Results,
+                };
+                self.expected_total = if matches!(
+                    kind,
+                    IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+                ) {
+                    self.docker_marks
+                } else {
+                    self.target_count
+                };
+                input.clear();
+                return self.request(kind, IndexedPageDirection::First);
+            }
             Some(Action::Escape) | Some(Action::Parent) => {
                 let parent = match page.kind {
                     IndexedPageKind::Members(_) => Some(IndexedPageKind::Targets),
@@ -662,7 +737,9 @@ impl IndexedCleanupReview {
             Some(Action::ChoosePermanent | Action::ChooseTrash)
                 if matches!(
                     page.kind,
-                    IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                    IndexedPageKind::Targets
+                        | IndexedPageKind::DockerTargets
+                        | IndexedPageKind::Members(_)
                 ) =>
             {
                 let mode = if action == Some(Action::ChooseTrash) {
@@ -684,10 +761,15 @@ impl IndexedCleanupReview {
             Some(Action::Activate)
                 if matches!(
                     page.kind,
-                    IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                    IndexedPageKind::Targets
+                        | IndexedPageKind::DockerTargets
+                        | IndexedPageKind::Members(_)
                 ) =>
             {
-                if self.blocked.is_none() && self.docker_marks == 0 && !page.rows.is_empty() {
+                if self.blocked.is_none()
+                    && (self.docker_marks == 0 || self.mixed)
+                    && !page.rows.is_empty()
+                {
                     self.choice = Some(false);
                     input.clear();
                 } else {
@@ -743,9 +825,25 @@ impl IndexedCleanupReview {
         }
         if self.docker_marks > 0 {
             lines.push(Line::raw(format!(
-                "{} Docker marks: mixed review unavailable",
-                self.docker_marks
+                "{} Docker marks: {}",
+                self.docker_marks,
+                if self.mixed {
+                    "Tab switches source"
+                } else {
+                    "mixed review unavailable"
+                }
             )));
+        }
+        if self.mixed {
+            let source = if matches!(
+                self.expected,
+                IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+            ) {
+                "Docker"
+            } else {
+                "Filesystem"
+            };
+            lines.push(Line::raw(format!("Source: {source}")));
         }
         if let Some(blocked) = &self.blocked {
             lines.push(Line::raw(format!(
@@ -860,6 +958,57 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn mixed_review_switches_sources_and_keeps_default_no() {
+        let mut review =
+            IndexedCleanupReview::new(Revision(7), CleanupMode::Trash, Bytes::Unknown, None, 1, 1)
+                .unwrap();
+        review.mixed = true;
+        let id = review.review_id();
+        let mut input = Input::new(false);
+        review
+            .set_page(page(
+                id,
+                0,
+                7,
+                IndexedPageKind::Targets,
+                &[10],
+                false,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            review.event(&mut input, &key(KeyCode::Tab)),
+            IndexedReviewEvent::Page {
+                review_id: id,
+                request_id: 1,
+                kind: IndexedPageKind::DockerTargets,
+                direction: IndexedPageDirection::First,
+            }
+        );
+        review
+            .set_page(page(
+                id,
+                1,
+                7,
+                IndexedPageKind::DockerTargets,
+                &[0],
+                false,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            review.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        assert!(screen(&review).contains("[No]"));
+        assert_eq!(
+            review.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        assert!(!screen(&review).contains("[No]"));
     }
 
     #[test]
