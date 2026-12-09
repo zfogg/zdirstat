@@ -10,7 +10,7 @@ pub use indexed::{
 pub use indexed_host::{IndexedReviewHost, IndexedReviewHostEvent};
 pub use worker::{
     MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply, RefreshCallback,
-    UnstagedMixedWorkerConfig, indexed_refresh_callback,
+    UnstagedMixedWorkerConfig, UnstagedUnionWorkerConfig, indexed_refresh_callback,
 };
 
 use std::path::PathBuf;

@@ -1113,6 +1113,7 @@ async fn run_union(
                 return;
             }
         };
+        sessions.push(staged.session.clone());
         #[cfg(test)]
         if let Some(recorded) = &test_sessions {
             recorded.lock().unwrap().push(staged.session.clone());
@@ -1121,24 +1122,21 @@ async fn run_union(
         if let Some(probe) = &test_stage_probe {
             probe();
         }
-        let evidence = IndexedEvidence::from_session_cancellable(
-            &directory,
-            &client,
-            &staged.session,
-            &staged.summary,
-            async {
-                if !*cancelled.borrow() {
-                    let _ = cancelled.changed().await;
-                }
-            },
-        )
-        .await;
+        let evidence = if *cancelled.borrow() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => None,
+                result = IndexedEvidence::from_session(&directory, &client, &staged.session, &staged.summary) => Some(result),
+            }
+        };
         let evidence = match evidence {
-            Ok(Some(evidence)) => evidence,
+            Some(Ok(evidence)) => evidence,
             other => {
                 let close_error = close_union_sessions(&client, &mut sessions).await;
                 let reply = match other {
-                    Err(error) => MixedWorkerReply::Failed {
+                    Some(Err(error)) => MixedWorkerReply::Failed {
                         request: None,
                         error: format!("{error}; close: {close_error:?}"),
                     },
@@ -1148,7 +1146,6 @@ async fn run_union(
                 return;
             }
         };
-        sessions.push(staged.session);
         match IndexedReview::new(
             evidence,
             staged.summary.watermark,
@@ -1625,7 +1622,7 @@ mod tests {
         let read = index.read().unwrap();
         let revision = read.watermark();
         let mut scope_sets = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut scopes = Vec::new();
             for root in &roots {
                 let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
@@ -1656,7 +1653,9 @@ mod tests {
         }
         let scopes = scope_sets.remove(0);
         let cancel_scopes = scope_sets.remove(0);
+        let failure_scopes = scope_sets.remove(0);
         drop(read);
+        let index_handle = index.clone();
         let api = Api::new(index, Arc::new(Roots(roots.clone()))).unwrap();
         let bound = ListenerConfig {
             port: 0,
@@ -1805,6 +1804,43 @@ mod tests {
             next(&worker).await,
             MixedWorkerReply::Closed { error: None }
         ));
+        let failed_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failure_entered = Arc::new(tokio::sync::Notify::new());
+        let failure_barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered_probe = failure_entered.clone();
+        let barrier_probe = failure_barrier.clone();
+        let failed_worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes: failure_scopes,
+            local: true,
+            docker: MixedDockerInput::Owned(Vec::new()),
+            expected_docker: 0,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| panic!("failed load must not refresh")),
+            test_remove: None,
+            test_sessions: Some(failed_sessions.clone()),
+            test_stage_probe: Some(Arc::new(move || {
+                entered_probe.notify_one();
+                barrier_probe.wait();
+            })),
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), failure_entered.notified())
+            .await
+            .unwrap();
+        let scan = index_handle
+            .scan(&roots[0], |_| ControlFlow::Continue(()))
+            .unwrap();
+        index_handle.commit(&[scan]).unwrap();
+        failure_barrier.wait();
+        assert!(matches!(
+            next(&failed_worker).await,
+            MixedWorkerReply::Failed { .. }
+        ));
+        let recorded_failure = failed_sessions.lock().unwrap().clone();
+        assert_eq!(recorded_failure.len(), 1);
+        assert!(client.selection_close(&recorded_failure[0]).await.is_err());
         server.abort();
     }
 
