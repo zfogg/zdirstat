@@ -1428,6 +1428,189 @@ async fn acknowledged_invalid_paged_batch_reloads_without_changing_visible_state
 }
 
 #[tokio::test]
+async fn paged_frame_waits_for_applied_revision_before_display() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    drop(read);
+    let selected = branch.entry.id;
+    let latest = Arc::new(AtomicU64::new(1));
+    let (fetch_seen, mut fetched) = mpsc::unbounded_channel();
+    let (start, mut start_gate) = watch::channel(false);
+    let (finish, mut finish_gate) = watch::channel(false);
+    let change2 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 2, Vec::new()),
+    })
+    .unwrap();
+    let change3 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 3, Vec::new()),
+    })
+    .unwrap();
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let latest = latest.clone();
+                let root_entry = root_entry.clone();
+                let reference_at = snapshot.times().reference_at;
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    let branch = branch.clone();
+                    let fetch_seen = fetch_seen.clone();
+                    async move {
+                        let revision = latest.load(Ordering::SeqCst);
+                        if revision == 3 {
+                            let _ = fetch_seen.send(());
+                        }
+                        Json(crate::api::DirectoryPage {
+                            watermark: Revision(revision),
+                            reference_at,
+                            directory: root_entry,
+                            children: vec![branch],
+                            next: None,
+                            previous: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post({
+                let latest = latest.clone();
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    async move {
+                        Json(crate::api::QueryResult {
+                            watermark: Revision(latest.load(Ordering::SeqCst)),
+                            entries: vec![root_entry],
+                            next: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route(
+            "/v1/stream",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    socket
+                        .send(Message::Text(
+                            serde_json::to_string(&StreamEvent::Ready {
+                                watermark: Revision(1),
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    start_gate.wait_for(|value| *value).await.unwrap();
+                    latest.store(3, Ordering::SeqCst);
+                    socket.send(Message::Text(change2.into())).await.unwrap();
+                    finish_gate.wait_for(|value| *value).await.unwrap();
+                    socket.send(Message::Text(change3.into())).await.unwrap();
+                    std::future::pending::<()>().await;
+                })
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        crate::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let first = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed
+                .view
+                .borrow_and_update()
+                .frame
+                .clone()
+                .filter(|frame| frame.page.watermark == Revision(1))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    app.select(TileId::Entry(selected));
+    let area = Rect::new(0, 0, 80, 24);
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    let viewport = app.state().viewport();
+    start.send(true).unwrap();
+    time::timeout(WAIT, fetched.recv()).await.unwrap().unwrap();
+    let early = time::timeout(Duration::from_millis(400), async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.page.watermark == Revision(3))
+            {
+                return true;
+            }
+            if feed.view.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !early,
+        "revision 3 was displayed before its commit was applied"
+    );
+    assert!(app.help.is_open());
+    assert_eq!(app.state().selection(), Some(TileId::Entry(selected)));
+    assert_eq!(app.state().viewport(), viewport);
+    finish.send(true).unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            if feed
+                .view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.page.watermark == Revision(3))
+            {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
