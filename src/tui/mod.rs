@@ -29,6 +29,7 @@ mod terminal_metrics;
 pub mod tree;
 mod tree_host;
 pub mod types;
+mod types_evidence;
 mod volumes;
 mod widgets;
 
