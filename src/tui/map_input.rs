@@ -162,7 +162,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
             Action::Escape => return Ok(Outcome::Quit),
             Action::Parent => {
-                if !self.state.back(self.snapshot) {
+                if !self.state.back(&self.snapshot) {
                     return Ok(Outcome::Wait);
                 }
                 self.reset_input();
@@ -264,7 +264,7 @@ impl<R: FrameSource> MapApp<'_, R> {
 
     fn open(&mut self, target: TileId) -> Outcome {
         match target {
-            TileId::Entry(id) if self.state.open_directory(self.snapshot, id) => self.list = None,
+            TileId::Entry(id) if self.state.open_directory(&self.snapshot, id) => self.list = None,
             TileId::Group(_) => {
                 let Some(entries) = self.group_members(target) else {
                     return Outcome::Wait;
@@ -389,7 +389,7 @@ impl<R: FrameSource> MapApp<'_, R> {
     fn click(&mut self, hit: Hit) -> Outcome {
         match hit {
             Hit::Ancestor(id) => {
-                if !self.state.go_to_ancestor(self.snapshot, id) {
+                if !self.state.go_to_ancestor(&self.snapshot, id) {
                     return Outcome::Wait;
                 }
                 self.overlay = None;
