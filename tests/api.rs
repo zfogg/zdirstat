@@ -1634,6 +1634,12 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
             .id,
         selected.id
     );
+    let wrong_root =
+        zdirstat::cleanup::NativeCleanupRoot::capture(&fs::canonicalize(temp.path()).unwrap())
+            .unwrap();
+    let wrong_review = IndexedReview::new(evidence, summary.watermark, Some(&wrong_root)).unwrap();
+    assert!(wrong_review.blocked_reason().is_some());
+    let evidence = wrong_review.into_evidence();
     let remote_review = IndexedReview::new(evidence, summary.watermark, None).unwrap();
     assert!(remote_review.blocked_reason().is_some());
     assert!(remote_review.confirm("TRASH").is_err());
