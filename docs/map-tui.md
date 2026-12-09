@@ -4,6 +4,8 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 
 Details show a compact byte and coverage summary, followed by individual fields. Sizes use IEC units. Timestamps show local calendar time to the second and a relative age. **d** exposes fields that do not fit in the smaller pane.
 
+To inspect several local roots in one terminal, run `zdirstat --tui --root PATH --root OTHER_PATH`. **[** and **]** switch roots and restore each root’s selection and viewport. The active path is relative to its owning root, shown as **.** when the root itself is selected. The owner is displayed separately when several roots are open.
+
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |
@@ -14,6 +16,7 @@ Details show a compact byte and coverage summary, followed by individual fields.
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Previous map page         | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
 | Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
+| Next map page             | **Ctrl+]**                                          |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
 | Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |
@@ -26,7 +29,7 @@ Some terminals send **Ctrl+[** as **Esc**. In the focused map, **Esc** returns t
 
 Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
-The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and Tab lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
+The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and **e** lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand at up to 60 FPS by default. Use `--fps FPS` to change the draw ceiling.
 

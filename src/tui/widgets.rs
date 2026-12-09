@@ -67,7 +67,7 @@ pub struct MapApp<'a, R> {
     local_roots: Vec<Arc<Snapshot>>,
     root_index: usize,
     local_root_history: Vec<Option<RootHistory>>,
-    indexed_page: bool,
+    pub(super) indexed_page: bool,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,

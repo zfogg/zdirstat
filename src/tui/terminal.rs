@@ -412,7 +412,7 @@ pub fn run_configured_at(
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -460,7 +460,7 @@ pub fn run_roots_configured_at(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        snapshots,
+        snapshots.iter().cloned().map(Arc::new).collect(),
         options,
         renderer,
         config,
@@ -474,7 +474,7 @@ pub fn run_roots_configured_at(
 
 /// Open native roots with the production terminal appearance policy.
 pub fn run_map_configured(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Snapshot>,
     options: Options,
     config: Config,
     scope: Scope,
@@ -492,7 +492,7 @@ pub fn run_map_configured(
 }
 
 pub fn run_map_configured_at(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Snapshot>,
     options: Options,
     config: Config,
     scope: Scope,
@@ -506,7 +506,7 @@ pub fn run_map_configured_at(
         ..options
     };
     configured_map(
-        snapshots,
+        snapshots.into_iter().map(Arc::new).collect(),
         options,
         TerminalMapSource::new(palette),
         config,
@@ -527,6 +527,38 @@ fn appearance_settings(appearance: Appearance) -> (TerminalPalette, bool) {
     (appearance.palette(&io::stdout()), appearance.eligible())
 }
 
+pub fn run_local_configured(
+    snapshot: Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_local_roots_configured(vec![snapshot], options, renderer, config, scope, palette)
+}
+
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    configured_map(
+        snapshots.into_iter().map(Arc::new).collect(),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        Some(LocalCleanup { index: None }),
+        false,
+    )
+}
+
 struct LocalCleanup {
     index: Option<Client>,
 }
@@ -535,7 +567,7 @@ struct LocalCleanup {
     clippy::too_many_arguments,
     reason = "Native scan uses the same launch options plus an optional index"
 )]
-pub fn run_local_configured(
+pub fn run_local_configured_at(
     snapshot: &Snapshot,
     options: Options,
     renderer: impl FrameSource,
@@ -546,7 +578,7 @@ pub fn run_local_configured(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -563,7 +595,7 @@ pub fn run_local_configured(
     reason = "Launch options plus optional local cleanup provenance"
 )]
 fn configured_map(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Arc<Snapshot>>,
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -580,7 +612,7 @@ fn configured_map(
         options.mouse,
         automatic,
         |terminal, session| {
-            let mut app = MapApp::from_roots(snapshots, options, renderer)
+            let mut app = MapApp::from_shared_roots(snapshots, options, renderer)
                 .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
             app.set_config_available(true);

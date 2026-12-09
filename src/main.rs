@@ -667,7 +667,7 @@ fn dispatch(
                 .then(|| api_cli::client(&config, options))
                 .transpose()?;
             tui::run_map_configured_at(
-                &snapshots,
+                snapshots,
                 map_options,
                 config,
                 config_cli::scope(options),
@@ -794,7 +794,7 @@ fn dispatch(
                     .then(|| api_cli::client(&config, options))
                     .transpose()?;
                 tui::run_map_configured_at(
-                    std::slice::from_ref(&snapshot),
+                    vec![snapshot],
                     map_options,
                     config,
                     config_cli::scope(options),
