@@ -58,18 +58,51 @@ fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
 
 #[tokio::test]
 async fn paged_worker_replays_changed_interest_before_acknowledging() {
-    let (_temp, root, db, snapshot) = indexed_tree();
+    let (_temp, root, db, _) = indexed_tree();
+    fs::write(root.join("branch/marked"), b"marked").unwrap();
+    let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[scan]).unwrap();
     let read = db.read().unwrap();
+    let snapshot = read.snapshot(&root).unwrap().unwrap();
     let root_entry = read.by_path(&root, &root).unwrap().unwrap();
     let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
     let file = read
         .by_path(&root, &root.join("branch/file"))
         .unwrap()
         .unwrap();
+    let marked = read
+        .by_path(&root, &root.join("branch/marked"))
+        .unwrap()
+        .unwrap();
     drop(read);
     let removed = file.entry.id;
+    let marked_id = marked.entry.id;
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    selection.flag_filesystem(
+        crate::cleanup::FilesystemMark::from_indexed(
+            &root_entry.entry,
+            &marked.entry,
+            vec!["reason from candidate".into()],
+        )
+        .unwrap(),
+    );
+    let mut moved = marked.clone();
+    moved.entry.path = root.join("branch/moved");
+    let mut replacement = file.clone();
+    replacement.entry.object = marked.entry.object;
     let update = serde_json::to_string(&StreamEvent::Commit {
-        commit: commit(&root, 2, vec![EntryDelta::Remove(removed)]),
+        commit: commit(
+            &root,
+            3,
+            vec![
+                EntryDelta::Remove(removed),
+                EntryDelta::Upsert(Box::new(moved)),
+            ],
+        ),
+    })
+    .unwrap();
+    let recreate = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 4, vec![EntryDelta::Upsert(Box::new(replacement))]),
     })
     .unwrap();
     let (trace, mut events) = mpsc::unbounded_channel::<String>();
@@ -85,7 +118,7 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
                     let branch = branch.clone();
                     async move {
                         Json(crate::api::DirectoryPage {
-                            watermark: Revision(1),
+                            watermark: Revision(2),
                             reference_at,
                             directory: root_entry,
                             children: vec![branch],
@@ -104,7 +137,7 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
                     let root_entry = root_entry.clone();
                     async move {
                         Json(crate::api::QueryResult {
-                            watermark: Revision(1),
+                            watermark: Revision(2),
                             entries: vec![root_entry],
                             next: None,
                         })
@@ -119,6 +152,7 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
                 move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| {
                     let trace = trace.clone();
                     let update = update.clone();
+                    let recreate = recreate.clone();
                     async move {
                         ws.on_upgrade(move |mut socket| async move {
                             let after = params["after"].clone();
@@ -126,18 +160,22 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
                             socket
                                 .send(Message::Text(
                                     serde_json::to_string(&StreamEvent::Ready {
-                                        watermark: Revision(2),
+                                        watermark: Revision(4),
                                     })
                                     .unwrap()
                                     .into(),
                                 ))
                                 .await
                                 .unwrap();
-                            if after == "1" {
+                            if after == "2" {
                                 socket.send(Message::Text(update.into())).await.unwrap();
                             }
                             if let Some(Ok(Message::Text(message))) = socket.recv().await {
                                 let _ = trace.send(format!("ack={message}"));
+                                socket.send(Message::Text(recreate.into())).await.unwrap();
+                                if let Some(Ok(Message::Text(message))) = socket.recv().await {
+                                    let _ = trace.send(format!("ack={message}"));
+                                }
                             }
                         })
                     }
@@ -175,7 +213,7 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
     .unwrap();
     feed.update_interest(
         root.clone(),
-        Revision(1),
+        Revision(2),
         frame.request.clone(),
         Vec::new(),
         0,
@@ -183,7 +221,7 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
     );
     assert_eq!(
         time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
-        "after=1"
+        "after=2"
     );
     time::timeout(WAIT, async {
         while !feed.stage_pending() {
@@ -196,25 +234,28 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
     // must be discarded, then replayed with the new pinned evidence.
     feed.update_interest(
         root,
-        Revision(1),
+        Revision(2),
         frame.request.clone(),
-        vec![file.entry],
+        vec![file.entry, marked.entry],
         0,
         true,
     );
     assert_eq!(
         time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
-        "after=1"
+        "after=2"
     );
     time::timeout(WAIT, async {
         loop {
             feed.poll_stage();
-            if feed
-                .view
-                .borrow()
+            let view = feed.view.borrow();
+            if view
                 .identity_changes
                 .iter()
-                .any(|change| change.id == removed && change.disappeared)
+                .any(|change| change.id == removed && change.disappeared && change.replaced)
+                && view
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == marked_id && change.moved)
             {
                 break;
             }
@@ -225,6 +266,17 @@ async fn paged_worker_replays_changed_interest_before_acknowledging() {
     .unwrap();
     let acknowledged = time::timeout(WAIT, events.recv()).await.unwrap().unwrap();
     assert!(acknowledged.starts_with("ack="), "{acknowledged}");
+    assert!(
+        time::timeout(WAIT, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("ack=")
+    );
+    assert_eq!(
+        selection.filesystem()[0].reasons(),
+        &["reason from candidate"]
+    );
     server.abort();
 }
 
