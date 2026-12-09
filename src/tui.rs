@@ -18,7 +18,10 @@ mod widgets;
 pub use renderer::TerminalMapSource;
 pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_configured, run_local_configured, run_with_vim};
+pub use terminal::{
+    run, run_configured, run_local_configured, run_local_roots_configured, run_roots_configured,
+    run_with_vim,
+};
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
 
@@ -134,6 +137,19 @@ pub type FrameError = Box<dyn std::error::Error + Send + Sync>;
 pub trait FrameSource {
     fn frame(&mut self, snapshot: &Snapshot, request: FrameRequest)
     -> Result<MapFrame, FrameError>;
+
+    fn supports_group_pages(&self) -> bool {
+        false
+    }
+
+    fn group_frame(
+        &mut self,
+        snapshot: &Snapshot,
+        request: FrameRequest,
+        _members: &[EntryId],
+    ) -> Result<MapFrame, FrameError> {
+        self.frame(snapshot, request)
+    }
 
     fn style(&self, _role: StyleRole) -> Option<Style> {
         None

@@ -10,6 +10,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
 };
+use zdirstat::snapshot::EntryId;
 use zdirstat::tui::{
     FrameError, FrameRequest, FrameSource, MapApp, MapFrame, Options, TerminalMapSource,
 };
@@ -35,16 +36,36 @@ impl FrameSource for RecordingSource {
         request: FrameRequest,
     ) -> Result<MapFrame, FrameError> {
         let frame = self.source.frame(snapshot, request)?;
+        Ok(self.record(request, frame))
+    }
+
+    fn supports_group_pages(&self) -> bool {
+        true
+    }
+
+    fn group_frame(
+        &mut self,
+        snapshot: &Snapshot,
+        request: FrameRequest,
+        members: &[EntryId],
+    ) -> Result<MapFrame, FrameError> {
+        let frame = self.source.group_frame(snapshot, request, members)?;
+        Ok(self.record(request, frame))
+    }
+
+    fn style(&self, role: StyleRole) -> Option<Style> {
+        self.source.style(role)
+    }
+}
+
+impl RecordingSource {
+    fn record(&self, request: FrameRequest, frame: MapFrame) -> MapFrame {
         self.painted.replace(Some(Painted {
             request,
             cells: frame.cells.clone(),
             symbols: frame.symbols.clone(),
         }));
-        Ok(frame)
-    }
-
-    fn style(&self, role: StyleRole) -> Option<Style> {
-        self.source.style(role)
+        frame
     }
 }
 
@@ -94,6 +115,16 @@ fn painted_point(
     panic!("no visible matching target in {pane:?}");
 }
 
+fn open_crowd(app: &mut MapApp<'_, impl FrameSource>, dimensions: (u16, u16)) -> Buffer {
+    let overview = screen(app, dimensions);
+    for code in [KeyCode::Down, KeyCode::Enter] {
+        app.event(key(code, KeyModifiers::NONE), overview.area, 2.0)
+            .unwrap();
+    }
+    assert_eq!(app.state().root(), scenarios::CROWDED_BRANCH);
+    screen(app, dimensions)
+}
+
 #[test]
 fn navigation_uses_the_painted_targets_after_viewport_changes() {
     let seed = scenarios::crowded_snapshot(Path::new("crowded-fixture"));
@@ -112,7 +143,7 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
             painted: painted.clone(),
         },
     );
-    let wide = screen(&mut app, WIDE);
+    let wide = open_crowd(&mut app, WIDE);
     let target = painted.borrow().clone().unwrap();
     let ((x, y), group) = painted_point(&target, &wide, |id| matches!(id, TileId::Group(_)));
     let button = MouseButton::Left;
@@ -128,10 +159,15 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
 
     app.event(key(KeyCode::Enter, KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
-    let list = screen(&mut app, WIDE);
-    assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));
-    app.event(key(KeyCode::Backspace, KeyModifiers::NONE), wide.area, 2.0)
-        .unwrap();
+    let focused = screen(&mut app, WIDE);
+    assert!(row(&focused, 1).contains("Other items"));
+    assert!(painted.borrow().as_ref().unwrap().cells.tiles().len() <= 20);
+    let history = |code| key(KeyCode::Char(code), KeyModifiers::CONTROL);
+    app.event(history('['), wide.area, 2.0).unwrap();
+    assert_eq!(app.state().selection(), Some(group));
+    app.event(history(']'), wide.area, 2.0).unwrap();
+    assert!(row(&screen(&mut app, WIDE), 1).contains("Other items"));
+    app.event(history('['), wide.area, 2.0).unwrap();
     screen(&mut app, WIDE);
 
     app.event(mouse(MouseEventKind::ScrollUp, (x, y)), wide.area, 2.0)
@@ -175,7 +211,7 @@ fn navigation_uses_the_painted_targets_after_viewport_changes() {
         } else {
             assert!(row(&buf, 0).contains("crowded-fixture"));
         }
-        assert_eq!(app.state().root(), seed.root().id);
+        assert_eq!(app.state().root(), scenarios::CROWDED_BRANCH);
         assert_eq!(app.state().selection(), selection);
     }
 
@@ -218,16 +254,21 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
         }),
     );
     let wide = screen(&mut app, WIDE);
-    let status = row(&wide, 3);
+    let status = row(&wide, 2);
+    let reference_at = seed.times().reference_at;
+    let reference =
+        zdirstat::util::format::format_local_timestamp(Some(reference_at), reference_at)
+            .unwrap()
+            .date_time;
     assert_eq!(
         status.trim_end(),
-        "Dir partial | Allocated bytes | Age reference 2027-01-15T08:00:00Z"
+        format!("Dir partial | Allocated bytes | Age reference {reference}")
     );
     app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
     // The entry list provides access to a directory even if child tiles cover it.
     let list = screen(&mut app, WIDE);
-    let position = (4..list.area.height)
+    let position = (3..list.area.height)
         .find(|y| row(&list, *y).contains("mixed"))
         .unwrap();
     for kind in [
@@ -257,7 +298,7 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
 }
 
 #[test]
-fn split_map_keyboard_opens_an_unlabeled_group() {
+fn split_map_keyboard_opens_a_group() {
     let snapshot = scenarios::crowded_snapshot(Path::new("crowded-fixture"));
     let painted = Rc::new(RefCell::new(None));
     let mut app = MapApp::new(
@@ -274,8 +315,15 @@ fn split_map_keyboard_opens_an_unlabeled_group() {
             painted: painted.clone(),
         },
     );
-    let split = screen(&mut app, SMALL_SPLIT);
-    for arrow in [KeyCode::Down, KeyCode::Right, KeyCode::Down, KeyCode::Left] {
+    let split = open_crowd(&mut app, SMALL_SPLIT);
+    for arrow in [
+        KeyCode::Down,
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Up,
+        KeyCode::Right,
+    ] {
         app.event(key(arrow, KeyModifiers::NONE), split.area, 2.0)
             .unwrap();
         if matches!(app.state().selection(), Some(TileId::Group(_))) {
@@ -287,20 +335,16 @@ fn split_map_keyboard_opens_an_unlabeled_group() {
     let (x, y) = {
         let painted = painted.borrow();
         let map = painted.as_ref().unwrap();
-        let pane = map.request.pane;
         let ((x, y), _) = painted_point(map, &split, |id| id == selected);
-        for row in pane.top..pane.bottom {
-            for column in pane.left..pane.right {
-                if map.cells.hit_test(column, row) == Some(selected) {
-                    assert!(!split[(column, row)].symbol().contains(char::is_alphabetic));
-                }
-            }
-        }
         (x, y)
     };
     let highlighted = screen(&mut app, SMALL_SPLIT);
     assert!(highlighted[(x, y)].modifier.contains(Modifier::REVERSED));
     app.event(key(KeyCode::Enter, KeyModifiers::NONE), split.area, 2.0)
+        .unwrap();
+    let focused = screen(&mut app, SMALL_SPLIT);
+    assert!(row(&focused, 1).contains("Other items"));
+    app.event(key(KeyCode::Tab, KeyModifiers::NONE), split.area, 2.0)
         .unwrap();
     let list = screen(&mut app, SMALL_SPLIT);
     assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));

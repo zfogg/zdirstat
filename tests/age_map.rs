@@ -373,15 +373,25 @@ fn birth_details_distinguish_directory_metadata_and_use_fallback_bytes() {
     for expected in [
         "Apparent bytes (fallback)",
         "Mtime by bytes (apparent)",
-        ">30d 1048576 B",
+        ">30d 1.0 MiB",
         "Earliest known descendant creation",
-        "1797408000 UTC epoch s (partial)",
-        "Modified -0.125000000 UTC epoch s",
-        "Directory birth time 1794816000 UTC epoch s",
+        "Age coverage:",
+        "partial",
+        "Modified:",
+        "Directory birth time:",
     ] {
         assert!(
             screen.contains(expected),
             "{expected} missing from {screen}"
         );
+    }
+    assert!(!screen.contains("UTC epoch s"));
+    for seconds in [-1, 1_794_816_000] {
+        let offset = chrono::DateTime::from_timestamp(seconds, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%:z")
+            .to_string();
+        assert!(!screen.contains(&format!(" {offset}")));
     }
 }

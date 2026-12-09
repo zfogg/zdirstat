@@ -1,4 +1,7 @@
-use std::collections::{HashMap, hash_map::Entry as MapEntry};
+use std::{
+    collections::{HashMap, hash_map::Entry as MapEntry},
+    sync::Arc,
+};
 
 use crate::{
     map::{CellRect, TerminalFrame, TileId},
@@ -76,6 +79,46 @@ struct DirectoryView {
 pub struct MapState {
     root: EntryId,
     views: HashMap<EntryId, DirectoryView>,
+    group: Option<(TileId, Arc<[EntryId]>)>,
+    group_view: DirectoryView,
+    previous: Vec<Page>,
+    next: Vec<Page>,
+}
+
+#[derive(Clone)]
+struct Page {
+    root: EntryId,
+    group: Option<(TileId, Arc<[EntryId]>)>,
+    view: DirectoryView,
+}
+
+fn reconcile_page(
+    root: EntryId,
+    group: &mut Option<(TileId, Arc<[EntryId]>)>,
+    view: &mut DirectoryView,
+    snapshot: &Snapshot,
+) {
+    if let Some((_, members)) = group {
+        let retained: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|id| {
+                snapshot
+                    .entry(*id)
+                    .is_some_and(|entry| entry.parent == Some(root))
+            })
+            .collect();
+        if retained.is_empty() {
+            *group = None;
+        } else if retained.len() != members.len() {
+            *members = retained.into();
+        }
+    }
+    if let Some(TileId::Entry(id)) = view.selected
+        && snapshot.entry(id).is_none()
+    {
+        view.selected = None;
+    }
 }
 
 impl MapState {
@@ -84,6 +127,10 @@ impl MapState {
         Self {
             root,
             views: HashMap::from([(root, DirectoryView::default())]),
+            group: None,
+            group_view: DirectoryView::default(),
+            previous: Vec::new(),
+            next: Vec::new(),
         }
     }
 
@@ -92,7 +139,7 @@ impl MapState {
     }
 
     pub fn viewport(&self) -> Viewport {
-        self.views[&self.root].viewport
+        self.view().viewport
     }
 
     pub fn viewport_mut(&mut self) -> &mut Viewport {
@@ -100,7 +147,7 @@ impl MapState {
     }
 
     pub fn selection(&self) -> Option<TileId> {
-        self.views[&self.root].selected
+        self.view().selected
     }
 
     pub fn select(&mut self, id: TileId) {
@@ -153,6 +200,16 @@ impl MapState {
             true
         });
         self.views.entry(self.root).or_default();
+        reconcile_page(self.root, &mut self.group, &mut self.group_view, after);
+        for history in [&mut self.previous, &mut self.next] {
+            history.retain_mut(|page| {
+                if !self.views.contains_key(&page.root) {
+                    return false;
+                }
+                reconcile_page(page.root, &mut page.group, &mut page.view, after);
+                true
+            });
+        }
     }
 
     pub(super) fn clear_selection(&mut self) {
@@ -188,8 +245,10 @@ impl MapState {
                     }
                 }
                 self.select(TileId::Entry(id));
+                self.record_page();
                 self.views.entry(id).or_default();
                 self.root = id;
+                self.group = None;
                 return true;
             }
             ancestors.push((parent, child));
@@ -199,6 +258,9 @@ impl MapState {
     }
 
     pub fn back(&mut self, snapshot: &Snapshot) -> bool {
+        if self.group.is_some() {
+            return self.history_back();
+        }
         snapshot
             .entry(self.root)
             .and_then(|entry| entry.parent)
@@ -210,6 +272,9 @@ impl MapState {
             return;
         };
         self.root = snapshot.root().id;
+        self.group = None;
+        self.previous.clear();
+        self.next.clear();
         if let Some(parent) = entry.parent {
             if entry.kind == EntryKind::Directory {
                 self.open_directory(snapshot, id);
@@ -221,14 +286,22 @@ impl MapState {
     }
 
     pub fn go_to_ancestor(&mut self, snapshot: &Snapshot, id: EntryId) -> bool {
+        if id == self.root && self.group.is_some() {
+            self.record_page();
+            self.group = None;
+            self.views.entry(id).or_default();
+            return true;
+        }
         let mut child = self.root;
         while let Some(parent) = snapshot.entry(child).and_then(|entry| entry.parent) {
             if parent == id {
+                self.record_page();
                 self.views.entry(parent).or_insert(DirectoryView {
                     selected: Some(TileId::Entry(child)),
                     ..DirectoryView::default()
                 });
                 self.root = parent;
+                self.group = None;
                 return true;
             }
             child = parent;
@@ -237,9 +310,73 @@ impl MapState {
     }
 
     fn current(&mut self) -> &mut DirectoryView {
-        self.views
-            .get_mut(&self.root)
-            .expect("current directory view")
+        if self.group.is_some() {
+            &mut self.group_view
+        } else {
+            self.views
+                .get_mut(&self.root)
+                .expect("current directory view")
+        }
+    }
+
+    fn view(&self) -> &DirectoryView {
+        if self.group.is_some() {
+            &self.group_view
+        } else {
+            &self.views[&self.root]
+        }
+    }
+
+    pub(super) fn group(&self) -> Option<(TileId, &[EntryId])> {
+        self.group
+            .as_ref()
+            .map(|(id, entries)| (*id, entries.as_ref()))
+    }
+
+    pub(super) fn open_group(&mut self, id: TileId, members: Vec<EntryId>) {
+        self.record_page();
+        if let TileId::Group(group) = id {
+            self.root = group.parent;
+        }
+        self.group = Some((id, members.into()));
+        self.group_view = DirectoryView::default();
+    }
+
+    fn page(&self) -> Page {
+        Page {
+            root: self.root,
+            group: self.group.clone(),
+            view: *self.view(),
+        }
+    }
+
+    fn record_page(&mut self) {
+        self.previous.push(self.page());
+        self.next.clear();
+    }
+
+    fn restore(&mut self, page: Page) {
+        self.root = page.root;
+        self.group = page.group;
+        *self.current() = page.view;
+    }
+
+    pub(super) fn history_back(&mut self) -> bool {
+        let Some(page) = self.previous.pop() else {
+            return false;
+        };
+        self.next.push(self.page());
+        self.restore(page);
+        true
+    }
+
+    pub(super) fn history_forward(&mut self) -> bool {
+        let Some(page) = self.next.pop() else {
+            return false;
+        };
+        self.previous.push(self.page());
+        self.restore(page);
+        true
     }
 }
 

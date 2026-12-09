@@ -2,7 +2,7 @@
 
 All three signals use `service.name` for selection. The values are `zdirstat-cli`, `zdirstat-tui` and `zdirstat-server`. The process resource's `zdirstat.mode` distinguishes foreground and managed server runs. Duration units are seconds (`s`). Braced units describe counts of the indicated domain object. Histograms include the count of observations as well as the distribution.
 
-Domain duration histograms include boundaries from 10 µs to 60 s, with detail around interactive and queue latencies. Operation-duration percentiles in the local dashboards use span durations.
+Domain duration histograms include boundaries from 10 Âµs to 60 s, with detail around interactive and queue latencies. Operation-duration percentiles in the local dashboards use span durations.
 
 ## Shared operation metrics
 
@@ -30,7 +30,7 @@ Completion outcomes are `success`, `error`, `cancelled` and `deferred`. Applicat
 | `docker.inventory`, `docker.revalidate`, `volume.inspect`                  |                                               | [Docker engine inventory and revalidation](../src/docker.rs), [volume inspection](../src/volumes.rs)                      |
 | `config.open`, `config.stage`, `config.save`                               |                                               | [Settings open](../src/config.rs), [draft changes and writes](../src/config/document.rs)                                  |
 
-The native gotel Axum adapter measures streamed HTTP response completion with `http.server.request.duration` (histogram, `s`) and `gotel.http.server.request.count` (counter). It uses the known method and matched route template, with `unmatched` for unknown routes. Response status counts use the structured code independently. The gotel rusqlite adapter measures the fixed SQLite watermark statement with `db.client.operation.duration` (histogram, `s`) and `gotel.db.query.count` (counter). Transaction and snapshot spans measure their complete application work.
+The native gotel Axum adapter measures streamed HTTP response completion with `http.server.request.duration` (histogram, `s`) and `gotel.http.server.request.count` (counter). It uses the known method and matched route template, with `unmatched` for unknown routes. Response status counts use the structured code independently. Gotel measures named SQLite statements and setup batches with `db.client.operation.duration` (histogram, `s`) and `gotel.db.query.count` (counter). Statement text and bind values stay out of telemetry. Transaction and snapshot spans measure their complete application work.
 
 ## Local commands and reporting
 

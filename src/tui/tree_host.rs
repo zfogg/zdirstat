@@ -133,7 +133,7 @@ impl TreeHost {
         self.report_marks();
     }
 
-    fn report_marks(&self) {
+    pub(super) fn report_marks(&self) {
         let resolved = self.marked_ids.len();
         record_mark_state(
             resolved,
@@ -587,6 +587,48 @@ mod tests {
                 path.clone()
             })
             .collect()
+    }
+
+    #[test]
+    fn configured_root_switch_restores_each_tree_and_keeps_marks_scoped() {
+        let fixture = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let root = fixture.path().join(name);
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("same.txt"), name).unwrap();
+                Arc::new(NativeSnapshotProvider.open(&root).unwrap())
+            })
+            .collect();
+        let mut app = MapApp::new_roots(
+            roots.iter().cloned().map(MapSnapshot::Shared).collect(),
+            Options::default(),
+            TerminalMapSource::new(TerminalPalette {
+                theme: PaletteTheme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+        )
+        .unwrap();
+        app.local_roots = true;
+        app.tree.native = true;
+        event(&mut app, KeyCode::F(2));
+        let first_file = find(&roots[0], "same.txt");
+        app.apply_tree(TreeAction::Reveal(first_file), 5);
+        event(&mut app, KeyCode::Tab);
+        assert!(app.tree.marked_ids.contains(&first_file));
+        event(&mut app, KeyCode::BackTab);
+        event(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.snapshot.root().path, roots[1].root().path);
+        assert!(app.tree.marked_ids.is_empty());
+        event(&mut app, KeyCode::BackTab);
+        assert_eq!(app.prepare_tree(5).cursor(), Some(roots[1].root().id));
+        event(&mut app, KeyCode::BackTab);
+        event(&mut app, KeyCode::Char('['));
+        assert_eq!(app.snapshot.root().path, roots[0].root().path);
+        assert_eq!(app.prepare_tree(5).cursor(), Some(first_file));
+        assert!(app.tree.marked_ids.contains(&first_file));
+        assert!(app.local_cleanup_snapshot().is_some());
     }
 
     #[test]

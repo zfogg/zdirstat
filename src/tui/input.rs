@@ -74,6 +74,9 @@ pub enum Action {
     ToggleAge,
     Details,
     Parent,
+    HistoryForward,
+    PreviousRoot,
+    NextRoot,
     Pan(Direction),
     ZoomIn,
     ZoomOut,
@@ -261,6 +264,10 @@ const CLEANUP_CONFIRM: &[Binding] = &[
     binding!(ChooseNo, "Select No", "n / Right" => [key(Char('n')), key(KeyCode::Right)]),
     binding!(ToggleConfirmation, "Switch Yes / No", "Tab" => [key(Tab)]),
 ];
+const ROOTS: &[Binding] = &[
+    binding!(PreviousRoot, "Previous scan root", "[" => [key(Char('['))]),
+    binding!(NextRoot, "Next scan root", "]" => [key(Char(']'))]),
+];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -268,7 +275,9 @@ const MAP: &[Binding] = &[
     binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
-    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('['))]),
+    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('[')), ctrl(KeyCode::Esc)]),
+    // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
+    binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
     REVIEW_MARKS,
@@ -326,6 +335,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Map, ROOTS),
             (Group::Navigation, PANELS),
         ],
         Tree | Types => &[
@@ -356,6 +366,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS]),
             (Group::Map, &[CLOSE_LIST]),
+            (Group::Map, ROOTS),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
@@ -435,6 +446,7 @@ pub struct Input {
     quote_next: bool,
     config: bool,
     types: bool,
+    multiple_roots: bool,
 }
 
 impl Input {
@@ -464,6 +476,10 @@ impl Input {
         self.types = available;
     }
 
+    pub(super) fn set_multiple_roots(&mut self, available: bool) {
+        self.multiple_roots = available;
+    }
+
     /// Clear transient input when a widget loses focus, including switches
     /// between different widgets with the same binding context.
     pub fn clear(&mut self) {
@@ -473,7 +489,14 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(context, self.vim, self.config, self.types).map(|(group, row)| Shortcut {
+        active_bindings(
+            context,
+            self.vim,
+            self.config,
+            self.types,
+            self.multiple_roots,
+        )
+        .map(|(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
@@ -512,15 +535,27 @@ impl Input {
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
         if let Some(pending) = self.pending.take()
             && event.kind == KeyEventKind::Press
-            && let Some((_, row)) = active_bindings(context, self.vim, self.config, self.types)
-                .find(|(_, row)| {
-                    row.sequence
-                        .is_some_and(|[first, last]| first == pending && last.matches(event))
-                })
+            && let Some((_, row)) = active_bindings(
+                context,
+                self.vim,
+                self.config,
+                self.types,
+                self.multiple_roots,
+            )
+            .find(|(_, row)| {
+                row.sequence
+                    .is_some_and(|[first, last]| first == pending && last.matches(event))
+            })
         {
             return Some(row.action);
         }
-        for (_, row) in active_bindings(context, self.vim, self.config, self.types) {
+        for (_, row) in active_bindings(
+            context,
+            self.vim,
+            self.config,
+            self.types,
+            self.multiple_roots,
+        ) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
                 if (matches!(
                     row.action,
@@ -563,10 +598,12 @@ fn active_bindings(
     vim: bool,
     config: bool,
     types: bool,
+    multiple_roots: bool,
 ) -> impl Iterator<Item = (Group, &'static Binding)> {
     bindings(context, vim).filter(move |(_, row)| match row.action {
         Config => config,
         ToggleTypes => types,
+        PreviousRoot | NextRoot => multiple_roots,
         FocusPane(_) => vim,
         _ => true,
     })

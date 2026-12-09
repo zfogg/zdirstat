@@ -58,6 +58,10 @@ impl TerminalMetrics {
     pub fn treemap(self) -> Treemap {
         Treemap::with_physical_footprint(4.0, 2.0 * self.cell_height)
     }
+
+    pub(crate) fn focused_treemap(self) -> Treemap {
+        Treemap::with_physical_footprint(12.0, 4.0 * self.cell_height).one_level()
+    }
 }
 
 /// Position of the layout's top-left edge in cells, before viewport clipping.
@@ -256,7 +260,7 @@ fn bytes_label(bytes: Bytes) -> String {
     match bytes {
         Bytes::Known(value) => format!("{value} B"),
         Bytes::Partial(value) => format!("{value}+ B"),
-        Bytes::Unknown => String::from("unknown"),
+        Bytes::Unknown => "unknown".into(),
     }
 }
 
@@ -329,6 +333,18 @@ impl TerminalText {
         frame: &TerminalFrame,
         clip: CellRect,
     ) -> Vec<Vec<TerminalCell>> {
+        self.paint_tile_cells(snapshot, layout, frame, clip, true, false)
+    }
+
+    pub(crate) fn paint_tile_cells(
+        self,
+        snapshot: &Snapshot,
+        layout: &Layout,
+        frame: &TerminalFrame,
+        clip: CellRect,
+        all_age_cells: bool,
+        readable_sizes: bool,
+    ) -> Vec<Vec<TerminalCell>> {
         let blank = TerminalCell {
             tile: None,
             symbol: Cow::Borrowed(" "),
@@ -360,7 +376,13 @@ impl TerminalText {
                             rect.width(),
                             rect.height(),
                         )
-                        .unwrap_or_else(|| self.glyphs.age(tile.age.band));
+                        .unwrap_or_else(|| {
+                            if all_age_cells || row + 2 == rect.bottom && rect.height() >= 4 {
+                                self.glyphs.age(tile.age.band)
+                            } else {
+                                " "
+                            }
+                        });
                     rows[usize::from(row - clip.top)][usize::from(column - clip.left)] =
                         TerminalCell {
                             tile: Some(tile.id),
@@ -380,9 +402,14 @@ impl TerminalText {
                     let name = path.file_name().unwrap_or(path.as_os_str());
                     escape_label(name, self.glyphs)
                 }),
+                TileId::Group(_) if readable_sizes => format!("Other ({})", tile.members.len()),
                 TileId::Group(_) => "Other items".to_owned(),
             };
-            let size = bytes_label(tile.weight);
+            let size = if readable_sizes {
+                crate::display::bytes(tile.weight)
+            } else {
+                bytes_label(tile.weight)
+            };
             let full = format!("{name} {size} {}", self.glyphs.age(tile.age.band));
             let with_size = format!("{name} {size}");
             let label = [full, with_size]

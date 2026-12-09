@@ -107,7 +107,7 @@ pub fn run_with_vim(
     vim: bool,
 ) -> Result<(), FrameError> {
     run_app(
-        MapSnapshot::Borrowed(snapshot),
+        vec![MapSnapshot::Borrowed(snapshot)],
         options,
         renderer,
         vim,
@@ -126,9 +126,27 @@ pub fn run_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
+    run_roots_configured(
+        std::slice::from_ref(snapshot),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+    )
+}
+
+pub fn run_roots_configured(
+    snapshots: &[Snapshot],
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     run_app(
-        MapSnapshot::Borrowed(snapshot),
+        snapshots.iter().map(MapSnapshot::Borrowed).collect(),
         options,
         renderer,
         vim,
@@ -146,20 +164,33 @@ pub fn run_local_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
+    run_local_roots_configured(vec![snapshot], options, renderer, config, scope, palette)
+}
+
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    let local_scan = snapshot.archive().is_none();
     run_app(
-        MapSnapshot::Shared(Arc::new(snapshot)),
+        snapshots
+            .into_iter()
+            .map(|snapshot| MapSnapshot::Shared(Arc::new(snapshot)))
+            .collect(),
         options,
         renderer,
         vim,
         Some((config, scope, palette)),
-        local_scan,
+        true,
     )
 }
 
 fn run_app(
-    snapshot: MapSnapshot<'_>,
+    snapshots: Vec<MapSnapshot<'_>>,
     options: Options,
     renderer: impl FrameSource,
     vim: bool,
@@ -167,10 +198,12 @@ fn run_app(
     local_scan: bool,
 ) -> Result<(), FrameError> {
     with_terminal("the disk map", "map", options.mouse, |terminal| {
-        let mut app = MapApp::new_snapshot(snapshot, options, renderer);
+        let mut app = MapApp::new_roots(snapshots, options, renderer)
+            .ok_or("the disk map needs at least one root")?;
         app.set_vim(vim);
         app.set_config_available(configuration.is_some());
-        app.tree.native = local_scan;
+        app.local_roots = local_scan;
+        app.tree.native = local_scan && app.snapshot.archive().is_none();
         event_loop(terminal, app, configuration, vim)
     })
 }

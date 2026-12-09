@@ -2,6 +2,8 @@
 
 Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **e** lists entries, including paths with no measurable area. **F4** opens Config when launch settings are available.
 
+To inspect several local roots in one terminal, run `zdirstat --tui --root PATH --root OTHER_PATH`. **[** and **]** switch roots and restore each root’s selection and viewport. The active path is relative to its owning root, shown as **.** when the root itself is selected. The owner is displayed separately when several roots are open.
+
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |
@@ -11,6 +13,7 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Return to an ancestor     | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
 | Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
+| Next map page             | **Ctrl+]**                                          |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
 | Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |
@@ -21,7 +24,7 @@ Some terminals send **Ctrl+[** as **Esc**. In the focused map, **Esc** returns t
 
 Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
-An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
+The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and **e** lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand, with at least 33 ms between frame starts. It processes input in order and waits for input while idle.
 
@@ -49,7 +52,9 @@ Set `ZDIRSTAT_FIXTURE_NO_MOUSE=1` for the keyboard-only path or `ZDIRSTAT_FIXTUR
 
 `tui::run` accepts a snapshot, options, and a `FrameSource`. Use `TerminalMapSource::new(palette)` with the resolved `TerminalPalette` for production. The source builds the treemap at the requested zoom and cell aspect, quantizes once, and passes that frame to `TerminalText::paint`. The widget uses the same clipped rectangles for style, directional focus, and picking. Other fixture tests use sample geometry to isolate input and viewport behavior. [Layout and terminal text #13](https://github.com/zfogg/zdirstat/issues/13) [Palette #15](https://github.com/zfogg/zdirstat/issues/15)
 
-The map header and details use the snapshot's UTC age reference. Details also show the scan finish time under its own label.
+The map header shows the snapshot age reference in local time. Details give each timestamp a local calendar line and a relative age against one clock reading per frame. Sizes use binary units.
+
+Both renderers pack weighted siblings into rows that improve the worst aspect ratio within each row. The TUI limits standalone tiles and groups the remaining siblings at true weight. PNG expands directory regions recursively where the rectangles have enough room and draws their boundaries over the child tiles.
 
 The default texture uses each file's modification time and the newest indexed file modification in each subtree. Press **a** to switch to filesystem birth time. A subtree then uses its earliest known descendant creation time. Directory details show the directory's own birth time alongside its modification time. Unix ctime records status changes. Missing or future timestamps use the unknown texture, and a subtree with a usable timestamp and incomplete evidence reports partial age coverage in details.
 

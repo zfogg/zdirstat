@@ -23,6 +23,7 @@ use zdirstat::{
         FrameError, FrameRequest, FrameSource, Glyphs, MapApp, MapFrame, Options, Outcome,
         TerminalMapSource, Theme, run,
     },
+    util::format::format_local_timestamp,
 };
 
 fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> {
@@ -143,15 +144,15 @@ fn windows_reflow_details_and_keep_root_and_selection() {
     let area = Rect::new(0, 0, 120, 40);
     let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
     app.event(key(KeyCode::Down), area, 2.0).unwrap();
-    for (width, height, details_row) in [(120, 40, 4), (80, 24, 4), (40, 12, 8), (22, 7, 4)] {
+    for (width, height, details_row) in [(120, 40, 3), (80, 24, 3), (40, 12, 8), (22, 7, 3)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
         assert!(line(buf, 0).contains("Root seed"));
         assert!(line(buf, 1).contains("old.dat"));
-        assert!(line(buf, 3).contains("partial"));
+        assert!(line(buf, 2).contains("partial"));
         assert!(
-            line(buf, details_row).contains("App 64 B | Alloc 40 B"),
+            line(buf, details_row).contains("Alloc: 40 B"),
             "{width}x{height} {}",
             line(buf, details_row)
         );
@@ -178,9 +179,9 @@ fn glyph_and_theme_choices_preserve_geometry_and_monochrome_focus() {
             app.event(key(KeyCode::Down), area, 2.0).unwrap();
             draw(&mut app, &mut terminal);
             let buf = terminal.backend().buffer();
-            assert_eq!(buf[(0, 4)].symbol(), ">");
+            assert_eq!(buf[(0, 3)].symbol(), ">");
             assert_eq!(
-                buf[(1, 4)].symbol(),
+                buf[(1, 3)].symbol(),
                 if glyphs == Glyphs::Ascii { "." } else { "░" }
             );
             assert_eq!(
@@ -325,7 +326,7 @@ fn mouse_uses_painted_cells_and_distinguishes_drag_from_click() {
     app.event(mouse(down, 3, 8), area, 2.0).unwrap();
     app.event(mouse(up, 3, 8), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
-    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Other items (2)"));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
     app.event(mouse(MouseEventKind::ScrollUp, 38, 5), area, 2.0)
@@ -408,25 +409,30 @@ fn aggregate_leaves_open_details_with_enter_and_click() {
     assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
     app.event(key(KeyCode::Enter), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
-    assert!(line(terminal.backend().buffer(), 4).contains("Other items (2)"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Other items (2)"));
     app.event(key(KeyCode::Enter), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::TINY)));
     assert!(line(terminal.backend().buffer(), 1).contains("tiny"));
-    assert!(line(terminal.backend().buffer(), 4).contains("App 8 B | Alloc 8 B"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 8 B"));
 
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
-    app.event(mouse(down, 2, 6), area, 2.0).unwrap();
-    app.event(mouse(up, 2, 6), area, 2.0).unwrap();
+    app.event(mouse(down, 2, 5), area, 2.0).unwrap();
+    app.event(mouse(up, 2, 5), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
     assert_eq!(
         app.state().selection(),
         Some(TileId::Entry(snapshot::ALIAS))
     );
     assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
-    assert!(line(terminal.backend().buffer(), 4).contains("App 0 B | Alloc 0 B"));
-    assert!(line(terminal.backend().buffer(), 9).contains("Direct app 64 B | alloc 40 B"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 0 B"));
+    let buf = terminal.backend().buffer();
+    let direct = (3..23)
+        .find(|&y| line(buf, y).contains("Direct apparent:"))
+        .unwrap();
+    assert!(line(buf, direct + 1).contains("64 B"));
+    assert!(line(buf, direct + 3).contains("40 B"));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
@@ -458,9 +464,9 @@ fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
             Some(TileId::Entry(snapshot::UNKNOWN))
         );
         assert!(line(terminal.backend().buffer(), 1).contains("unknown"));
-        assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
-        assert!(line(terminal.backend().buffer(), 4).contains("App 12 B | Alloc"));
-        assert!(line(terminal.backend().buffer(), 5).contains("unavailable"));
+        assert!(line(terminal.backend().buffer(), 2).starts_with("Dir partial"));
+        assert!(line(terminal.backend().buffer(), 3).contains("Alloc: unavailable"));
+        assert!(line(terminal.backend().buffer(), 4).contains("App: 12 B"));
         app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
         app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
         draw(&mut app, &mut terminal);
@@ -485,7 +491,7 @@ fn compact_lists_open_unmeasured_leaves_and_details_keep_breadcrumbs() {
     draw(&mut app, &mut terminal);
     assert_eq!(app.state().root(), snapshot::ROOT);
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::DOCS)));
-    assert!(line(terminal.backend().buffer(), 3).starts_with("Dir partial"));
+    assert!(line(terminal.backend().buffer(), 2).starts_with("Dir partial"));
 }
 
 #[test]
@@ -613,8 +619,8 @@ fn empty_snapshot_identifies_root_and_measured_zero() {
         .unwrap();
     let buf = terminal.backend().buffer();
     assert!(line(buf, 0).contains("Root empty"));
-    assert!(line(buf, 4).contains("Empty directory"));
-    assert!(line(buf, 4).contains("App 0 B | Alloc 0 B"));
+    assert!(line(buf, 3).contains("Empty directory"));
+    assert!(line(buf, 3).contains("Alloc: 0 B"));
 }
 
 #[test]
@@ -632,12 +638,14 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         seed.issues().to_vec(),
     )
     .unwrap();
-    let reference = times.format_reference_utc();
+    let reference = format_local_timestamp(Some(times.reference_at), times.reference_at)
+        .unwrap()
+        .date_time;
     let area = Rect::new(0, 0, 120, 40);
     let pane = CellRect {
         left: 0,
-        top: 4,
-        right: 86,
+        top: 3,
+        right: 79,
         bottom: 38,
     };
     let leaf = TileId::Entry(snapshot::ARCHIVE);
@@ -731,7 +739,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
                 style.bg.unwrap()
             }
         );
-        assert!(line(buffer, 3).contains(&format!("Age reference {reference}")));
+        assert!(line(buffer, 2).contains(&format!("Age reference {reference}")));
         assert!(line(buffer, 38).contains(&zdirstat::map::TerminalText { glyphs }.age_legend()));
         if glyphs == Glyphs::Ascii {
             assert!(buffer.content().iter().all(|cell| cell.symbol().is_ascii()));
@@ -748,7 +756,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(x, y)].symbol(), ">");
         assert!(line(buffer, 1).contains("archive"));
-        assert!(line(buffer, 4).contains("App 40 B | Alloc 24 B"));
+        assert!(line(buffer, 3).contains("Alloc: 24 B"));
 
         app.event(key(KeyCode::Char('+')), area, 2.0).unwrap();
         app.event(
@@ -765,7 +773,7 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         assert_eq!(app.state().viewport().scale(), 1.5);
         assert_eq!(app.state().selection(), Some(leaf));
         assert!(line(buffer, 1).contains("archive"));
-        assert!(line(buffer, 8).contains("App 40 B | Alloc 24 B"));
+        assert!(line(buffer, 8).contains("Alloc: 24 B"));
         if color_off {
             assert!(
                 buffer
@@ -780,20 +788,107 @@ fn production_frame_and_palette_drive_picking_details_and_resize() {
         terminal.backend_mut().resize(80, 24);
         app.event(key(KeyCode::Char('d')), tall, 2.0).unwrap();
         draw(&mut app, &mut terminal);
-        let details = (4..23)
+        let details = (3..23)
             .map(|row| line(terminal.backend().buffer(), row))
             .collect::<Vec<_>>();
+        assert!(details.iter().any(|row| row.trim_end() == "Age reference:"));
+        app.event(key(KeyCode::PageDown), tall, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
         assert!(
-            details
-                .iter()
-                .any(|row| row.contains(&format!("Age reference {reference}")))
-        );
-        assert!(
-            details
-                .iter()
-                .any(|row| row.contains("Scan finished 1800000060 UTC epoch s"))
+            (3..23)
+                .any(|row| line(terminal.backend().buffer(), row).trim_end() == "Scan finished:")
         );
     }
+}
+
+#[test]
+fn selection_summary_survives_focus_changes_and_fits_the_narrow_details() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let area = Rect::new(0, 0, 120, 40);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let summary = |files, directories, allocated| {
+        Some((
+            Counts { files, directories },
+            ByteSizes {
+                apparent: Bytes::Known(96),
+                allocated,
+            },
+        ))
+    };
+    app.set_selection_summary(summary(2, 1, Bytes::Partial(48)));
+    for code in [KeyCode::Down, KeyCode::Right] {
+        app.event(key(code), area, 2.0).unwrap();
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        let heading = (3..20)
+            .find(|&y| line(buf, y).trim_end().ends_with("Selection"))
+            .unwrap();
+        assert!(line(buf, heading + 1).contains("Files: 2  Dirs: 1"));
+        assert!(line(buf, heading + 2).contains("Alloc: 48 B partial"));
+    }
+    terminal.backend_mut().resize(40, 12);
+    app.set_selection_summary(summary(1, 0, Bytes::Unknown));
+    draw(&mut app, &mut terminal);
+    let buf = terminal.backend().buffer();
+    assert_eq!(line(buf, 8).trim_end(), "Selection");
+    assert_eq!(line(buf, 9).trim_end(), "Files: 1  Dirs: 0");
+    assert_eq!(line(buf, 10).trim_end(), "Alloc: unavailable");
+    app.set_selection_summary(None);
+    draw(&mut app, &mut terminal);
+    assert!((0..12).all(|y| !line(terminal.backend().buffer(), y).contains("Selection")));
+}
+
+#[test]
+fn multiple_roots_keep_relative_selection_and_independent_navigation() {
+    let roots = [
+        snapshot::snapshot(Path::new("First")),
+        snapshot::snapshot(Path::new("Second")),
+        snapshot::snapshot(Path::new("Third")),
+    ];
+    let area = Rect::new(0, 0, 80, 24);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut app = MapApp::from_roots(&roots, Options::default(), fixture).unwrap();
+    for (index, root) in roots.iter().enumerate() {
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        assert_eq!(line(buf, 0).trim_end(), "Root [3 selected]");
+        assert_eq!(line(buf, 1).trim_end(), "> .");
+        assert_eq!(
+            line(buf, 2).trim_end(),
+            format!("{}/3 [ ]  {}", index + 1, root.root().path.display())
+        );
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Enter,
+        ] {
+            app.event(key(code), area, 2.0).unwrap();
+        }
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        let recent = root.entry(snapshot::RECENT).unwrap();
+        let relative = recent.path.strip_prefix(&root.root().path).unwrap();
+        assert_eq!(line(buf, 1).trim_end(), format!("> {}", relative.display()));
+        assert!(line(buf, 3).contains("docs"));
+        app.event(key(KeyCode::Esc), area, 2.0).unwrap();
+        app.event(key(KeyCode::Char(']')), area, 2.0).unwrap();
+    }
+    assert_eq!(app.state().root(), snapshot::DOCS);
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::RECENT))
+    );
+    app.event(key(KeyCode::Char('[')), area, 2.0).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(line(terminal.backend().buffer(), 2).contains("3/3 [ ]  Third"));
+    assert_eq!(
+        app.state().selection(),
+        Some(TileId::Entry(snapshot::RECENT))
+    );
 }
 
 #[test]
@@ -843,8 +938,13 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     };
     let directory = screen(&terminal);
     assert!(directory.contains("Newest indexed file modification"));
-    assert!(directory.contains("1800000000 UTC epoch s (partial)"));
-    assert!(directory.contains("Age evidence: mtime after age reference, incomplete scan"));
+    let offset = chrono::DateTime::from_timestamp(1_800_000_000, 0)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%:z");
+    assert!(!directory.contains(&format!(" {offset}")));
+    assert!(directory.contains("Age coverage:"));
+    assert!(directory.contains("mtime after age reference, incomplete scan"));
     for code in [KeyCode::Backspace, KeyCode::End, KeyCode::Enter] {
         production.event(key(code), area, 2.0).unwrap();
     }
@@ -854,14 +954,15 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
         Some(TileId::Entry(snapshot::UNKNOWN))
     );
     let offscreen = screen(&terminal);
-    assert!(offscreen.contains("Age evidence: missing mtime, incomplete scan"));
-    assert!(offscreen.contains("App 12 B | Alloc unavailable"));
+    assert!(offscreen.contains("missing mtime, incomplete scan"));
+    assert!(offscreen.contains("Alloc: unavailable"));
+    assert!(offscreen.contains("App: 12 B"));
     for code in [KeyCode::Backspace, KeyCode::Backspace, KeyCode::Char('d')] {
         production.event(key(code), area, 2.0).unwrap();
     }
     draw(&mut production, &mut terminal);
     assert!(screen(&terminal).contains("Selection outside visible map"));
-    assert!(screen(&terminal).contains("Age evidence: missing mtime, incomplete scan"));
+    assert!(screen(&terminal).contains("missing mtime, incomplete scan"));
 
     let mut sample: App<'_> = MapApp::new(&seed, Options::default(), fixture);
     draw(&mut sample, &mut terminal);
@@ -876,10 +977,9 @@ fn shared_age_evidence_explains_directory_group_and_offscreen_leaf_details() {
     draw(&mut sample, &mut terminal);
     let group = screen(&terminal);
     assert!(group.contains("Newest indexed file modification"));
-    assert!(group.contains("unavailable (unobserved)"));
-    assert!(
-        group.contains("Age evidence: missing mtime, mtime after age reference, incomplete scan")
-    );
+    assert!(group.contains("Age coverage:"));
+    assert!(group.contains("unobserved"));
+    assert!(group.contains("missing mtime, mtime after age reference, incomplete scan"));
 }
 
 #[test]

@@ -174,6 +174,14 @@ impl Widget for TreeWidget<'_> {
 
 /// Tree selection summary and expanded metadata for the map host's details pane.
 pub fn entry_details(entry: &Entry, reference: SystemTime) -> (Vec<String>, Vec<String>) {
+    let (summary, fields) = entry_detail_fields(entry, reference);
+    (summary, fields.into_iter().flatten().collect())
+}
+
+pub(in crate::tui) fn entry_detail_fields(
+    entry: &Entry,
+    reference: SystemTime,
+) -> (Vec<String>, Vec<Vec<String>>) {
     let sizes = entry.subtree_bytes;
     let summary = vec![
         format!(
@@ -191,13 +199,15 @@ pub fn entry_details(entry: &Entry, reference: SystemTime) -> (Vec<String>, Vec<
         ("Created:", entry.created_at),
         ("Observed:", entry.observed_at),
     ] {
-        append_timestamp(&mut fields, key, timestamp, reference);
+        let mut lines = Vec::with_capacity(3);
+        append_timestamp(&mut lines, key, timestamp, reference);
+        fields.push(lines);
     }
-    fields.extend(["Coverage:".into(), entry.coverage.as_str().into()]);
+    fields.push(vec!["Coverage:".into(), entry.coverage.as_str().into()]);
     (summary, fields)
 }
 
-pub(crate) fn append_timestamp(
+fn append_timestamp(
     fields: &mut Vec<String>,
     key: &str,
     timestamp: Option<SystemTime>,
