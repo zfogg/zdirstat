@@ -375,6 +375,7 @@ fn event_loop<R: FrameSource>(
     let mut waiting_help = ShortcutHelp::default();
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
+    let mut body = area;
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
     let mut next_draw = Instant::now();
@@ -422,7 +423,7 @@ fn event_loop<R: FrameSource>(
                     .candidates_open
                     .then(|| app.as_ref().map(MapApp::shared_snapshot))
                     .flatten();
-                dirty |= candidates.update(snapshot)?;
+                dirty |= candidates.update(snapshot, app.as_ref().and_then(|map| map.revision))?;
             }
         }
         if let Some(workspace) = &mut workspace
@@ -537,6 +538,11 @@ fn event_loop<R: FrameSource>(
                 }
             }
             if let Some(workspace) = &mut workspace {
+                if let Some(candidates) = &mut workspace.candidates
+                    && (workspace.flags_changed || candidates.flags_dirty)
+                {
+                    candidates.update_flags(&workspace.selection);
+                }
                 if let Some(map) = &mut app
                     && (workspace.flags_changed || map.flags_dirty)
                 {
@@ -546,14 +552,7 @@ fn event_loop<R: FrameSource>(
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
                 {
-                    search.set_flags(
-                        workspace
-                            .selection
-                            .filesystem()
-                            .iter()
-                            .map(|mark| mark.path().into())
-                            .collect(),
-                    );
+                    search.set_flags(workspace.selection.filesystem().to_vec());
                 }
                 workspace.flags_changed = false;
             }
@@ -567,8 +566,10 @@ fn event_loop<R: FrameSource>(
                     view.draw(frame);
                     Ok(())
                 } else {
-                    let body = if endpoint.is_some() { live_layout(area) } else { area };
-                    if endpoint.is_some() {
+                    body = area;
+                    if let Some(endpoint) = &endpoint {
+                        let cached_disconnect = live_state.problem.is_some() && app.is_some();
+                        body = live_layout(area, cached_disconnect);
                         let status = if live_state.snapshot.is_none() && app.is_some() {
                             format!("{} | cached map is stale", live_state.status())
                         } else {
@@ -576,6 +577,10 @@ fn event_loop<R: FrameSource>(
                         };
                         let status = crate::map::escape_label(std::ffi::OsStr::new(&status), options.glyphs);
                         frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
+                        if cached_disconnect && area.height >= 2 {
+                            let hint = format!("{endpoint} | Start the zdirstat daemon or run zdirstat server");
+                            frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
+                        }
                     }
                     if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
                         review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
@@ -638,6 +643,11 @@ fn event_loop<R: FrameSource>(
         if let Event::Resize(width, height) = event {
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
+            body = if endpoint.is_some() {
+                live_layout(area, live_state.problem.is_some() && app.is_some())
+            } else {
+                area
+            };
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
             match view.event(event) {
@@ -741,15 +751,7 @@ fn event_loop<R: FrameSource>(
             continue;
         }
         let outcome = if let Some(app) = &mut app {
-            app.event(
-                event,
-                if endpoint.is_some() {
-                    live_layout(area)
-                } else {
-                    area
-                },
-                aspect,
-            )?
+            app.event(event, body, aspect)?
         } else if let Some(outcome) = waiting_help.event(&mut waiting_input, &event, Context::Map) {
             outcome
         } else if let Event::Key(key) = event {
@@ -857,8 +859,8 @@ fn event_loop<R: FrameSource>(
     }
 }
 
-fn live_layout(area: Rect) -> Rect {
-    let status = area.height.min(1);
+fn live_layout(area: Rect, cached_disconnect: bool) -> Rect {
+    let status = area.height.min(if cached_disconnect { 2 } else { 1 });
     Rect::new(
         area.x,
         area.y.saturating_add(status),

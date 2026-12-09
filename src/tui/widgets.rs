@@ -226,8 +226,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn active_entry(&self) -> Option<&Entry> {
-        self.tree_cursor()
-            .or_else(|| self.listed_entry())
+        self.listed_entry()
+            .or_else(|| self.tree_cursor())
             .or_else(|| match self.state.selection() {
                 Some(TileId::Entry(id)) => Some(id),
                 _ => None,
@@ -440,6 +440,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         self.update_details();
         let (path, info) = self.details();
+        let selected = if self
+            .active_entry()
+            .is_some_and(|entry| self.flags.contains(&entry.id))
+        {
+            "> * "
+        } else {
+            "> "
+        };
         let root = self.snapshot.root();
         let root_path = self.label(self.snapshot.display_path(root).as_os_str());
         if area.height == 1 {
@@ -453,12 +461,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 (Rect::default(), area)
             };
             path_header(buf, root_area, "", &root_path, colors.base);
-            path_header(buf, active_area, "> ", &path, colors.focus);
+            path_header(buf, active_area, selected, &path, colors.focus);
             self.painted = painted;
             return Ok(());
         }
         path_header(buf, row(area, 0), "Root ", &root_path, colors.base);
-        path_header(buf, row(area, 1), "> ", &path, colors.focus);
+        path_header(buf, row(area, 1), selected, &path, colors.focus);
         if area.height >= 4 {
             self.draw_breadcrumbs(buf, row(area, 2), colors, &mut painted);
         }
@@ -533,7 +541,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 regions.body,
                 list,
                 &self.snapshot,
-                |entry| self.entry_name(entry),
+                |entry| {
+                    let name = self.entry_name(entry);
+                    if self.flags.contains(&entry.id) {
+                        format!("* {name}")
+                    } else {
+                        name
+                    }
+                },
                 colors,
                 &mut painted,
             );

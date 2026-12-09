@@ -167,8 +167,10 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::OpenSearch => return Ok(Outcome::Search),
             Action::OpenCandidates => return Ok(Outcome::Candidates),
             Action::OpenVolumes => return Ok(Outcome::Volumes),
-            Action::ToggleMark if self.panels.focus() == Pane::Map => return Ok(Outcome::Flag),
-            Action::ReviewCleanup if self.panels.focus() == Pane::Map => {
+            Action::ToggleMark if self.panels.focus() == Pane::Map || self.list.is_some() => {
+                return Ok(Outcome::Flag);
+            }
+            Action::ReviewCleanup if self.panels.focus() == Pane::Map || self.list.is_some() => {
                 return Ok(Outcome::Review);
             }
             Action::Details => self.inspect(),

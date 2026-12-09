@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     io,
     num::NonZeroU16,
     path::PathBuf,
@@ -22,6 +21,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    cleanup::FilesystemMark,
     index::Revision,
     map::{Glyphs, StyleRole, escape_label},
     palette::TerminalPalette,
@@ -189,7 +189,7 @@ struct Search {
     selection: usize,
     message: Option<(String, StyleRole)>,
     intent: Outcome,
-    flags: HashSet<PathBuf>,
+    flags: Vec<FilesystemMark>,
 }
 
 pub(super) struct SearchPane {
@@ -293,7 +293,7 @@ impl SearchPane {
         }
     }
 
-    pub fn set_flags(&mut self, flags: HashSet<PathBuf>) {
+    pub fn set_flags(&mut self, flags: Vec<FilesystemMark>) {
         self.view.flags = flags;
     }
 
@@ -337,7 +337,7 @@ impl Search {
             selection: 0,
             message: None,
             intent: Outcome::Wait,
-            flags: HashSet::new(),
+            flags: Vec::new(),
         }
     }
 
@@ -743,7 +743,11 @@ impl Search {
             let marker = if active { '>' } else { ' ' };
             let path = escape_label(hit.indexed.entry.path.as_os_str(), glyphs);
             let bytes = query::bytes(hit.sizes().get(self.query.metric));
-            let flag = if self.flags.contains(&hit.indexed.entry.path) {
+            let flag = if self
+                .flags
+                .iter()
+                .any(|mark| mark.matches_hit(&hit.root, &hit.indexed.entry))
+            {
                 '*'
             } else {
                 ' '

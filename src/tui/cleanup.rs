@@ -27,7 +27,7 @@ use crate::{
     palette::TerminalPalette,
     query,
     scan::NativeSnapshotProvider,
-    snapshot::{EntryId, Snapshot},
+    snapshot::{Bytes, EntryId, Snapshot},
 };
 
 use super::{
@@ -75,7 +75,7 @@ pub(super) fn flagged_ids(selection: &CleanupSelection, snapshot: &Snapshot) -> 
         .collect()
 }
 
-type CandidateJob = Job<(Arc<Snapshot>, Report)>;
+type CandidateJob = Job<(Arc<Snapshot>, Report, Option<Revision>)>;
 
 pub(super) struct Candidates {
     input: Input,
@@ -85,6 +85,10 @@ pub(super) struct Candidates {
     group: Option<EntryId>,
     rows: Vec<EntryId>,
     filesystem: Option<(Arc<Snapshot>, Report)>,
+    filesystem_revision: Option<Revision>,
+    flags: HashSet<EntryId>,
+    reclaim: Option<Bytes>,
+    pub(super) flags_dirty: bool,
     fs_job: Option<CandidateJob>,
     docker: Option<Result<DockerInventory, String>>,
     docker_job: Option<Job<Result<DockerInventory, String>>>,
@@ -103,6 +107,10 @@ impl Candidates {
             group: None,
             rows: Vec::new(),
             filesystem: None,
+            filesystem_revision: None,
+            flags: HashSet::new(),
+            reclaim: None,
+            flags_dirty: true,
             fs_job: None,
             docker: None,
             docker_job: None,
@@ -110,7 +118,11 @@ impl Candidates {
         }
     }
 
-    pub fn update(&mut self, snapshot: Option<Arc<Snapshot>>) -> io::Result<bool> {
+    pub fn update(
+        &mut self,
+        snapshot: Option<Arc<Snapshot>>,
+        revision: Option<Revision>,
+    ) -> io::Result<bool> {
         let filesystem = self.fs_job.as_ref().map(Job::poll).transpose()?.flatten();
         let docker = self
             .docker_job
@@ -119,33 +131,50 @@ impl Candidates {
             .transpose()?
             .flatten();
         let changed = filesystem.is_some() || docker.is_some();
-        if let Some((source, report)) = filesystem {
+        if let Some((source, report, revision)) = filesystem {
             self.fs_job = None;
             let selected = self.rows.get(self.cursor).copied();
             self.filesystem = Some((source, report));
+            self.filesystem_revision = revision;
+            self.flags_dirty = true;
             self.rows(selected);
         }
         if let Some(result) = docker {
             self.docker_job = None;
             self.docker = Some(result);
         }
-        if let Some(snapshot) = snapshot
-            && self.fs_job.is_none()
-            && !self
+        if let Some(snapshot) = snapshot {
+            if self
                 .filesystem
                 .as_ref()
                 .is_some_and(|(source, _)| Arc::ptr_eq(source, &snapshot))
-        {
-            self.fs_job = Some(Job::start(move || {
-                let report = Report::from_snapshot(&snapshot, &Rules::default(), |_| None);
-                (snapshot, report)
-            })?);
+            {
+                self.filesystem_revision = revision;
+            } else if self.fs_job.is_none() {
+                self.fs_job = Some(Job::start(move || {
+                    let report = Report::from_snapshot(&snapshot, &Rules::default(), |_| None);
+                    (snapshot, report, revision)
+                })?);
+            }
         }
         Ok(changed)
     }
 
     pub fn pending(&self) -> bool {
         self.fs_job.is_some() || self.docker_job.is_some()
+    }
+
+    pub fn update_flags(&mut self, selection: &CleanupSelection) {
+        if let Some((snapshot, report)) = &self.filesystem {
+            self.flags = flagged_ids(selection, snapshot);
+            self.reclaim = report.estimate(
+                self.flags
+                    .iter()
+                    .copied()
+                    .filter(|id| report.candidate(*id).is_some()),
+            );
+            self.flags_dirty = false;
+        }
     }
 
     pub fn invalidate_docker(&mut self) -> io::Result<()> {
@@ -326,8 +355,12 @@ impl Candidates {
         } else {
             "Filesystem cleanup candidates"
         };
+        let revision = self
+            .filesystem_revision
+            .filter(|_| !self.show_docker)
+            .map_or_else(String::new, |rev| format!(" | revision {}", rev.0));
         let header = format!(
-            "{header} | {} flagged",
+            "{header} | {} flagged{revision}",
             selection.filesystem().len() + selection.docker().len()
         );
         frame.render_widget(Paragraph::new(header).style(panel), line(area, 0));
@@ -385,15 +418,11 @@ impl Candidates {
                     frame.render_widget(Paragraph::new("Loading Docker inventory…"), line(area, 1))
                 }
             }
-        } else if let Some((snapshot, report)) = &self.filesystem {
+        } else if let Some((_, report)) = &self.filesystem {
             for (offset, id) in self.rows.iter().skip(start).take(self.page).enumerate() {
                 if let Some(row) = report.candidate(*id) {
                     let selected = start + offset == self.cursor;
-                    let flagged = snapshot.entry(*id).is_some_and(|entry| {
-                        selection.filesystem().iter().any(|mark| {
-                            mark.path() == entry.path && mark.matches_in(snapshot, entry)
-                        })
-                    });
+                    let flagged = self.flags.contains(id);
                     draw_row(
                         frame,
                         area,
@@ -406,12 +435,7 @@ impl Candidates {
                     );
                 }
             }
-            let estimate = report
-                .estimate(selection.filesystem().iter().filter_map(|mark| {
-                    let entry = mark.resolve(snapshot)?;
-                    report.candidate(entry.id).map(|candidate| candidate.id)
-                }))
-                .map_or_else(|| "unknown".into(), query::bytes);
+            let estimate = self.reclaim.map_or_else(|| "unknown".into(), query::bytes);
             let mut body = format!("Estimated reclaim {estimate} B");
             if let Some(row) = self
                 .rows

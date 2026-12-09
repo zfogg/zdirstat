@@ -78,6 +78,10 @@ impl FilesystemMark {
     pub(crate) fn matches_in(&self, snapshot: &Snapshot, entry: &Entry) -> bool {
         self.in_scope(snapshot) && self.path == entry.path && self.matches(entry)
     }
+
+    pub(crate) fn matches_hit(&self, root: &Path, entry: &Entry) -> bool {
+        root == self.root && self.path == entry.path && self.matches(entry)
+    }
 }
 
 #[derive(Debug, Clone)]
