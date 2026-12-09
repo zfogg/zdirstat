@@ -63,7 +63,7 @@ pub struct IndexedReviewRow {
 impl IndexedReviewRow {
     /// A Docker row uses its frozen store position as the page cursor.
     pub fn docker(mark: FrozenDockerMark) -> Self {
-        let detail = if mark.candidate {
+        let eligibility = if mark.candidate {
             format!(
                 "{}; eligible in permanent mode; Trash unavailable",
                 mark.reason
@@ -71,6 +71,10 @@ impl IndexedReviewRow {
         } else {
             format!("{}; eligibility not established", mark.reason)
         };
+        let detail = format!(
+            "Standalone estimate: {} B; {eligibility}",
+            bytes(mark.estimate)
+        );
         Self {
             id: EntryId(mark.position),
             label: format!(
@@ -88,7 +92,7 @@ impl IndexedReviewRow {
     pub fn docker_result(item: MixedDockerResult) -> Self {
         let state = format!("{:?}", item.state);
         let mut row = Self::docker(item.mark);
-        row.detail = Some(state);
+        row.detail = Some(format!("{state}; {}", row.detail.unwrap_or_default()));
         row
     }
     /// A target row derived from the reviewed evidence, including its exact
@@ -816,7 +820,7 @@ impl IndexedCleanupReview {
             return;
         }
         let mut lines = vec![Line::raw(format!(
-            "Estimated reclaim {} B",
+            "Filesystem estimated reclaim {} B",
             bytes(self.estimate)
         ))];
         lines.push(Line::raw(format!("{} targets", self.target_count)));
@@ -958,6 +962,48 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn mixed_review_labels_filesystem_and_standalone_docker_estimates() {
+        let mut review = IndexedCleanupReview::new(
+            Revision(7),
+            CleanupMode::Permanent,
+            Bytes::Partial(100),
+            None,
+            1,
+            1,
+        )
+        .unwrap();
+        review.mixed = true;
+        review.expected = IndexedPageKind::DockerTargets;
+        let object = crate::docker::DockerObject::dangling_test_image("sha256:test");
+        let row = IndexedReviewRow::docker(FrozenDockerMark {
+            position: 0,
+            object: object.object_ref,
+            reason: "Unused image".into(),
+            candidate: true,
+            estimate: Bytes::Unknown,
+        });
+        review
+            .set_page(IndexedPage {
+                review_id: review.review_id(),
+                request_id: 0,
+                revision: Revision(7),
+                kind: IndexedPageKind::DockerTargets,
+                offset: 0,
+                total: 1,
+                rows: vec![row],
+                has_previous: false,
+                has_next: false,
+            })
+            .unwrap();
+        let area = Rect::new(0, 0, 160, 16);
+        let mut buffer = Buffer::empty(area);
+        review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Filesystem estimated reclaim 100+ B"));
+        assert!(text.contains("Standalone estimate: unknown B"));
     }
 
     #[test]
