@@ -472,6 +472,37 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap();
     assert!(jumped.entry(hit.indexed.entry.id).is_some());
     assert!(jumped.children(nested).count() <= 256);
+    let search_client = client.clone();
+    let search_root = root.clone();
+    let revision = last.page.watermark;
+    let search_page = tokio::task::spawn_blocking(move || {
+        let backend = paged_live::PagedSearchBackend::new(
+            search_client,
+            search_root.clone(),
+            nested,
+            revision,
+        )
+        .unwrap();
+        crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::Search,
+                text: "file-".into(),
+                scope: Some(search_root),
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: Default::default(),
+            },
+            50,
+            None,
+            &|| false,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(search_page.revision, revision);
+    assert_eq!(search_page.hits.len(), 50);
+    assert!(search_page.next.is_some());
     let view = &mut feed.view;
     time::timeout(WAIT, async {
         loop {

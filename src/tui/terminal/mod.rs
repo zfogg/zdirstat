@@ -96,6 +96,7 @@ struct Workspace {
     volume_job: Option<Job<Vec<String>>>,
     review: Option<Review>,
     search_source: Option<(Revision, Arc<Snapshot>)>,
+    search_revision: Option<Revision>,
     maps: HashMap<PathBuf, RootHistory>,
     tree_requests: VecDeque<DirectoryFetch>,
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
@@ -1990,8 +1991,10 @@ fn event_loop_inner<R: FrameSource>(
                             workspace.file_message = Some("Locating indexed search result…".into());
                             workspace.search_open = false;
                             dirty = true;
-                        } else {
-                            search.jump_changed();
+                        } else if let Some(map) = &mut app {
+                            map.jump(entry.id);
+                            workspace.search_open = false;
+                            dirty = true;
                         }
                     } else {
                         search.jump_changed();
@@ -2645,6 +2648,8 @@ fn event_loop_inner<R: FrameSource>(
                             .entry(map.state.browse_root())
                             .map(|entry| &entry.path)
                         && (workspace.search.is_none()
+                            || workspace.paged.is_some()
+                                && workspace.search_revision != map.revision
                             || !workspace.starts_in_search
                                 && workspace.search.as_ref().and_then(SearchPane::scope)
                                     != Some(scope.as_path()))
@@ -2657,7 +2662,13 @@ fn event_loop_inner<R: FrameSource>(
                             filters: Default::default(),
                         };
                         let backend: Box<dyn query::Backend> = if workspace.paged.is_some() {
-                            Box::new(paged_live::PagedSearchBackend::new(client.clone())?)
+                            Box::new(paged_live::PagedSearchBackend::new(
+                                client.clone(),
+                                map.snapshot.root().path.clone(),
+                                map.state.browse_root(),
+                                map.revision
+                                    .ok_or("indexed search requires a displayed revision")?,
+                            )?)
                         } else {
                             Box::new(query::Managed::new(client.clone())?)
                         };
@@ -2669,6 +2680,7 @@ fn event_loop_inner<R: FrameSource>(
                             vim,
                             true,
                         )?);
+                        workspace.search_revision = map.revision;
                         workspace.flags_changed = true;
                     }
                     workspace.search_open = workspace.search.is_some();

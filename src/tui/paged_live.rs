@@ -33,22 +33,30 @@ static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{
 /// Search result pages use the shared backend, while jumps resolve only the
 /// selected directory page at the result's original watermark.
 pub(super) struct PagedSearchBackend {
-    search: crate::query::Managed,
     client: Client,
     runtime: tokio::runtime::Runtime,
+    root: PathBuf,
+    browse: EntryId,
+    revision: Revision,
 }
 
 impl PagedSearchBackend {
-    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
-        let search = crate::query::Managed::new(client.clone())?;
+    pub fn new(
+        client: Client,
+        root: PathBuf,
+        browse: EntryId,
+        revision: Revision,
+    ) -> Result<Self, crate::query::Error> {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
         Ok(Self {
-            search,
             client,
             runtime,
+            root,
+            browse,
+            revision,
         })
     }
 }
@@ -61,7 +69,30 @@ impl crate::query::Backend for PagedSearchBackend {
         cursor: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<crate::query::Page, crate::query::Error> {
-        crate::query::Backend::page(&self.search, query, limit, cursor, cancel)
+        if cancel() {
+            return Err(crate::query::Error::Cancelled);
+        }
+        let mut query = query.clone();
+        query.scope = None;
+        let request = ScopedSearchRequest {
+            root: self.root.clone(),
+            browse_id: self.browse,
+            watermark: self.revision,
+            query,
+            cursor: cursor.map(str::to_owned),
+            limit,
+        };
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = async { while !cancel() { time::sleep(Duration::from_millis(12)).await; } } => Err(crate::query::Error::Cancelled),
+                result = self.client.scoped_search(&request) => {
+                    let result = result.map_err(|error| if error.watermark_changed() { crate::query::Error::Restart } else { crate::query::Error::Source(Box::new(error)) })?;
+                    if result.revision != self.revision { return Err(crate::query::Error::Changed { expected: self.revision, actual: result.revision }); }
+                    Ok(crate::query::Page { revision: result.revision, reference_at: result.reference_at, hits: result.hits.into_iter().map(|hit| hit.hit).collect(), next: result.next })
+                }
+            }
+        })
     }
 
     fn jump(
