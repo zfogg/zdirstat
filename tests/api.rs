@@ -1558,3 +1558,82 @@ mod extensive {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
+    use zdirstat::{
+        api::{SelectionAppend, SelectionStart},
+        cleanup::IndexedEvidence,
+        index::selection::SelectionMark,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("bridge-root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..520 {
+        fs::write(root.join(format!("entry-{i:04}")), b"x").unwrap();
+    }
+    let index = Index::open(temp.path().join("bridge-index")).unwrap();
+    index
+        .commit(&[index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let selected = read
+        .by_path(&root, &root.join("entry-0519"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    drop(read);
+    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}", bound.addresses()[0]);
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let session = client
+        .selection_start(&SelectionStart {
+            root,
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: session.session.clone(),
+            offset: 0,
+            marks: vec![SelectionMark {
+                path: selected.path.clone(),
+                object: selected.object,
+                kind: selected.kind,
+                created: selected.created_at,
+            }],
+        })
+        .await
+        .unwrap();
+    let summary = client.selection_finish(&session).await.unwrap();
+    let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+        .await
+        .unwrap();
+    assert!(evidence.complete());
+    assert_eq!(
+        evidence.marks_page(0, 1).unwrap()[0].mark.path,
+        selected.path
+    );
+    assert_eq!(
+        evidence.inventory_page(None, 1).unwrap()[0]
+            .indexed
+            .entry
+            .id,
+        selected.id
+    );
+    assert!(client.selection_close(&session).await.unwrap());
+    server.abort();
+}

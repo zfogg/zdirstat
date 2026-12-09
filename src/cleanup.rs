@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
-pub use indexed_evidence::IndexedEvidence;
+pub use indexed_evidence::{IndexedEvidence, IndexedEvidenceError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CleanupMode {
