@@ -55,29 +55,115 @@ pub(super) fn validate_paged_commit(
 pub(super) struct PagedSearchBackend {
     client: Client,
     runtime: tokio::runtime::Runtime,
-    root: PathBuf,
-    browse: EntryId,
+    scope: super::candidates::CandidateScope,
+    candidate_worker: std::sync::Mutex<Option<super::candidates::CandidateWorker>>,
     revision: Revision,
 }
 
 impl PagedSearchBackend {
     pub fn new(
         client: Client,
-        root: PathBuf,
-        browse: EntryId,
+        source: &crate::snapshot::Entry,
+        browse: &crate::snapshot::Entry,
         revision: Revision,
     ) -> Result<Self, crate::query::Error> {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
+        let scope = super::candidates::CandidateScope::new(source, browse, revision)
+            .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
         Ok(Self {
             client,
             runtime,
-            root,
-            browse,
+            scope,
+            candidate_worker: std::sync::Mutex::new(None),
             revision,
         })
+    }
+
+    fn candidate_page(
+        &self,
+        query: &crate::query::Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::query::Page, crate::query::Error> {
+        let after = cursor
+            .map(|cursor| {
+                cursor
+                    .strip_prefix("candidate:")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(EntryId)
+                    .ok_or(crate::query::Error::Invalid(
+                        "invalid candidate search cursor",
+                    ))
+            })
+            .transpose()?;
+        let mut worker = self
+            .candidate_worker
+            .lock()
+            .map_err(|_| crate::query::Error::Source("candidate search worker stopped".into()))?;
+        if worker.is_none() {
+            *worker = Some(
+                super::candidates::CandidateWorker::start(self.client.clone())
+                    .map_err(|error| crate::query::Error::Source(Box::new(error)))?,
+            );
+        }
+        let worker = worker.as_mut().expect("candidate worker initialized");
+        let generation = worker.request_search(super::candidates::CandidateSearchRequest {
+            scope: self.scope.clone(),
+            rules: Default::default(),
+            search: crate::index::candidate_stage::CandidateSearchSpec {
+                query: query.clone(),
+                after,
+                limit,
+            },
+        });
+        loop {
+            if cancel() {
+                worker.close();
+                return Err(crate::query::Error::Cancelled);
+            }
+            if let Some(event) = worker.try_result()
+                && event.generation == generation
+            {
+                if !event
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.matches(&self.scope))
+                {
+                    return Err(crate::query::Error::Source(
+                        "candidate search returned another scope".into(),
+                    ));
+                }
+                return match event.outcome {
+                    super::candidates::CandidateOutcome::Search(Ok(window)) => {
+                        Ok(crate::query::Page {
+                            revision: self.revision,
+                            reference_at: window.reference_at,
+                            hits: window.page.hits.into_iter().map(|row| row.hit).collect(),
+                            next: window.page.next.map(|id| format!("candidate:{}", id.0)),
+                        })
+                    }
+                    super::candidates::CandidateOutcome::Search(Err(
+                        super::candidates::CandidateError::Changed,
+                    )) => Err(crate::query::Error::Restart),
+                    super::candidates::CandidateOutcome::Search(Err(error)) => {
+                        Err(crate::query::Error::Source(Box::new(error)))
+                    }
+                    _ => Err(crate::query::Error::Source(
+                        "unexpected candidate search response".into(),
+                    )),
+                };
+            }
+            if worker.is_finished() {
+                return Err(crate::query::Error::Source(
+                    "candidate search worker stopped".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -92,11 +178,14 @@ impl crate::query::Backend for PagedSearchBackend {
         if cancel() {
             return Err(crate::query::Error::Cancelled);
         }
+        if query.filters.category.is_some() || query.filters.sort == crate::query::Sort::Category {
+            return self.candidate_page(query, limit, cursor, cancel);
+        }
         let mut query = query.clone();
         query.scope = None;
         let request = ScopedSearchRequest {
-            root: self.root.clone(),
-            browse_id: self.browse,
+            root: self.scope.source().path.clone(),
+            browse_id: self.scope.browse().id,
             watermark: self.revision,
             query,
             cursor: cursor.map(str::to_owned),
@@ -112,12 +201,12 @@ impl crate::query::Backend for PagedSearchBackend {
                     let mut seen = std::collections::HashSet::new();
                     if result.hits.len() > limit as usize || result.hits.iter().any(|item| {
                         let entry = &item.hit.indexed.entry;
-                        item.hit.root != self.root || !seen.insert(entry.id)
+                        item.hit.root != self.scope.source().path || !seen.insert(entry.id)
                             || !item.ancestry.first().is_some_and(|first| {
                                 first.entry.id == entry.id && first.entry.path == entry.path
                                     && first.entry.kind == entry.kind && first.entry.object == entry.object
                             })
-                            || !item.ancestry.last().is_some_and(|last| last.entry.id == self.browse)
+                            || !item.ancestry.last().is_some_and(|last| last.entry.id == self.scope.browse().id)
                             || item.ancestry.windows(2).any(|pair| pair[0].entry.parent != Some(pair[1].entry.id))
                     }) {
                         return Err(crate::query::Error::Source("inconsistent scoped search evidence".into()));

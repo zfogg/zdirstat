@@ -130,6 +130,10 @@ impl CandidateWorker {
             .filter(|event| event.generation == self.generation)
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// The caller can join from teardown outside the terminal event loop.
     pub fn shutdown(mut self) -> JoinHandle<()> {
         self.thread.take().expect("live candidate worker")

@@ -83,6 +83,7 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
         .unwrap();
     let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
     let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let search_client = client.clone();
     let mut pane = crate::tui::cleanup::RemoteCandidates::new(
         client,
         snapshot.root(),
@@ -120,6 +121,43 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
         crate::tui::Outcome::Flag
     );
     assert!(selection.filesystem().is_empty());
+    let source = snapshot.root().clone();
+    let category = tokio::task::spawn_blocking(move || {
+        let backend = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client,
+            &source,
+            &source,
+            Revision(1),
+        )
+        .unwrap();
+        crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::Search,
+                text: "item".into(),
+                scope: Some(source.path.clone()),
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: crate::query::Filters {
+                    category: Some("cache".into()),
+                    hidden: true,
+                    ..Default::default()
+                },
+            },
+            50,
+            None,
+            &|| false,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!category.hits.is_empty());
+    assert!(
+        category
+            .hits
+            .iter()
+            .all(|hit| hit.candidate_category.is_some())
+    );
     server.abort();
 }
 
@@ -629,12 +667,14 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert!(jumped.children(nested).count() <= 256);
     let search_client = client.clone();
     let search_root = root.clone();
+    let search_source = first.snapshot.root().clone();
+    let search_browse = first.snapshot.entry(nested).unwrap().clone();
     let revision = last.page.watermark;
     let search_page = tokio::task::spawn_blocking(move || {
         let backend = paged_live::PagedSearchBackend::new(
             search_client,
-            search_root.clone(),
-            nested,
+            &search_source,
+            &search_browse,
             revision,
         )
         .unwrap();
@@ -691,12 +731,17 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .is_err()
     );
     let stale_client = client.clone();
-    let stale_root = root.clone();
+    let stale_source = first.snapshot.root().clone();
+    let stale_browse = first.snapshot.entry(nested).unwrap().clone();
     let stale_revision = last.page.watermark;
     let stale_search = tokio::task::spawn_blocking(move || {
-        let backend =
-            paged_live::PagedSearchBackend::new(stale_client, stale_root, nested, stale_revision)
-                .unwrap();
+        let backend = paged_live::PagedSearchBackend::new(
+            stale_client,
+            &stale_source,
+            &stale_browse,
+            stale_revision,
+        )
+        .unwrap();
         crate::query::Backend::page(
             &backend,
             &crate::query::Query {

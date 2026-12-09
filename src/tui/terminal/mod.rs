@@ -2783,8 +2783,10 @@ fn event_loop_inner<R: FrameSource>(
                         let backend: Box<dyn query::Backend> = if workspace.paged.is_some() {
                             Box::new(paged_live::PagedSearchBackend::new(
                                 client.clone(),
-                                map.snapshot.root().path.clone(),
-                                map.state.browse_root(),
+                                map.snapshot.root(),
+                                map.snapshot
+                                    .entry(map.state.browse_root())
+                                    .expect("browse scope checked"),
                                 map.revision
                                     .ok_or("indexed search requires a displayed revision")?,
                             )?)
