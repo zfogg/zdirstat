@@ -4,7 +4,7 @@ use ratatui::layout::{Position, Rect};
 use super::{
     Direction, FrameError, FrameSource, MapApp, Outcome,
     input::{Action, Context},
-    panels::Pane,
+    panels::{CleanupMode, Pane},
     tree::{TreeAction, TreeWidget},
     types::TypeIntent,
     widgets::{EntryList, Overlay, cell_rect},
@@ -167,10 +167,16 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::OpenSearch => return Ok(Outcome::Search),
             Action::OpenCandidates => return Ok(Outcome::Candidates),
             Action::OpenVolumes => return Ok(Outcome::Volumes),
-            Action::ToggleMark if self.panels.focus() == Pane::Map || self.list.is_some() => {
+            Action::ToggleMark
+                if self.input.workspace_available()
+                    && (self.panels.focus() == Pane::Map || self.list.is_some()) =>
+            {
                 return Ok(Outcome::Flag);
             }
-            Action::ReviewCleanup if self.panels.focus() == Pane::Map || self.list.is_some() => {
+            Action::ReviewCleanup
+                if self.input.workspace_available()
+                    && (self.panels.focus() == Pane::Map || self.list.is_some()) =>
+            {
                 return Ok(Outcome::Review);
             }
             Action::Details => self.inspect(),
@@ -243,10 +249,15 @@ impl<R: FrameSource> MapApp<'_, R> {
                     _ => Outcome::Redraw,
                 });
             }
-            Action::Escape => return Ok(Outcome::Quit),
-            Action::Parent => {
+            Action::ToggleMark => return Ok(self.mark_map_selection()),
+            Action::ReviewCleanup => return Ok(self.review_marks(CleanupMode::Trash)),
+            Action::Parent | Action::Escape => {
                 if !self.state.back(&self.snapshot) {
-                    return Ok(Outcome::Wait);
+                    return Ok(if action == Action::Escape {
+                        Outcome::Quit
+                    } else {
+                        Outcome::Wait
+                    });
                 }
                 self.reset_input();
             }

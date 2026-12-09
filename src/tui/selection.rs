@@ -78,7 +78,16 @@ impl SelectionSummary {
         } else {
             String::new()
         };
-        format!("{} files | {} dirs{others}", self.files, self.directories)
+        let files = if self.files == 1 { "file" } else { "files" };
+        let directories = if self.directories == 1 {
+            "directory"
+        } else {
+            "directories"
+        };
+        format!(
+            "{} {files} | {} {directories}{others}",
+            self.files, self.directories
+        )
     }
 
     pub fn size(self, metric: ByteMetric, compact: bool) -> String {
@@ -214,7 +223,7 @@ mod tests {
         assert_eq!(app.state().root(), at(&other_path).id);
         let wide = render(&mut app, 120, 40);
         assert!(
-            wide.contains("Selection") && wide.contains("2 files | 1 dirs"),
+            wide.contains("Selection") && wide.contains("2 files | 1 directory"),
             "{wide}"
         );
         assert!(

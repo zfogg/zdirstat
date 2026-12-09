@@ -822,14 +822,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let marks = self
             .flags
             .iter()
+            .chain(&self.tree.marked_ids)
             .filter_map(|id| visible.first_cell(TileId::Entry(*id)))
             .collect::<HashSet<_>>();
         for (y, row) in (regions.map.top()..regions.map.bottom()).zip(&map.symbols) {
             for (x, symbol) in (regions.map.left()..regions.map.right()).zip(row) {
-                if marker == Some((x, y)) {
-                    buf[(x, y)].set_symbol(">");
-                } else if marks.contains(&(x, y)) {
+                if marks.contains(&(x, y)) {
                     buf[(x, y)].set_symbol("*");
+                } else if marker == Some((x, y)) {
+                    buf[(x, y)].set_symbol(">");
                 } else if !symbol.is_empty() {
                     buf[(x, y)].set_symbol(symbol);
                 }
@@ -900,15 +901,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         }
         if context == Context::Tree {
+            let next = key(Action::FocusNext);
+            let pane = next.split_once(" / ").map_or(next, |(first, _)| first);
             return format!(
                 "{} Tree | {} Pane | {} Find | {} Help",
                 key(Action::ToggleTree),
-                key(Action::FocusNext),
+                pane,
                 key(Action::Filter),
                 key(Action::ToggleHelp)
             );
         }
         let age = format!("{} Age", key(Action::ToggleAge));
+        let mark = format!("{} Mark", key(Action::ToggleMark));
+        let panes = format!("{} Pane", key(Action::FocusNext));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
@@ -947,7 +952,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             format!("Arrows/{aliases}")
         };
         let mut caption = format!(
-            "{age} | {zoom} | {pan} Pan | {help} | {select} Select | {} Open",
+            "{age} | {zoom} | {pan} Pan | {help} | {mark} | {panes} | {select} Select | {} Open",
             key(Action::Activate)
         );
         let parent = format!(" | {} Up", key(Action::Parent));
@@ -957,7 +962,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let config = key(Action::Config);
         if !config.is_empty() {
             caption = format!(
-                "{help} | {age} | {config} Config | {zoom} | {pan} Pan | {select} Select | {} Open",
+                "{help} | {age} | {config} Config | {zoom} | {pan} Pan | {mark} | {panes} | {select} Select | {} Open",
                 key(Action::Activate)
             );
         }

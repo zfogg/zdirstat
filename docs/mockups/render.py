@@ -275,7 +275,7 @@ def overview(show_help=False):
     tile(s, 55, 7, 18, 11, "media", "22.0 GiB", "#BAA0F1", "░")
     tile(s, 30, 18, 43, 3, "cache", "16.0 GiB", "#C9DF78", "▓")
     tile(s, 30, 21, 43, 1, "tmp", "4.0 GiB", "#EEC08A", "░")
-    s.box(74, 7, 30, 15, "panel")
+    s.box(74, 7, 30, 16, "panel")
     for row, text, color in (
         (8, "SELECTED DIRECTORY", "cyan"),
         (9, "/srv/projects", "fg"),
@@ -286,7 +286,9 @@ def overview(show_help=False):
         (15, "Modified 14 min ago", "dim"),
         (17, "Largest child", "dim"),
         (18, "api/target · 18.0 GiB", "fg"),
-        (20, "0 items flagged", "dim"),
+        (20, "Selection", "cyan"),
+        (21, "2 files | 1 directory", "fg"),
+        (22, "Allocated 3.2 GiB", "fg"),
     ):
         s.text(75, row, text, color, row in (8, 9))
     s.text(
@@ -296,7 +298,7 @@ def overview(show_help=False):
         "dim",
     )
     s.footer(
-        "Arrows Select   +/- Zoom   Shift+Arrows Pan   Enter Open   Backspace Parent",
+        "Arrows Select  +/- Zoom  Shift+Arrows Pan  Enter Open  Backspace Parent  Tab Mark  F8 Pane",
         "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×",
     )
     if show_help:

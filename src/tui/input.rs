@@ -221,10 +221,13 @@ const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCod
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
 const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "e" => [key(Char('e'))]);
 const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F4" => [key(KeyCode::F(4))]);
+const NEXT_MAP_PANE: Binding = binding!(FocusNext, "Focus next pane", "F8" => [key(KeyCode::F(8))]);
+const NEXT_UPPER_PANE: Binding =
+    binding!(FocusNext, "Focus next pane", "F8 / Tab" => [key(KeyCode::F(8)), key(Tab)]);
+const REVIEW_MARKS: Binding = binding!(ReviewCleanup, "Review marked paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
 const PANELS: &[Binding] = &[
     binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
     binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
-    binding!(FocusNext, "Focus next pane", "Tab" => [key(Tab)]),
     binding!(FocusPrevious, "Focus previous pane", "Shift+Tab" => [shift(BackTab), shift(Tab)]),
     Binding {
         sequence: Some([ctrl(Char('w')), key(Char('h'))]),
@@ -250,7 +253,7 @@ const PANE_ACTIONS: &[Binding] = &[
     binding!(NextMatch, "Next search match", "n" => [key(Char('n'))]),
     binding!(PreviousMatch, "Previous search match", "N" => [key(Char('N'))]),
     binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
-    binding!(ReviewCleanup, "Review marked paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]),
+    REVIEW_MARKS,
     DETAILS,
 ];
 const TREE: &[Binding] = &[
@@ -266,8 +269,10 @@ const MAP: &[Binding] = &[
     binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
-    binding!(Parent, "Parent directory", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('['))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
+    binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
+    REVIEW_MARKS,
     DETAILS,
     ENTRIES,
 ];
@@ -322,10 +327,8 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
             (Group::Navigation, PANELS),
-            (
-                Group::Global,
-                &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
-            ),
+            (Group::Navigation, &[NEXT_MAP_PANE]),
+            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         Tree | Types => &[
             (Group::Global, QUIT),
@@ -333,6 +336,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, NAVIGATION),
             (Group::Navigation, SCROLL),
             (Group::Navigation, PANELS),
+            (Group::Navigation, &[NEXT_UPPER_PANE]),
             (Group::Map, PANE_ACTIONS),
             (Group::Global, &[OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
@@ -496,7 +500,7 @@ impl Input {
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes => workspace,
             ToggleMark | ReviewCleanup => {
-                workspace || matches!(context, Context::Tree | Context::Types)
+                workspace || matches!(context, Context::Map | Context::Tree | Context::Types)
             }
             _ => true,
         })

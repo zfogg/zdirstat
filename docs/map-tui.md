@@ -9,12 +9,15 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 | Pan                       | **Shift** + arrows                                  | Drag two or more cells before releasing |
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
-| Return to an ancestor     | **Backspace**                                       | Click a breadcrumb ancestor             |
+| Return to an ancestor     | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
+| Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
-| Quit                      | **q**, **Esc**, or **Ctrl+C**                       |                                         |
+| Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |
 
 Use **?** or **Esc** to close shortcut help and return to the same pane. Use arrows and Page Up/Page Down to scroll the shortcuts. The modal captures keyboard and mouse input while open.
+
+Some terminals send **Ctrl+[** as **Esc**. In the focused map, **Esc** returns to the parent until you reach the scan root.
 
 Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
@@ -28,19 +31,19 @@ Run `zdirstat --indexed --tui [PATH]` to open a committed snapshot from the daem
 
 Press **/** to open search for the indexed root. Press **Enter** on a result to return to the map at that path. Scope, filters, pagination, and map viewport remain available when you return. Press **F5** for cleanup candidates, **F6** within candidates to switch filesystem and Docker inventory, **F7** for volumes, and **F4** for Config.
 
-**Space** flags paths from the map, tree, search, and candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem reviews are previews. Open a local scan of the same directory to execute local filesystem cleanup. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed. Docker removal uses the selected Docker context and the permanent confirmation phrase.
+**Tab** flags the focused map path. Use **Space** in the tree, search, and cleanup candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem reviews are previews. Open a local scan of the same directory to execute local filesystem cleanup. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed. Docker removal uses the selected Docker context and the permanent confirmation phrase.
 
 The map's Selection section counts explicit path marks across directories and shows their combined bytes in the map's current metric. Marked directories contribute their subtree totals. Nested marks add no extra bytes, and hard links use the same attributed bytes as the treemap. A partial total has a `+` suffix in the narrow layout. Marks with no usable size evidence report unavailable.
 
 ## Filesystem tree
 
-Press **F2** to show or hide the tree above the map. **Tab** and **Shift+Tab** switch focus between visible panes. In Vim mode, **Ctrl+W** followed by **h/j/k/l** moves focus in that direction. Each browse root keeps its tree cursor, expansion, sort, search, and scroll position.
+Press **F2** to show or hide the tree above the map. Use **F8** and **Shift+Tab** to focus the next and previous visible panes. **Tab** also moves to the next pane from the tree or types pane. In Vim mode, **Ctrl+W** followed by **h/j/k/l** moves focus in that direction. Each browse root keeps its tree cursor, expansion, sort, search, and scroll position.
 
 Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and navigate the hierarchy, **Backspace** to select the parent, and **\*** or **_** to expand or collapse recursively. **s** cycles size, name, modification, and creation sort. **/** searches names and paths through collapsed branches. Add `glob:` to use the shared wildcard matcher. **n/N** cycle matches and **c** clears the search and restores the prior cursor and expansion.
 
 The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. The timestamp columns show whole seconds in UTC. **d** shows both byte metrics, coverage, and the entry's full native modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
-**Delete** or Vim **D** opens a cleanup preview for the marked paths with Trash selected. The preview lists the exact targets, coverage, estimates, and reviewed descendants. **Esc** cancels, and **Enter** opens confirmation. Select **p** to review permanent deletion and confirm with `DELETE PERMANENTLY`. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
+The map and tree share path marks. The map marks individual entries with **Tab** and displays them with `*`. Open a map group with **Enter** to access its members. **Delete** or Vim **D** opens a cleanup preview for the marked paths with Trash selected. The preview lists the exact targets, coverage, estimates, and reviewed descendants. **Esc** cancels, and **Enter** opens confirmation. Select **p** to review permanent deletion and confirm with `DELETE PERMANENTLY`. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
 
 Press **F3** to show file types. With both panels visible, the tree and types share the upper area, and the map stays below them. On narrow terminals the active upper panel uses the full width. **Space** on a type marks its current cohort. The review resolves those marks and the tree's explicit marks to exact paths in the displayed snapshot.
 
