@@ -15,6 +15,22 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }
 
+#[test]
+fn tree_worker_distinguishes_changed_watermark_from_other_failures() {
+    let changed: FrameError = crate::api::Error::Response {
+        status: 409,
+        code: "watermark_changed".into(),
+        message: "changed".into(),
+    }
+    .into();
+    assert!(matches!(tree_work_error(changed), TreeWorkError::Changed));
+    let unavailable: FrameError = crate::api::Error::Timeout.into();
+    assert!(matches!(
+        tree_work_error(unavailable),
+        TreeWorkError::Other(_)
+    ));
+}
+
 async fn wait(workspace: &mut Workspace) -> Option<Arc<Snapshot>> {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
