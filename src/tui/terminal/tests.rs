@@ -3159,6 +3159,39 @@ mod paged_host_races {
         assert_eq!(docker.len(), 1);
         assert_eq!(selection.filesystem().len(), 1);
         assert_eq!(selection.docker().len(), 1);
+
+        // A separately indexed nested root must not be mistaken for its parent.
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("file"), b"nested").unwrap();
+        let nested_snapshot = NativeSnapshotProvider
+            .scan(&nested, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let nested_entry = nested_snapshot
+            .entries()
+            .find(|entry| entry.path == nested.join("file"))
+            .unwrap();
+        selection.flag_filesystem(
+            FilesystemMark::from_indexed(nested_snapshot.root(), nested_entry, vec![]).unwrap(),
+        );
+        let (files, _) = indexed_capture_targets(
+            &selection,
+            Some(CleanupMode::Trash),
+            false,
+            snapshot.root(),
+            Some(focused),
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), marked_path);
+        let (files, _) = indexed_capture_targets(
+            &selection,
+            Some(CleanupMode::Trash),
+            false,
+            nested_snapshot.root(),
+            Some(nested_entry),
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), nested_entry.path);
     }
 
     #[test]

@@ -631,6 +631,18 @@ impl Workspace {
             return Ok(());
         }
         let source_path = &map.snapshot.root().path;
+        if mode.is_none()
+            && self
+                .selection
+                .filesystem()
+                .iter()
+                .any(|mark| mark.source_root() != source_path)
+        {
+            self.file_message = Some(
+                "Marks span indexed sources; review each source separately with Delete".into(),
+            );
+            return Ok(());
+        }
         if self.quarantine_all_marks
             || self.selection.filesystem().iter().any(|mark| {
                 mark.source_root() == source_path && self.quarantined_marks.contains(mark.path())
