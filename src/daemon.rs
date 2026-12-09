@@ -36,63 +36,17 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 const WATCH_CHECK: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
-static QUEUE_DEPTH: Level = Level::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.queue.depth",
-    "{job}",
-);
-pub(crate) static QUEUE_WAIT: Distribution = Distribution::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.refresh.queue.wait",
-    "s",
-)
-.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
-static DEBOUNCE_DURATION: Distribution = Distribution::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.debounce.duration",
-    "s",
-)
-.with_boundaries(crate::operation_metrics::LATENCY_BUCKETS);
-static FRESHNESS: Level = Level::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.index.freshness",
-    "s",
-);
-static RETRIES: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.retries",
-    "{job}",
-);
-static COALESCED: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.coalesced",
-    "{job}",
-);
-static SCHEDULED: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.jobs",
-    "{job}",
-);
-static WATCHED: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.watcher.events",
-    "{event}",
-);
-static DROPPED: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.watcher.dropped",
-    "{event}",
-);
-static OBSERVATIONS: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.observations",
-    "{observation}",
-);
-static ACTIVE: InFlight = InFlight::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.daemon.active",
-    "{job}",
-);
+static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
+pub(crate) static QUEUE_WAIT: Distribution = Distribution::seconds("zdirstat.refresh.queue.wait");
+static DEBOUNCE_DURATION: Distribution = Distribution::seconds("zdirstat.daemon.debounce.duration");
+static FRESHNESS: Level = Level::new("zdirstat.index.freshness", "s");
+static RETRIES: Count = Count::new("zdirstat.daemon.retries", "{job}");
+static COALESCED: Count = Count::new("zdirstat.daemon.coalesced", "{job}");
+static SCHEDULED: Count = Count::new("zdirstat.daemon.jobs", "{job}");
+static WATCHED: Count = Count::new("zdirstat.daemon.watcher.events", "{event}");
+static DROPPED: Count = Count::new("zdirstat.daemon.watcher.dropped", "{event}");
+static OBSERVATIONS: Count = Count::new("zdirstat.daemon.observations", "{observation}");
+static ACTIVE: InFlight = InFlight::new("zdirstat.daemon.active", "{job}");
 
 #[derive(Debug, Clone)]
 pub struct Settings {

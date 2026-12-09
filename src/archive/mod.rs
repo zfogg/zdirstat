@@ -126,21 +126,9 @@ fn open_archive_impl(path: &Path, limits: ArchiveLimits) -> Result<Option<Snapsh
         use crate::operation_metrics::Size;
         use crate::telemetry::KeyValue;
 
-        static ENTRIES: Size = Size::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.archive.entries",
-            "{entry}",
-        );
-        static BYTES: Size = Size::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.archive.container.size",
-            "By",
-        );
-        static ISSUES: Size = Size::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.archive.issues",
-            "{issue}",
-        );
+        static ENTRIES: Size = Size::new("zdirstat.archive.entries", "{entry}");
+        static BYTES: Size = Size::new("zdirstat.archive.container.size", "By");
+        static ISSUES: Size = Size::new("zdirstat.archive.issues", "{issue}");
         let format = match format {
             Format::Zip => "zip",
             Format::Tar => "tar",

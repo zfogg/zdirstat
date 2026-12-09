@@ -144,16 +144,8 @@ impl Report {
         links: impl Fn(EntryId) -> Option<u64>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, index::Error> {
-        static MATCHES: Size = Size::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.candidates.matches",
-            "{candidate}",
-        );
-        static GROUPS: Size = Size::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.candidates.groups",
-            "{group}",
-        );
+        static MATCHES: Size = Size::new("zdirstat.candidates.matches", "{candidate}");
+        static GROUPS: Size = Size::new("zdirstat.candidates.groups", "{group}");
         measured_as(
             "candidates.discover",
             || {

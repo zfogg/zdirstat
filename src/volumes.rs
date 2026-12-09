@@ -162,16 +162,8 @@ pub fn inspect(paths: &[PathBuf]) -> Report {
     use crate::operation_metrics::Size;
     use crate::telemetry::{KeyValue, Outcome, Severity};
 
-    static VOLUMES: Size = Size::new(
-        crate::telemetry::INSTRUMENTATION_SCOPE,
-        "zdirstat.volume.objects",
-        "{object}",
-    );
-    static ISSUES: Size = Size::new(
-        crate::telemetry::INSTRUMENTATION_SCOPE,
-        "zdirstat.volume.issues",
-        "{issue}",
-    );
+    static VOLUMES: Size = Size::new("zdirstat.volume.objects", "{object}");
+    static ISSUES: Size = Size::new("zdirstat.volume.issues", "{issue}");
     let operation = crate::telemetry::operation("volume.inspect");
     let report = inspect_impl(paths);
     VOLUMES.record(

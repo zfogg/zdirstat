@@ -286,11 +286,7 @@ impl Client {
         allow_busy: bool,
         context: &Context,
     ) -> Result<R, Error> {
-        static RESPONSES: Count = Count::new(
-            crate::telemetry::INSTRUMENTATION_SCOPE,
-            "zdirstat.http.client.responses",
-            "{response}",
-        );
+        static RESPONSES: Count = Count::new("zdirstat.http.client.responses", "{response}");
         let response = timeout(REQUEST_TIMEOUT, async {
             let uri: Uri = path.parse().map_err(protocol)?;
             let mut request = Request::builder()

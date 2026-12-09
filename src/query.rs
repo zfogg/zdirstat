@@ -519,16 +519,8 @@ fn measured_page(
     cursor: Option<&str>,
     run: impl FnOnce() -> Result<Page, Error>,
 ) -> Result<Page, Error> {
-    static PAGES: Count = Count::new(
-        crate::telemetry::INSTRUMENTATION_SCOPE,
-        "zdirstat.search.pages",
-        "{page}",
-    );
-    static RESULTS: Size = Size::new(
-        crate::telemetry::INSTRUMENTATION_SCOPE,
-        "zdirstat.search.results",
-        "{result}",
-    );
+    static PAGES: Count = Count::new("zdirstat.search.pages", "{page}");
+    static RESULTS: Size = Size::new("zdirstat.search.results", "{result}");
     measured_as(
         "search.page",
         || {

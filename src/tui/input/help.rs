@@ -11,11 +11,7 @@ use super::{Action, Context, Direction, Group, Input, Shortcut, TOGGLE_HELP, nor
 use crate::tui::Outcome;
 use crate::{operation_metrics::Count, telemetry::KeyValue};
 
-static MODALS: Count = Count::new(
-    crate::telemetry::INSTRUMENTATION_SCOPE,
-    "zdirstat.tui.modals",
-    "{transition}",
-);
+static MODALS: Count = Count::new("zdirstat.tui.modals", "{transition}");
 
 /// A modal layered over the current view. The owner keeps its focus and draft
 /// in place and continues drawing/applying data updates underneath.
