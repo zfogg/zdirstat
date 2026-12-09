@@ -103,7 +103,7 @@ impl TypeRecovery {
             ..
         } = panel;
         for (scope, keys) in marks {
-            if scope.source_object.is_some() && scope.browse_object.is_some() && !keys.is_empty() {
+            if !keys.is_empty() {
                 self.unresolved.entry(scope).or_default().extend(keys);
             }
         }

@@ -609,6 +609,60 @@ mod paged_host_races {
     }
 
     #[test]
+    fn types_history_gap_keeps_marks_with_missing_source_or_browse_identity() {
+        for missing in [EntryId(1), EntryId(2)] {
+            let mut entries = [
+                entry(1, None, "root", EntryKind::Directory),
+                entry(2, Some(1), "root/dir", EntryKind::Directory),
+                entry(3, Some(2), "root/dir/file.txt", EntryKind::File),
+            ];
+            entries
+                .iter_mut()
+                .find(|entry| entry.id == missing)
+                .unwrap()
+                .object = None;
+            let snapshot = Arc::new(
+                Snapshot::new(
+                    EntryId(1),
+                    entries,
+                    SnapshotTimes {
+                        started_at: UNIX_EPOCH,
+                        finished_at: UNIX_EPOCH,
+                        reference_at: UNIX_EPOCH,
+                    },
+                    ByteAttribution::OncePerObject,
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            let index = |revision| {
+                crate::file_type::FileTypeIndex::from_snapshot(
+                    &snapshot,
+                    EntryId(2),
+                    Some(Revision(revision)),
+                    crate::file_type::SuffixRules,
+                )
+                .unwrap()
+            };
+            let mut map = app(Arc::clone(&snapshot));
+            let mut panel = crate::tui::types::TypePanel::new(index(1), ByteMetric::Apparent);
+            panel.action(Action::ToggleMark, false, Rect::new(0, 0, 50, 20));
+            assert_eq!(panel.marked_keys().count(), 1);
+            map.types = Some(panel);
+
+            map.invalidate_types_history();
+            assert!(map.types.is_none());
+            assert_eq!(map.type_recovery.unresolved_count(), 1);
+
+            let mut fresh = crate::tui::types::TypePanel::new(index(2), ByteMetric::Apparent);
+            map.type_recovery.restore_draft(&mut fresh);
+            assert_eq!(map.type_recovery.unresolved_count(), 1);
+            assert_eq!(fresh.marked_keys().count(), 0);
+            assert!(fresh.review_selection([]).is_none());
+        }
+    }
+
+    #[test]
     fn indexed_capture_rejects_stale_generation_revision_and_scope() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
