@@ -1812,9 +1812,8 @@ impl ConfirmedIndexedReview {
                     let entry = &target.indexed.entry;
                     let outside = selected_ancestors(&evidence, owner)?;
                     before_target(&entry.path);
-                    if let Err(error) = verify_owner(&evidence, &root, &resolved, owner, &|| {
-                        !attempted && cancelled()
-                    }) {
+                    if let Err(error) = verify_owner(&evidence, &root, &resolved, owner, cancelled)
+                    {
                         if error.kind() == io::ErrorKind::Interrupted {
                             return Err(error);
                         }
@@ -1836,7 +1835,7 @@ impl ConfirmedIndexedReview {
                                 [key(owner).as_slice()],
                             )
                             .map_err(database)?;
-                        if !attempted && let Err(error) = check_cancelled(cancelled) {
+                        if let Err(error) = check_cancelled(cancelled) {
                             evidence
                                 .connection
                                 .execute(
@@ -1887,7 +1886,7 @@ impl ConfirmedIndexedReview {
                                 params![key(owner).as_slice(), &id],
                             ).map_err(database)?;
                             before_remove(&member.indexed.entry.path);
-                            if !attempted && let Err(error) = check_cancelled(cancelled) {
+                            if let Err(error) = check_cancelled(cancelled) {
                                 evidence.connection.execute("UPDATE result_names SET state = 0 WHERE owner = ?1 AND id = ?2", params![key(owner).as_slice(), &id]).map_err(database)?;
                                 return Err(error);
                             }
@@ -2124,15 +2123,24 @@ mod execution_tests {
             )
             .unwrap();
         assert!(results.mutation_attempted);
-        assert!(results.execution_error.is_none());
+        assert!(results.execution_error.is_some());
         assert_eq!(refreshed, 1);
-        assert!(!folder.exists());
+        assert!(folder.exists());
         let names = results.names_page(entry.id, None, 10).unwrap();
         assert_eq!(names.len(), 3);
-        assert!(
+        assert_eq!(
             names
                 .iter()
-                .all(|name| name.state == IndexedNameState::Changed)
+                .filter(|name| name.state == IndexedNameState::Changed)
+                .count(),
+            1
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.state == IndexedNameState::Untouched)
+                .count(),
+            2
         );
         fs::rename(&root, temp.path().join("old-root")).unwrap();
         fs::create_dir(&root).unwrap();
