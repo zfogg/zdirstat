@@ -250,7 +250,7 @@ mod paged_host_races {
             .route(
                 "/v1/stream",
                 get(
-                    move |Query(_): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+                    move |Query(_): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
                         ws.on_upgrade(move |mut socket| async move {
                             socket
                                 .send(Message::Text(

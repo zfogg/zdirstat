@@ -88,6 +88,7 @@ async fn apply_semantic_revision(
     let mut subtree_scan = false;
     loop {
         let previous_cursor = cursor.clone();
+        let continuation = cursor.is_some();
         let page = client
             .semantic_replay(&SemanticReplayRequest {
                 revision,
@@ -95,7 +96,14 @@ async fn apply_semantic_revision(
                 cursor,
             })
             .await
-            .map_err(retry)?;
+            .map_err(|error| {
+                if !continuation && matches!(error, crate::api::Error::Response { status: 400, .. })
+                {
+                    (false, error.to_string())
+                } else {
+                    retry(error)
+                }
+            })?;
         if page.revision != revision || page.ordinal != ordinal {
             return Err(invalid("Invalid semantic replay page"));
         }
@@ -940,6 +948,7 @@ pub(super) async fn follow(
     let mut canonical_alias = None::<(PathBuf, PathBuf)>;
     let mut admitted_root = None::<PathBuf>;
     let mut retained = None::<(super::paged_projection::PagedProjection, Revision, PathBuf)>;
+    let mut replay_failures = 0u8;
     loop {
         let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
@@ -1212,9 +1221,13 @@ pub(super) async fn follow(
                         view.refreshing = true;
                         view.problem = Some(format!("Could not apply index revision: {error}"));
                         updates.send_replace(view.clone());
-                        resnapshot_required = !retryable;
+                        if retryable && error.starts_with("API returned 400:") {
+                            replay_failures = replay_failures.saturating_add(1);
+                        }
+                        resnapshot_required = !retryable || replay_failures > 3;
                         break;
                     }
+                    replay_failures = 0;
                     observed = revision;
                     view.observed = Some(observed);
                     for change in reducer.identity_changes() {
