@@ -429,9 +429,10 @@ fn aggregate_leaves_open_details_with_enter_and_click() {
     assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 0 B"));
     let buf = terminal.backend().buffer();
     let direct = (3..23)
-        .find(|&y| line(buf, y).contains("Direct apparent:"))
+        .find(|&y| line(buf, y).contains("Direct app:"))
         .unwrap();
     assert!(line(buf, direct + 1).contains("64 B"));
+    assert!(line(buf, direct + 2).contains("Direct alloc:"));
     assert!(line(buf, direct + 3).contains("40 B"));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
