@@ -752,6 +752,17 @@ impl Workspace {
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
             return Ok(());
         }
+        if mode.is_none()
+            && (map.type_recovery.unresolved_count() > 0
+                || map
+                    .types
+                    .as_ref()
+                    .is_some_and(super::types::TypePanel::has_noncurrent_mark))
+        {
+            self.file_message =
+                Some("Unresolved file-type marks must be cleared before review".into());
+            return Ok(());
+        }
         let source_path = &map.snapshot.root().path;
         if mode.is_none()
             && self
