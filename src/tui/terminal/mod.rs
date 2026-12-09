@@ -2829,10 +2829,11 @@ fn poll_source_jump<R: FrameSource>(
             .iter()
             .filter(|mark| mark.source_root() == snapshot.root().path)
         {
-            if let Some(entry) = proven
-                .iter()
-                .find(|entry| mark.matches_in(&snapshot, entry))
-            {
+            if let Some(entry) = fallback.as_ref().and_then(|_| {
+                proven
+                    .iter()
+                    .find(|entry| mark.matches_in(&snapshot, entry))
+            }) {
                 workspace.mark_evidence.insert(
                     mark.path().to_path_buf(),
                     (frame.page.watermark, entry.clone()),
