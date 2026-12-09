@@ -70,8 +70,6 @@ pub enum Action {
     ChooseYes,
     ChooseNo,
     ToggleConfirmation,
-    ChooseTrash,
-    ChoosePermanent,
     ToggleAge,
     Details,
     Parent,
