@@ -610,3 +610,72 @@ async fn indexed_cleanup_moves_a_disposable_file_to_native_trash() {
     assert!(client.selection_close(&session).await.unwrap());
     server.abort();
 }
+
+#[test]
+#[ignore = "extensive"]
+fn indexed_review_pages_a_large_disposable_directory() {
+    use zdirstat::cleanup::IndexedEvidence;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let folder = root.join("large-folder");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..3000 {
+        fs::write(folder.join(format!("file-{i:05}")), b"x").unwrap();
+    }
+    let index = Index::open(temp.path().join("index")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let selected = read.by_path(&root, &folder).unwrap().unwrap().entry;
+    let mut stage =
+        SelectionStage::new(temp.path(), root, root_entry.object, read.watermark()).unwrap();
+    stage
+        .append(
+            0,
+            &[SelectionMark {
+                path: selected.path,
+                object: selected.object,
+                kind: selected.kind,
+                created: selected.created_at,
+            }],
+        )
+        .unwrap();
+    let summary = stage.resolve(&read).unwrap();
+    let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+    evidence
+        .append_marks(0, &stage.page(&read, 0, 1).unwrap())
+        .unwrap();
+    let mut cursor = None;
+    loop {
+        let page = stage.inventory(&read, cursor, 31).unwrap();
+        assert!(page.entries.len() <= 31);
+        evidence.append_inventory(cursor, &page).unwrap();
+        if page.complete {
+            break;
+        }
+        cursor = page.next;
+    }
+    let target = evidence.targets_page(None, 1).unwrap().remove(0);
+    assert!(
+        evidence
+            .target_members_page(target.owner, None, 513)
+            .is_err()
+    );
+    let mut after = None;
+    let mut count = 0;
+    loop {
+        let page = evidence
+            .target_members_page(target.owner, after, 17)
+            .unwrap();
+        assert!(page.len() <= 17);
+        if page.is_empty() {
+            break;
+        }
+        count += page.len();
+        after = page.last().map(|item| item.indexed.entry.id);
+    }
+    assert_eq!(count, 3001);
+}
