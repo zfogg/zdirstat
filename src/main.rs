@@ -86,6 +86,11 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires_all(["tui", "indexed"])
                 .help("Allow editing and desktop opening for verified files under the local indexed root"),
+            Arg::new("trust-local-cleanup-index")
+                .long("trust-local-cleanup-index")
+                .action(ArgAction::SetTrue)
+                .requires_all(["tui", "indexed"])
+                .help("Assert that the indexed root was scanned on this machine for reviewed cleanup"),
             Arg::new("root")
                 .long("root")
                 .value_name("PATH")
@@ -727,11 +732,16 @@ fn dispatch(
                 .get_flag("local-file-actions")
                 .then(|| local_input::resolve_directory(&root))
                 .transpose()?;
-            tui::run_indexed_appearance(
+            let cleanup_root = options
+                .get_flag("trust-local-cleanup-index")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            tui::run_indexed_appearance_with_local_cleanup(
                 client,
                 root,
                 canonical,
                 local_files,
+                cleanup_root,
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,

@@ -68,7 +68,10 @@ Press **F3** to show file types. The tree and types share the upper row when bot
 
 Indexed maps allow native edit and desktop opening only with
 `--local-file-actions`, a loopback endpoint and native identity verification
-within the explicitly opened local root. Indexed cleanup remains preview-only.
+within the explicitly opened local root. `--trust-local-cleanup-index` separately
+asserts that the selected indexed root was scanned on this machine; use it only
+when that provenance is known. Indexed cleanup remains preview-only until the
+terminal execution path is cleared.
 
 Run the opt-in Linux terminal smoke test with Neovim, Vim and tmux installed.
 

@@ -86,6 +86,7 @@ struct Workspace {
     starts_in_search: bool,
     local: bool,
     local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
     // Only entry identities captured at the displayed watermark can be fed
@@ -1096,6 +1097,7 @@ pub fn run_indexed_with_local_files(
         root,
         canonical,
         local_file_root,
+        None,
         options,
         renderer,
         config,
@@ -1129,6 +1131,43 @@ pub fn run_indexed_appearance(
         root,
         canonical,
         local_file_root,
+        None,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+    )
+}
+
+/// Launch an indexed view with an explicit local cleanup provenance assertion.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch includes explicit cleanup provenance"
+)]
+pub fn run_indexed_appearance_with_local_cleanup(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    run_indexed_inner(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        local_cleanup_root,
         options,
         renderer,
         config,
@@ -1200,6 +1239,7 @@ fn run_indexed_inner(
     root: PathBuf,
     canonical: PathBuf,
     local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -1208,7 +1248,7 @@ fn run_indexed_inner(
     fps: NonZeroU16,
     automatic: bool,
 ) -> Result<(), FrameError> {
-    if local_file_root.is_some() && !client.local_endpoint() {
+    if (local_file_root.is_some() || local_cleanup_root.is_some()) && !client.local_endpoint() {
         return Err("local file actions require a loopback indexed endpoint".into());
     }
     let vim = config.open(scope.clone())?.vim_bindings()?;
@@ -1239,6 +1279,7 @@ fn run_indexed_inner(
                 client: Some(client),
                 paged: Some(feed),
                 local_file_root,
+                local_cleanup_root,
                 ..Workspace::default()
             };
             event_loop(
@@ -2472,22 +2513,29 @@ fn event_loop_inner<R: FrameSource>(
                         let expected_docker = pending.docker.len() as u64;
                         let config = super::cleanup_review::UnstagedMixedWorkerConfig {
                             directory: std::env::temp_dir(),
-                            client,
+                            client: client.clone(),
                             marks: captured.marks,
                             root_identity: captured.scope.source().object,
                             local_root: None,
                             docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
                             expected_docker,
                             engine: crate::docker::DockerEngine::default(),
-                            refresh: Box::new(|_| Err("Indexed cleanup is preview-only".into())),
+                            refresh: super::cleanup_review::indexed_refresh_callback(
+                                client.clone(),
+                            ),
                             reason: Box::new(|_| "Marked selection".into()),
                             #[cfg(test)]
                             test_remove: None,
                             #[cfg(test)]
                             test_probe: None,
                         };
-                        let worker =
-                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?;
+                        let worker = if let Some(root) = workspace.local_cleanup_root.clone() {
+                            super::cleanup_review::MixedReviewWorker::start_from_local_marks(
+                                config, root,
+                            )?
+                        } else {
+                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?
+                        };
                         workspace.indexed_review = Some(IndexedModal {
                             host: super::cleanup_review::IndexedReviewHost::with_initial_mode(
                                 worker,
