@@ -1004,7 +1004,7 @@ impl Review {
                                         .enable_all()
                                         .build()
                                         .map_err(|error| error.to_string())?
-                                        .block_on(client.reconcile_after_mutation(root))
+                                        .block_on(client.reconcile_after_local_mutation(root))
                                         .or_else(|error| {
                                             if matches!(
                                                 error,

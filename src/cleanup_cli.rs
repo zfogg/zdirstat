@@ -289,7 +289,7 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
     let results = confirmed.execute(&docker, |root| {
         let scanned = local_input::open(root);
         let requested = index.as_ref().map(|(client, runtime)| {
-            match runtime.block_on(client.reconcile_after_mutation(root)) {
+            match runtime.block_on(client.reconcile_after_local_mutation(root)) {
                 Err(ApiError::ReconcileStillRunning) => {
                     pending_index = Some(root.to_owned());
                     Ok(())
