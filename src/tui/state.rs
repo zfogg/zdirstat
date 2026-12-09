@@ -131,6 +131,7 @@ pub enum HistoryError {
     StaleRevision,
     MissingEntry(EntryId),
     ReplacedEntry(EntryId),
+    InvalidFallback,
 }
 
 #[derive(Clone)]
@@ -390,6 +391,48 @@ impl PagedHistory {
         requested: &HistoryTarget,
         revision: Revision,
     ) -> Result<(), HistoryError> {
+        self.restore_inner(
+            state, current, fetched, direction, requested, revision, None,
+        )
+    }
+
+    /// Restore after a pinned index lookup confirms that the selected entry was
+    /// deleted. A page omitting an entry is not itself proof of deletion.
+    pub fn restore_without_selection(
+        &mut self,
+        state: &mut MapState,
+        current: &Snapshot,
+        fetched: &Snapshot,
+        direction: HistoryDirection,
+        requested: &HistoryTarget,
+        revision: Revision,
+    ) -> Result<(), HistoryError> {
+        let missing = requested.selection.ok_or(HistoryError::InvalidFallback)?;
+        self.restore_inner(
+            state,
+            current,
+            fetched,
+            direction,
+            requested,
+            revision,
+            Some(missing),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Restoration validates the frame and its request together"
+    )]
+    fn restore_inner(
+        &mut self,
+        state: &mut MapState,
+        current: &Snapshot,
+        fetched: &Snapshot,
+        direction: HistoryDirection,
+        requested: &HistoryTarget,
+        revision: Revision,
+        missing: Option<EntryId>,
+    ) -> Result<(), HistoryError> {
         if requested.revision != revision {
             return Err(HistoryError::StaleRevision);
         }
@@ -404,7 +447,28 @@ impl PagedHistory {
             HistoryDirection::Forward => self.next.last(),
         }
         .ok_or(HistoryError::Empty)?;
+        if let Some(id) = missing {
+            let selected = saved.page.view.selected == Some(TileId::Entry(id));
+            let required = id == state.scan_root
+                || id == saved.page.root
+                || saved
+                    .page
+                    .promotions
+                    .iter()
+                    .any(|p| p.root == id || p.previous_view == id)
+                || saved
+                    .page
+                    .group
+                    .as_ref()
+                    .is_some_and(|(_, members)| members.contains(&id));
+            if !selected || required || fetched.entry(id).is_some() {
+                return Err(HistoryError::InvalidFallback);
+            }
+        }
         for identity in &saved.identities {
+            if Some(identity.id) == missing {
+                continue;
+            }
             identity.validate(fetched)?;
         }
         let root = fetched
@@ -431,7 +495,11 @@ impl PagedHistory {
         state.views.clear();
         state.previous.clear();
         state.next.clear();
-        state.restore(saved.page);
+        let mut page = saved.page;
+        if missing.is_some() {
+            page.view.selected = None;
+        }
+        state.restore(page);
         Ok(())
     }
 }
@@ -1325,5 +1393,84 @@ mod paged_history_tests {
             .unwrap();
         assert_eq!(state.root(), outer.root().id);
         assert_eq!(state.browse_root(), outer.root().id);
+    }
+
+    #[test]
+    fn confirmed_deleted_selection_restores_without_losing_the_directory() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let file = entry(3, Some(2), "root/dir/file", EntryKind::File);
+        let outer = page([directory.clone()]);
+        let inner = page([directory.clone(), file.clone()]);
+        let without_file = page([directory.clone()]);
+        let mut state = MapState::new(&outer);
+        let mut history = PagedHistory::default();
+        history
+            .install_promoted(
+                &mut state,
+                &outer,
+                &inner,
+                directory.id,
+                Revision(4),
+                Revision(4),
+            )
+            .unwrap();
+        state.select(TileId::Entry(file.id));
+        let target = history.target(HistoryDirection::Back, Revision(4)).unwrap();
+        history
+            .restore(
+                &mut state,
+                &inner,
+                &outer,
+                HistoryDirection::Back,
+                &target,
+                Revision(4),
+            )
+            .unwrap();
+        let forward = history
+            .target(HistoryDirection::Forward, Revision(5))
+            .unwrap();
+        assert_eq!(
+            history.restore_without_selection(
+                &mut state,
+                &outer,
+                &inner,
+                HistoryDirection::Forward,
+                &forward,
+                Revision(5)
+            ),
+            Err(HistoryError::InvalidFallback)
+        );
+        assert_eq!(state.root(), outer.root().id);
+        assert_eq!(
+            history.restore_without_selection(
+                &mut state,
+                &outer,
+                &without_file,
+                HistoryDirection::Forward,
+                &forward,
+                Revision(6)
+            ),
+            Err(HistoryError::StaleRevision)
+        );
+        history
+            .restore_without_selection(
+                &mut state,
+                &outer,
+                &without_file,
+                HistoryDirection::Forward,
+                &forward,
+                Revision(5),
+            )
+            .unwrap();
+        assert_eq!(state.root(), directory.id);
+        assert_eq!(state.browse_root(), directory.id);
+        assert_eq!(state.selection(), None);
+        assert_eq!(
+            history
+                .target(HistoryDirection::Back, Revision(5))
+                .unwrap()
+                .directory,
+            outer.root().id
+        );
     }
 }
