@@ -344,7 +344,7 @@ fn split_map_keyboard_opens_a_group() {
         .unwrap();
     let focused = screen(&mut app, SMALL_SPLIT);
     assert!(row(&focused, 1).contains("Other items"));
-    app.event(key(KeyCode::Tab, KeyModifiers::NONE), split.area, 2.0)
+    app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), split.area, 2.0)
         .unwrap();
     let list = screen(&mut app, SMALL_SPLIT);
     assert!((0..list.area.height).any(|y| row(&list, y).contains("tiny-")));
