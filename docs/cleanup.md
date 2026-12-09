@@ -20,7 +20,7 @@ The indexed review adapter keeps staged marks, the complete selected union, and 
 
 Only a host that tracks a source as native may capture `NativeCleanupRoot` and supply it to `IndexedReview`. Indexed or remote sources without that proof remain blocked, including loopback connections whose origin is unknown. Capturing the root checks its current native identity without scanning its descendants. An empty response keeps the default No choice. The matching mode phrase authorizes only a complete local review, and execution rechecks the staged session, root, parent identities, names, and directory contents.
 
-`IndexedCleanupResults` pages target outcomes and name states. `Changed` records a confirmed source removal. `Uncertain` records a name for which an operation was attempted but its completion could not be recorded, so a caller can refresh and inspect it. A result without an outcome was not reached. A refresh is requested after an attempted mutation, including a partial failure. Indexed byte totals are observed usage and do not claim a reclaim estimate.
+`IndexedCleanupResults` pages target outcomes and name states. `Changed` records a confirmed source removal. `Uncertain` records a name for which an operation was attempted but its completion could not be recorded, so a caller can refresh and inspect it. A result without an outcome was not reached. A refresh is requested after an attempted mutation, including a partial failure. Indexed byte totals are observed usage; `IndexedReview::reclaim_estimate` separately revalidates local evidence and computes a hard-link-aware allocated-byte estimate in the disk-backed store. Run that calculation on a worker.
 
 ## Docker
 

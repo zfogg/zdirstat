@@ -406,6 +406,13 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         .unwrap();
     let read = index.read().unwrap();
     let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let allocated = read
+        .by_path(&root, &folder.join("a"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .observed_bytes
+        .allocated;
     let mark = |path: &std::path::Path| {
         let entry = read.by_path(&root, path).unwrap().unwrap().entry;
         SelectionMark {
@@ -451,6 +458,19 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
         .unwrap()
         .with_mode(CleanupMode::Permanent);
+    let all_links = review.reclaim_estimate().unwrap();
+    let external = root.join("external-hard-link");
+    fs::hard_link(folder.join("a"), &external).unwrap();
+    let retained_link = review.reclaim_estimate().unwrap();
+    use zdirstat::snapshot::Bytes;
+    if let Bytes::Known(file) = allocated {
+        match (all_links, retained_link) {
+            (Bytes::Known(all), Bytes::Known(retained))
+            | (Bytes::Partial(all), Bytes::Partial(retained)) => assert_eq!(all - retained, file),
+            other => panic!("inconsistent reclaim estimates: {other:?}"),
+        }
+    }
+    fs::remove_file(external).unwrap();
     let review = match review.confirm("") {
         Ok(_) => panic!("empty confirmation must not authorize cleanup"),
         Err(review) => review,
@@ -614,7 +634,7 @@ async fn indexed_cleanup_moves_a_disposable_file_to_native_trash() {
 #[test]
 #[ignore = "extensive"]
 fn indexed_review_pages_a_large_disposable_directory() {
-    use zdirstat::cleanup::IndexedEvidence;
+    use zdirstat::cleanup::{IndexedEvidence, IndexedReview, NativeCleanupRoot};
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("root");
@@ -630,8 +650,13 @@ fn indexed_review_pages_a_large_disposable_directory() {
     let read = index.read().unwrap();
     let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
     let selected = read.by_path(&root, &folder).unwrap().unwrap().entry;
-    let mut stage =
-        SelectionStage::new(temp.path(), root, root_entry.object, read.watermark()).unwrap();
+    let mut stage = SelectionStage::new(
+        temp.path(),
+        root.clone(),
+        root_entry.object,
+        read.watermark(),
+    )
+    .unwrap();
     stage
         .append(
             0,
@@ -678,4 +703,10 @@ fn indexed_review_pages_a_large_disposable_directory() {
         after = page.last().map(|item| item.indexed.entry.id);
     }
     assert_eq!(count, 3001);
+    let local = NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+    assert!(matches!(
+        review.reclaim_estimate().unwrap(),
+        zdirstat::snapshot::Bytes::Known(_) | zdirstat::snapshot::Bytes::Partial(_)
+    ));
 }
