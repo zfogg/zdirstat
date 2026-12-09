@@ -95,8 +95,8 @@ struct Workspace {
     type_failed: Option<TypeLoadKey>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
-    selection_current: Option<(u64, Revision)>,
-    selection_failed: Option<(u64, Revision)>,
+    selection_current: Option<SelectionKey>,
+    selection_failed: Option<SelectionKey>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -120,9 +120,30 @@ struct TreeSearchJob {
 }
 
 struct SelectionJob {
+    key: SelectionKey,
+    job: Job<Result<crate::index::selection::SelectionResult, String>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SelectionKey {
     generation: u64,
     revision: Revision,
-    job: Job<Result<crate::index::selection::SelectionResult, String>>,
+    root: PathBuf,
+    root_object: Option<crate::snapshot::ObjectId>,
+}
+
+impl SelectionKey {
+    fn matches(
+        &self,
+        generation: u64,
+        revision: Option<Revision>,
+        root: &crate::snapshot::Entry,
+    ) -> bool {
+        self.generation == generation
+            && Some(self.revision) == revision
+            && self.root == root.path
+            && self.root_object == root.object
+    }
 }
 
 enum TreeWorkError {
@@ -1004,14 +1025,14 @@ fn event_loop<R: FrameSource>(
             if let Some(job) = &workspace.selection_job
                 && let Some(result) = job.job.poll()?
             {
-                let key = (job.generation, job.revision);
+                let key = job.key.clone();
                 workspace.selection_job = None;
                 if !workspace.flags_changed
-                    && key
-                        == (
-                            workspace.selection_generation,
-                            map.revision.unwrap_or(Revision(0)),
-                        )
+                    && key.matches(
+                        workspace.selection_generation,
+                        map.revision,
+                        map.snapshot.root(),
+                    )
                 {
                     match result {
                         Ok(summary) => {
@@ -1032,9 +1053,14 @@ fn event_loop<R: FrameSource>(
                 && !workspace.selection.filesystem().is_empty()
                 && let (Some(revision), Some(client)) = (map.revision, workspace.client.clone())
             {
-                let key = (workspace.selection_generation, revision);
-                if workspace.selection_current != Some(key)
-                    && workspace.selection_failed != Some(key)
+                let key = SelectionKey {
+                    generation: workspace.selection_generation,
+                    revision,
+                    root: map.snapshot.root().path.clone(),
+                    root_object: map.snapshot.root().object,
+                };
+                if workspace.selection_current.as_ref() != Some(&key)
+                    && workspace.selection_failed.as_ref() != Some(&key)
                 {
                     let root = map.snapshot.root().clone();
                     let marks = workspace.selection.filesystem().to_vec();
@@ -1051,11 +1077,7 @@ fn event_loop<R: FrameSource>(
                                     .map_err(|error| error.to_string())
                             })
                     })?;
-                    workspace.selection_job = Some(SelectionJob {
-                        generation: key.0,
-                        revision: key.1,
-                        job,
-                    });
+                    workspace.selection_job = Some(SelectionJob { key, job });
                 }
             }
         }

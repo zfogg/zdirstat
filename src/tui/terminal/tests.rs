@@ -31,6 +31,31 @@ fn tree_worker_distinguishes_changed_watermark_from_other_failures() {
     ));
 }
 
+#[test]
+fn selection_results_do_not_cross_sources_at_the_same_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let first = NativeSnapshotProvider
+        .scan(&first, None, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let second = NativeSnapshotProvider
+        .scan(&second, None, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let key = SelectionKey {
+        generation: 4,
+        revision: Revision(7),
+        root: first.root().path.clone(),
+        root_object: first.root().object,
+    };
+    assert!(key.matches(4, Some(Revision(7)), first.root()));
+    assert!(!key.matches(4, Some(Revision(7)), second.root()));
+    assert!(!key.matches(5, Some(Revision(7)), first.root()));
+    assert!(!key.matches(4, Some(Revision(8)), first.root()));
+}
+
 async fn wait(workspace: &mut Workspace) -> Option<Arc<Snapshot>> {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
