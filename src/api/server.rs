@@ -162,7 +162,9 @@ impl Api {
             .route("/v1/selection/start", post(selection_start))
             .route("/v1/selection/append", post(selection_append))
             .route("/v1/selection/finish", post(selection_finish))
+            .route("/v1/selection/finish-page", post(selection_finish_page))
             .route("/v1/selection/page", post(selection_page))
+            .route("/v1/selection/inventory", post(selection_inventory))
             .route("/v1/selection/close", post(selection_close))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
@@ -234,6 +236,8 @@ async fn observe_response(request: Request, next: Next) -> Response {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Failure {
+    #[error("selection evidence is incomplete: {0}")]
+    SelectionIncomplete(&'static str),
     #[error("selection session is unavailable")]
     MissingSession,
     #[error("too many selection sessions")]
@@ -278,6 +282,9 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::SelectionIncomplete(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "selection_incomplete")
+            }
             Self::MissingSession => (StatusCode::NOT_FOUND, "missing_selection_session"),
             Self::SessionLimit => (StatusCode::TOO_MANY_REQUESTS, "selection_sessions_full"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
@@ -484,6 +491,27 @@ async fn selection_finish(
         .await?,
     ))
 }
+async fn selection_finish_page(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionPageRequest>, JsonRejection>,
+) -> Result<Json<index::selection::SelectionFinishPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            stage
+                .resolve_page(&read, request.offset, request.limit, &|| {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+
 async fn selection_page(
     State(api): State<Api>,
     request: Result<Json<super::SelectionPageRequest>, JsonRejection>,
@@ -501,6 +529,34 @@ async fn selection_page(
         .await?,
     ))
 }
+async fn selection_inventory(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionInventoryRequest>, JsonRejection>,
+) -> Result<Json<index::selection::InventoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            Ok(
+                stage.inventory_with(&read, request.after, request.limit, &|| {
+                    stop.load(Ordering::Relaxed)
+                }),
+            )
+        })
+        .await?;
+    match result {
+        Ok(page) => Ok(Json(page)),
+        Err(index::selection::InventoryError::Index(error)) => Err(error.into()),
+        Err(index::selection::InventoryError::Incomplete(reason)) => {
+            Err(Failure::SelectionIncomplete(reason))
+        }
+        Err(index::selection::InventoryError::Cancelled) => Err(Failure::BadRequest),
+    }
+}
+
 async fn selection_close(
     State(api): State<Api>,
     request: Result<Json<super::SelectionSession>, JsonRejection>,

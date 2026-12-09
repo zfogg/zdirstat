@@ -1208,13 +1208,102 @@ async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
             .unwrap();
         assert_eq!(ack.next, ((i + 1) * 100) as u64);
     }
-    let summary = client.selection_finish(&session).await.unwrap();
+    let mut finish = SelectionPageRequest {
+        session: session.session.clone(),
+        offset: 0,
+        limit: 64,
+    };
+    let first_finish = client.selection_finish_page(&finish).await.unwrap();
+    assert!(first_finish.result.is_none());
+    assert_eq!(first_finish.next, Some(64));
+    assert_eq!(
+        client.selection_finish_page(&finish).await.unwrap().next,
+        Some(64)
+    );
+    assert!(matches!(
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 300,
+                marks: vec![marks[0].clone()]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: session.session.clone(),
+                after: None,
+                limit: 64
+            })
+            .await,
+        Err(Error::Response { status: 422, .. })
+    ));
+    finish.offset = first_finish.next.unwrap();
+    let summary = loop {
+        let page = client.selection_finish_page(&finish).await.unwrap();
+        match page.result {
+            Some(summary) => break summary,
+            None => finish.offset = page.next.unwrap(),
+        }
+    };
+
     assert!(summary.identities_resolved);
     assert_eq!(summary.marks, 300);
     assert_eq!(
         summary.sizes.apparent,
         zdirstat::snapshot::Bytes::Known(300)
     );
+    let mut inventory_request = zdirstat::api::SelectionInventoryRequest {
+        session: session.session.clone(),
+        after: None,
+        limit: 64,
+    };
+    let first_inventory = client
+        .selection_inventory(&inventory_request)
+        .await
+        .unwrap();
+    let replay = client
+        .selection_inventory(&inventory_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_inventory
+            .entries
+            .iter()
+            .map(|entry| entry.indexed.entry.id)
+            .collect::<Vec<_>>(),
+        replay
+            .entries
+            .iter()
+            .map(|entry| entry.indexed.entry.id)
+            .collect::<Vec<_>>()
+    );
+    assert!(!first_inventory.complete);
+    let mut inventory_count = first_inventory.entries.len();
+    inventory_request.after = first_inventory.next;
+    loop {
+        let page = client
+            .selection_inventory(&inventory_request)
+            .await
+            .unwrap();
+        for member in &page.entries {
+            assert_eq!(member.owner, member.indexed.entry.id);
+        }
+        inventory_count += page.entries.len();
+        if page.complete {
+            assert!(page.next.is_none());
+            break;
+        }
+        inventory_request.after = page.next;
+    }
+    assert_eq!(inventory_count, 300);
+    inventory_request.after = None;
+    assert!(matches!(
+        client.selection_inventory(&inventory_request).await,
+        Err(Error::Response { status: 400, .. })
+    ));
     let mut offset = 0;
     loop {
         let page = client
@@ -1264,6 +1353,16 @@ async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
         .await
         .unwrap();
     let blocked_summary = client.selection_finish(&blocked).await.unwrap();
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: blocked.session.clone(),
+                after: None,
+                limit: 10
+            })
+            .await,
+        Err(Error::Response { status: 422, .. })
+    ));
     assert!(!blocked_summary.identities_resolved);
     assert_eq!(blocked_summary.unresolved, 1);
     let blocked_page = client
@@ -1278,6 +1377,57 @@ async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
     assert!(blocked_page.members[0].indexed.is_none());
     assert!(blocked_page.members[1].indexed.is_some());
     client.selection_close(&blocked).await.unwrap();
+    let changing = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: changing.session.clone(),
+            offset: 0,
+            marks: marks[..2].to_vec(),
+        })
+        .await
+        .unwrap();
+    client.selection_finish(&changing).await.unwrap();
+    let pending = client
+        .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+            session: changing.session.clone(),
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert!(!pending.complete);
+    let unfinished = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: unfinished.session.clone(),
+            offset: 0,
+            marks: marks[..2].to_vec(),
+        })
+        .await
+        .unwrap();
+    let partial = client
+        .selection_finish_page(&SelectionPageRequest {
+            session: unfinished.session.clone(),
+            offset: 0,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert!(partial.result.is_none());
     fs::write(root.join("new"), b"new").unwrap();
     index.commit(&[scan()]).unwrap();
     assert!(matches!(
@@ -1290,6 +1440,38 @@ async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
             .await,
         Err(Error::Response { status: 409, .. })
     ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: session.session.clone(),
+                after: None,
+                limit: 10
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: changing.session.clone(),
+                after: pending.next,
+                limit: 1
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_finish_page(&SelectionPageRequest {
+                session: unfinished.session.clone(),
+                offset: partial.next.unwrap(),
+                limit: 1
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    client.selection_close(&unfinished).await.unwrap();
+    client.selection_close(&changing).await.unwrap();
     assert!(client.selection_close(&session).await.unwrap());
     server.abort();
 }

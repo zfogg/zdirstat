@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     accounting::{incomplete, sum},
-    snapshot::{ByteSizes, Bytes, Coverage, Entry, EntryKind, ObjectId},
+    snapshot::{ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,7 +32,7 @@ impl SelectionMark {
             && self.created == entry.created_at
     }
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionResult {
     pub watermark: Revision,
     pub marks: u64,
@@ -57,6 +57,60 @@ pub struct SelectionPage {
     pub members: Vec<SelectionMember>,
     pub next: Option<u64>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryEntry {
+    /// The outermost selected entry containing this member.
+    pub owner: EntryId,
+    pub indexed: IndexedEntry,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryPage {
+    pub watermark: Revision,
+    pub entries: Vec<InventoryEntry>,
+    pub next: Option<EntryId>,
+    /// Only the final page certifies the stream was fully traversed.
+    pub complete: bool,
+}
+#[derive(Debug)]
+pub enum InventoryError {
+    Index(Error),
+    Incomplete(&'static str),
+    Cancelled,
+}
+impl From<Error> for InventoryError {
+    fn from(error: Error) -> Self {
+        Self::Index(error)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionFinishPage {
+    pub watermark: Revision,
+    pub next: Option<u64>,
+    /// Totals appear only once all marks have been processed.
+    pub result: Option<SelectionResult>,
+}
+#[derive(Clone, Copy, Default)]
+struct FinishTotals {
+    files: u64,
+    directories: u64,
+    other: u64,
+    unresolved: u64,
+    sizes: Option<ByteSizes>,
+}
+#[derive(Default)]
+struct FinishState {
+    expected: u64,
+    started: bool,
+    totals: FinishTotals,
+    last_request: Option<(u64, u32)>,
+    last_page: Option<SelectionFinishPage>,
+}
+struct InventoryState {
+    expected: Option<EntryId>,
+    last_request: Option<(Option<EntryId>, u32)>,
+    last_page: Option<InventoryPage>,
+    finished: bool,
+}
 /// The backing file is private, deleted on drop, and grows with the marks rather than RAM.
 pub struct SelectionStage {
     connection: rusqlite::Connection,
@@ -66,6 +120,8 @@ pub struct SelectionStage {
     watermark: Revision,
     count: u64,
     identities_resolved: Option<bool>,
+    inventory: InventoryState,
+    finish: FinishState,
 }
 impl SelectionStage {
     pub fn new(
@@ -93,6 +149,13 @@ impl SelectionStage {
             watermark,
             count: 0,
             identities_resolved: None,
+            finish: FinishState::default(),
+            inventory: InventoryState {
+                expected: None,
+                last_request: None,
+                last_page: None,
+                finished: false,
+            },
         })
     }
     pub fn check_revision(&self, read: &Read) -> Result<(), Error> {
@@ -108,7 +171,7 @@ impl SelectionStage {
         self.count
     }
     pub fn append(&mut self, offset: u64, marks: &[SelectionMark]) -> Result<(), Error> {
-        if self.identities_resolved.is_some() {
+        if self.finish.started || self.identities_resolved.is_some() {
             return Err(Error::Invalid("selection is already finalized"));
         }
         if offset != self.count {
@@ -251,31 +314,195 @@ impl SelectionStage {
             next: (end < self.count).then_some(end),
         })
     }
-    pub fn resolve(&mut self, read: &Read) -> Result<SelectionResult, Error> {
-        if read.watermark() != self.watermark {
-            return Err(Error::Conflict {
-                expected: self.watermark,
-                actual: read.watermark(),
+    /// Stream the selected union once, in stable entry-ID order. Retrying the
+    /// most recent request returns the same bounded page.
+    pub fn inventory(
+        &mut self,
+        read: &Read,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> Result<InventoryPage, InventoryError> {
+        self.inventory_with(read, after, limit, &|| false)
+    }
+
+    pub fn inventory_with(
+        &mut self,
+        read: &Read,
+        after: Option<EntryId>,
+        limit: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<InventoryPage, InventoryError> {
+        if cancelled() {
+            return Err(InventoryError::Cancelled);
+        }
+        self.check_revision(read)?;
+        if self.identities_resolved != Some(true) {
+            return Err(InventoryError::Incomplete(
+                "selection identities are unresolved",
+            ));
+        }
+        if limit == 0 || limit > 512 {
+            return Err(Error::Invalid("invalid inventory page size").into());
+        }
+        if self.inventory.last_request == Some((after, limit)) {
+            return Ok(self
+                .inventory
+                .last_page
+                .as_ref()
+                .expect("cached inventory page")
+                .clone());
+        }
+        if self.inventory.finished || after != self.inventory.expected {
+            return Err(Error::Invalid("invalid inventory cursor").into());
+        }
+        let root = read
+            .by_path(&self.root, &self.root)?
+            .ok_or(InventoryError::Incomplete("indexed root is missing"))?;
+        let root_object = root
+            .entry
+            .object
+            .filter(|object| Some(*object) == self.root_identity)
+            .ok_or(InventoryError::Incomplete("indexed root identity changed"))?;
+        let mut scan_after = after;
+        let mut entries = Vec::with_capacity(limit as usize);
+        // Bound work even when the selection is sparse in a huge root. Empty
+        // progress pages advance the scanned cursor without inventing evidence.
+        let batch = read.entries_after(&self.root, scan_after, 512)?;
+        let batch_len = batch.len();
+        let mut scanned = 0;
+        for indexed in batch {
+            if cancelled() {
+                return Err(InventoryError::Cancelled);
+            }
+            scanned += 1;
+            scan_after = Some(indexed.entry.id);
+            let mut selected = None;
+            for path in indexed
+                .entry
+                .path
+                .ancestors()
+                .take_while(|path| *path != self.root && path.starts_with(&self.root))
+            {
+                if cancelled() {
+                    return Err(InventoryError::Cancelled);
+                }
+                if self.marked(path)?.is_some() {
+                    selected = Some(path.to_path_buf());
+                }
+            }
+            let Some(owner_path) = selected else {
+                continue;
+            };
+            let owner = read
+                .by_path(&self.root, &owner_path)?
+                .ok_or(InventoryError::Incomplete("selected entry is missing"))?;
+            let entry = &indexed.entry;
+            if entry.stale
+                || entry.coverage != Coverage::Complete
+                || !matches!(entry.kind, EntryKind::File | EntryKind::Directory)
+                || entry
+                    .object
+                    .is_none_or(|object| object.volume != root_object.volume)
+            {
+                return Err(InventoryError::Incomplete(
+                    "selected subtree has incomplete or unsafe evidence",
+                ));
+            }
+            let ancestry = read.ancestry(&self.root, entry.id)?;
+            if ancestry
+                .last()
+                .is_none_or(|row| row.entry.path != self.root)
+            {
+                return Err(InventoryError::Incomplete(
+                    "selected ancestry is incomplete",
+                ));
+            }
+            for pair in ancestry.windows(2) {
+                if pair[0].entry.path.parent() != Some(pair[1].entry.path.as_path()) {
+                    return Err(InventoryError::Incomplete(
+                        "selected ancestry is inconsistent",
+                    ));
+                }
+            }
+            for row in ancestry.iter().skip(1) {
+                let parent = &row.entry;
+                if parent.stale
+                    || parent.kind != EntryKind::Directory
+                    || parent
+                        .object
+                        .is_none_or(|object| object.volume != root_object.volume)
+                {
+                    return Err(InventoryError::Incomplete(
+                        "selected ancestry lacks safe identity",
+                    ));
+                }
+            }
+            entries.push(InventoryEntry {
+                owner: owner.entry.id,
+                indexed,
             });
+            if entries.len() == limit as usize {
+                break;
+            }
+        }
+        let more = scanned < batch_len || batch_len == 512;
+        let next = if more { scan_after } else { None };
+        let page = InventoryPage {
+            watermark: self.watermark,
+            entries,
+            next,
+            complete: !more,
+        };
+        self.inventory.last_request = Some((after, limit));
+        self.inventory.expected = next;
+        self.inventory.finished = !more;
+        self.inventory.last_page = Some(page.clone());
+        Ok(page)
+    }
+    /// Finalize at most `limit` marks. No totals are returned until the last page.
+    pub fn resolve_page(
+        &mut self,
+        read: &Read,
+        offset: u64,
+        limit: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SelectionFinishPage, Error> {
+        self.check_revision(read)?;
+        if cancelled() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        if limit == 0 || limit > 512 {
+            return Err(Error::Invalid("invalid selection finish page size"));
+        }
+        if self.finish.last_request == Some((offset, limit)) {
+            return Ok(self
+                .finish
+                .last_page
+                .as_ref()
+                .expect("cached finish page")
+                .clone());
+        }
+        if self.identities_resolved.is_some() || offset != self.finish.expected {
+            return Err(Error::Invalid("invalid selection finish cursor"));
         }
         let root_valid = self.root_identity.is_some()
             && read.by_path(&self.root, &self.root)?.is_some_and(|row| {
                 row.entry.object == self.root_identity && row.entry.kind == EntryKind::Directory
             });
-        let mut unresolved = 0u64;
-        let mut files = 0u64;
-        let mut directories = 0u64;
-        let mut other = 0u64;
-        let mut totals: Option<ByteSizes> = None;
-        for i in 0..self.count {
+        let end = self.count.min(offset.saturating_add(u64::from(limit)));
+        let mut totals = self.finish.totals;
+        for i in offset..end {
+            if cancelled() {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+            }
             let mark = self.mark(i)?;
             match mark.kind {
-                EntryKind::File => files += 1,
-                EntryKind::Directory => directories += 1,
-                _ => other += 1,
+                EntryKind::File => totals.files += 1,
+                EntryKind::Directory => totals.directories += 1,
+                _ => totals.other += 1,
             }
             let Some(entry) = self.entry(read, &mark, root_valid)? else {
-                unresolved += 1;
+                totals.unresolved += 1;
                 continue;
             };
             let mut ancestor = entry.path.parent();
@@ -283,6 +510,9 @@ impl SelectionStage {
             while let Some(path) =
                 ancestor.filter(|path| *path != self.root && path.starts_with(&self.root))
             {
+                if cancelled() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
                 if let Some(parent_mark) = self.marked(path)?
                     && self
                         .entry(read, &parent_mark, root_valid)?
@@ -301,7 +531,7 @@ impl SelectionStage {
             } else {
                 entry.subtree_bytes
             };
-            totals = Some(match totals {
+            totals.sizes = Some(match totals.sizes {
                 Some(old) => ByteSizes {
                     apparent: sum(old.apparent, value.apparent),
                     allocated: sum(old.allocated, value.allocated),
@@ -309,23 +539,58 @@ impl SelectionStage {
                 None => value,
             });
         }
-        let mut sizes = totals.unwrap_or(ByteSizes {
-            apparent: Bytes::Unknown,
-            allocated: Bytes::Unknown,
-        });
-        if unresolved > 0 {
-            sizes = incomplete(sizes);
-        }
-        self.identities_resolved = Some(self.count > 0 && unresolved == 0);
-        Ok(SelectionResult {
+        let result = if end == self.count {
+            let mut sizes = totals.sizes.unwrap_or(ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            });
+            if totals.unresolved > 0 {
+                sizes = incomplete(sizes);
+            }
+            let identities_resolved = self.count > 0 && totals.unresolved == 0;
+            self.identities_resolved = Some(identities_resolved);
+            Some(SelectionResult {
+                watermark: self.watermark,
+                marks: self.count,
+                files: totals.files,
+                directories: totals.directories,
+                other: totals.other,
+                unresolved: totals.unresolved,
+                sizes,
+                identities_resolved,
+            })
+        } else {
+            None
+        };
+        let page = SelectionFinishPage {
             watermark: self.watermark,
-            marks: self.count,
-            files,
-            directories,
-            other,
-            unresolved,
-            sizes,
-            identities_resolved: self.count > 0 && unresolved == 0,
-        })
+            next: (end < self.count).then_some(end),
+            result,
+        };
+        self.finish.started = true;
+        self.finish.totals = totals;
+        self.finish.expected = end;
+        self.finish.last_request = Some((offset, limit));
+        self.finish.last_page = Some(page.clone());
+        Ok(page)
+    }
+
+    /// Compatibility helper for local callers; remote clients should use bounded pages.
+    pub fn resolve(&mut self, read: &Read) -> Result<SelectionResult, Error> {
+        self.check_revision(read)?;
+        if let Some(result) = self
+            .finish
+            .last_page
+            .as_ref()
+            .and_then(|page| page.result.clone())
+        {
+            return Ok(result);
+        }
+        loop {
+            let page = self.resolve_page(read, self.finish.expected, 512, &|| false)?;
+            if let Some(result) = page.result {
+                return Ok(result);
+            }
+        }
     }
 }

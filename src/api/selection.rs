@@ -4,7 +4,7 @@ use crate::{
         Revision,
         selection::{SelectionMark, SelectionStage},
     },
-    snapshot::ObjectId,
+    snapshot::{EntryId, ObjectId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -95,5 +95,12 @@ pub struct SelectionOffset {
 pub struct SelectionPageRequest {
     pub session: String,
     pub offset: u64,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionInventoryRequest {
+    pub session: String,
+    pub after: Option<EntryId>,
     pub limit: u32,
 }

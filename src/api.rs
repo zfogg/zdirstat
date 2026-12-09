@@ -11,7 +11,8 @@ mod sorted_directory;
 mod type_summary;
 pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
 pub use selection::{
-    SelectionAppend, SelectionOffset, SelectionPageRequest, SelectionSession, SelectionStart,
+    SelectionAppend, SelectionInventoryRequest, SelectionOffset, SelectionPageRequest,
+    SelectionSession, SelectionStart,
 };
 pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
 pub use type_summary::{

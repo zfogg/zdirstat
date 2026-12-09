@@ -205,12 +205,26 @@ impl Client {
     ) -> Result<crate::index::selection::SelectionResult, Error> {
         self.post("/v1/selection/finish", request, false).await
     }
+    pub async fn selection_finish_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionFinishPage, Error> {
+        self.post("/v1/selection/finish-page", request, false).await
+    }
+
     pub async fn selection_page(
         &self,
         request: &super::SelectionPageRequest,
     ) -> Result<crate::index::selection::SelectionPage, Error> {
         self.post("/v1/selection/page", request, false).await
     }
+    pub async fn selection_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<crate::index::selection::InventoryPage, Error> {
+        self.post("/v1/selection/inventory", request, false).await
+    }
+
     pub async fn selection_close(&self, request: &super::SelectionSession) -> Result<bool, Error> {
         self.post("/v1/selection/close", request, false).await
     }

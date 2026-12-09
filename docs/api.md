@@ -164,11 +164,16 @@ temporary SQLite file beside the index, so the total number of marks does not ne
 an accepted offset is rejected; clients must restart the session if they cannot determine whether an
 append succeeded. Duplicate paths are rejected. Close abandoned or completed sessions with
 `/v1/selection/close`; sessions expire after 30 minutes of inactivity, and the server admits at most
-64 sessions. Expired staging files are removed on subsequent session activity or server shutdown.
+64 sessions. Expired staging files are removed on session creation, access to that session or server shutdown.
 Restarting the server discards sessions.
 
-`/v1/selection/finish` freezes the marks and returns their counts, unresolved count, and the indexed
-apparent and allocated totals. Outermost marked paths contribute once; their existing index attribution
+`/v1/selection/finish-page` freezes the marks and resolves them incrementally. Send `session`,
+`offset: 0` and `limit` (at most 512), then follow `next`. Only the final page returns `result`, which
+contains counts, unresolved count, and indexed apparent and allocated totals. Retrying the most recent
+request with the same offset and limit is idempotent. A failed or cancelled page does not advance the
+cursor; a changed watermark returns HTTP 409. Do not publish totals or a review before the final result.
+The older `/v1/selection/finish` is a synchronous convenience and can time out for large selections.
+Outermost marked paths contribute once; their existing index attribution
 accounts for hard links. These are indexed usage figures, not reclaim estimates. An unresolved identity
 makes `identities_resolved` false and totals partial. `/v1/selection/page` accepts `session`, `offset`,
 and `limit` and returns bounded pages of marks with the matching indexed entry and its ancestry to the
@@ -176,3 +181,18 @@ root, or an empty entry for an unresolved mark. Every page repeats `identities_r
 partial evidence as an actionable review: even a complete indexed result requires the cleanup workflow
 to independently review and revalidate filesystem identities and scope. Each append, finish and page
 checks the watermark; a changed index returns HTTP 409 and the client must start again.
+
+`/v1/selection/inventory` streams the selected union after a successful finish. Pass `session`,
+`after: null` and `limit` initially; follow each returned `next` until `complete` is true. A request
+scans at most 512 index entries, so an empty page can still have a continuation. Results are ordered by
+entry ID, contain the original indexed metadata, and identify the outermost selected owner for each
+member. Overlapping selected directories and their children appear once. Selection identity pages
+supply the selected roots and their ancestry back to the indexed root. Retrying the most recent request
+with the same cursor and limit returns the same page; another cursor or a restart requires a new session.
+
+Each inventory request checks the pinned watermark. A changed watermark returns HTTP 409; an unresolved
+mark, stale or incomplete subtree, unsupported entry kind, missing object identity, cross-volume member,
+or broken ancestry returns HTTP 422 with `selection_incomplete`. On any error discard the partial
+inventory and do not construct a review. A terminal `complete` page certifies the indexed inventory was
+traversed, not that filesystem execution is safe: retain evidence in bounded disk-backed storage and
+perform the cleanup workflow's independent review and live filesystem revalidation.
