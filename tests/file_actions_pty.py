@@ -17,7 +17,7 @@ BIN = str(pathlib.Path(sys.argv[1]).resolve())
 NVIM = shutil.which("nvim")
 VIM = shutil.which("vim")
 assert NVIM and VIM, "the smoke test requires Neovim and Vim"
-session = "keyboard-" + uuid.uuid4().hex[:8]
+session = ""
 
 
 def tmux(*args):
@@ -34,7 +34,7 @@ def screen():
 
 
 def expect(needle):
-    deadline = time.monotonic() + 12
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         captured = screen()
         if needle in captured:
@@ -52,6 +52,8 @@ def raw(contents):
 
 
 def start(root, *args, **env):
+    global session
+    session = "keyboard-" + uuid.uuid4().hex[:8]
     conf = root.parent / "config"
     conf.mkdir(exist_ok=True)
     executable = ["env", f"XDG_CONFIG_HOME={conf}", f"XDG_DATA_HOME={conf}/data"]

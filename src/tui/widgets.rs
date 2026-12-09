@@ -113,6 +113,7 @@ struct DetailCache {
     age: AgeEvidence,
     attributed: ByteSizes,
     counts: Counts,
+    largest_child: Option<EntryId>,
     source: AgeSource,
     metric: ByteMetric,
     modification: Option<ModificationBytes>,
@@ -1122,6 +1123,22 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     group.and_then(|tile| tile.details_with_age(&self.snapshot, source))
                 }
             };
+            let by_size = |entry: &&Entry| match entry.subtree_bytes.get(metric) {
+                Bytes::Known(value) | Bytes::Partial(value) => Some(value),
+                Bytes::Unknown => None,
+            };
+            let choose = |left: &&Entry, right: &&Entry| {
+                by_size(left)
+                    .cmp(&by_size(right))
+                    .then_with(|| right.path.cmp(&left.path))
+            };
+            let largest_child = match id {
+                TileId::Entry(id) => self.snapshot.children(id).max_by(choose),
+                TileId::Group(_) => members
+                    .iter()
+                    .filter_map(|id| self.snapshot.entry(*id))
+                    .max_by(choose),
+            };
             self.detail_cache = details.map(|details| DetailCache {
                 id,
                 members: members.to_vec(),
@@ -1132,6 +1149,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 age: details.age,
                 attributed: details.attributed,
                 counts: details.counts,
+                largest_child: largest_child
+                    .filter(|child| by_size(child).is_some())
+                    .map(|child| child.id),
             });
         }
         if self.overlay.is_some()
@@ -1177,6 +1197,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 true,
                 reference,
             );
+            self.append_largest_child(&mut info.fields, group);
             return (path, info);
         }
         let entry = match selection {
@@ -1215,6 +1236,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         timestamp(&mut fields, "Modified", entry.modified_at, reference);
         timestamp(&mut fields, "Created", entry.created_at, reference);
         timestamp(&mut fields, "Observed", entry.observed_at, reference);
+        if let Some(details) = evidence {
+            self.append_largest_child(&mut fields, details);
+        }
         if entry.observed_bytes != entry.subtree_bytes {
             field(
                 &mut fields,
@@ -1247,6 +1271,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             append_modification_bytes(&mut fields, breakdown, self.snapshot.archive().is_some());
         }
         (self.selection_path(entry), Details { summary, fields })
+    }
+
+    fn append_largest_child(&self, fields: &mut Vec<String>, details: &DetailCache) {
+        if let Some(entry) = details.largest_child.and_then(|id| self.snapshot.entry(id)) {
+            field(
+                fields,
+                "Largest child",
+                format!(
+                    "{}  {}",
+                    self.entry_name(entry),
+                    bytes(entry.subtree_bytes.get(details.metric))
+                ),
+            );
+        }
     }
 }
 

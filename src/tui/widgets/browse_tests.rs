@@ -325,6 +325,7 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
     let root = fs::canonicalize(temp.path()).unwrap();
     let path = root.join("report.txt");
     fs::write(&path, vec![b'a'; 2048]).unwrap();
+    fs::write(root.join("smaller.txt"), b"smaller").unwrap();
     let source = NativeSnapshotProvider
         .scan(&root, None, |_| ControlFlow::Continue(()))
         .unwrap();
@@ -352,12 +353,23 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
     .unwrap();
     let mut app = MapApp::new(
         &snapshot,
-        Options::default(),
+        Options {
+            metric: ByteMetric::Apparent,
+            ..Options::default()
+        },
         TerminalMapSource::new(TerminalPalette {
             theme: PaletteTheme::Dark,
             depth: ColorDepth::Monochrome,
         }),
     );
+    key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    let directory = screen(&mut app);
+    let child = directory
+        .iter()
+        .position(|line| line.trim_end() == "Largest child:")
+        .unwrap();
+    assert_eq!(directory[child + 1].trim_end(), "report.txt  2.0 KiB");
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     app.select(TileId::Entry(file));
     let dates = [modified, created].map(|t| {
         chrono::DateTime::<chrono::Local>::from(t)
