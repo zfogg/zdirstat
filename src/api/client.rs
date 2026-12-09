@@ -173,6 +173,20 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub async fn directory(
+        &self,
+        request: &super::DirectoryRequest,
+    ) -> Result<super::DirectoryPage, Error> {
+        self.post("/v1/directory", request, false).await
+    }
+
+    pub async fn commit_chunk(
+        &self,
+        request: super::CommitChunkRequest,
+    ) -> Result<super::CommitChunk, Error> {
+        self.post("/v1/commit-chunk", &request, false).await
+    }
+
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await

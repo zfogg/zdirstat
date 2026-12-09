@@ -187,6 +187,13 @@ pub struct Snapshot {
     attribution: ByteAttribution,
     issues: Vec<ScanIssue>,
     archive: Option<ArchiveInfo>,
+    indexed_ages: BTreeMap<EntryId, IndexedAge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexedAge {
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
 }
 
 /// The native file that contains an otherwise archive-local tree.
@@ -269,7 +276,20 @@ impl Snapshot {
             attribution,
             issues,
             archive: None,
+            indexed_ages: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn with_indexed_ages(
+        mut self,
+        ages: impl IntoIterator<Item = (EntryId, IndexedAge)>,
+    ) -> Self {
+        self.indexed_ages.extend(ages);
+        self
+    }
+
+    pub(crate) fn indexed_age(&self, id: EntryId) -> Option<IndexedAge> {
+        self.indexed_ages.get(&id).copied()
     }
 
     pub(crate) fn with_archive(mut self, archive: ArchiveInfo) -> Self {
