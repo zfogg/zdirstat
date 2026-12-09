@@ -24,6 +24,54 @@ mod paged_host_races {
     };
     use std::{sync::mpsc, time::UNIX_EPOCH};
 
+    struct IoTestBackend(TestBackend);
+    impl ratatui::backend::Backend for IoTestBackend {
+        type Error = io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.0.draw(content).unwrap();
+            Ok(())
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.0.hide_cursor().unwrap();
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.0.show_cursor().unwrap();
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+            Ok(self.0.get_cursor_position().unwrap())
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            p: P,
+        ) -> io::Result<()> {
+            self.0.set_cursor_position(p).unwrap();
+            Ok(())
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            self.0.clear().unwrap();
+            Ok(())
+        }
+        fn clear_region(&mut self, kind: ratatui::backend::ClearType) -> io::Result<()> {
+            self.0.clear_region(kind).unwrap();
+            Ok(())
+        }
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            Ok(self.0.size().unwrap())
+        }
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            Ok(self.0.window_size().unwrap())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush().unwrap();
+            Ok(())
+        }
+    }
+
     fn entry(id: u64, parent: Option<u64>, path: &str, kind: EntryKind) -> Entry {
         let sizes = ByteSizes {
             apparent: Bytes::Known(1),
@@ -140,6 +188,153 @@ mod paged_host_races {
             assert!(Instant::now() < deadline, "worker did not finish");
             std::thread::yield_now();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_loop_keeps_off_page_mark_unresolved_after_move_and_recreate() {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::Index;
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let marked = branch.join("marked");
+        let moved = branch.join("moved");
+        let replacement = branch.join("replacement");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("event loop observation");
+                if predicate(&state) {
+                    break;
+                }
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&branch));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&branch));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        events
+            .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&root) && state.marks == 1 && state.tracked == 1
+        });
+        fs::write(&replacement, b"new object").unwrap();
+        fs::rename(&marked, &moved).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let removed = db.commit(&[scan]).unwrap().unwrap();
+        api.publish(&[removed]).unwrap();
+        fs::remove_file(&moved).unwrap();
+        fs::rename(&replacement, &marked).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let recreated = db.commit(&[scan]).unwrap().unwrap();
+        api.publish(&[recreated]).unwrap();
+        wait(&|state| state.marks == 1 && state.quarantined == 1);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unresolved history"))
+                && !state.capture_open
+        });
+        assert!(marked.exists());
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        server.abort();
     }
 
     #[tokio::test]

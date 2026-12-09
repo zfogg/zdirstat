@@ -16,19 +16,34 @@ use {
 /// The map and its Config route share this one reader for the full session.
 pub(super) struct MapInput {
     #[cfg(unix)]
-    reader: terminal_input::Reader,
+    reader: Option<terminal_input::Reader>,
     #[cfg(unix)]
     cache: Option<QueryCache>,
+    #[cfg(test)]
+    events: Option<std::sync::mpsc::Receiver<Event>>,
 }
 
 impl MapInput {
     pub(super) fn new(_automatic: bool) -> io::Result<Self> {
         Ok(Self {
             #[cfg(unix)]
-            reader: terminal_input::Reader::new()?,
+            reader: Some(terminal_input::Reader::new()?),
             #[cfg(unix)]
             cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
+            #[cfg(test)]
+            events: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test(events: std::sync::mpsc::Receiver<Event>) -> Self {
+        Self {
+            #[cfg(unix)]
+            reader: None,
+            #[cfg(unix)]
+            cache: None,
+            events: Some(events),
+        }
     }
 
     pub(super) fn request(&mut self) -> io::Result<()> {
@@ -50,6 +65,16 @@ impl MapInput {
         &mut self,
         draw_at: Option<Instant>,
     ) -> io::Result<(Option<Event>, Option<Theme>)> {
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            let result = match draw_at {
+                Some(deadline) => events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => events.recv().ok(),
+            };
+            return Ok((result, None));
+        }
         #[cfg(unix)]
         {
             if let Some(cache) = &mut self.cache {
@@ -57,7 +82,12 @@ impl MapInput {
             }
             let pending = self.cache.as_ref().and_then(QueryCache::pending);
             let deadline = [draw_at, pending].into_iter().flatten().min();
-            match self.reader.read(deadline)? {
+            match self
+                .reader
+                .as_mut()
+                .expect("terminal reader")
+                .read(deadline)?
+            {
                 Some(terminal_input::Input::User(event)) => {
                     Ok((terminal_input::map_event(event), None))
                 }
@@ -88,7 +118,10 @@ impl MapInput {
         if let Some(deadline) = self.cache.as_ref().and_then(QueryCache::pending) {
             while Instant::now() < deadline {
                 if matches!(
-                    self.reader.read(Some(deadline))?,
+                    self.reader
+                        .as_mut()
+                        .expect("terminal reader")
+                        .read(Some(deadline))?,
                     Some(terminal_input::Input::Background(_)) | None
                 ) {
                     break;

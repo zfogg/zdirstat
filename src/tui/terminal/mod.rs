@@ -124,6 +124,21 @@ struct Workspace {
     selection_failed: Option<SelectionKey>,
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
     gap_barrier: Option<(Revision, u64)>,
+    #[cfg(test)]
+    observer: Option<std::sync::mpsc::SyncSender<LoopObservation>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct LoopObservation {
+    revision: Option<Revision>,
+    directory: Option<PathBuf>,
+    active: Option<PathBuf>,
+    marks: usize,
+    tracked: usize,
+    quarantined: usize,
+    capture_open: bool,
+    message: Option<String>,
 }
 
 struct IndexedCapture {
@@ -2190,8 +2205,8 @@ fn retry_blocked_refresh<R: FrameSource>(workspace: &mut Workspace, map: &MapApp
     clippy::too_many_arguments,
     reason = "The session and single reader are shared by every route"
 )]
-fn event_loop_inner<R: FrameSource>(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+fn event_loop_inner<R: FrameSource, B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
     session: &mut Session,
     reader: &mut Option<MapInput>,
     mut app: Option<MapApp<'_, R>>,
@@ -2200,7 +2215,10 @@ fn event_loop_inner<R: FrameSource>(
     workspace: Option<(Workspace, Option<R>, TerminalPalette)>,
     mut vim: bool,
     fps: NonZeroU16,
-) -> Result<(), FrameError> {
+) -> Result<(), FrameError>
+where
+    B::Error: std::error::Error + Send + Sync + 'static + From<io::Error>,
+{
     let interval = frame_interval(fps);
     let (mut workspace, mut live_renderer, mut palette) = match workspace {
         Some((workspace, renderer, palette)) => (Some(workspace), renderer, Some(palette)),
@@ -2274,6 +2292,31 @@ fn event_loop_inner<R: FrameSource>(
             if let Some(feed) = &mut workspace.paged {
                 feed.poll_stage();
             }
+        }
+        #[cfg(test)]
+        if let Some(workspace) = &workspace
+            && let Some(observer) = &workspace.observer
+        {
+            let _ = observer.try_send(LoopObservation {
+                revision: app.as_ref().and_then(|map| map.revision),
+                directory: app
+                    .as_ref()
+                    .and_then(|map| map.snapshot.entry(map.state.root()))
+                    .map(|entry| entry.path.clone()),
+                active: app
+                    .as_ref()
+                    .and_then(MapApp::active_entry)
+                    .map(|entry| entry.path.clone()),
+                marks: workspace.selection.filesystem().len(),
+                tracked: workspace.mark_evidence.len(),
+                quarantined: if workspace.quarantine_all_marks {
+                    workspace.selection.filesystem().len()
+                } else {
+                    workspace.quarantined_marks.len()
+                },
+                capture_open: workspace.indexed_capture.is_some(),
+                message: workspace.file_message.clone(),
+            });
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
