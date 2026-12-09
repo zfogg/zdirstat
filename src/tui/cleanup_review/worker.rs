@@ -153,7 +153,21 @@ pub struct MixedReviewWorker {
     replies: mpsc::Receiver<MixedWorkerReply>,
     cancel: watch::Sender<bool>,
 }
+
+/// A one-way signal that can be held by a proof feed independently of the UI.
+#[derive(Clone)]
+pub struct CleanupProofInvalidator(watch::Sender<bool>);
+
+impl CleanupProofInvalidator {
+    pub fn invalidate(&self) {
+        self.0.send_replace(true);
+    }
+}
+
 impl MixedReviewWorker {
+    pub fn proof_invalidator(&self) -> CleanupProofInvalidator {
+        CleanupProofInvalidator(self.cancel.clone())
+    }
     pub fn start_from_scopes(config: UnstagedUnionWorkerConfig) -> io::Result<Self> {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
