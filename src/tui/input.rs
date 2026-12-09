@@ -58,6 +58,10 @@ pub enum Action {
     ToggleAge,
     Details,
     Parent,
+    HistoryBack,
+    HistoryForward,
+    PreviousRoot,
+    NextRoot,
     Pan(Direction),
     ZoomIn,
     ZoomOut,
@@ -200,6 +204,10 @@ const PAGE_UP: Binding =
 const PAGE_DOWN: Binding = binding!(PageDown, "Page down", "PgDn" => [key(KeyCode::PageDown)], "Ctrl+F" => [ctrl(Char('f'))]);
 const DETAILS: Binding = binding!(Details, "Inspect details", "d" => [key(Char('d'))]);
 const ENTRIES: Binding = binding!(ToggleEntries, "Toggle entry list", "Tab" => [key(Tab)]);
+const ROOTS: &[Binding] = &[
+    binding!(PreviousRoot, "Previous scan root", "[" => [key(Char('['))]),
+    binding!(NextRoot, "Next scan root", "]" => [key(Char(']'))]),
+];
 const CONFIG_ROUTE: Binding = binding!(Config, "Open Config", "F2" => [key(KeyCode::F(2))]);
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
@@ -209,6 +217,9 @@ const MAP: &[Binding] = &[
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
     binding!(Parent, "Parent directory", "Backspace" => [key(KeyCode::Backspace)]),
+    binding!(HistoryBack, "Previous map page", "Ctrl+[" => [ctrl(Char('[')), ctrl(KeyCode::Esc)]),
+    // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
+    binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     DETAILS,
     ENTRIES,
@@ -263,6 +274,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, &[CONFIG_ROUTE, TOGGLE_FILE_TYPES]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
+            (Group::Map, ROOTS),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -271,6 +283,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS]),
             (Group::Map, &[CLOSE_LIST]),
+            (Group::Map, ROOTS),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
@@ -353,6 +366,7 @@ pub struct Input {
     quote_next: bool,
     config: bool,
     types: bool,
+    multiple_roots: bool,
 }
 
 impl Input {
@@ -383,6 +397,10 @@ impl Input {
         self.types = available;
     }
 
+    pub(super) fn set_multiple_roots(&mut self, available: bool) {
+        self.multiple_roots = available;
+    }
+
     /// Clear transient input when a widget loses focus, including switches
     /// between different widgets with the same binding context.
     pub fn clear(&mut self) {
@@ -392,7 +410,14 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        active_bindings(context, self.vim, self.config, self.types).map(|(group, row)| Shortcut {
+        active_bindings(
+            context,
+            self.vim,
+            self.config,
+            self.types,
+            self.multiple_roots,
+        )
+        .map(|(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
@@ -435,7 +460,13 @@ impl Input {
             return Some(binding.action);
         }
         let vim = self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless));
-        for (_, row) in active_bindings(context, self.vim, self.config, self.types) {
+        for (_, row) in active_bindings(
+            context,
+            self.vim,
+            self.config,
+            self.types,
+            self.multiple_roots,
+        ) {
             if row.regular.matches(event) || vim && row.vim.matches(event) {
                 if matches!(
                     row.action,
@@ -469,10 +500,12 @@ fn active_bindings(
     vim: bool,
     config: bool,
     types: bool,
+    multiple_roots: bool,
 ) -> impl Iterator<Item = (Group, &'static Binding)> {
     bindings(context, vim).filter(move |(_, row)| match row.action {
         Config => config,
         ToggleTypes => types,
+        PreviousRoot | NextRoot => multiple_roots,
         _ => true,
     })
 }
@@ -496,4 +529,35 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
         event.modifiers.insert(KeyModifiers::SHIFT);
     }
     Some(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_types_and_multiple_roots_bindings_are_enabled_independently() {
+        let mut input = Input::default();
+        let bindings = [
+            (KeyCode::F(3), ToggleTypes, "F3"),
+            (Char(']'), NextRoot, "]"),
+        ];
+
+        for (types, multiple_roots) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            input.set_types_available(types);
+            input.set_multiple_roots(multiple_roots);
+            for ((key, action, label), enabled) in bindings.into_iter().zip([types, multiple_roots])
+            {
+                assert_eq!(
+                    input.resolve(KeyEvent::new(key, KeyModifiers::NONE), Context::Map),
+                    enabled.then_some(action)
+                );
+                assert_eq!(
+                    input.key_label(Context::Map, action),
+                    if enabled { label } else { "" }
+                );
+            }
+        }
+    }
 }
