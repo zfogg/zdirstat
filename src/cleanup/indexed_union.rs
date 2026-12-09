@@ -2,13 +2,42 @@
 
 use std::{io, path::PathBuf};
 
-use crate::index::Revision;
+use crate::{
+    index::{Revision, selection::InventoryEntry},
+    snapshot::EntryId,
+};
 
 use super::{
-    CleanupMode, CleanupOutcome, ConfirmedIndexedReview, IndexedCleanupResults, IndexedDockerMarks,
-    IndexedEvidenceError, IndexedReview, MixedDockerResult,
+    CleanupMode, CleanupOutcome, ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName,
+    IndexedCleanupResults, IndexedDockerMarks, IndexedEvidenceError, IndexedNameState,
+    IndexedReview, MixedDockerResult,
 };
 use crate::docker::{DockerEngine, DockerObjectRef};
+
+fn check_limit(limit: u32) -> io::Result<()> {
+    if limit == 0 || limit > 128 {
+        Err(io::Error::other("invalid cleanup page size"))
+    } else {
+        Ok(())
+    }
+}
+
+fn merge_page<T>(
+    merged: &mut Vec<T>,
+    page: Vec<T>,
+    limit: u32,
+    before: bool,
+    key: impl Fn(&T) -> EntryId,
+) {
+    merged.extend(page);
+    merged.sort_by_key(key);
+    let excess = merged.len().saturating_sub(limit as usize);
+    if before {
+        drop(merged.drain(..excess));
+    } else {
+        merged.truncate(limit as usize);
+    }
+}
 
 /// One review of disjoint indexed source scopes and the frozen Docker marks.
 /// A caller must normalize overlapping source roots before constructing it.
@@ -29,10 +58,14 @@ impl IndexedReviewUnion {
         if !docker.is_frozen() {
             return Err(io::Error::other("Docker selection is incomplete"));
         }
+        let endpoint = scopes[0].source_endpoint();
         let mut roots: Vec<PathBuf> = Vec::with_capacity(scopes.len());
         let mut resolved_roots: Vec<PathBuf> = Vec::with_capacity(scopes.len());
         for scope in &scopes {
-            if scope.evidence().watermark() != revision || scope.mode() != CleanupMode::Trash {
+            if scope.evidence().watermark() != revision
+                || scope.mode() != CleanupMode::Trash
+                || scope.source_endpoint() != endpoint
+            {
                 return Err(io::Error::other("indexed union revisions or modes differ"));
             }
             let root = scope
@@ -76,6 +109,77 @@ impl IndexedReviewUnion {
     }
     pub fn mode(&self) -> CleanupMode {
         self.mode
+    }
+
+    pub fn target_count(&self) -> io::Result<u64> {
+        self.scopes.iter().try_fold(0u64, |count, scope| {
+            count
+                .checked_add(scope.evidence().target_count()?)
+                .ok_or_else(|| io::Error::other("too many cleanup targets"))
+        })
+    }
+
+    pub fn targets_page(
+        &self,
+        cursor: Option<EntryId>,
+        limit: u32,
+        before: bool,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        check_limit(limit)?;
+        let mut merged = Vec::new();
+        for scope in &self.scopes {
+            let page = if before {
+                scope.evidence().targets_before(cursor, limit)?
+            } else {
+                scope.evidence().targets_page(cursor, limit)?
+            };
+            merge_page(&mut merged, page, limit, before, |member| member.owner);
+        }
+        Ok(merged)
+    }
+
+    pub fn target_members_page(
+        &self,
+        owner: EntryId,
+        cursor: Option<EntryId>,
+        limit: u32,
+        before: bool,
+    ) -> io::Result<Vec<InventoryEntry>> {
+        check_limit(limit)?;
+        let mut found = None;
+        for scope in &self.scopes {
+            if scope.evidence().target_member_count(owner)? != 0 {
+                if found.is_some() {
+                    return Err(io::Error::other("duplicate indexed target identity"));
+                }
+                found = Some(if before {
+                    scope
+                        .evidence()
+                        .target_members_before(owner, cursor, limit)?
+                } else {
+                    scope.evidence().target_members_page(owner, cursor, limit)?
+                });
+            }
+        }
+        found.ok_or_else(|| io::Error::other("indexed target is unavailable"))
+    }
+
+    pub fn target_member_count(&self, owner: EntryId) -> io::Result<u64> {
+        let mut found = 0;
+        for scope in &self.scopes {
+            let count = scope.evidence().target_member_count(owner)?;
+            if count != 0 && found != 0 {
+                return Err(io::Error::other("duplicate indexed target identity"));
+            }
+            if count != 0 {
+                found = count;
+            }
+        }
+        if found == 0 {
+            Err(io::Error::other("indexed target is unavailable"))
+        } else {
+            Ok(found)
+        }
     }
 
     /// Multiple scopes may contain hard links to the same allocation. Do not
@@ -292,6 +396,132 @@ impl IndexedUnionResults {
     pub fn docker_page(&self, offset: u64, limit: u32) -> io::Result<Vec<MixedDockerResult>> {
         self.docker.result_page(offset, limit)
     }
+
+    pub fn target_count(&self) -> io::Result<u64> {
+        self.scopes.iter().try_fold(0u64, |count, scope| {
+            let current = match scope {
+                IndexedUnionScopeResult::Untouched(item) => item.evidence().target_count()?,
+                IndexedUnionScopeResult::Complete { result, .. } => result.target_count()?,
+            };
+            count
+                .checked_add(current)
+                .ok_or_else(|| io::Error::other("too many cleanup results"))
+        })
+    }
+
+    pub fn items_page(
+        &self,
+        cursor: Option<EntryId>,
+        limit: u32,
+        before: bool,
+    ) -> io::Result<Vec<IndexedCleanupItem>> {
+        check_limit(limit)?;
+        let mut merged = Vec::new();
+        for scope in &self.scopes {
+            let page = match scope {
+                IndexedUnionScopeResult::Untouched(item) => {
+                    let targets = if before {
+                        item.evidence().targets_before(cursor, limit)?
+                    } else {
+                        item.evidence().targets_page(cursor, limit)?
+                    };
+                    targets
+                        .into_iter()
+                        .map(|target| IndexedCleanupItem {
+                            target,
+                            outcome: None,
+                        })
+                        .collect()
+                }
+                IndexedUnionScopeResult::Complete { result, .. } => {
+                    if before {
+                        result.items_before(cursor, limit)?
+                    } else {
+                        result.items_page(cursor, limit)?
+                    }
+                }
+            };
+            merge_page(&mut merged, page, limit, before, |item| item.target.owner);
+        }
+        Ok(merged)
+    }
+
+    pub fn target_member_count(&self, owner: EntryId) -> io::Result<u64> {
+        let mut found = 0;
+        for scope in &self.scopes {
+            let count = match scope {
+                IndexedUnionScopeResult::Untouched(item) => {
+                    item.evidence().target_member_count(owner)?
+                }
+                IndexedUnionScopeResult::Complete { result, .. } => {
+                    result.target_member_count(owner)?
+                }
+            };
+            if count != 0 && found != 0 {
+                return Err(io::Error::other("duplicate indexed target identity"));
+            }
+            if count != 0 {
+                found = count;
+            }
+        }
+        if found == 0 {
+            Err(io::Error::other("indexed result is unavailable"))
+        } else {
+            Ok(found)
+        }
+    }
+
+    pub fn names_page(
+        &self,
+        owner: EntryId,
+        cursor: Option<EntryId>,
+        limit: u32,
+        before: bool,
+    ) -> io::Result<Vec<IndexedCleanupName>> {
+        check_limit(limit)?;
+        let mut found = None;
+        for scope in &self.scopes {
+            let count = match scope {
+                IndexedUnionScopeResult::Untouched(item) => {
+                    item.evidence().target_member_count(owner)?
+                }
+                IndexedUnionScopeResult::Complete { result, .. } => {
+                    result.target_member_count(owner)?
+                }
+            };
+            if count == 0 {
+                continue;
+            }
+            if found.is_some() {
+                return Err(io::Error::other("duplicate indexed target identity"));
+            }
+            found = Some(match scope {
+                IndexedUnionScopeResult::Untouched(item) => {
+                    let members = if before {
+                        item.evidence()
+                            .target_members_before(owner, cursor, limit)?
+                    } else {
+                        item.evidence().target_members_page(owner, cursor, limit)?
+                    };
+                    members
+                        .into_iter()
+                        .map(|member| IndexedCleanupName {
+                            member,
+                            state: IndexedNameState::Untouched,
+                        })
+                        .collect()
+                }
+                IndexedUnionScopeResult::Complete { result, .. } => {
+                    if before {
+                        result.names_before(owner, cursor, limit)?
+                    } else {
+                        result.names_page(owner, cursor, limit)?
+                    }
+                }
+            });
+        }
+        found.ok_or_else(|| io::Error::other("indexed result is unavailable"))
+    }
 }
 
 impl ConfirmedIndexedUnion {
@@ -363,6 +593,15 @@ mod tests {
 
     #[tokio::test]
     async fn union_confirmation_and_preflight_cover_every_root() {
+        exercise_union(true).await;
+    }
+
+    #[tokio::test]
+    async fn union_removes_both_roots_and_docker_then_refreshes_both() {
+        exercise_union(false).await;
+    }
+
+    async fn exercise_union(cancel_between_roots: bool) {
         let temp = tempfile::tempdir().unwrap();
         let roots: Vec<_> = ["one", "two"]
             .iter()
@@ -520,6 +759,21 @@ mod tests {
         let union = IndexedReviewUnion::new(scopes, docker)
             .unwrap()
             .with_mode(CleanupMode::Permanent);
+        assert_eq!(union.target_count().unwrap(), 2);
+        let first = union.targets_page(None, 1, false).unwrap();
+        let second = union.targets_page(Some(first[0].owner), 1, false).unwrap();
+        assert_ne!(first[0].owner, second[0].owner);
+        assert_eq!(
+            union.targets_page(Some(second[0].owner), 1, true).unwrap()[0].owner,
+            first[0].owner
+        );
+        assert_eq!(
+            union
+                .target_members_page(first[0].owner, None, 1, false)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             union.reclaim_estimate_cancellable(&|| false).unwrap(),
             crate::snapshot::Bytes::Unknown
@@ -560,39 +814,79 @@ mod tests {
                     refreshed.push(root.to_owned());
                     Ok(())
                 },
-                |_| panic!("cancellation must leave Docker untouched"),
+                |_| {
+                    assert!(
+                        !cancel_between_roots,
+                        "cancellation must leave Docker untouched"
+                    );
+                    assert!(roots.iter().all(|root| !root.join("file").exists()));
+                    CleanupOutcome::Removed
+                },
                 &|| cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
                 |scope| {
-                    if scope == 1 {
+                    if scope == 1 && cancel_between_roots {
                         cancel_after_first.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 },
                 |_, _| {},
             )
             .unwrap();
-        assert!(cancel_after_first.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(results.scopes.len(), 2);
-        assert!(matches!(
-            results.docker_page(0, 1).unwrap()[0].state,
-            super::super::MixedDockerState::Untouched
-        ));
-        assert!(
-            matches!(&results.scopes[0], IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())
+        assert_eq!(
+            cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
+            cancel_between_roots
         );
-        match &results.scopes[1] {
-            IndexedUnionScopeResult::Complete { result, .. } => {
-                assert!(result.execution_error.is_some());
-                let owner = result.items_page(None, 1).unwrap()[0].target.owner;
-                assert_eq!(
-                    result.names_page(owner, None, 1).unwrap()[0].state,
-                    super::super::IndexedNameState::Untouched
-                );
+        assert_eq!(results.scopes.len(), 2);
+        assert_eq!(results.target_count().unwrap(), 2);
+        let page = results.items_page(None, 1, false).unwrap();
+        let next = results
+            .items_page(Some(page[0].target.owner), 1, false)
+            .unwrap();
+        assert_eq!(
+            results
+                .items_page(Some(next[0].target.owner), 1, true)
+                .unwrap()[0]
+                .target
+                .owner,
+            page[0].target.owner
+        );
+        assert_eq!(
+            results
+                .names_page(next[0].target.owner, None, 1, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        if cancel_between_roots {
+            assert!(matches!(
+                results.docker_page(0, 1).unwrap()[0].state,
+                super::super::MixedDockerState::Untouched
+            ));
+            assert!(
+                matches!(&results.scopes[0], IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())
+            );
+            match &results.scopes[1] {
+                IndexedUnionScopeResult::Complete { result, .. } => {
+                    assert!(result.execution_error.is_some());
+                    let owner = result.items_page(None, 1).unwrap()[0].target.owner;
+                    assert_eq!(
+                        result.names_page(owner, None, 1).unwrap()[0].state,
+                        super::super::IndexedNameState::Untouched
+                    );
+                }
+                IndexedUnionScopeResult::Untouched(_) => (),
             }
-            IndexedUnionScopeResult::Untouched(_) => (),
+            assert_eq!(refreshed, vec![roots[0].clone()]);
+            assert!(!roots[0].join("file").exists());
+            assert!(roots[1].join("file").exists());
+        } else {
+            assert!(matches!(
+                results.docker_page(0, 1).unwrap()[0].state,
+                super::super::MixedDockerState::Complete(CleanupOutcome::Removed)
+            ));
+            assert!(results.scopes.iter().all(|scope| matches!(scope, IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())));
+            assert_eq!(refreshed, roots);
+            assert!(roots.iter().all(|root| !root.join("file").exists()));
         }
-        assert_eq!(refreshed, vec![roots[0].clone()]);
-        assert!(!roots[0].join("file").exists());
-        assert!(roots[1].join("file").exists());
         for (index, session) in sessions.into_iter().enumerate() {
             if index != 3 {
                 client.selection_close(&session).await.unwrap();
