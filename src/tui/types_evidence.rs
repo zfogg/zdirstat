@@ -1077,6 +1077,7 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         let root = fs::canonicalize(root).unwrap();
         fs::write(root.join("docs").join("sample.txt"), b"one").unwrap();
+        fs::write(root.join("docs").join("sample.bin"), b"two").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let initial = db.commit(&[scan]).unwrap().unwrap().revision;
@@ -1180,8 +1181,116 @@ mod tests {
         })
         .await
         .unwrap();
-        store.apply_replayed(&feed, &receipt, target).unwrap();
-        let scope = store.verified(target).unwrap().pop().unwrap();
+        // A later mark in the same scope retains a second baseline. Keep
+        // both feeds alive and replay each through another real commit.
+        let read = db.read().unwrap();
+        let later = vec![
+            read.by_path(&root, &root).unwrap().unwrap().entry,
+            read.by_path(&root, &root.join("docs"))
+                .unwrap()
+                .unwrap()
+                .entry,
+        ];
+        drop(read);
+        store
+            .set_keys(
+                &later,
+                target,
+                BTreeSet::from([
+                    TypeKey::Extension("txt".into()),
+                    TypeKey::Extension("bin".into()),
+                ]),
+            )
+            .unwrap();
+        let mut second = PagedFeed::start(
+            client.clone(),
+            first.request.clone(),
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let second_frame = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = second.view.borrow_and_update().clone();
+                if let Some(frame) = view.frame {
+                    break frame;
+                }
+                second.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second_frame.page.watermark, target);
+        assert!(second.update_interest(
+            root.clone(),
+            target,
+            second_frame.request.clone(),
+            later.clone(),
+            0,
+            true
+        ));
+        let second_receipt = store.begin_replay(&second, &root, target).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                second.poll_stage();
+                if second.interest_ready(&second.view.borrow().clone()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::write(root.join("another.bin"), b"three").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let final_revision = commit.revision;
+        api.publish(&[commit]).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                feed.poll_stage();
+                second.poll_stage();
+                let a = feed.view.borrow().clone();
+                let b = second.view.borrow().clone();
+                let ready = |v: &crate::tui::paged_live::PagedView| {
+                    v.observed == Some(final_revision)
+                        && v.frame
+                            .as_ref()
+                            .is_some_and(|f| f.page.watermark == final_revision)
+                };
+                if ready(&a) && ready(&b) && feed.interest_ready(&a) && second.interest_ready(&b) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        store
+            .apply_replayed(&feed, &receipt, final_revision)
+            .unwrap();
+        store
+            .apply_replayed(&second, &second_receipt, final_revision)
+            .unwrap();
+        let scopes = store.verified(final_revision).unwrap();
+        assert_eq!(scopes.len(), 2);
+        let bin_scope = scopes
+            .iter()
+            .find(|scope| scope.keys.contains(&TypeKey::Extension("bin".into())))
+            .unwrap();
+        let (_cancel_bin, receiver_bin) = tokio::sync::watch::channel(false);
+        let bin = bin_scope
+            .capture(&client, temp.path().to_owned(), receiver_bin)
+            .await
+            .unwrap();
+        assert_eq!(
+            bin.marks.page(0, 128).unwrap()[0].path,
+            root.join("docs").join("sample.bin")
+        );
+        let scope = scopes
+            .into_iter()
+            .find(|scope| scope.keys.contains(&TypeKey::Extension("txt".into())))
+            .unwrap();
+        let target = final_revision;
         let (_cancel, receiver) = tokio::sync::watch::channel(false);
         let result = scope
             .capture(&client, temp.path().to_owned(), receiver)
