@@ -1142,7 +1142,7 @@ pub(super) async fn follow(
                         break;
                     }
                 }
-                Ok(StreamEvent::Resnapshot { .. }) => {
+                Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. }) => {
                     admitted_root = None;
                     resnapshot_required = true;
                     break;

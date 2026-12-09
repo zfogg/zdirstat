@@ -708,6 +708,30 @@ fn decode_reference(row: ReadRootReferenceRow) -> Result<SystemTime, Error> {
 }
 
 impl Read {
+    pub(crate) fn semantic_decoder(
+        &self,
+        revision: Revision,
+    ) -> Result<Option<super::replay::SemanticDecoder<'_>>, Error> {
+        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+            return Ok(None);
+        }
+        let revision =
+            i64::try_from(revision.0).map_err(|_| Error::Invalid("invalid journal revision"))?;
+        let Some(size) = ReadChunkedCommitSize::builder()
+            .revision(revision)
+            .build()
+            .optional(&self.connection)?
+            .and_then(|row| row.payload_size)
+        else {
+            return Ok(None);
+        };
+        let size = usize::try_from(size).map_err(|_| Error::Invalid("invalid journal size"))?;
+        Ok(Some(super::replay::SemanticDecoder::new(
+            &self.connection,
+            revision,
+            size,
+        )))
+    }
     pub fn roots(&self) -> Result<Vec<PathBuf>, Error> {
         ListRoots::builder()
             .limit(i64::from(MAX_ROOTS) + 1)

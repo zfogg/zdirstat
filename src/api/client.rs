@@ -187,6 +187,13 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn semantic_replay(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v1/semantic-replay", request, false).await
+    }
+
     pub async fn selection_start(
         &self,
         request: &super::SelectionStart,
@@ -477,6 +484,16 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, false).await
+    }
+
+    /// Subscribe with oversized commits announced for bounded semantic replay.
+    /// Use `recv_deferred` and acknowledge only after applying each revision.
+    pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, true).await
+    }
+
+    async fn subscribe_mode(&self, after: Revision, semantic: bool) -> Result<Subscription, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.upgrade",
             &Context::current(),
@@ -485,9 +502,12 @@ impl Client {
         operation.attribute("http.route", "/v1/stream");
         let result = timeout(CONNECT_TIMEOUT, async {
             let scheme = if self.tls.is_some() { "wss" } else { "ws" };
-            let mut request = format!("{scheme}://{}/v1/stream?after={}", self.authority, after.0)
-                .into_client_request()
-                .map_err(protocol)?;
+            let mut request = format!(
+                "{scheme}://{}/v1/stream?after={}&semantic={semantic}",
+                self.authority, after.0
+            )
+            .into_client_request()
+            .map_err(protocol)?;
             request
                 .headers_mut()
                 .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
@@ -754,6 +774,27 @@ impl Subscription {
         Ok(())
     }
 
+    /// Renew a paged revision's delivery deadline without acknowledging it.
+    pub async fn replay_progress(&mut self, revision: Revision, ordinal: u64) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "replay progress does not match the pending revision",
+            ));
+        }
+        let message = serde_json::to_string(&super::StreamReplayProgress {
+            progress: revision,
+            ordinal,
+        })
+        .map_err(protocol)?;
+        timeout(
+            STREAM_TIMEOUT,
+            self.stream.send(Message::Text(message.into())),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(websocket_error)
+    }
+
     async fn receive(&mut self) -> Result<StreamEvent, Error> {
         loop {
             match self
@@ -777,6 +818,17 @@ impl Subscription {
                                 });
                             }
                             self.pending = Some(commit.revision);
+                        }
+                        StreamEvent::CommitPaged { revision } => {
+                            let expected = Revision(self.received.0.saturating_add(1));
+                            if *revision != expected {
+                                self.finished = true;
+                                return Err(Error::UnexpectedRevision {
+                                    expected,
+                                    received: *revision,
+                                });
+                            }
+                            self.pending = Some(*revision);
                         }
                         StreamEvent::Resnapshot { .. } => self.finished = true,
                         _ => {}

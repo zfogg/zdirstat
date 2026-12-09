@@ -23,6 +23,148 @@ use zdirstat::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn semantic_replay_pages_preserve_commit_and_validate_cursors() {
+    use zdirstat::{api::SemanticReplayRequest, index::SemanticEvent};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    for n in 0..700 {
+        fs::write(root.join(format!("{n:03}")), b"x").unwrap();
+    }
+    let database = temp.path().join("index.sqlite");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    assert!(matches!(
+        client
+            .semantic_replay(&SemanticReplayRequest {
+                revision: Revision(99),
+                ordinal: 0,
+                cursor: None
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    let mut request = SemanticReplayRequest {
+        revision: commit.revision,
+        ordinal: 0,
+        cursor: None,
+    };
+    let cancelled_client = client.clone();
+    let cancelled_request = request.clone();
+    let cancelled =
+        tokio::spawn(async move { cancelled_client.semantic_replay(&cancelled_request).await });
+    cancelled.abort();
+    let _ = cancelled.await;
+    let mut entries = Vec::new();
+    let mut ordinal = 0;
+    loop {
+        let page = client.semantic_replay(&request).await.unwrap();
+        assert_eq!(page.ordinal, ordinal);
+        assert_eq!(page.revision, commit.revision);
+        if ordinal == 0 {
+            fs::write(root.join("later"), b"later").unwrap();
+            let update = index
+                .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+                .unwrap();
+            index.commit(&[update]).unwrap();
+        }
+        if let Some(cursor) = &request.cursor {
+            let repeated = client.semantic_replay(&request).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&page).unwrap(),
+                serde_json::to_value(&repeated).unwrap()
+            );
+            let wrong_ordinal = SemanticReplayRequest {
+                revision: commit.revision,
+                ordinal: ordinal + 1,
+                cursor: Some(cursor.clone()),
+            };
+            assert!(client.semantic_replay(&wrong_ordinal).await.is_err());
+            let wrong_revision = SemanticReplayRequest {
+                revision: Revision(commit.revision.0 + 1),
+                ordinal,
+                cursor: Some(cursor.clone()),
+            };
+            assert!(client.semantic_replay(&wrong_revision).await.is_err());
+            let mut corrupt = cursor.clone();
+            corrupt.replace_range(0..2, if &cursor[0..2] == "00" { "01" } else { "00" });
+            assert!(
+                client
+                    .semantic_replay(&SemanticReplayRequest {
+                        revision: commit.revision,
+                        ordinal,
+                        cursor: Some(corrupt)
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+        let mut ended = false;
+        for event in page.events {
+            match event {
+                SemanticEvent::Entry(entry) => entries.push(entry),
+                SemanticEvent::End => ended = true,
+                _ => {}
+            }
+        }
+        match page.next {
+            Some(next) => {
+                assert!(!ended);
+                request.cursor = Some(next);
+                ordinal += 1;
+                request.ordinal = ordinal;
+            }
+            None => {
+                assert!(ended);
+                break;
+            }
+        }
+    }
+    assert_eq!(entries, commit.roots[0].entries);
+    let first = client
+        .semantic_replay(&SemanticReplayRequest {
+            revision: commit.revision,
+            ordinal: 0,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let continuation = first.next.expect("first page has a continuation");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute(
+            "DELETE FROM commit_chunks WHERE revision=?1 AND ordinal=0",
+            [commit.revision.0 as i64],
+        )
+        .unwrap();
+    assert!(matches!(
+        client
+            .semantic_replay(&SemanticReplayRequest {
+                revision: commit.revision,
+                ordinal: 1,
+                cursor: Some(continuation)
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    server.abort();
+}
+
 fn binary(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
     command

@@ -21,8 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bincode::Options;
 use opentelemetry::trace::FutureExt;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, sleep_until, timeout},
@@ -47,6 +49,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONCILE_WAIT: Duration = REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(10));
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const PAGED_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
@@ -81,6 +84,7 @@ struct Shared {
     type_sessions: super::type_sessions::Sessions,
     candidate_sessions: super::candidate_sessions::Sessions,
     candidate_starts: Arc<Semaphore>,
+    semantic_key: [u8; 32],
     #[cfg(test)]
     reconcile_wait: Duration,
     #[cfg(test)]
@@ -94,6 +98,11 @@ pub struct PublishError;
 impl Api {
     pub fn new(index: Index, refresh: Arc<dyn Refresh>) -> Result<Self, index::Error> {
         let watermark = index.read()?.watermark();
+        let mut semantic_key = [0; 32];
+        super::listener::tls_provider()
+            .secure_random
+            .fill(&mut semantic_key)
+            .map_err(|_| index::Error::Invalid("could not initialize replay cursor key"))?;
         Ok(Self {
             inner: Arc::new(Shared {
                 index,
@@ -108,6 +117,7 @@ impl Api {
                 type_sessions: super::type_sessions::Sessions::default(),
                 candidate_sessions: super::candidate_sessions::Sessions::default(),
                 candidate_starts: Arc::new(Semaphore::new(2)),
+                semantic_key,
                 #[cfg(test)]
                 reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
@@ -203,6 +213,7 @@ impl Api {
             .route("/v1/selection/close", post(selection_close))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
+            .route("/v1/semantic-replay", post(semantic_replay))
             .route(
                 "/v1/search",
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
@@ -1186,6 +1197,167 @@ async fn commit_chunk(
     Ok(Json(chunk))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SemanticToken {
+    version: u8,
+    revision: Revision,
+    ordinal: u64,
+    cursor: index::SemanticCursor,
+}
+
+fn semantic_mac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (position, byte) in key.iter().enumerate() {
+        inner[position] ^= byte;
+        outer[position] ^= byte;
+    }
+    let mut hash = Sha256::new();
+    hash.update(inner);
+    hash.update(data);
+    let digest = hash.finalize();
+    let mut hash = Sha256::new();
+    hash.update(outer);
+    hash.update(digest);
+    hash.finalize().into()
+}
+
+fn encode_semantic_token(key: &[u8; 32], token: &SemanticToken) -> Result<String, Failure> {
+    let mut data = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .serialize(token)
+        .map_err(|_| Failure::Internal)?;
+    data.extend_from_slice(&semantic_mac(key, &data));
+    Ok(hex::encode(data))
+}
+
+fn decode_semantic_token(
+    key: &[u8; 32],
+    text: &str,
+    revision: Revision,
+) -> Result<SemanticToken, Failure> {
+    if text.len() > 4096 {
+        return Err(Failure::BadRequest);
+    }
+    let bytes = hex::decode(text).map_err(|_| Failure::BadRequest)?;
+    let split = bytes.len().checked_sub(32).ok_or(Failure::BadRequest)?;
+    let (data, supplied) = bytes.split_at(split);
+    let expected = semantic_mac(key, data);
+    if supplied
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        != 0
+    {
+        return Err(Failure::BadRequest);
+    }
+    let token: SemanticToken = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(data.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(data)
+        .map_err(|_| Failure::BadRequest)?;
+    if token.version != 1 || token.revision != revision {
+        return Err(Failure::BadRequest);
+    }
+    Ok(token)
+}
+
+async fn semantic_replay(
+    State(api): State<Api>,
+    request: Result<Json<super::SemanticReplayRequest>, JsonRejection>,
+) -> Result<Json<super::SemanticReplayPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let key = api.inner.semantic_key;
+    let mut token = match request.cursor {
+        Some(cursor) => decode_semantic_token(&key, &cursor, request.revision)?,
+        None => SemanticToken {
+            version: 1,
+            revision: request.revision,
+            ordinal: 0,
+            cursor: Default::default(),
+        },
+    };
+    if token.ordinal != request.ordinal {
+        return Err(Failure::BadRequest);
+    }
+    let ordinal = token.ordinal;
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    let (cursor, events, complete) = api
+        .read(move |read| {
+            const MAX_PAGE_BYTES: usize = 1024 * 1024 - 16 * 1024;
+            const MAX_STEPS: usize = 512;
+            const MAX_PROGRESS_STEPS: usize = 16;
+            let mut events = Vec::new();
+            let decoder = read.semantic_decoder(token.revision)?.ok_or(Failure::MissingCommitChunk)?;
+            let mut bytes = 0;
+            let mut complete = false;
+            let mut progress_steps = 0;
+            for _ in 0..MAX_STEPS {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(Failure::BadRequest);
+                }
+                let mut candidate = token.cursor.clone();
+                let event = decoder.step(&mut candidate, 512).map_err(|error| match error {
+                    index::Error::Encoding(ref encoded) if matches!(encoded.as_ref(), bincode::ErrorKind::Io(error) if error.kind() == io::ErrorKind::NotFound) => Failure::MissingCommitChunk,
+                    other => Failure::from(other),
+                })?;
+                let Some(event) = event else {
+                    token.cursor = candidate;
+                    progress_steps += 1;
+                    if progress_steps >= MAX_PROGRESS_STEPS {
+                        break;
+                    }
+                    continue;
+                };
+                let encoded = serde_json::to_vec(&event).map_err(|_| Failure::Internal)?;
+                if encoded.len() > MAX_PAGE_BYTES {
+                    return Err(Failure::IndexLimit(
+                        "semantic replay event exceeds page size".into(),
+                    ));
+                }
+                if bytes + encoded.len() > MAX_PAGE_BYTES {
+                    break;
+                }
+                bytes += encoded.len();
+                complete = matches!(event, index::SemanticEvent::End);
+                events.push(event);
+                token.cursor = candidate;
+                if complete {
+                    break;
+                }
+            }
+            Ok((token.cursor, events, complete))
+        })
+        .await?;
+    let next = if complete {
+        None
+    } else {
+        Some(encode_semantic_token(
+            &key,
+            &SemanticToken {
+                version: 1,
+                revision: request.revision,
+                ordinal: ordinal.checked_add(1).ok_or(Failure::BadRequest)?,
+                cursor,
+            },
+        )?)
+    };
+    Ok(Json(super::SemanticReplayPage {
+        revision: request.revision,
+        ordinal,
+        events,
+        next,
+    }))
+}
+
 async fn query(
     State(api): State<Api>,
     request: Result<Json<QueryRequest>, JsonRejection>,
@@ -1421,11 +1593,13 @@ fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
 #[derive(Deserialize)]
 struct Resume {
     after: u64,
+    #[serde(default)]
+    semantic: bool,
 }
 
 async fn upgrade(
     State(api): State<Api>,
-    Parameters(Resume { after }): Parameters<Resume>,
+    Parameters(Resume { after, semantic }): Parameters<Resume>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
@@ -1439,7 +1613,7 @@ async fn upgrade(
             let _permit = permit;
             let _client = STREAM_CLIENTS.enter();
             let operation = telemetry::operation_with_parent("stream.session", &parent);
-            let result = stream(socket, api, Revision(after))
+            let result = stream(socket, api, Revision(after), semantic)
                 .with_context(operation.context().clone())
                 .await;
             if let Err(error) = &result {
@@ -1587,7 +1761,12 @@ fn read_commit_frame(
     }
 }
 
-async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result<(), StreamError> {
+async fn stream(
+    mut socket: WebSocket,
+    api: Api,
+    mut cursor: Revision,
+    semantic: bool,
+) -> Result<(), StreamError> {
     let lag = LagSlot::new(&api.inner.stream_lags);
     let mut published = api.inner.published.subscribe();
     let mut progress = api.inner.progress.subscribe();
@@ -1602,7 +1781,7 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
     let mut pending_progress = true;
     let mut ping = Instant::now() + HEARTBEAT;
     let mut awaiting_pong = false;
-    let mut unacked = VecDeque::<(Revision, usize, Instant)>::new();
+    let mut unacked = VecDeque::<(Revision, usize, Instant, bool, Option<u64>)>::new();
     let mut unacked_bytes = 0;
     let mut last_ack = cursor;
     let mut last_lag = None;
@@ -1622,16 +1801,23 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
         if available.0.saturating_sub(cursor.0) > REPLAY_LIMIT {
             return resnapshot(&mut socket, available, Gap::ReplayLimit).await;
         }
-        let ack_deadline = unacked.front().map(|&(_, _, deadline)| deadline);
+        let ack_deadline = unacked.front().map(|&(_, _, deadline, _, _)| deadline);
         tokio::select! {
             _ = shutdown.changed() => {}
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
-            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD => {
+            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD && !unacked.iter().any(|(_, _, _, paged, _)| *paged) => {
                 STREAM_LAG.record(available.0 - cursor.0, &[KeyValue::new("stream.stage", "replay")]);
                 let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
-                let json = match frame {
-                    Ok(json) => json,
+                let (json, paged) = match frame {
+                    Ok(json) => (json, false),
+                    Err(Gap::OversizedCommit) if semantic => {
+                        let revision = Revision(cursor.0 + 1);
+                        if !api.read(move |read| Ok(read.commit_chunk(revision, 0)?.is_some())).await? {
+                            return resnapshot(&mut socket, watermark, Gap::OversizedCommit).await;
+                        }
+                        (serde_json::to_string(&StreamEvent::CommitPaged { revision }).map_err(|_| StreamError::Transport)?, true)
+                    },
                     Err(reason) => return resnapshot(&mut socket, watermark, reason).await,
                 };
                 let size = json.len();
@@ -1641,7 +1827,8 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                 STREAM_BYTES.record(size as u64, &delivery);
                 cursor.0 += 1;
                 unacked_bytes += size;
-                unacked.push_back((cursor, size, Instant::now() + ACK_TIMEOUT));
+                let deadline = if paged { PAGED_ACK_TIMEOUT } else { ACK_TIMEOUT };
+                unacked.push_back((cursor, size, Instant::now() + deadline, paged, None));
                 next_commit = Instant::now() + MIN_BATCH_INTERVAL;
             }
             _ = sleep_until(next_progress), if pending_progress => {
@@ -1651,7 +1838,7 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                 pending_progress = false;
                 next_progress = Instant::now() + MIN_BATCH_INTERVAL;
             }
-            _ = sleep_until(ping) => {
+            _ = sleep_until(ping), if !unacked.iter().any(|(_, _, _, paged, _)| *paged) => {
                 if awaiting_pong {
                     return Err(StreamError::Transport);
                 }
@@ -1669,6 +1856,19 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
             }
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => {
+                    if let Ok(progress) = serde_json::from_str::<super::StreamReplayProgress>(text.as_str()) {
+                        let Some((revision, _, deadline, true, last)) = unacked.front_mut() else {
+                            return send(&mut socket, Message::Close(None)).await;
+                        };
+                        if !semantic || *revision != progress.progress || last.is_some_and(|previous| progress.ordinal <= previous) {
+                            return send(&mut socket, Message::Close(None)).await;
+                        }
+                        *last = Some(progress.ordinal);
+                        *deadline = Instant::now() + PAGED_ACK_TIMEOUT;
+                        awaiting_pong = false;
+                        ping = Instant::now() + HEARTBEAT;
+                        continue;
+                    }
                     let Ok(StreamAck { ack }) = serde_json::from_str(text.as_str()) else {
                         return send(&mut socket, Message::Close(None)).await;
                     };
@@ -1676,12 +1876,14 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                         return send(&mut socket, Message::Close(None)).await;
                     }
                     last_ack = last_ack.max(ack);
-                    while unacked.front().is_some_and(|&(revision, _, _)| revision <= ack) {
-                        let (_, bytes, deadline) = unacked.pop_front().expect("an acknowledged revision");
-                        STREAM_ACK_DELAY.record(
-                            ACK_TIMEOUT.saturating_sub(deadline.saturating_duration_since(Instant::now())).as_secs_f64(),
-                            &[],
-                        );
+                    while unacked.front().is_some_and(|&(revision, _, _, _, _)| revision <= ack) {
+                        let (_, bytes, deadline, paged, _) = unacked.pop_front().expect("an acknowledged revision");
+                        if !paged {
+                            STREAM_ACK_DELAY.record(
+                                ACK_TIMEOUT.saturating_sub(deadline.saturating_duration_since(Instant::now())).as_secs_f64(),
+                                &[],
+                            );
+                        }
                         unacked_bytes -= bytes;
                     }
                     STREAM_LAG.record(cursor.0 - ack.0, &[KeyValue::new("stream.stage", "ack")]);

@@ -5,6 +5,9 @@ pub mod candidate_stage;
 mod generated;
 mod queries;
 mod replay;
+pub(crate) use replay::SemanticCursor;
+
+pub use replay::{SemanticEvent, SemanticSubtree};
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
