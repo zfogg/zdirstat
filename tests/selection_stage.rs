@@ -276,6 +276,9 @@ fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
     first.watermark = Revision(9);
     assert!(evidence.append_marks(0, &first).is_err());
     first.watermark = result.watermark;
+    let root_evidence = first.members[0].ancestry.pop().unwrap();
+    assert!(evidence.append_marks(0, &first).is_err());
+    first.members[0].ancestry.push(root_evidence);
     evidence.append_marks(0, &first).unwrap();
     assert!(evidence.marks_page(0, 1).is_err());
     assert!(evidence.append_marks(0, &first).is_err());

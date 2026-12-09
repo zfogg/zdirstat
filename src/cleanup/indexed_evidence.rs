@@ -9,7 +9,7 @@ use crate::{
             InventoryEntry, InventoryPage, SelectionMember, SelectionPage, SelectionResult,
         },
     },
-    snapshot::{Coverage, EntryId, EntryKind},
+    snapshot::{Coverage, Entry, EntryId, EntryKind},
 };
 use rusqlite::{Connection, params};
 use std::{io, path::Path};
@@ -49,6 +49,7 @@ pub struct IndexedEvidence {
     marks: u64,
     expected_marks: u64,
     inventory_cursor: Option<EntryId>,
+    root: Option<Entry>,
     marks_complete: bool,
     inventory_complete: bool,
 }
@@ -98,7 +99,15 @@ impl IndexedEvidence {
 
     /// The summary must be the final result of the same staged selection.
     pub fn new(directory: &Path, result: &SelectionResult) -> io::Result<Self> {
-        if !result.identities_resolved || result.unresolved != 0 || result.marks == 0 {
+        if !result.identities_resolved
+            || result.unresolved != 0
+            || result.marks == 0
+            || result
+                .files
+                .checked_add(result.directories)
+                .and_then(|n| n.checked_add(result.other))
+                != Some(result.marks)
+        {
             return Err(error("selection identities are unresolved"));
         }
         let file = tempfile::Builder::new()
@@ -120,6 +129,7 @@ impl IndexedEvidence {
             marks: 0,
             expected_marks: result.marks,
             inventory_cursor: None,
+            root: None,
             marks_complete: false,
             inventory_complete: false,
         })
@@ -153,6 +163,7 @@ impl IndexedEvidence {
             return Err(error("inconsistent selection cursor"));
         }
         let transaction = self.connection.transaction().map_err(database)?;
+        let mut root = self.root.clone();
         for (position, member) in page.members.iter().enumerate() {
             let indexed = member
                 .indexed
@@ -164,10 +175,45 @@ impl IndexedEvidence {
                 || member.mark.object != entry.object
                 || member.mark.kind != entry.kind
                 || member.mark.created != entry.created_at
-                || member.ancestry.is_empty()
+                || entry.stale
+                || entry.coverage != Coverage::Complete
+                || member
+                    .ancestry
+                    .first()
+                    .is_none_or(|row| row.entry != *entry)
             {
                 return Err(error("selection mark identity changed"));
             }
+            let source_root = member
+                .ancestry
+                .last()
+                .ok_or_else(|| error("selection ancestry is missing"))?
+                .entry
+                .clone();
+            if source_root.parent.is_some()
+                || source_root.kind != EntryKind::Directory
+                || source_root.stale
+                || source_root.object.is_none()
+                || !source_root.path.is_absolute()
+                || source_root.path == entry.path
+                || root
+                    .as_ref()
+                    .is_some_and(|previous| previous != &source_root)
+            {
+                return Err(error("selection root identity is inconsistent"));
+            }
+            for pair in member.ancestry.windows(2) {
+                if pair[0].entry.parent != Some(pair[1].entry.id)
+                    || pair[0].entry.path.parent() != Some(pair[1].entry.path.as_path())
+                    || pair[1].entry.kind != EntryKind::Directory
+                    || pair[1].entry.stale
+                    || pair[1].entry.object.map(|object| object.volume)
+                        != source_root.object.map(|object| object.volume)
+                {
+                    return Err(error("selection ancestry is inconsistent"));
+                }
+            }
+            root = Some(source_root);
             transaction
                 .execute(
                     "INSERT INTO marks(position,id,data) VALUES (?1,?2,?3)",
@@ -180,6 +226,7 @@ impl IndexedEvidence {
                 .map_err(database)?;
         }
         transaction.commit().map_err(database)?;
+        self.root = root;
         self.marks = end;
         self.marks_complete = end == self.expected_marks;
         Ok(())
