@@ -314,6 +314,36 @@ impl PagedHistory {
         Ok(())
     }
 
+    /// Promote a fetched directory after validating it, without changing the
+    /// visible state while the page request is in flight.
+    pub fn install_promoted(
+        &mut self,
+        state: &mut MapState,
+        current: &Snapshot,
+        fetched: &Snapshot,
+        directory: EntryId,
+        requested_revision: Revision,
+        received_revision: Revision,
+    ) -> Result<(), HistoryError> {
+        if directory == state.browse_root() {
+            return Err(HistoryError::ReplacedEntry(directory));
+        }
+        let previous_view = state.root;
+        self.install(
+            state,
+            current,
+            fetched,
+            directory,
+            requested_revision,
+            received_revision,
+        )?;
+        state.promotions.push(BrowsePromotion {
+            root: directory,
+            previous_view,
+        });
+        Ok(())
+    }
+
     /// Discard a history target after the index confirms that it no longer exists.
     pub fn discard(&mut self, direction: HistoryDirection) -> Result<(), HistoryError> {
         match direction {
@@ -1244,5 +1274,55 @@ mod paged_history_tests {
         let target = history.target(HistoryDirection::Back, Revision(1)).unwrap();
         assert_eq!(target.selection, None);
         assert_eq!(target.cursor, cursor);
+    }
+
+    #[test]
+    fn promotion_is_installed_only_after_a_valid_page_arrives() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let outer = page([directory.clone()]);
+        let inner = page([
+            directory.clone(),
+            entry(3, Some(2), "root/dir/file", EntryKind::File),
+        ]);
+        let mut state = MapState::new(&outer);
+        let mut history = PagedHistory::default();
+        assert_eq!(
+            history.install_promoted(
+                &mut state,
+                &outer,
+                &inner,
+                directory.id,
+                Revision(2),
+                Revision(3)
+            ),
+            Err(HistoryError::StaleRevision)
+        );
+        assert_eq!(state.root(), outer.root().id);
+        assert_eq!(state.browse_root(), outer.root().id);
+        history
+            .install_promoted(
+                &mut state,
+                &outer,
+                &inner,
+                directory.id,
+                Revision(2),
+                Revision(2),
+            )
+            .unwrap();
+        assert_eq!(state.root(), directory.id);
+        assert_eq!(state.browse_root(), directory.id);
+        let target = history.target(HistoryDirection::Back, Revision(2)).unwrap();
+        history
+            .restore(
+                &mut state,
+                &inner,
+                &outer,
+                HistoryDirection::Back,
+                &target,
+                Revision(2),
+            )
+            .unwrap();
+        assert_eq!(state.root(), outer.root().id);
+        assert_eq!(state.browse_root(), outer.root().id);
     }
 }
