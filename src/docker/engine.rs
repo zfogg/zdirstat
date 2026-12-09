@@ -4,12 +4,16 @@ use std::time::Duration;
 
 use bollard::Docker;
 use bollard::errors::Error as BollardError;
-use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListVolumesOptions};
+use bollard::query_parameters::{
+    ListContainersOptions, ListImagesOptions, ListVolumesOptions, RemoveContainerOptions,
+    RemoveImageOptions, RemoveVolumeOptions,
+};
 use serde::Serialize;
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use super::context::{ContextStore, Endpoint};
 use super::transport::{self, MAX_RESPONSE_BYTES, ResponseTooLarge};
+use super::{DockerKind, DockerObjectRef};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -141,6 +145,76 @@ pub(super) struct NativeEngine {
     response_limit: usize,
 }
 
+impl NativeEngine {
+    fn client_for(
+        &self,
+        endpoint: Endpoint,
+        path: &str,
+        operation: &'static str,
+    ) -> Result<Docker, DockerError> {
+        let connector = transport::Connector::new(endpoint, self.store.home.as_deref(), operation)?;
+        let route: hyper::http::uri::PathAndQuery = path
+            .parse()
+            .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))?;
+        let response_limit = self.response_limit;
+        // Keep Bollard's whole-second timeout at or above the Tokio deadline.
+        let bollard_timeout = self
+            .timeout
+            .as_secs()
+            .saturating_add(u64::from(self.timeout.subsec_nanos() != 0))
+            .max(1);
+        Docker::connect_with_custom_transport(
+            move |request: bollard::BollardRequest| {
+                let connector = connector.clone();
+                let route = route.clone();
+                async move { connector.request(request, route, response_limit).await }
+            },
+            Some("http://docker"),
+            bollard_timeout,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .map_err(|error| classify(error, operation))
+    }
+
+    pub(super) fn remove(&self, selected: &DockerObjectRef, minor: u16) -> Result<(), DockerError> {
+        const OPERATION: &str = "remove selected Docker object";
+        let (resource, query) = match selected.kind {
+            DockerKind::Container => ("containers", "force=false&v=false&link=false"),
+            DockerKind::Image => ("images", "force=false&noprune=true"),
+            DockerKind::Volume => ("volumes", "force=false"),
+        };
+        // IDs and names are a single URI segment. Use the endpoint that passed
+        // identity and dependency checks without rereading the context file.
+        let id =
+            percent_encoding::utf8_percent_encode(&selected.id, percent_encoding::NON_ALPHANUMERIC);
+        let route = format!("/v1.{minor}/{resource}/{id}?{query}");
+        let client = self.client_for(selected.context.endpoint.clone(), &route, OPERATION)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(self.timeout, async {
+                match selected.kind {
+                    DockerKind::Container => {
+                        client
+                            .remove_container(&id.to_string(), None::<RemoveContainerOptions>)
+                            .await
+                    }
+                    DockerKind::Image => client
+                        .remove_image(&id.to_string(), None::<RemoveImageOptions>, None)
+                        .await
+                        .map(|_| ()),
+                    DockerKind::Volume => {
+                        client
+                            .remove_volume(&id.to_string(), None::<RemoveVolumeOptions>)
+                            .await
+                    }
+                }
+                .map_err(|error| classify(error, OPERATION))
+            })
+            .await
+            .map_err(|_| DockerError::new(DockerErrorKind::TimedOut, OPERATION))?
+        })
+    }
+}
+
 impl Engine for NativeEngine {
     fn context_name(&self) -> Result<String, DockerError> {
         self.store.current()
@@ -156,30 +230,7 @@ impl Engine for NativeEngine {
         operation: &'static str,
         path: &str,
     ) -> Result<Vec<u8>, DockerError> {
-        let endpoint = self.endpoint(context)?;
-        let connector = transport::Connector::new(endpoint, self.store.home.as_deref(), operation)?;
-        let route: hyper::http::uri::PathAndQuery = path
-            .parse()
-            .map_err(|_| DockerError::new(DockerErrorKind::InvalidResponse, operation))?;
-        let response_limit = self.response_limit;
-        // Bollard takes whole seconds. Keep that deadline at or beyond the
-        // precise Tokio deadline around the full request and response body.
-        let bollard_timeout = self
-            .timeout
-            .as_secs()
-            .saturating_add(u64::from(self.timeout.subsec_nanos() != 0))
-            .max(1);
-        let client = Docker::connect_with_custom_transport(
-            move |request: bollard::BollardRequest| {
-                let connector = connector.clone();
-                let route = route.clone();
-                async move { connector.request(request, route, response_limit).await }
-            },
-            Some("http://docker"),
-            bollard_timeout,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .map_err(|error| classify(error, operation))?;
+        let client = self.client_for(self.endpoint(context)?, path, operation)?;
 
         let resource = if path == "/version" {
             "version"

@@ -1,4 +1,4 @@
-//! Read-only Docker cleanup discovery and pre-execution revalidation.
+//! Docker cleanup discovery and checked removal.
 
 mod context;
 mod engine;
@@ -159,6 +159,7 @@ pub struct DockerInventory {
     pub disk_usage_error: Option<DockerError>,
     /// Docker warned about incomplete volume discovery.
     pub volume_warnings: bool,
+    api_minor: u16,
 }
 
 impl DockerInventory {
@@ -196,14 +197,52 @@ impl DockerEngine {
     ) -> Result<DockerRevalidation, DockerError> {
         self.run(|engine| revalidate(engine, selected))
     }
+
+    pub(crate) fn remove_for_cleanup(
+        &self,
+        selected: &DockerObjectRef,
+    ) -> crate::cleanup::CleanupOutcome {
+        use crate::cleanup::CleanupOutcome;
+        self.run(|engine| {
+            let (status, minor) = revalidate_with_version(engine, selected)?;
+            Ok(match status {
+                DockerRevalidation::Eligible(_) => match engine.remove(selected, minor) {
+                    Ok(()) => CleanupOutcome::Removed,
+                    Err(error) if error.http_status == Some(404) => CleanupOutcome::Gone,
+                    Err(error) if error.http_status == Some(409) => CleanupOutcome::Blocked(
+                        "Docker rejected removal due to current dependencies or activity".into(),
+                    ),
+                    Err(error) => CleanupOutcome::Failed(error.to_string()),
+                },
+                DockerRevalidation::Blocked(_) => CleanupOutcome::Blocked(
+                    "Docker object is in use or eligibility could not be verified".into(),
+                ),
+                DockerRevalidation::ContextChanged => {
+                    CleanupOutcome::Changed("Docker context or daemon changed".into())
+                }
+                DockerRevalidation::ObjectChanged => {
+                    CleanupOutcome::Changed("Docker object identity changed".into())
+                }
+                DockerRevalidation::Gone => CleanupOutcome::Gone,
+            })
+        })
+        .unwrap_or_else(|error| CleanupOutcome::Failed(error.to_string()))
+    }
 }
 
 fn revalidate(
     engine: &impl Engine,
     selected: &DockerObjectRef,
 ) -> Result<DockerRevalidation, DockerError> {
+    revalidate_with_version(engine, selected).map(|(status, _)| status)
+}
+
+fn revalidate_with_version(
+    engine: &impl Engine,
+    selected: &DockerObjectRef,
+) -> Result<(DockerRevalidation, u16), DockerError> {
     let Some(now) = inventory::read(engine, Some(selected.context.name()), Some(selected))? else {
-        return Ok(DockerRevalidation::ContextChanged);
+        return Ok((DockerRevalidation::ContextChanged, 0));
     };
     let Some(row) = now
         .objects
@@ -216,14 +255,15 @@ fn revalidate(
                 "find selected volume",
             ));
         }
-        return Ok(DockerRevalidation::Gone);
+        return Ok((DockerRevalidation::Gone, now.api_minor));
     };
     if &row.object_ref != selected {
-        return Ok(DockerRevalidation::ObjectChanged);
+        return Ok((DockerRevalidation::ObjectChanged, now.api_minor));
     }
-    Ok(if row.disposition.is_candidate() {
+    let result = if row.disposition.is_candidate() {
         DockerRevalidation::Eligible(Box::new(row))
     } else {
         DockerRevalidation::Blocked(Box::new(row))
-    })
+    };
+    Ok((result, now.api_minor))
 }
