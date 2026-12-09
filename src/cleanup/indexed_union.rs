@@ -525,6 +525,17 @@ impl IndexedUnionResults {
 }
 
 impl ConfirmedIndexedUnion {
+    #[cfg(test)]
+    pub(crate) async fn execute_with_cancellable(
+        self,
+        refresh: impl FnMut(&std::path::Path) -> Result<(), String>,
+        remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+        cancelled: &impl Fn() -> bool,
+        signal: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<IndexedUnionResults, IndexedEvidenceError> {
+        let preflighted = self.preflight_cancellable(cancelled, signal).await?;
+        Ok(preflighted.execute_with(refresh, remove, cancelled)?)
+    }
     pub async fn execute_cancellable(
         self,
         engine: &DockerEngine,
@@ -602,6 +613,8 @@ mod tests {
     }
 
     async fn exercise_union(cancel_between_roots: bool) {
+        let intact = |root: &Path| ["a", "b", "c"].iter().all(|name| root.join(name).exists());
+        let gone = |root: &Path| ["a", "b", "c"].iter().all(|name| !root.join(name).exists());
         let temp = tempfile::tempdir().unwrap();
         let roots: Vec<_> = ["one", "two"]
             .iter()
@@ -611,14 +624,20 @@ mod tests {
                 fs::canonicalize(root).unwrap()
             })
             .collect();
-        fs::write(roots[0].join("file"), b"disposable").unwrap();
-        fs::hard_link(roots[0].join("file"), roots[1].join("file")).unwrap();
         let index = Index::open(temp.path().join("index")).unwrap();
         let scans: Vec<_> = roots
             .iter()
             .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
             .collect();
         index.commit(&scans).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(roots[0].join(name), b"disposable").unwrap();
+            fs::hard_link(roots[0].join(name), roots[1].join(name)).unwrap();
+            for root in &roots {
+                let scan = index.scan(root, |_| ControlFlow::Continue(())).unwrap();
+                index.commit(&[scan]).unwrap();
+            }
+        }
         let read = index.read().unwrap();
         let revision = read.watermark();
         let entries: Vec<_> = roots
@@ -626,10 +645,10 @@ mod tests {
             .map(|root| {
                 (
                     read.by_path(root, root).unwrap().unwrap().entry,
-                    read.by_path(root, &root.join("file"))
-                        .unwrap()
-                        .unwrap()
-                        .entry,
+                    ["a", "b", "c"]
+                        .into_iter()
+                        .map(|name| read.by_path(root, &root.join(name)).unwrap().unwrap().entry)
+                        .collect::<Vec<_>>(),
                 )
             })
             .collect();
@@ -648,7 +667,7 @@ mod tests {
         let mut sessions = Vec::new();
         for _ in 0..3 {
             let mut scopes = Vec::new();
-            for (root, (root_entry, entry)) in roots.iter().zip(entries.iter().cloned()) {
+            for (root, (root_entry, entries)) in roots.iter().zip(entries.iter().cloned()) {
                 let session = client
                     .selection_start(&SelectionStart {
                         root: root.clone(),
@@ -661,12 +680,15 @@ mod tests {
                     .selection_append(&SelectionAppend {
                         session: session.session.clone(),
                         offset: 0,
-                        marks: vec![SelectionMark {
-                            path: entry.path,
-                            object: entry.object,
-                            kind: entry.kind,
-                            created: entry.created_at,
-                        }],
+                        marks: entries
+                            .into_iter()
+                            .map(|entry| SelectionMark {
+                                path: entry.path,
+                                object: entry.object,
+                                kind: entry.kind,
+                                created: entry.created_at,
+                            })
+                            .collect(),
                     })
                     .await
                     .unwrap();
@@ -705,7 +727,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(roots.iter().all(|root| root.join("file").exists()));
+        assert!(roots.iter().all(|root| intact(root)));
         let mut cancel_docker = IndexedDockerMarks::new(temp.path()).unwrap();
         cancel_docker.freeze(0).unwrap();
         let cancelled_plan = IndexedReviewUnion::new(cancel_scopes, cancel_docker)
@@ -748,7 +770,7 @@ mod tests {
             }
             _ => panic!("expected interrupted scope results"),
         }
-        assert!(roots.iter().all(|root| root.join("file").exists()));
+        assert!(roots.iter().all(|root| intact(root)));
         let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
         docker
             .append(&[crate::docker::DockerObject::dangling_test_image(
@@ -759,12 +781,17 @@ mod tests {
         let union = IndexedReviewUnion::new(scopes, docker)
             .unwrap()
             .with_mode(CleanupMode::Permanent);
-        assert_eq!(union.target_count().unwrap(), 2);
-        let first = union.targets_page(None, 1, false).unwrap();
-        let second = union.targets_page(Some(first[0].owner), 1, false).unwrap();
-        assert_ne!(first[0].owner, second[0].owner);
+        assert_eq!(union.target_count().unwrap(), 6);
+        let first = union.targets_page(None, 2, false).unwrap();
+        let second = union.targets_page(Some(first[1].owner), 2, false).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_ne!(
+            first[0].indexed.entry.path.parent(),
+            first[1].indexed.entry.path.parent()
+        );
         assert_eq!(
-            union.targets_page(Some(second[0].owner), 1, true).unwrap()[0].owner,
+            union.targets_page(Some(second[0].owner), 2, true).unwrap()[0].owner,
             first[0].owner
         );
         assert_eq!(
@@ -779,15 +806,15 @@ mod tests {
             crate::snapshot::Bytes::Unknown
         );
         let union = *union.confirm_cancellable("", &|| false).err().unwrap();
-        assert!(roots.iter().all(|root| root.join("file").exists()));
+        assert!(roots.iter().all(|root| intact(root)));
         let displaced = roots[1].join("displaced");
-        fs::rename(roots[1].join("file"), &displaced).unwrap();
+        fs::rename(roots[1].join("a"), &displaced).unwrap();
         let union = *union
             .confirm_cancellable("DELETE PERMANENTLY", &|| false)
             .err()
             .unwrap();
-        assert!(roots[0].join("file").exists());
-        fs::rename(displaced, roots[1].join("file")).unwrap();
+        assert!(intact(&roots[0]));
+        fs::rename(displaced, roots[1].join("a")).unwrap();
         let union = *union
             .confirm_cancellable("DELETE PERMANENTLY", &|| true)
             .err()
@@ -805,7 +832,7 @@ mod tests {
         assert_eq!(preflighted.revision, revision);
         assert_eq!(preflighted.mode, CleanupMode::Permanent);
         assert_eq!(preflighted.docker.len(), 1);
-        assert!(roots.iter().all(|root| root.join("file").exists()));
+        assert!(roots.iter().all(|root| intact(root)));
         let mut refreshed = Vec::new();
         let cancel_after_first = std::sync::atomic::AtomicBool::new(false);
         let results = preflighted
@@ -819,7 +846,7 @@ mod tests {
                         !cancel_between_roots,
                         "cancellation must leave Docker untouched"
                     );
-                    assert!(roots.iter().all(|root| !root.join("file").exists()));
+                    assert!(roots.iter().all(|root| gone(root)));
                     CleanupOutcome::Removed
                 },
                 &|| cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
@@ -836,14 +863,14 @@ mod tests {
             cancel_between_roots
         );
         assert_eq!(results.scopes.len(), 2);
-        assert_eq!(results.target_count().unwrap(), 2);
-        let page = results.items_page(None, 1, false).unwrap();
+        assert_eq!(results.target_count().unwrap(), 6);
+        let page = results.items_page(None, 2, false).unwrap();
         let next = results
-            .items_page(Some(page[0].target.owner), 1, false)
+            .items_page(Some(page[1].target.owner), 2, false)
             .unwrap();
         assert_eq!(
             results
-                .items_page(Some(next[0].target.owner), 1, true)
+                .items_page(Some(next[0].target.owner), 2, true)
                 .unwrap()[0]
                 .target
                 .owner,
@@ -876,8 +903,10 @@ mod tests {
                 IndexedUnionScopeResult::Untouched(_) => (),
             }
             assert_eq!(refreshed, vec![roots[0].clone()]);
-            assert!(!roots[0].join("file").exists());
-            assert!(roots[1].join("file").exists());
+            assert!(gone(&roots[0]));
+            assert!(intact(&roots[1]));
+            assert!(page.iter().any(|item| item.outcome.is_some()));
+            assert!(page.iter().any(|item| item.outcome.is_none()));
         } else {
             assert!(matches!(
                 results.docker_page(0, 1).unwrap()[0].state,
@@ -885,7 +914,7 @@ mod tests {
             ));
             assert!(results.scopes.iter().all(|scope| matches!(scope, IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())));
             assert_eq!(refreshed, roots);
-            assert!(roots.iter().all(|root| !root.join("file").exists()));
+            assert!(roots.iter().all(|root| gone(root)));
         }
         for (index, session) in sessions.into_iter().enumerate() {
             if index != 3 {
