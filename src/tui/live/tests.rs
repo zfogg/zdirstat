@@ -354,10 +354,25 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(last.page.children.len(), 1);
     assert!(last.page.previous.is_some());
     let last_id = last.page.children[0].entry.id;
-    let seek = paged_live::seek_child(&client, &root, nested, last_id, last.page.watermark)
+    assert!(matches!(
+        paged_live::seek_child(
+            &client,
+            &root,
+            first.snapshot.root().id,
+            last_id,
+            last.page.watermark
+        )
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap(),
+        paged_live::SeekResult::Moved
+    ));
+    let paged_live::SeekResult::Found(seek) =
+        paged_live::seek_child(&client, &root, nested, last_id, last.page.watermark)
+            .await
+            .unwrap()
+    else {
+        panic!("saved entry should be found");
+    };
     assert!(
         paged_live::fetch(&client, seek)
             .await
@@ -504,12 +519,12 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert!(fallback.effective_request.after.is_none());
     assert!(fallback.effective_request.before.is_none());
     assert!(fallback.page.watermark.0 > updated.page.watermark.0);
-    assert!(
+    assert!(matches!(
         paged_live::seek_child(&client, &root, nested, last_id, fallback.page.watermark)
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap(),
+        paged_live::SeekResult::Missing
+    ));
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {
         fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();

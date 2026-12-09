@@ -138,13 +138,20 @@ pub(super) async fn tree_directory(
 
 /// Find a page starting at a still-existing direct child without assuming an
 /// unloaded page means that the child was deleted.
+#[derive(Debug)]
+pub(super) enum SeekResult {
+    Found(DirectoryRequest),
+    Missing,
+    Moved,
+}
+
 pub(super) async fn seek_child(
     client: &Client,
     root: &std::path::Path,
     directory: EntryId,
     selected: EntryId,
     revision: Revision,
-) -> Result<Option<DirectoryRequest>, FrameError> {
+) -> Result<SeekResult, FrameError> {
     let result = client
         .query(&QueryRequest {
             root: root.to_path_buf(),
@@ -157,10 +164,10 @@ pub(super) async fn seek_child(
         .into_iter()
         .find(|item| item.entry.id == selected)
     else {
-        return Ok(None);
+        return Ok(SeekResult::Missing);
     };
     if entry.entry.parent != Some(directory) {
-        return Ok(None);
+        return Ok(SeekResult::Moved);
     }
     let preceding = client
         .directory(&DirectoryRequest {
@@ -173,7 +180,7 @@ pub(super) async fn seek_child(
         })
         .await?;
     let after = preceding.children.last().map(|item| item.entry.id);
-    Ok(Some(DirectoryRequest {
+    Ok(SeekResult::Found(DirectoryRequest {
         root: root.to_path_buf(),
         directory: Some(directory),
         after,

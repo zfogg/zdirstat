@@ -73,7 +73,10 @@ struct Workspace {
     pending_page: Option<crate::api::DirectoryRequest>,
     page_history: super::PagedHistory,
     page_transition: Option<PageTransition>,
-    page_seek: Option<Job<Result<Option<crate::api::DirectoryRequest>, String>>>,
+    page_seek: Option<(
+        Arc<paged_live::PagedSnapshot>,
+        Job<Result<paged_live::SeekResult, String>>,
+    )>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -1102,19 +1105,23 @@ fn event_loop_inner<R: FrameSource>(
                         let directory = target.directory;
                         let revision = target.revision;
                         workspace.page_transition = transition;
-                        workspace.page_seek = Some(Job::start(move || {
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .map_err(|error| error.to_string())
-                                .and_then(|runtime| {
-                                    runtime
-                                        .block_on(paged_live::seek_child(
-                                            &client, &root, directory, id, revision,
-                                        ))
-                                        .map_err(|error| error.to_string())
-                                })
-                        })?);
+                        let candidate = Arc::clone(frame);
+                        workspace.page_seek = Some((
+                            candidate,
+                            Job::start(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|runtime| {
+                                        runtime
+                                            .block_on(paged_live::seek_child(
+                                                &client, &root, directory, id, revision,
+                                            ))
+                                            .map_err(|error| error.to_string())
+                                    })
+                            })?,
+                        ));
                         workspace.file_message = Some("Locating saved selection…".into());
                     }
                     Err(error) => {
@@ -1143,12 +1150,49 @@ fn event_loop_inner<R: FrameSource>(
             metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace
-            && let Some(job) = &workspace.page_seek
+            && let Some((candidate, job)) = &workspace.page_seek
             && let Some(result) = job.poll()?
         {
+            let candidate = Arc::clone(candidate);
             workspace.page_seek = None;
+            let mut restored = false;
+            if matches!(&result, Ok(paged_live::SeekResult::Missing))
+                && let Some(PageTransition::Restore { direction, target }) =
+                    &workspace.page_transition
+                && let Some(map) = &mut app
+            {
+                let current = map.shared_snapshot();
+                let snapshot = Arc::new(candidate.snapshot.clone());
+                if workspace
+                    .page_history
+                    .restore_without_selection(
+                        &mut map.state,
+                        &current,
+                        &snapshot,
+                        *direction,
+                        target,
+                        candidate.page.watermark,
+                    )
+                    .is_ok()
+                {
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                    workspace.page_history.set_cursor(super::HistoryCursor {
+                        after: candidate.effective_request.after,
+                        before: candidate.effective_request.before,
+                    });
+                    live_state.snapshot = Some(snapshot);
+                    live_state.revision = Some(candidate.page.watermark);
+                    workspace.displayed_page = Some(candidate);
+                    workspace.page_transition = None;
+                    workspace.pending_page = None;
+                    workspace.page_loading = false;
+                    workspace.file_message = Some("Saved selection was removed".into());
+                    restored = true;
+                }
+            }
             match result {
-                Ok(Some(request)) => {
+                _ if restored => {}
+                Ok(paged_live::SeekResult::Found(request)) => {
                     if let Some(feed) = &workspace.paged {
                         feed.navigate(request.clone());
                     }
@@ -1158,9 +1202,14 @@ fn event_loop_inner<R: FrameSource>(
                 result => {
                     workspace.page_transition = None;
                     workspace.file_message = Some(match result {
-                        Ok(None) => "Saved selection no longer belongs to this directory".into(),
+                        Ok(paged_live::SeekResult::Missing) => {
+                            "Saved selection was removed; history cannot be restored".into()
+                        }
+                        Ok(paged_live::SeekResult::Moved) => {
+                            "Saved selection moved to another directory".into()
+                        }
                         Err(error) => format!("Cannot locate saved selection: {error}"),
-                        Ok(Some(_)) => unreachable!(),
+                        Ok(paged_live::SeekResult::Found(_)) => unreachable!(),
                     });
                     if let (Some(feed), Some(current)) =
                         (&workspace.paged, &workspace.displayed_page)
