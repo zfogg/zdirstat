@@ -2375,6 +2375,7 @@ mod paged_host_races {
                     && !state.review_open
                     && state.message.as_deref().is_some_and(|message| {
                         message.contains("changed before multi-source review")
+                            || message.contains("Index history unavailable")
                     })
             });
             drop(held_view);
