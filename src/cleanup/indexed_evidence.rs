@@ -429,6 +429,21 @@ impl IndexedReview {
     pub fn evidence(&self) -> &IndexedEvidence {
         &self.evidence
     }
+    pub(super) fn source_root(&self) -> Option<&Path> {
+        self.evidence.root.as_ref().map(|root| root.path.as_path())
+    }
+    pub(super) fn resolved_root(&self) -> Option<&Path> {
+        self.resolved_root.as_deref()
+    }
+    pub(super) fn source_endpoint(&self) -> Option<String> {
+        self.evidence
+            .source
+            .as_ref()
+            .map(|(client, _)| client.endpoint())
+    }
+    pub(super) fn accept_validated(self) -> ConfirmedIndexedReview {
+        ConfirmedIndexedReview(self)
+    }
     pub fn into_evidence(self) -> IndexedEvidence {
         self.evidence
     }
@@ -688,6 +703,13 @@ impl ConfirmedIndexedReview {
     }
     pub fn revalidate(&self, current: Revision) -> io::Result<()> {
         self.0.revalidate(current)
+    }
+    pub(super) fn revalidate_cancellable(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.0.revalidate_cancellable(current, cancelled)
     }
 }
 
@@ -1270,6 +1292,8 @@ pub struct IndexedCleanupName {
 /// Results remain in the private review database and are read in bounded pages.
 pub struct IndexedCleanupResults {
     evidence: IndexedEvidence,
+    refresh_root: Entry,
+    refresh_resolved: PathBuf,
     pub refresh_error: Option<String>,
     pub execution_error: Option<String>,
     pub(super) mutation_attempted: bool,
@@ -1282,6 +1306,22 @@ pub(super) struct IndexedTelemetryTotals {
 }
 
 impl IndexedCleanupResults {
+    pub(super) fn refresh_deferred(
+        &mut self,
+        mode: CleanupMode,
+        refresh: &mut impl FnMut(&Path) -> Result<(), String>,
+    ) {
+        if !self.mutation_attempted {
+            return;
+        }
+        let verified =
+            super::filesystem::verify_review_root(&self.refresh_root, &self.refresh_resolved);
+        self.refresh_error =
+            super::instrumentation::refresh(mode, verified.is_ok(), || match verified {
+                Ok(()) => refresh(&self.refresh_root.path).err(),
+                Err(outcome) => Some(format!("{outcome:?}")),
+            });
+    }
     pub fn target_count(&self) -> io::Result<u64> {
         self.evidence.target_count()
     }
@@ -1603,6 +1643,32 @@ impl ConfirmedIndexedReview {
         cancelled: &impl Fn() -> bool,
         signal: impl std::future::Future<Output = ()>,
     ) -> Result<IndexedCleanupResults, IndexedEvidenceError> {
+        let current = self.preflight_cancellable(cancelled, signal).await?;
+        self.execute_preflighted(current, refresh, cancelled)
+            .map_err(Into::into)
+    }
+
+    /// Execute against a lease checked by the combined review immediately
+    /// before its mutation phase. Native evidence is revalidated here too.
+    pub(super) fn execute_preflighted(
+        self,
+        current: Revision,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<IndexedCleanupResults> {
+        let mode = self.0.mode;
+        super::instrumentation::indexed_execute(mode, || {
+            self.execute_with_cancellable(current, refresh, |_| {}, |_| {}, cancelled)
+        })
+    }
+
+    /// Validate the server-side lease without mutating either source. A
+    /// combined review also validates every native manifest before mutation.
+    pub(crate) async fn preflight_cancellable(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<Revision, IndexedEvidenceError> {
         check_cancelled(cancelled)?;
         let (client, session) = self
             .0
@@ -1638,10 +1704,7 @@ impl ConfirmedIndexedReview {
         {
             return Err(error("indexed selection is unresolved").into());
         }
-        let mode = self.0.mode;
-        Ok(super::instrumentation::indexed_execute(mode, || {
-            self.execute_with_cancellable(page.watermark, refresh, |_| {}, |_| {}, cancelled)
-        })?)
+        Ok(page.watermark)
     }
 
     #[cfg(test)]
@@ -1658,26 +1721,32 @@ impl ConfirmedIndexedReview {
     fn execute_with_cancellable(
         self,
         current: Revision,
-        mut refresh: impl FnMut(&Path) -> Result<(), String>,
-        mut before_target: impl FnMut(&Path),
-        mut before_remove: impl FnMut(&Path),
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        before_target: impl FnMut(&Path),
+        before_remove: impl FnMut(&Path),
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<IndexedCleanupResults> {
+        self.prepare_execution(current, cancelled)?;
+        Ok(self.execute_prepared(refresh, before_target, before_remove, cancelled, false))
+    }
+
+    pub(super) fn prepare_execution(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         self.0.revalidate_cancellable(current, cancelled)?;
         check_cancelled(cancelled)?;
-        let review = self.0;
-        let root = review
+        self.0
             .local_root
             .as_ref()
-            .ok_or_else(|| error("local root is unavailable"))?
-            .clone();
-        let resolved = review
+            .ok_or_else(|| error("local root is unavailable"))?;
+        self.0
             .resolved_root
             .as_ref()
-            .ok_or_else(|| error("local root is unavailable"))?
-            .clone();
-        let evidence = review.evidence;
-        evidence
+            .ok_or_else(|| error("local root is unavailable"))?;
+        self.0
+            .evidence
             .connection
             .execute_batch(
                 "BEGIN IMMEDIATE;
@@ -1685,7 +1754,25 @@ impl ConfirmedIndexedReview {
              INSERT INTO result_names(owner,id,data) SELECT owner,id,data FROM members;
              COMMIT;",
             )
-            .map_err(database)?;
+            .map_err(database)
+    }
+
+    pub(super) fn execute_prepared(
+        self,
+        mut refresh: impl FnMut(&Path) -> Result<(), String>,
+        mut before_target: impl FnMut(&Path),
+        mut before_remove: impl FnMut(&Path),
+        cancelled: &impl Fn() -> bool,
+        defer_refresh: bool,
+    ) -> IndexedCleanupResults {
+        let review = self.0;
+        let root = review.local_root.as_ref().expect("prepared root").clone();
+        let resolved = review
+            .resolved_root
+            .as_ref()
+            .expect("prepared root")
+            .clone();
+        let evidence = review.evidence;
         let mut attempted = false;
         let execution = (|| -> io::Result<()> {
             let mut after = None;
@@ -1812,7 +1899,7 @@ impl ConfirmedIndexedReview {
             }
             Ok(())
         })();
-        let refresh_error = if attempted {
+        let refresh_error = if attempted && !defer_refresh {
             let verified = super::filesystem::verify_review_root(&root, &resolved);
             super::instrumentation::refresh(review.mode, verified.is_ok(), || match verified {
                 Ok(()) => refresh(&root.path).err(),
@@ -1821,12 +1908,14 @@ impl ConfirmedIndexedReview {
         } else {
             None
         };
-        Ok(IndexedCleanupResults {
+        IndexedCleanupResults {
             evidence,
+            refresh_root: root,
+            refresh_resolved: resolved,
             refresh_error,
             execution_error: execution.err().map(|error| error.to_string()),
             mutation_attempted: attempted,
-        })
+        }
     }
 }
 
@@ -1957,7 +2046,7 @@ mod execution_tests {
         let cancelled = AtomicBool::new(false);
         let mut calls = 0;
         let mut refreshed = 0;
-        let results = ConfirmedIndexedReview(review)
+        let mut results = ConfirmedIndexedReview(review)
             .execute_with_cancellable(
                 summary.watermark,
                 |_| {
@@ -1985,6 +2074,15 @@ mod execution_tests {
                 .iter()
                 .all(|name| name.state == IndexedNameState::Changed)
         );
+        fs::rename(&root, temp.path().join("old-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let mut refresh_replacement = 0;
+        results.refresh_deferred(CleanupMode::Permanent, &mut |_| {
+            refresh_replacement += 1;
+            Ok(())
+        });
+        assert_eq!(refresh_replacement, 0);
+        assert!(results.refresh_error.is_some());
     }
 
     #[test]

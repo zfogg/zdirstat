@@ -3,6 +3,8 @@
 mod filesystem;
 mod indexed_docker;
 mod indexed_evidence;
+mod indexed_scopes;
+mod indexed_union;
 mod instrumentation;
 
 use std::{
@@ -25,6 +27,11 @@ pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
     IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
     IndexedReview, NativeCleanupRoot,
+};
+pub use indexed_scopes::{IndexedScopeMarks, normalize_indexed_scopes};
+pub use indexed_union::{
+    ConfirmedIndexedUnion, IndexedReviewUnion, IndexedUnionResults, IndexedUnionScopeResult,
+    IndexedUnionUntouched,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
