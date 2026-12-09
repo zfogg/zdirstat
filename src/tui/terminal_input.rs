@@ -364,6 +364,8 @@ mod tests {
 
     #[test]
     fn routes_config_and_pane_navigation_keys_through_the_shared_input() {
+        use crossterm::event::KeyCode;
+
         let mut router = Router::default();
         router.feed(Instant::now(), b"\x1bOQ\x1b[Z\x1b[5~\x1b[6~\x1b[3~");
         let keys: Vec<_> = router
