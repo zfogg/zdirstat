@@ -142,6 +142,250 @@ mod paged_host_races {
         }
     }
 
+    #[tokio::test]
+    async fn websocket_delete_recreate_burst_cannot_reselect_stale_tile() {
+        use crate::{
+            api::{Client, QueryResult, RefreshReply, StreamEvent},
+            index::{Commit, EntryDelta, Index, RootDelta},
+        };
+        use axum::{
+            Json, Router,
+            extract::{Query, WebSocketUpgrade, ws::Message},
+            routing::{get, post},
+        };
+        use std::{
+            collections::BTreeMap,
+            net::Ipv4Addr,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        use tokio::{
+            sync::{mpsc, watch},
+            time,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("selected");
+        fs::write(&path, b"before").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+        let selected = read.by_path(&root, &path).unwrap().unwrap();
+        drop(read);
+        let id = selected.entry.id;
+        let mut recreated = selected.clone();
+        recreated.entry.object.as_mut().unwrap().file += 1;
+        let make_commit = |revision, entries| Commit {
+            revision: Revision(revision),
+            roots: vec![RootDelta {
+                root: root.clone(),
+                entries,
+                reference_at: UNIX_EPOCH,
+                completed_scan: None,
+                subtree_scans: Vec::new(),
+            }],
+        };
+        let remove = serde_json::to_string(&StreamEvent::Commit {
+            commit: make_commit(2, vec![EntryDelta::Remove(id)]),
+        })
+        .unwrap();
+        let restore = serde_json::to_string(&StreamEvent::Commit {
+            commit: make_commit(3, vec![EntryDelta::Upsert(Box::new(recreated))]),
+        })
+        .unwrap();
+        let latest = Arc::new(AtomicU64::new(1));
+        let (start, gate) = watch::channel(false);
+        let (page_release, page_gate) = watch::channel(false);
+        let (continue_stream, mut stream_gate) = watch::channel(false);
+        let (messages, mut received) = mpsc::unbounded_channel();
+        let routes = Router::new()
+            .route(
+                "/v1/directory",
+                post({
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    let selected = selected.clone();
+                    move || {
+                        let latest = latest.clone();
+                        let root_entry = root_entry.clone();
+                        let selected = selected.clone();
+                        let mut page_gate = page_gate.clone();
+                        async move {
+                            let revision = latest.load(Ordering::SeqCst);
+                            if revision > 1 {
+                                page_gate.wait_for(|value| *value).await.unwrap();
+                            }
+                            Json(DirectoryPage {
+                                watermark: Revision(revision),
+                                reference_at: UNIX_EPOCH,
+                                directory: root_entry,
+                                children: vec![selected],
+                                next: None,
+                                previous: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/query",
+                post({
+                    let latest = latest.clone();
+                    move || {
+                        let latest = latest.clone();
+                        let root_entry = root_entry.clone();
+                        async move {
+                            Json(QueryResult {
+                                watermark: Revision(latest.load(Ordering::SeqCst)),
+                                entries: vec![root_entry],
+                                next: None,
+                            })
+                        }
+                    }
+                }),
+            )
+            .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+            .route(
+                "/v1/stream",
+                get(
+                    move |Query(_): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&StreamEvent::Ready {
+                                        watermark: Revision(1),
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            let mut gate = gate;
+                            gate.wait_for(|value| *value).await.unwrap();
+                            latest.store(3, Ordering::SeqCst);
+                            socket.send(Message::Text(remove.into())).await.unwrap();
+                            if let Some(Ok(Message::Text(ack))) = socket.recv().await {
+                                messages.send(ack.to_string()).unwrap();
+                            }
+                            stream_gate.wait_for(|value| *value).await.unwrap();
+                            socket.send(Message::Text(restore.into())).await.unwrap();
+                            if let Some(Ok(Message::Text(ack))) = socket.recv().await {
+                                messages.send(ack.to_string()).unwrap();
+                            }
+                            std::future::pending::<()>().await;
+                        })
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let feed = PagedFeed::start(
+            Client::new(&endpoint, None, None).unwrap(),
+            DirectoryRequest {
+                root,
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let mut feed_view = feed.view.clone();
+        let initial = time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = feed_view.borrow_and_update().clone();
+                if view
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.page.watermark == Revision(1))
+                {
+                    break view;
+                }
+                feed_view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let mut map = app(Arc::new(initial.frame.as_ref().unwrap().snapshot.clone()));
+        map.state.select(crate::map::TileId::Entry(id));
+        let area = Rect::new(0, 0, 80, 24);
+        map.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        map.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+            .unwrap();
+        let viewport = map.state.viewport();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            paged_view: initial,
+            ..Workspace::default()
+        };
+        let mut map = Some(map);
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        start.send(true).unwrap();
+        let ack2 = time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let applied2 = feed_view.borrow().clone();
+        assert_eq!(applied2.observed, Some(Revision(2)));
+        assert!(
+            applied2
+                .identity_changes
+                .iter()
+                .any(|change| change.id == id && change.disappeared)
+        );
+        continue_stream.send(true).unwrap();
+        let ack3 = time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [ack2.as_str(), ack3.as_str()],
+            ["{\"ack\":2}", "{\"ack\":3}"]
+        );
+        let next = time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = feed_view.borrow_and_update().clone();
+                if view.observed == Some(Revision(3)) && !view.identity_changes.is_empty() {
+                    break view;
+                }
+                feed_view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(next.frame.as_ref().unwrap().page.watermark, Revision(1));
+        accept_paged_view(
+            &mut workspace,
+            &mut map,
+            &mut live,
+            next.clone(),
+            "map",
+            &mut dirty,
+        )
+        .unwrap();
+        let app = map.as_mut().unwrap();
+        assert_ne!(app.state.selection(), Some(crate::map::TileId::Entry(id)));
+        assert!(app.help.is_open());
+        assert_eq!(app.state.viewport(), viewport);
+        app.state.select(crate::map::TileId::Entry(id));
+        accept_paged_view(&mut workspace, &mut map, &mut live, next, "map", &mut dirty).unwrap();
+        assert_ne!(
+            map.as_ref().unwrap().state.selection(),
+            Some(crate::map::TileId::Entry(id))
+        );
+        page_release.send(true).unwrap();
+        server.abort();
+    }
+
     fn draw(map: &mut MapApp<'_, TerminalMapSource>) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
         terminal
