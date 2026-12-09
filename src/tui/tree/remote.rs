@@ -272,7 +272,8 @@ impl RemoteTree {
     }
 
     fn invalid_entry(&self, id: EntryId) -> bool {
-        self.invalidated.contains_key(&id)
+        self.invalidated.values().any(Option::is_none)
+            || self.invalidated.contains_key(&id)
             || self.entries.get(&id).is_some_and(|entry| {
                 self.invalidated.values().any(|path| {
                     path.as_ref()
@@ -282,8 +283,9 @@ impl RemoteTree {
     }
 
     /// Keep stale rows visible but prevent their selection until a newer
-    /// revision is installed. Returns false if the browse root is invalid or
-    /// the bounded invalidation set is full; the host must then block actions.
+    /// revision is installed. Returns false if an invalidated path is unknown,
+    /// the browse root is invalid, or the bounded invalidation set is full; the
+    /// host must then block actions and rebuild the view.
     pub fn invalidate_identities(&mut self, changes: &[IdentityChange]) -> bool {
         for change in changes
             .iter()
@@ -297,6 +299,7 @@ impl RemoteTree {
                 self.entries.get(&change.id).map(|entry| entry.path.clone()),
             );
         }
+        let unknown_path = self.invalidated.values().any(Option::is_none);
         if !self.invalidated.is_empty() {
             // Saved identities do not include IDs; an evicted stale item may
             // otherwise be restored after the barrier is cleared.
@@ -305,7 +308,7 @@ impl RemoteTree {
             self.saved_revision = None;
             self.before_search_restoration = None;
             self.before_search_revision = None;
-            let unknown_path = self.invalidated.values().any(Option::is_none);
+            self.recursive.clear();
             let stale: Vec<_> = self
                 .expanded
                 .iter()
@@ -316,7 +319,7 @@ impl RemoteTree {
                 self.expanded.remove(&id);
             }
         }
-        if self.invalid_entry(self.root) {
+        if unknown_path || self.invalid_entry(self.root) {
             return false;
         }
         while self.invalid_entry(self.selected) {
@@ -459,6 +462,22 @@ impl RemoteTree {
             .flat_map(|state| state.members.iter().copied())
             .chain([self.root])
             .collect();
+        if self.search_only.contains(&self.selected) && !active.contains(&self.selected) {
+            let mut parent = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent);
+            let mut seen = BTreeSet::new();
+            self.selected = loop {
+                let Some(id) = parent.filter(|id| seen.insert(*id)) else {
+                    break self.root;
+                };
+                if active.contains(&id) && !self.invalid_entry(id) {
+                    break id;
+                }
+                parent = self.entries.get(&id).and_then(|entry| entry.parent);
+            };
+        }
         for id in std::mem::take(&mut self.search_only) {
             if !active.contains(&id) {
                 self.entries.remove(&id);
@@ -930,7 +949,8 @@ impl RemoteTree {
         request: &DirectoryFetch,
         page: DirectoryResult,
     ) -> Result<(), FetchError> {
-        if request.generation != self.generation
+        if self.invalid_entry(request.directory)
+            || request.generation != self.generation
             || request.revision != self.revision
             || request.root != self.source_root
             || page.revision != self.revision
