@@ -91,7 +91,9 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
     let root = snapshot.root().clone();
     let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
     let old = tree.pending_requests().pop().unwrap();
+    assert!(tree.request_is_current(&old));
     tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    assert!(!tree.request_is_current(&old));
     assert_eq!(
         tree.accept_page(
             &old,
@@ -107,6 +109,7 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
         Err(FetchError::Stale)
     );
     let request = tree.pending_requests().pop().unwrap();
+    assert!(tree.request_is_current(&request));
     let child = snapshot
         .entries()
         .find(|entry| entry.parent == Some(root.id))
@@ -128,6 +131,7 @@ fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
     );
     assert!(matches!(tree.visible()[1], RemoteRow::Loading { .. }));
     tree.fail_request(&request);
+    assert!(!tree.request_is_current(&request));
     assert!(tree.directory_failed(request.directory));
     assert!(tree.pending_requests().is_empty());
     tree.retry_directory(request.directory);

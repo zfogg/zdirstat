@@ -538,6 +538,19 @@ impl RemoteTree {
         requests
     }
 
+    /// Whether a queued request can still affect the displayed tree.
+    pub fn request_is_current(&self, request: &DirectoryFetch) -> bool {
+        request.generation == self.generation
+            && request.revision == self.revision
+            && request.root == self.source_root
+            && self.query.text.is_empty()
+            && self.expanded.contains(&request.directory)
+            && self.children.get(&request.directory).is_some_and(|state| {
+                state.requested.as_ref() == Some(request)
+                    && state.navigation_origin.is_none_or(|id| id == self.selected)
+            })
+    }
+
     /// Keep the displayed window and expose a retryable failure.
     pub fn fail_request(&mut self, request: &DirectoryFetch) {
         if let Some(state) = self.children.get_mut(&request.directory)
