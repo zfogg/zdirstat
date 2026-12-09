@@ -1699,12 +1699,12 @@ mod paged_host_races {
             let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
             db.commit(&[scan]).unwrap();
         }
-        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
         }
-        .bind(api)
+        .bind(api.clone())
         .await
         .unwrap();
         let address = bound
@@ -1943,12 +1943,12 @@ mod paged_host_races {
             let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
             db.commit(&[scan]).unwrap();
         }
-        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
         }
-        .bind(api)
+        .bind(api.clone())
         .await
         .unwrap();
         let address = bound
@@ -2051,6 +2051,46 @@ mod paged_host_races {
                 && state.marks == 2
                 && state.tracked == 2
                 && state.quarantined == 0
+        });
+        // Move the same object away and back across two committed revisions.
+        // Its matching current metadata must not repair the old mark.
+        let moved = temp.path().join("temporarily-moved");
+        fs::rename(&marked, &moved).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        wait(&|state| state.quarantined == 1);
+        fs::rename(&moved, &marked).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        let restored = db.commit(&[scan]).unwrap().unwrap();
+        let restored_revision = restored.revision;
+        api.publish(&[restored]).unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&a)
+                && state.revision == Some(restored_revision)
+                && state.quarantined == 1
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events
+            .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&b));
+        events
+            .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&a) && state.quarantined == 1);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            !state.capture_open
+                && state
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("unresolved history"))
         });
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
