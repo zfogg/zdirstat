@@ -284,7 +284,7 @@ mod paged_host_races {
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let feed = PagedFeed::start(
+        let mut feed = PagedFeed::start(
             Client::new(&endpoint, None, None).unwrap(),
             DirectoryRequest {
                 root,
@@ -297,6 +297,7 @@ mod paged_host_races {
             Duration::from_millis(16),
         )
         .unwrap();
+        let _feed_terminal = feed.drive_test_terminal();
         let mut feed_view = feed.view.clone();
         let initial = time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1293,6 +1294,61 @@ mod paged_host_races {
                 .contains("unresolved history")
         );
         assert!(path.exists());
+    }
+
+    #[test]
+    fn moved_mark_is_quarantined_by_the_host_and_not_reactivated() {
+        let source = snapshot(true);
+        let displayed = frame(&source, EntryId(1), 1);
+        let (feed, _, _) = PagedFeed::fixture(request(EntryId(1)));
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(displayed.clone()),
+            paged_view: view(displayed),
+            flags_changed: true,
+            ..Workspace::default()
+        };
+        let mut map = app(source.clone());
+        map.state.select(crate::map::TileId::Entry(EntryId(3)));
+        toggle_path(
+            &mut workspace.selection,
+            &source,
+            EntryId(3),
+            vec!["pinned reason".into()],
+        );
+        sync_paged_interests(&mut workspace, &map);
+        assert_eq!(workspace.mark_evidence.len(), 1);
+        assert!(workspace.quarantined_marks.is_empty());
+        workspace.flags_changed = false;
+        workspace.paged_view.identity_changes.push(
+            super::super::super::paged_projection::IdentityChange {
+                id: EntryId(3),
+                disappeared: false,
+                replaced: false,
+                moved: true,
+                unresolved: false,
+            },
+        );
+        sync_paged_interests(&mut workspace, &map);
+        assert_eq!(workspace.quarantined_marks.len(), 1);
+        workspace.paged_view.identity_changes.clear();
+        sync_paged_interests(&mut workspace, &map);
+        assert!(workspace.mark_evidence.is_empty());
+        assert_eq!(
+            workspace.selection.filesystem()[0].reasons(),
+            &["pinned reason"]
+        );
+        workspace
+            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        assert!(workspace.indexed_capture.is_none());
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .unwrap()
+                .contains("unresolved history")
+        );
     }
 
     #[test]
