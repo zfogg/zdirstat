@@ -1534,7 +1534,15 @@ fn event_loop_inner<R: FrameSource>(
                                 slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
                             }
                         };
-                        let generation = worker.request_window(request);
+                        let generation = if !current && same_scope {
+                            if let Some(preferred) = navigation.preferred.clone() {
+                                worker.request_window_preserving_focus(request, preferred)
+                            } else {
+                                worker.request_window(request)
+                            }
+                        } else {
+                            worker.request_window(request)
+                        };
                         workspace.type_pending = Some(TypePending {
                             generation,
                             key,
@@ -2352,8 +2360,13 @@ fn event_loop_inner<R: FrameSource>(
                             metric: map.options.metric,
                             filters: Default::default(),
                         };
+                        let backend: Box<dyn query::Backend> = if workspace.paged.is_some() {
+                            Box::new(paged_live::PagedSearchBackend::new(client.clone())?)
+                        } else {
+                            Box::new(query::Managed::new(client.clone())?)
+                        };
                         workspace.search = Some(SearchPane::open(
-                            Box::new(query::Managed::new(client.clone())?),
+                            backend,
                             query,
                             String::new(),
                             50,
