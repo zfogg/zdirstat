@@ -2458,6 +2458,31 @@ fn poll_source_jump<R: FrameSource>(
     workspace.displayed_page = Some(frame.clone());
     workspace.pending_page = None;
     workspace.page_transition = None;
+    workspace.search_seek = None;
+    workspace.search_source = None;
+    workspace.search_revision = None;
+    if !workspace.starts_in_search
+        && let Some(search) = &mut workspace.search
+    {
+        search.suspend_index();
+    }
+    workspace.tree_requests.clear();
+    workspace.tree_page = None;
+    if let Some(search) = workspace.tree_search.take() {
+        search.cancel.store(true, Ordering::Relaxed);
+    }
+    workspace.type_worker = None;
+    workspace.type_pending = None;
+    workspace.type_cursors = None;
+    workspace.type_failed = None;
+    workspace.type_retry = None;
+    workspace.remote_candidates = None;
+    workspace.candidates = None;
+    workspace.candidates_open = false;
+    workspace.selection_current = None;
+    workspace.selection_failed = None;
+    workspace.selection_job = None;
+    workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
     workspace.refresh_probe = None;
     workspace.refresh_page = None;
     workspace.refresh_blocked = None;
