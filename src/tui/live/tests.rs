@@ -62,6 +62,7 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     let root = temp.path().join("root");
     fs::create_dir_all(root.join(".pytest_cache")).unwrap();
     fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    fs::write(root.join(".pytest_cache/item2.pyc"), b"cached").unwrap();
     fs::write(root.join("ordinary.txt"), b"ordinary").unwrap();
     let root = fs::canonicalize(root).unwrap();
     let db = Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -163,32 +164,66 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     .unwrap();
     assert_eq!(selection.filesystem()[0].path(), root.join(".pytest_cache"));
     let source = snapshot.root().clone();
+    let nested_scope = snapshot
+        .entries()
+        .find(|entry| entry.path == root.join(".pytest_cache"))
+        .unwrap()
+        .clone();
     let (category, sorted) = tokio::task::spawn_blocking(move || {
         let backend = crate::tui::paged_live::PagedSearchBackend::new(
-            search_client,
+            search_client.clone(),
             &source,
             &source,
             Revision(1),
         )
         .unwrap();
-        let category = crate::query::Backend::page(
-            &backend,
-            &crate::query::Query {
-                view: crate::query::View::Search,
-                text: "item".into(),
-                scope: Some(source.path.clone()),
-                metric: crate::snapshot::ByteMetric::Apparent,
-                filters: crate::query::Filters {
-                    category: Some("cache".into()),
-                    hidden: true,
-                    ..Default::default()
-                },
+        let query = crate::query::Query {
+            view: crate::query::View::Search,
+            text: "item".into(),
+            scope: Some(source.path.clone()),
+            metric: crate::snapshot::ByteMetric::Apparent,
+            filters: crate::query::Filters {
+                category: Some("cache".into()),
+                hidden: true,
+                ..Default::default()
             },
-            50,
-            None,
-            &|| false,
+        };
+        let category = crate::query::Backend::page(&backend, &query, 1, None, &|| false).unwrap();
+        let cursor = category.next.as_deref().expect("more than one candidate");
+        let second =
+            crate::query::Backend::page(&backend, &query, 1, Some(cursor), &|| false).unwrap();
+        assert_ne!(
+            category.hits[0].indexed.entry.id,
+            second.hits[0].indexed.entry.id
+        );
+        let mut changed = query.clone();
+        changed.text = "other".into();
+        assert!(matches!(
+            crate::query::Backend::page(&backend, &changed, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
+        let other_scope = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client.clone(),
+            &source,
+            &nested_scope,
+            Revision(1),
         )
         .unwrap();
+        assert!(matches!(
+            crate::query::Backend::page(&other_scope, &query, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
+        let newer = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client,
+            &source,
+            &source,
+            Revision(2),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::query::Backend::page(&newer, &query, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
         let sorted = crate::query::Backend::page(
             &backend,
             &crate::query::Query {

@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, thread, time::Duration};
 
+use bincode::Options;
 use opentelemetry::trace::FutureExt;
+use sha2::{Digest, Sha256};
 use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
@@ -60,6 +62,84 @@ pub(super) struct PagedSearchBackend {
     revision: Revision,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CandidateCursor {
+    version: u8,
+    revision: Revision,
+    query: [u8; 32],
+    after: EntryId,
+}
+
+fn candidate_fingerprint(
+    query: &crate::query::Query,
+    scope: &super::candidates::CandidateScope,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(crate::query::fingerprint(query));
+    for entry in [scope.source(), scope.browse()] {
+        let path = entry.path.as_os_str().as_encoded_bytes();
+        hash.update(path.len().to_le_bytes());
+        hash.update(path);
+        hash.update(entry.id.0.to_le_bytes());
+        let identity = format!("{:?}/{:?}/{:?}", entry.kind, entry.object, entry.created_at);
+        hash.update(identity.len().to_le_bytes());
+        hash.update(identity);
+    }
+    hash.finalize().into()
+}
+
+fn decode_candidate_cursor(
+    cursor: &str,
+    revision: Revision,
+    query: [u8; 32],
+) -> Result<EntryId, crate::query::Error> {
+    let text = cursor
+        .strip_prefix("candidate:")
+        .ok_or(crate::query::Error::Invalid(
+            "invalid candidate search cursor",
+        ))?;
+    if text.len() > 512 {
+        return Err(crate::query::Error::Invalid(
+            "invalid candidate search cursor",
+        ));
+    }
+    let bytes = hex::decode(text)
+        .map_err(|_| crate::query::Error::Invalid("invalid candidate search cursor"))?;
+    let cursor: CandidateCursor = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(&bytes)
+        .map_err(|_| crate::query::Error::Invalid("invalid candidate search cursor"))?;
+    if cursor.version != 1 {
+        return Err(crate::query::Error::Invalid(
+            "invalid candidate search cursor",
+        ));
+    }
+    if cursor.revision != revision || cursor.query != query {
+        return Err(crate::query::Error::Restart);
+    }
+    Ok(cursor.after)
+}
+
+fn encode_candidate_cursor(
+    after: EntryId,
+    revision: Revision,
+    query: [u8; 32],
+) -> Result<String, crate::query::Error> {
+    let cursor = CandidateCursor {
+        version: 1,
+        revision,
+        query,
+        after,
+    };
+    let bytes = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .serialize(&cursor)
+        .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
+    Ok(format!("candidate:{}", hex::encode(bytes)))
+}
+
 impl PagedSearchBackend {
     pub fn new(
         client: Client,
@@ -89,16 +169,9 @@ impl PagedSearchBackend {
         cursor: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<crate::query::Page, crate::query::Error> {
+        let fingerprint = candidate_fingerprint(query, &self.scope);
         let after = cursor
-            .map(|cursor| {
-                cursor
-                    .strip_prefix("candidate:")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(EntryId)
-                    .ok_or(crate::query::Error::Invalid(
-                        "invalid candidate search cursor",
-                    ))
-            })
+            .map(|cursor| decode_candidate_cursor(cursor, self.revision, fingerprint))
             .transpose()?;
         let mut worker = self
             .candidate_worker
@@ -143,7 +216,11 @@ impl PagedSearchBackend {
                             revision: self.revision,
                             reference_at: window.reference_at,
                             hits: window.page.hits.into_iter().map(|row| row.hit).collect(),
-                            next: window.page.next.map(|id| format!("candidate:{}", id.0)),
+                            next: window
+                                .page
+                                .next
+                                .map(|id| encode_candidate_cursor(id, self.revision, fingerprint))
+                                .transpose()?,
                         })
                     }
                     super::candidates::CandidateOutcome::Search(Err(

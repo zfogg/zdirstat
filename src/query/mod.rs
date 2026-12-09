@@ -720,7 +720,7 @@ fn decode_cursor(text: &str, digest: [u8; 32]) -> Result<Cursor, Error> {
     Ok(cursor)
 }
 
-fn fingerprint(query: &Query) -> [u8; 32] {
+pub(crate) fn fingerprint(query: &Query) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(format!(
         "{:?}/{:?}/{:?}",
