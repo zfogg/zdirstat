@@ -1,14 +1,106 @@
-use std::{collections::BTreeMap, io, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
-    api::{Client, DirectoryPage, DirectoryRequest, Query, QueryRequest, StreamEvent},
+    api::{
+        Client, DirectoryPage, DirectoryRequest, DirectorySort, Query, QueryRequest,
+        ScopedSearchRequest, SortedDirectoryRequest, StreamEvent,
+    },
     index::{IndexedEntry, Revision},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
 };
 
-use super::FrameError;
+use super::{
+    FrameError,
+    tree::{
+        TreeSort,
+        remote::{DirectoryFetch, DirectoryResult, SearchFetch},
+    },
+};
+
+/// Resolve a tree page without accepting a response from another generation.
+/// The tree checks generation and directory identity when it installs it.
+pub(super) async fn tree_directory(
+    client: &Client,
+    request: &DirectoryFetch,
+) -> Result<DirectoryResult, FrameError> {
+    let sort = match request.sort {
+        TreeSort::Name => DirectorySort::Name,
+        TreeSort::Size => DirectorySort::Size,
+        TreeSort::Modified => DirectorySort::Modified,
+        TreeSort::Created => DirectorySort::Created,
+    };
+    let page = client
+        .sorted_directory(&SortedDirectoryRequest {
+            root: request.root.clone(),
+            directory: request.directory,
+            watermark: request.revision,
+            sort,
+            metric: request.metric,
+            after: request.after,
+            before: None,
+            last: false,
+            limit: request.limit,
+        })
+        .await?;
+    if page.watermark != request.revision {
+        return Err("tree page revision changed".into());
+    }
+    Ok(DirectoryResult {
+        revision: page.watermark,
+        directory: page.directory.entry,
+        children: page.children.into_iter().map(|item| item.entry).collect(),
+        next: page.next,
+    })
+}
+
+/// Read all result pages before replacing the tree's visible search result.
+pub(super) async fn tree_search(
+    client: &Client,
+    request: &SearchFetch,
+) -> Result<Vec<Vec<crate::snapshot::Entry>>, FrameError> {
+    let mut filters = crate::query::Filters::default();
+    filters.pattern = request.query.pattern;
+    let mut query = ScopedSearchRequest {
+        root: request.root.clone(),
+        browse_id: request.browse,
+        watermark: request.revision,
+        query: crate::query::Query {
+            view: crate::query::View::Search,
+            text: request.query.text.clone(),
+            scope: None,
+            metric: crate::snapshot::ByteMetric::Apparent,
+            filters,
+        },
+        cursor: None,
+        limit: 256,
+    };
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    loop {
+        let page = client.scoped_search(&query).await?;
+        if page.revision != request.revision {
+            return Err("tree search revision changed".into());
+        }
+        for hit in page.hits {
+            let mut ancestry: Vec<_> = hit.ancestry.into_iter().map(|item| item.entry).collect();
+            ancestry.reverse();
+            paths.push(ancestry);
+        }
+        match page.next {
+            None => return Ok(paths),
+            Some(next) if seen.insert(next.clone()) => query.cursor = Some(next),
+            Some(_) => return Err("tree search repeated its cursor".into()),
+        }
+    }
+}
 
 /// One directory page and its ancestry, read at the same global watermark.
 pub(super) struct PagedSnapshot {

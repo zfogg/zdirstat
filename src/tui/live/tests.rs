@@ -143,6 +143,40 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(first.page.children.len(), 256);
     assert_eq!(first.snapshot.root().path, root);
     assert_eq!(first.snapshot.children(nested).count(), 256);
+    let tree_request = crate::tui::tree::remote::DirectoryFetch {
+        generation: 1,
+        revision: first.page.watermark,
+        root: root.clone(),
+        directory: nested,
+        after: None,
+        sort: crate::tui::tree::TreeSort::Name,
+        metric: crate::snapshot::ByteMetric::Apparent,
+        limit: 256,
+    };
+    let tree_page = paged_live::tree_directory(&client, &tree_request)
+        .await
+        .unwrap();
+    assert_eq!(tree_page.children.len(), 256);
+    assert!(tree_page.next.is_some());
+    let search_request = crate::tui::tree::remote::SearchFetch {
+        generation: 1,
+        revision: first.page.watermark,
+        root: root.clone(),
+        browse: nested,
+        query: crate::tui::tree::TreeQuery {
+            text: "file-".into(),
+            pattern: false,
+        },
+    };
+    let matches = paged_live::tree_search(&client, &search_request)
+        .await
+        .unwrap();
+    assert_eq!(matches.len(), 257);
+    assert!(
+        matches
+            .iter()
+            .all(|chain| chain.first().unwrap().id == nested)
+    );
     request.after = first.page.next;
     request.watermark = Some(first.page.watermark);
     let last_request = request.clone();
@@ -179,6 +213,16 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(
+        paged_live::tree_search(&client, &search_request)
+            .await
+            .is_err()
+    );
+    assert!(
+        paged_live::tree_directory(&client, &tree_request)
+            .await
+            .is_err()
+    );
     assert!(updated.page.watermark.0 > last.page.watermark.0);
     assert_eq!(updated.snapshot.root().path, root);
     assert_eq!(updated.snapshot.children(nested).count(), 2);
