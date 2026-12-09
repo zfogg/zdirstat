@@ -208,6 +208,14 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
+        &[
+            "--tui",
+            "--indexed",
+            "--trust-local-cleanup-root",
+            ".",
+            "--trust-local-cleanup-root",
+            "other",
+        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
