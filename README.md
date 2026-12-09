@@ -37,6 +37,8 @@ The biggest directory is often the one you need to keep. zdirstat should also su
 
 If a build directory can be removed as a unit, show it once. If an ordinary project directory contains a mix of build output and source files, show the matching items inside it. Inspect the evidence and flag what you want to delete. Review the selection before anything is removed.
 
+Run `zdirstat --candidates PATH` for a read-only filesystem report. Use `--expand-candidates` to inspect grouped paths or repeat `--flag-candidate PATH` for a combined reclaim estimate. [Rules, thresholds and index access](docs/filesystem-candidates.md)
+
 Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
 
 Docker images, containers, and volumes should have enough context to tell whether a running or stopped container still needs them.

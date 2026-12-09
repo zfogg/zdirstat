@@ -24,6 +24,7 @@ use zdirstat::{
 };
 
 mod api_cli;
+mod candidate_cli;
 mod config_cli;
 mod daemon_cli;
 mod local_input;
@@ -112,8 +113,9 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
+        .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --volumes [--tui] [--disk-image PATH]")
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -461,6 +463,12 @@ fn main() -> ExitCode {
         .get_one::<PathBuf>("path")
         .or_else(|| options.get_one::<PathBuf>("scan"))
         .map_or_else(|| Path::new("."), PathBuf::as_path);
+    if options.get_flag("candidates") {
+        let result =
+            candidate_cli::report(options, root, |snapshot| report_scan(snapshot, appearance))
+                .and_then(|report| candidate_cli::write(options, &report, &mut stdout.lock()));
+        return finish(result, appearance);
+    }
     let metric = match options.get_one::<String>("metric").map(String::as_str) {
         Some("apparent") => ByteMetric::Apparent,
         _ => ByteMetric::Allocated,

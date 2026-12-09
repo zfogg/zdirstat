@@ -163,6 +163,9 @@ pub(super) fn watermark(connection: &Connection) -> Result<Revision, Error> {
 pub(super) fn read(path: &Path) -> Result<Read, Error> {
     let connection = connect(path, false, false)?;
     connection.execute_batch("BEGIN")?;
+    if !matches!(schema_version(&connection)?, 1 | VERSION) {
+        return Err(Error::Invalid("unsupported index schema version"));
+    }
     let watermark = watermark(&connection)?;
     Ok(Read {
         connection,
@@ -823,6 +826,15 @@ impl Read {
     }
 
     pub fn snapshot(&self, root: &Path) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_with(root, |_| Ok(()))
+    }
+
+    /// Inspect link evidence while building the same pinned snapshot used by the map.
+    pub(crate) fn snapshot_with(
+        &self,
+        root: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
         let root = NativePath::new(&normalized(root)?);
         let Some(entry) = by_path(&self.connection, &root, &root)? else {
             return Ok(None);
@@ -859,9 +871,16 @@ impl Read {
             issues.retain(|issue| !issue.path.starts_with(&scan.path));
             issues.extend(scan.scan.issues);
         }
-        let entries = root_records(&self.connection, &root)?
-            .into_iter()
-            .map(|record| Ok(record.indexed()?.entry))
+        let mut records = self
+            .connection
+            .prepare_cached("SELECT id,path,parent,data FROM entries WHERE root=? ORDER BY id")?;
+        let entries = records
+            .query_map([&root.0], Record::from_row)?
+            .map(|row| {
+                let indexed = record(row?)?.indexed()?;
+                inspect(&indexed)?;
+                Ok(indexed.entry)
+            })
             .collect::<Result<Vec<_>, Error>>()?;
         Snapshot::new(
             entry.id,
@@ -877,6 +896,10 @@ impl Read {
     /// Current branch reports in overlay order, from earliest to latest scan.
     pub fn completed_subtree_scans(&self, root: &Path) -> Result<Vec<CompletedSubtreeScan>, Error> {
         let root = NativePath::new(&normalized(root)?);
+        // Version 1 stored only full-root scan reports.
+        if schema_version(&self.connection)? == 1 {
+            return Ok(Vec::new());
+        }
         let mut scoped = self.connection.prepare(
             "SELECT s.entry,s.path,s.scan FROM subtree_scans s JOIN entries e ON e.id=s.entry
              WHERE s.root=? AND s.path=e.path ORDER BY s.entry",
@@ -988,6 +1011,19 @@ mod tests {
             )
             .unwrap();
         drop(connection);
+        {
+            use crate::candidates::{Report, Rules};
+
+            let read = Index::read_existing(&database).unwrap();
+            let rules = Rules {
+                large_bytes: 1,
+                ..Rules::default()
+            };
+            let candidates = Report::from_index(&read, &root, &rules).unwrap().unwrap();
+            assert_eq!(candidates.revision, Some(original.revision));
+            assert_eq!(candidates.candidates().len(), 2);
+            assert_eq!(schema_version(&read.connection).unwrap(), 1);
+        }
         let migrated = Index::open(&database).unwrap();
         let read = migrated.read().unwrap();
         assert_eq!(read.watermark(), original.revision);
