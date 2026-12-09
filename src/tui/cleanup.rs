@@ -575,6 +575,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    #[cfg(test)]
+    pub(super) fn plan(&self) -> &CleanupPlan {
+        self.view.as_ref().and_then(|view| view.plan()).unwrap()
+    }
+
     pub fn open(
         selection: CleanupSelection,
         snapshot: Option<Arc<Snapshot>>,
