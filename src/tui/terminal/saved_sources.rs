@@ -96,7 +96,9 @@ impl SavedSource {
         if self.invalidated {
             return Err(ReturnError::Missing);
         }
-        if self.frame.request.root != self.frame.snapshot.root().path {
+        if self.frame.request.root != self.frame.snapshot.root().path
+            || self.frame.page.directory.entry.id != self.state.root()
+        {
             return Err(ReturnError::WrongSource);
         }
         if self.unresolved_marks > 0 && !self.unresolved_quarantined {
