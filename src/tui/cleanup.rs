@@ -24,10 +24,12 @@ use crate::{
     docker::{DockerEngine, DockerInventory, DockerObject},
     index::Revision,
     map::{Glyphs, StyleRole, escape_label},
+    operation_metrics::{Count, InFlight, Size},
     palette::TerminalPalette,
     query,
     scan::NativeSnapshotProvider,
     snapshot::{Bytes, EntryId, Snapshot},
+    telemetry::{self, Context as TraceContext, KeyValue, Outcome as TraceOutcome, Severity},
 };
 
 use super::{
@@ -36,6 +38,16 @@ use super::{
     input::{Action, Context, Input, ShortcutHelp},
     widgets::path_header,
 };
+
+static REVIEW_TARGETS: Size = Size::new("zdirstat.tui.review.targets", "{target}");
+static REVIEW_ACTIVE: InFlight = InFlight::new("zdirstat.tui.review.jobs.active", "{job}");
+static REVIEW_ACTIONS: Count = Count::new("zdirstat.tui.review.actions", "{action}");
+
+fn review_action(action: &'static str) {
+    if telemetry::enabled() {
+        REVIEW_ACTIONS.add(1, &[KeyValue::new("review.action", action)]);
+    }
+}
 
 pub(super) fn toggle_path(
     selection: &mut CleanupSelection,
@@ -570,10 +582,32 @@ impl Review {
     ) -> io::Result<Self> {
         let source = snapshot.clone();
         let mode = explicit_mode.unwrap_or(CleanupMode::Trash);
-        let work = Job::start(move || match (&source, local) {
-            (Some(source), false) => selection.preview_indexed(source, mode),
-            _ => selection.plan(source.as_deref(), mode),
+        let parent = TraceContext::current();
+        let work = Job::start(move || {
+            let origin = match (&source, local) {
+                (Some(_), true) => "local",
+                (Some(_), false) => "indexed",
+                (None, _) => "provider",
+            };
+            let operation = telemetry::operation_with_parent("tui.review.plan", &parent);
+            operation.attribute("review.source", origin);
+            let attached = operation.attach();
+            let _active = REVIEW_ACTIVE.enter();
+            let plan = match (&source, local) {
+                (Some(source), false) => selection.preview_indexed(source, mode),
+                _ => selection.plan(source.as_deref(), mode),
+            };
+            if telemetry::enabled() {
+                REVIEW_TARGETS.record(
+                    plan.rows().len() as u64,
+                    &[KeyValue::new("review.source", origin)],
+                );
+            }
+            drop(attached);
+            operation.finish(TraceOutcome::Success);
+            plan
         })?;
+        review_action("opened");
         Ok(Self {
             snapshot,
             index,
@@ -674,17 +708,28 @@ impl Review {
             self.input.clear();
         }
         match (&self.state, &mut self.view) {
-            (ReviewState::Planning(_), _) if matches!(event, Event::Key(key) if self.input.resolve(*key, context) == Some(Action::Escape)) => {
+            (ReviewState::Planning(_), _) if matches!(event, Event::Key(key) if self.input.resolve(*key, context) == Some(Action::Escape)) =>
+            {
+                review_action("closed");
                 Ok(Outcome::Quit)
             }
             (ReviewState::Ready, Some(view)) => Ok(match view.event(&mut self.input, event) {
                 ReviewEvent::Wait => Outcome::Wait,
                 ReviewEvent::Redraw => Outcome::Redraw,
-                ReviewEvent::Close => Outcome::Quit,
+                ReviewEvent::Close => {
+                    review_action("closed");
+                    Outcome::Quit
+                }
                 ReviewEvent::Confirmed(confirmed) => {
+                    review_action("confirmed");
+                    let parent = TraceContext::current();
                     let source = self.snapshot.clone();
                     let index = self.index.clone();
                     self.state = ReviewState::Executing(Job::start(move || {
+                        let operation =
+                            telemetry::operation_with_parent("tui.review.execute", &parent);
+                        let attached = operation.attach();
+                        let _active = REVIEW_ACTIVE.enter();
                         let mut refreshed = None;
                         let mut pending = Vec::new();
                         let report = confirmed.execute(&DockerEngine::default(), |root: &Path| {
@@ -716,6 +761,26 @@ impl Review {
                             refreshed = Some(Arc::new(scanned.map_err(|error| error.to_string())?));
                             reconciled?;
                             Ok(())
+                        });
+                        let failed = report.refresh.iter().any(|refresh| refresh.error.is_some())
+                            || report
+                                .items
+                                .iter()
+                                .any(|item| matches!(item.outcome, CleanupOutcome::Failed(_)));
+                        let disposition = if failed {
+                            "failed"
+                        } else if !pending.is_empty() {
+                            "pending"
+                        } else {
+                            "complete"
+                        };
+                        operation.attribute("review.disposition", disposition);
+                        operation.event(Severity::Info, "tui.review.completed", &[]);
+                        drop(attached);
+                        operation.finish(if failed {
+                            TraceOutcome::Error
+                        } else {
+                            TraceOutcome::Success
                         });
                         Execution {
                             results: report,

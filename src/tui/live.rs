@@ -7,15 +7,20 @@ use std::{
     time::Duration,
 };
 
+use opentelemetry::trace::FutureExt;
 use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
     api::{Client, Error, Progress, RefreshPhase, RefreshReply, SnapshotResponse, StreamEvent},
     index::{Commit, CompletedScan, CompletedSubtreeScan, EntryDelta, Revision, RootDelta},
     snapshot::{ByteAttribution, Coverage, Entry, EntryId, EntryKind, Snapshot, SnapshotTimes},
+    telemetry::{self, Context, Outcome},
 };
 
+use self::metrics::Recovery;
 use super::FrameError;
+
+mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
 const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
@@ -49,15 +54,19 @@ impl LiveFeed {
         let (updates, view) = watch::channel(LiveView::default());
         let (stop, mut stopped) = watch::channel(());
         let runtime = Builder::new_current_thread().enable_all().build()?;
+        let parent = Context::current();
         let worker = thread::Builder::new()
             .name("zdirstat-live".into())
             .spawn(move || {
+                let operation = telemetry::operation_with_parent("tui.live.follow", &parent);
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped.changed() => {}
                         _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates) => {}
                     }
-                });
+                }.with_context(operation.context().clone()));
+                metrics::connected(false);
+                operation.finish(Outcome::Success);
             })?;
         Ok(Self {
             view,
@@ -88,26 +97,20 @@ async fn follow(
     let mut replica = Replica::default();
     let mut needs_snapshot = true;
     let mut next_materialize = time::Instant::now();
+    let mut first_snapshot = Some(time::Instant::now());
+    let mut disconnected_at = None;
+    metrics::connected(false);
     'connect: loop {
         if needs_snapshot {
-            let response = match client.snapshot(&root).await {
-                Err(Error::Response { status, code, .. })
-                    if canonical != root && (status == 404 || code == "invalid_request") =>
-                {
-                    match client.snapshot(&canonical).await {
-                        Ok(response) => {
-                            root.clone_from(&canonical);
-                            Ok(response)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                response => response,
-            };
-            match response
+            let operation = telemetry::operation("tui.live.snapshot");
+            let response = fetch_snapshot(&client, &mut root, &canonical)
+                .with_context(operation.context().clone())
+                .await;
+            let result = response
                 .map_err(FrameError::from)
-                .and_then(|response| replica.reset(&root, response))
-            {
+                .and_then(|response| replica.reset(&root, response));
+            operation.finish_result(&result);
+            match result {
                 Ok(()) => {
                     needs_snapshot = false;
                     state = LiveView {
@@ -115,20 +118,42 @@ async fn follow(
                         catching_up: true,
                         ..LiveView::default()
                     };
+                    if replica.snapshot.is_some() {
+                        metrics::snapshot(replica.entries.len(), "http");
+                    }
                     replica.publish(&mut state, &updates);
+                    observe_view(&state, &replica, &mut first_snapshot);
                 }
                 Err(error) => {
-                    disconnected(&mut state, &updates, error.to_string());
+                    disconnected(
+                        &mut state,
+                        &updates,
+                        &mut disconnected_at,
+                        Recovery::SnapshotFailure,
+                        error.to_string(),
+                    );
                     time::sleep(RETRY).await;
                     continue;
                 }
             }
         }
 
-        let mut stream = match client.subscribe(replica.revision).await {
+        let operation = telemetry::operation("tui.live.subscribe");
+        let subscribed = client
+            .subscribe(replica.revision)
+            .with_context(operation.context().clone())
+            .await;
+        operation.finish_result(&subscribed);
+        let mut stream = match subscribed {
             Ok(stream) => stream,
             Err(error) => {
-                disconnected(&mut state, &updates, error.to_string());
+                disconnected(
+                    &mut state,
+                    &updates,
+                    &mut disconnected_at,
+                    Recovery::SubscribeFailure,
+                    error.to_string(),
+                );
                 time::sleep(RETRY).await;
                 continue;
             }
@@ -154,29 +179,34 @@ async fn follow(
                     reply = &mut refresh, if !admitted => {
                         admitted = true;
                         match reply {
-                        Ok(()) => {}
-                        Err(Error::Response { message, .. }) => {
-                            state.refresh_problem = Some(message);
-                        }
+                            Ok(()) => {}
+                            Err(Error::Response { message, .. }) => state.refresh_problem = Some(message),
                             Err(error) => {
-                                disconnected(&mut state, &updates, error.to_string());
+                                disconnected(&mut state, &updates, &mut disconnected_at, Recovery::RefreshFailure, error.to_string());
                                 needs_snapshot = false;
                                 time::sleep(RETRY).await;
                                 continue 'connect;
                             }
                         }
-                    state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
+                        state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
                         replica.publish(&mut state, &updates);
                     }
                     _ = time::sleep_until(next_materialize), if replica.dirty => {
-                        if let Err(error) = replica.materialize() {
-                            disconnected(&mut state, &updates, error.to_string());
+                        let started = time::Instant::now();
+                        let result = replica.materialize();
+                        metrics::materialized(started.elapsed(), result.is_ok());
+                        if let Err(error) = result {
+                            disconnected(&mut state, &updates, &mut disconnected_at, Recovery::MaterializeFailure, error.to_string());
                             needs_snapshot = true;
                             continue 'connect;
                         }
+                        if replica.snapshot.is_some() {
+                            metrics::snapshot(replica.entries.len(), "stream");
+                        }
                         next_materialize = time::Instant::now() + interval;
-                    state.catching_up = !admitted || replica.revision.0 < replay_to.0;
+                        state.catching_up = !admitted || replica.revision.0 < replay_to.0;
                         replica.publish(&mut state, &updates);
+                        observe_view(&state, &replica, &mut first_snapshot);
                     }
                     result = &mut event => break result,
                 }
@@ -186,13 +216,34 @@ async fn follow(
                     replay_to = watermark;
                     state.connected = true;
                     state.problem = None;
+                    metrics::connected(true);
+                    if let Some(started) = disconnected_at.take() {
+                        metrics::reconnected(started.elapsed());
+                    }
                 }
                 Ok(StreamEvent::Progress { roots }) => {
                     state.progress = roots.into_iter().find(|progress| progress.root == root);
                 }
                 Ok(StreamEvent::Commit { commit }) => {
-                    if let Err(error) = replica.apply(&root, commit) {
-                        disconnected(&mut state, &updates, error.to_string());
+                    let measurement = telemetry::enabled().then(|| {
+                        let entries = commit
+                            .roots
+                            .iter()
+                            .find(|delta| delta.root == root)
+                            .map(|delta| delta.entries.len());
+                        (time::Instant::now(), entries)
+                    });
+                    let result = replica.apply(&root, commit);
+                    if let Some((started, entries)) = measurement {
+                        metrics::applied(entries, started.elapsed(), result.is_ok());
+                    }
+                    if let Err(error) = result {
+                        disconnected(
+                            &mut state,
+                            &updates,
+                            Recovery::InvalidCommit,
+                            error.to_string(),
+                        );
                         needs_snapshot = true;
                         break;
                     }
@@ -201,25 +252,69 @@ async fn follow(
                     disconnected(
                         &mut state,
                         &updates,
+                        &mut disconnected_at,
+                        Recovery::StreamGap,
                         "Stream gap. Reloading the indexed snapshot…".into(),
                     );
                     needs_snapshot = true;
                     break;
                 }
                 Err(error) => {
-                    disconnected(&mut state, &updates, error.to_string());
+                    disconnected(
+                        &mut state,
+                        &updates,
+                        &mut disconnected_at,
+                        Recovery::StreamClosed,
+                        error.to_string(),
+                    );
                     needs_snapshot = false;
                     break;
                 }
             }
             state.catching_up = !admitted || replica.dirty || replica.revision.0 < replay_to.0;
             replica.publish(&mut state, &updates);
+            metrics::watermarks(replica.revision, state.revision);
         }
         time::sleep(RETRY).await;
     }
 }
 
-fn disconnected(state: &mut LiveView, updates: &watch::Sender<LiveView>, problem: String) {
+async fn fetch_snapshot(
+    client: &Client,
+    root: &mut PathBuf,
+    canonical: &Path,
+) -> Result<SnapshotResponse, Error> {
+    match client.snapshot(root).await {
+        Err(Error::Response { status, code, .. })
+            if canonical != root.as_path() && (status == 404 || code == "invalid_request") =>
+        {
+            let response = client.snapshot(canonical).await?;
+            canonical.clone_into(root);
+            Ok(response)
+        }
+        response => response,
+    }
+}
+
+fn observe_view(state: &LiveView, replica: &Replica, first: &mut Option<time::Instant>) {
+    metrics::watermarks(replica.revision, state.revision);
+    if state.snapshot.is_some()
+        && let Some(started) = first.take()
+    {
+        metrics::first_snapshot(started.elapsed());
+    }
+}
+
+fn disconnected(
+    state: &mut LiveView,
+    updates: &watch::Sender<LiveView>,
+    disconnected_at: &mut Option<time::Instant>,
+    reason: Recovery,
+    problem: String,
+) {
+    let transition = disconnected_at.is_none();
+    disconnected_at.get_or_insert_with(time::Instant::now);
+    metrics::recovery(reason, transition);
     state.connected = false;
     state.progress = None;
     state.refresh_problem = None;
