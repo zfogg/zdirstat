@@ -468,28 +468,43 @@ impl RemoteTree {
                 }
             }
         }
-        let retained: BTreeSet<_> = self
-            .children
-            .values()
-            .flat_map(|state| state.members.iter().copied())
-            .chain([self.root])
-            .collect();
-        let existing = self
-            .entries
-            .keys()
-            .filter(|id| !self.search_only.contains(id) || retained.contains(id))
-            .count();
-        let additional = entries
-            .keys()
-            .filter(|id| {
-                !self.entries.contains_key(id)
-                    || self.search_only.contains(id) && !retained.contains(id)
-            })
-            .count();
-        if existing.saturating_add(additional) > MAX_CACHED_ENTRIES {
-            self.fail_search(request);
-            self.search_capacity = true;
-            return Err(FetchError::Capacity);
+        let mut protected = BTreeSet::new();
+        let mut cursor = Some(self.selected);
+        while let Some(id) = cursor {
+            if !protected.insert(id) {
+                break;
+            }
+            cursor = self.entries.get(&id).and_then(|entry| entry.parent);
+        }
+        loop {
+            let retained: BTreeSet<_> = self
+                .children
+                .values()
+                .flat_map(|state| state.members.iter().copied())
+                .chain([self.root])
+                .collect();
+            let existing = self
+                .entries
+                .keys()
+                .filter(|id| !self.search_only.contains(id) || retained.contains(id))
+                .count();
+            let additional = entries
+                .keys()
+                .filter(|id| {
+                    !self.entries.contains_key(id)
+                        || self.search_only.contains(id) && !retained.contains(id)
+                })
+                .count();
+            if existing.saturating_add(additional) <= MAX_CACHED_ENTRIES {
+                break;
+            }
+            if !self.evict_offscreen_window(&protected)
+                && !self.compact_ancestor_window(&protected, self.selected)
+            {
+                self.fail_search(request);
+                self.search_capacity = true;
+                return Err(FetchError::Capacity);
+            }
         }
         self.discard_search_entries();
         self.search_only = entries.keys().copied().collect();
