@@ -973,3 +973,40 @@ async fn real_api_applies_commits_and_replays_after_restart() {
     assert_eq!(*recovered.snapshot.unwrap(), http);
     server.abort();
 }
+
+#[tokio::test]
+async fn snapshot_limit_is_delivered_to_the_terminal_host() {
+    use axum::http::StatusCode;
+
+    let routes = Router::new().route(
+        "/v1/snapshot",
+        post(|| async {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "code": "index_limit",
+                    "message": "snapshot exceeds the index read limit"
+                })),
+            )
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let root = tempfile::tempdir().unwrap().path().to_owned();
+    let mut feed = LiveFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        root.clone(),
+        root,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+
+    let result = until(&mut feed, |view| view.snapshot_limit).await;
+    assert!(result.snapshot.is_none());
+    assert!(feed.view.has_changed().is_ok());
+    drop(feed);
+    server.abort();
+}

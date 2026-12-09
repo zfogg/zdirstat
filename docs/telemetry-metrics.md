@@ -2,7 +2,7 @@
 
 All three signals use `service.name` for selection. The values are `zdirstat-cli`, `zdirstat-tui` and `zdirstat-server`. The process resource's `zdirstat.mode` distinguishes foreground and managed server runs. Duration units are seconds (`s`). Braced units describe counts of the indicated domain object. Histograms include the count of observations as well as the distribution.
 
-Domain duration histograms include boundaries from 10 Âµs to 60 s, with detail around interactive and queue latencies. Operation-duration percentiles in the local dashboards use span durations.
+Domain duration histograms include boundaries from 10 µs to 60 s, with detail around interactive and queue latencies. Operation-duration percentiles in the local dashboards use span durations.
 
 ## Shared operation metrics
 
@@ -131,3 +131,17 @@ All file-type instruments use `file_types.source` with values `local`, `committe
 | `zdirstat.reconcile.count`, `zdirstat.reconcile.duration`                                           | Counter, histogram | `{request}`, `s`           | `refresh.outcome` committed/in_progress/failed, [explicit reconciliation client](../src/api/client.rs)                                        |
 
 Shared operations are `cleanup.plan`, `cleanup.confirmation`, `cleanup.execute`, `cleanup.refresh`, and `refresh.reconcile`. Their correlated logs carry only fixed event names and bounded categories. Native paths, Docker identities, error text and confirmation text stay out of the exported signals.
+
+## File types
+
+The shared operation counter and duration histogram measure `file_types.build` during [cohort aggregation](../src/file_type/groups.rs), and `file_types.filter`, `file_types.mark` and `file_types.review` in the [file-types pane](../src/tui/types.rs). Filtering records applied query changes and clears. Marks or reviews without an eligible selection complete as deferred. Successful review resolution logs a correlated `file_types.review.resolved` event with the count of frozen entry IDs. The common cleanup planner owns confirmation and execution.
+
+All file-type instruments use `file_types.source` with values `local`, `committed_snapshot`, `archive`, `sqlite` and `sqlite_legacy`, and `file_types.scope` with values `root` and `subtree`. The latter refers to the active browse scope within its source. The instruments omit paths, raw extensions, MIME values, search text and identities.
+
+| Instrument                           | Type      | Unit      | Emitting callsite and interpretation                                                                                  |
+| ------------------------------------ | --------- | --------- | --------------------------------------------------------------------------------------------------------------------- |
+| `zdirstat.file_types.groups`         | Histogram | `{group}` | [Cohort aggregation](../src/file_type/groups.rs), extension groups built per snapshot                                 |
+| `zdirstat.file_types.files`          | Histogram | `{file}`  | [Cohort aggregation](../src/file_type/groups.rs), regular paths included per snapshot                                 |
+| `zdirstat.file_types.groups.visible` | Gauge     | `{group}` | [File-types pane](../src/tui/types.rs), latest matching row count for each source and scope, including offscreen rows |
+| `zdirstat.file_types.groups.marked`  | Gauge     | `{group}` | [File-types pane](../src/tui/types.rs), latest marked cohort count for each source and scope, including filtered rows |
+| `zdirstat.file_types.review.targets` | Histogram | `{entry}` | [File-types pane](../src/tui/types.rs), distinct entry IDs resolved before the shared planner checks native targets   |

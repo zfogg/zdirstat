@@ -8,6 +8,8 @@ pub mod selection;
 pub(crate) mod staging;
 mod storage;
 pub mod type_stage;
+
+pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
 mod writer;
 
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};

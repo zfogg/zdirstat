@@ -1,6 +1,9 @@
 mod input;
+mod paged;
 
-use input::MapInput;
+pub use paged::{INDEXED_MAP_PAGE_SIZE, run_indexed_directory, run_indexed_directory_appearance};
+
+use self::input::MapInput;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -538,7 +541,7 @@ pub fn run_configured_at(
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -586,7 +589,7 @@ pub fn run_roots_configured_at(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        snapshots,
+        snapshots.iter().cloned().map(Arc::new).collect(),
         options,
         renderer,
         config,
@@ -617,7 +620,7 @@ pub fn run_local_configured(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -646,7 +649,88 @@ pub fn run_local_appearance(
 ) -> Result<(), FrameError> {
     startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
     configured_map(
+        snapshots.iter().cloned().map(Arc::new).collect(),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+        Some(LocalCleanup { index }),
+    )
+}
+
+/// Compatibility entry point for callers supplying an owned set of roots.
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_roots_configured_at(
+        &snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compatibility launch settings")]
+pub fn run_local_configured_at(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    run_local_configured(
+        snapshot, options, renderer, config, scope, palette, fps, index,
+    )
+}
+
+pub fn run_map_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_map_configured_at(
         snapshots,
+        options,
+        config,
+        scope,
+        appearance,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compatibility launch settings")]
+pub fn run_map_configured_at(
+    snapshots: Vec<Snapshot>,
+    mut options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    let mut palette = appearance.palette(&io::stdout());
+    let mut renderer = TerminalMapSource::new(palette);
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    configured_map(
+        snapshots.into_iter().map(Arc::new).collect(),
         options,
         renderer,
         config,
@@ -663,7 +747,7 @@ pub fn run_local_appearance(
     reason = "Launch options plus optional local cleanup provenance"
 )]
 fn configured_map(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Arc<Snapshot>>,
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -680,7 +764,7 @@ fn configured_map(
         options.mouse,
         automatic,
         |terminal, session| {
-            let mut app = MapApp::from_roots(snapshots, options, renderer)
+            let mut app = MapApp::from_shared_roots(snapshots, options, renderer)
                 .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
             app.set_config_available(true);
@@ -789,6 +873,41 @@ pub fn run_indexed_appearance(
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the indexed root exceeds the full snapshot limit")]
+pub struct IndexedMapLimit;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Compatibility indexed launch settings"
+)]
+pub fn run_indexed_with_local_files_appearance(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    let palette = appearance.palette(&io::stdout());
+    run_indexed_appearance(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
 fn startup_appearance(
     options: &mut Options,
     renderer: &mut impl FrameSource,
@@ -890,21 +1009,21 @@ fn with_terminal_appearance(
                     "{view} requires an interactive terminal"
                 )));
             }
-            #[cfg(unix)]
             let mut session = Session {
                 automatic,
-                ..Session::default()
+                #[cfg(unix)]
+                focus: false,
+                #[cfg(not(windows))]
+                raw: false,
+                #[cfg(windows)]
+                console: Some(super::console_modes::ConsoleModes::capture()?),
+                screen: false,
+                mouse: false,
+                #[cfg(unix)]
+                paste: false,
+                #[cfg(unix)]
+                keyboard_active: false,
             };
-            #[cfg(not(unix))]
-            let mut session = Session::default();
-            #[cfg(not(unix))]
-            {
-                session.automatic = automatic;
-            }
-            #[cfg(windows)]
-            {
-                session.console = Some(super::console_modes::ConsoleModes::capture()?);
-            }
             session.enter(mouse)?;
             let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             Ok((session, terminal))
@@ -1032,6 +1151,9 @@ fn event_loop_inner<R: FrameSource>(
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             live_state = feed.view.borrow_and_update().clone();
+            if live_state.snapshot_limit {
+                return Err(IndexedMapLimit.into());
+            }
             metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace
@@ -1877,6 +1999,9 @@ fn event_loop_inner<R: FrameSource>(
             if let Some(map) = &mut app {
                 map.set_theme(theme);
             }
+            if let Some(renderer) = &mut live_renderer {
+                renderer.set_theme(theme);
+            }
             if let Some((_, _, palette)) = &mut configuration {
                 palette.theme = theme;
             }
@@ -2205,12 +2330,8 @@ fn event_loop_inner<R: FrameSource>(
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
-                    if let Some(mut active) = reader.take() {
-                        active.finish()?;
-                    }
-                    let edited = workspace.edit(map, session, options.mouse);
-                    *reader = Some(MapInput::new(session.automatic)?);
-                    edited?;
+                    reader.as_mut().expect("reader active").before_handoff()?;
+                    workspace.edit(map, session, options.mouse)?;
                     terminal.clear()?;
                     map.reset_input();
                     let size = terminal.size()?;
@@ -2320,9 +2441,10 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
         .unwrap_or(2.0)
 }
 
-#[derive(Default)]
 struct Session {
     automatic: bool,
+    #[cfg(unix)]
+    focus: bool,
     #[cfg(not(windows))]
     raw: bool,
     #[cfg(windows)]
@@ -2333,8 +2455,6 @@ struct Session {
     paste: bool,
     #[cfg(unix)]
     keyboard_active: bool,
-    #[cfg(unix)]
-    focus: bool,
 }
 
 impl Session {
@@ -2358,11 +2478,16 @@ impl Session {
                 self.focus = true;
                 execute!(io::stdout(), EnableFocusChange)?;
             }
-            self.keyboard_active = true;
-            execute!(
-                io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
+            // Push and pop the Kitty mode without a second terminal reader.
+            if std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")) {
+                self.keyboard_active = true;
+                execute!(
+                    io::stdout(),
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                )?;
+            }
         }
         if mouse {
             self.mouse = true;
@@ -2375,6 +2500,10 @@ impl Session {
         let mut result = Ok(());
         if std::mem::take(&mut self.mouse) {
             result = result.and(execute!(io::stdout(), DisableMouseCapture));
+        }
+        #[cfg(unix)]
+        if std::mem::take(&mut self.keyboard_active) {
+            result = result.and(execute!(io::stdout(), PopKeyboardEnhancementFlags));
         }
         #[cfg(unix)]
         if std::mem::take(&mut self.focus) {

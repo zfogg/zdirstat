@@ -15,7 +15,7 @@ use std::{
 const APPLICATION_ID: i64 = 0x5a44_5354;
 const VERSION: i64 = 3;
 const EXTENSION_SCHEMA_VERSION: i64 = 2;
-pub(super) const MAX_ENTRIES: u32 = 100_000;
+pub(crate) const MAX_ENTRIES: u32 = 100_000;
 pub(super) const MAX_SCAN_ISSUES: u32 = 4096;
 pub(super) const MAX_MATERIALIZED_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_ROOTS: u32 = 4096;

@@ -67,6 +67,7 @@ pub struct MapApp<'a, R> {
     local_roots: Vec<Arc<Snapshot>>,
     root_index: usize,
     local_root_history: Vec<Option<RootHistory>>,
+    pub(super) indexed_page: bool,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
@@ -84,7 +85,6 @@ pub struct MapApp<'a, R> {
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
     pub(super) remote_tree: Option<super::tree::remote::RemoteTree>,
-    pub(super) indexed_page: bool,
     remote_selection: CleanupSelection,
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
@@ -178,6 +178,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             local_roots: Vec::new(),
             root_index: 0,
             local_root_history: Vec::new(),
+            indexed_page: false,
             options,
             renderer,
             cached: None,
@@ -194,7 +195,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             panels: Panels::default(),
             tree: TreeHost::default(),
             remote_tree: None,
-            indexed_page: false,
             remote_selection: CleanupSelection::default(),
             types: None,
             revision: None,
@@ -837,19 +837,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let metric = self.area_metric();
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
             let current = self.snapshot.entry(self.state.root()).unwrap();
-            let times = self.snapshot.times();
-            timestamp(
-                &mut info.fields,
-                "Age reference",
-                Some(times.reference_at),
-                reference,
-            );
             field(&mut info.fields, "Scan root", root_path);
             field(&mut info.fields, "Selected path", path);
             field(
                 &mut info.fields,
                 "Directory coverage",
                 current.coverage.as_str(),
+            );
+            let times = self.snapshot.times();
+            timestamp(
+                &mut info.fields,
+                "Age reference",
+                Some(times.reference_at),
+                reference,
             );
             timestamp(
                 &mut info.fields,
