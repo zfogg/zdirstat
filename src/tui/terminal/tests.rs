@@ -1924,16 +1924,28 @@ mod paged_host_races {
             .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
             .unwrap();
         wait(&|state| {
-            state.directory.as_ref() == Some(&b) && state.marks == 1 && state.quarantined == 1
+            state.directory.as_ref() == Some(&b) && state.marks == 1 && state.quarantined == 0
         });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&b.join("other")));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.review_open);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.review_open);
         events
             .send(key(KeyCode::Char('['), KeyModifiers::NONE))
             .unwrap();
         wait(&|state| {
             state.directory.as_ref() == Some(&a)
                 && state.active.as_ref() == Some(&marked)
-                && state.marks == 1
-                && state.tracked == 1
+                && state.marks == 2
+                && state.tracked == 2
                 && state.quarantined == 0
         });
         events

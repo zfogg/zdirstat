@@ -79,6 +79,10 @@ impl FilesystemMark {
         &self.path
     }
 
+    pub(crate) fn source_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn reasons(&self) -> &[String] {
         &self.reasons
     }

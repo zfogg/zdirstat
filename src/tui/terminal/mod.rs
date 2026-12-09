@@ -89,6 +89,7 @@ struct Workspace {
     source_roots: Vec<PathBuf>,
     source_roots_job: Option<Job<Result<Vec<PathBuf>, String>>>,
     source_roots_requested: bool,
+    source_roots_retry_at: Option<Instant>,
     unresolved_sources: HashSet<PathBuf>,
     search: Option<SearchPane>,
     search_open: bool,
@@ -247,7 +248,12 @@ fn indexed_capture_targets(
     source: &crate::snapshot::Entry,
     focused: Option<&crate::snapshot::Entry>,
 ) -> (Vec<FilesystemMark>, Vec<crate::docker::DockerObject>) {
-    let mut filesystem = selection.filesystem().to_vec();
+    let mut filesystem: Vec<_> = selection
+        .filesystem()
+        .iter()
+        .filter(|mark| mark.source_root() == source.path)
+        .cloned()
+        .collect();
     if mode.is_some()
         && filesystem.is_empty()
         && !has_types
@@ -624,7 +630,12 @@ impl Workspace {
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
             return Ok(());
         }
-        if self.quarantine_all_marks || !self.quarantined_marks.is_empty() {
+        let source_path = &map.snapshot.root().path;
+        if self.quarantine_all_marks
+            || self.selection.filesystem().iter().any(|mark| {
+                mark.source_root() == source_path && self.quarantined_marks.contains(mark.path())
+            })
+        {
             self.file_message =
                 Some("Marked paths have unresolved history; unmark them before review".into());
             return Ok(());
@@ -1599,7 +1610,7 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
             .retain(|path| paths.contains(path.as_path()));
     }
     let changes = &workspace.paged_view.identity_changes;
-    for mark in marks {
+    for mark in marks.iter().filter(|mark| mark.source_root() == root.path) {
         if workspace.quarantine_all_marks || workspace.quarantined_marks.contains(mark.path()) {
             continue;
         }
@@ -1659,8 +1670,13 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     }
     let mut entries: Vec<_> = workspace
         .mark_evidence
-        .values()
-        .map(|(_, entry)| entry.clone())
+        .iter()
+        .filter(|(path, _)| {
+            marks
+                .iter()
+                .any(|mark| mark.path() == path.as_path() && mark.source_root() == root.path)
+        })
+        .map(|(_, (_, entry))| entry.clone())
         .collect();
     let history_interests =
         match workspace
@@ -1702,7 +1718,12 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     let unresolved = if workspace.quarantine_all_marks {
         marks.len()
     } else {
-        workspace.quarantined_marks.len()
+        marks
+            .iter()
+            .filter(|mark| {
+                mark.source_root() == root.path && workspace.quarantined_marks.contains(mark.path())
+            })
+            .count()
     };
     if unresolved > 0 {
         workspace.file_message = Some(format!(
@@ -2356,10 +2377,15 @@ fn poll_source_roots<R: FrameSource>(
     dirty: &mut bool,
 ) -> Result<(), FrameError> {
     if workspace.paged.is_some()
-        && !workspace.source_roots_requested
+        && (!workspace.source_roots_requested
+            || workspace
+                .source_roots_retry_at
+                .is_some_and(|at| Instant::now() >= at))
+        && workspace.source_roots_job.is_none()
         && let Some(client) = workspace.client.clone()
     {
         workspace.source_roots_requested = true;
+        workspace.source_roots_retry_at = None;
         workspace.source_roots_job = Some(Job::start(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2383,6 +2409,8 @@ fn poll_source_roots<R: FrameSource>(
             roots.dedup();
             roots.truncate(4096);
             workspace.source_roots = roots;
+        } else {
+            workspace.source_roots_retry_at = Some(Instant::now() + Duration::from_secs(1));
         }
     }
     if let Some(map) = app
@@ -2703,7 +2731,7 @@ fn poll_source_jump<R: FrameSource>(
             .selection
             .filesystem()
             .iter()
-            .filter(|mark| mark.path().starts_with(root))
+            .filter(|mark| mark.source_root() == root)
             .collect();
         let extras: Vec<_> = marked
             .iter()
@@ -2775,12 +2803,24 @@ fn poll_source_jump<R: FrameSource>(
     workspace.refresh_page = None;
     workspace.refresh_blocked = None;
     workspace.invalidated_page_ids.clear();
-    workspace.mark_evidence.clear();
-    workspace.quarantined_marks.clear();
+    for mark in workspace
+        .selection
+        .filesystem()
+        .iter()
+        .filter(|mark| mark.source_root() == snapshot.root().path)
+    {
+        workspace.mark_evidence.remove(mark.path());
+        workspace.quarantined_marks.remove(mark.path());
+    }
     workspace.quarantine_all_marks =
         workspace.selection.filesystem().len() > super::paged_projection::MAX_TRACKED;
     if !workspace.quarantine_all_marks {
-        for mark in workspace.selection.filesystem() {
+        for mark in workspace
+            .selection
+            .filesystem()
+            .iter()
+            .filter(|mark| mark.source_root() == snapshot.root().path)
+        {
             if let Some(entry) = proven
                 .iter()
                 .find(|entry| mark.matches_in(&snapshot, entry))
