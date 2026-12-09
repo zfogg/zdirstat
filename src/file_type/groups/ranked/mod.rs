@@ -3,7 +3,7 @@ pub use worker::{
     RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker, ResolvedRankedReview,
 };
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use crate::{
     api::{
@@ -17,6 +17,8 @@ use super::{
     remote::{check_watermark, wire_key},
     *,
 };
+
+const TYPE_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A completed, disk-backed cohort session owned by one remote Types worker.
 pub struct RankedTypeSession {
@@ -70,9 +72,13 @@ impl TypeSessionLease {
     }
 
     async fn close(&mut self, client: &Client, watermark: Revision) -> Result<(), RemoteTypeError> {
-        let result = client.type_session_close(self.request()).await;
+        let result = tokio::time::timeout(
+            TYPE_SESSION_CLOSE_TIMEOUT,
+            client.type_session_close(self.request()),
+        )
+        .await;
         self.request.take();
-        let closed = result?;
+        let closed = result.map_err(|_| api::Error::Timeout)??;
         check_watermark(closed.watermark, watermark)?;
         if !closed.closed {
             return Err(RemoteTypeError::Inconsistent);
@@ -90,7 +96,11 @@ impl Drop for TypeSessionLease {
         if let Some(request) = self.request.take() {
             let client = self.client.clone();
             self.runtime.spawn(async move {
-                let _ = client.type_session_close(&request).await;
+                let _ = tokio::time::timeout(
+                    TYPE_SESSION_CLOSE_TIMEOUT,
+                    client.type_session_close(&request),
+                )
+                .await;
             });
         }
     }
@@ -178,17 +188,71 @@ impl RankedTypeSession {
         spec: TypeRankSpec,
     ) -> Result<RankedTypeWindow, RemoteTypeError> {
         let limit = spec.limit;
-        let token = client
+        let token = self.start_rank(client, spec).await?;
+        self.finish_rank(client, token, limit).await
+    }
+
+    async fn rank_preserving_focus(
+        &mut self,
+        client: &Client,
+        mut first: TypeRankSpec,
+        preferred: &TypeKey,
+    ) -> Result<RankedTypeWindow, RemoteTypeError> {
+        if first.after.is_some() || first.before.is_some() || first.last {
+            return self.rank(client, first).await;
+        }
+        let preferred = wire_key(preferred);
+        let probe = TypeRankSpec {
+            before: Some(preferred.clone()),
+            limit: 1,
+            ..first.clone()
+        };
+        // A one-row reverse rank finds the immediate predecessor under the
+        // requested sort, metric and search. Its next cursor is that row.
+        match self.start_rank(client, probe).await {
+            Ok(token) => first.after = self.finish_rank(client, token, 1).await?.next,
+            Err(RemoteTypeError::Api(api::Error::Response {
+                status: 400, code, ..
+            })) if code == "invalid_request" => {
+                // The fixed probe is valid except when the anchor is absent
+                // or excluded by the filter. Rank from the start in either case.
+                return self.rank(client, first).await;
+            }
+            Err(error) => return Err(error),
+        }
+        let anchored = first.after.is_some();
+        let window = self.rank(client, first).await?;
+        if anchored && window.previous.as_ref() != Some(&preferred) {
+            return Err(RemoteTypeError::Inconsistent);
+        }
+        Ok(window)
+    }
+
+    async fn start_rank(
+        &self,
+        client: &Client,
+        spec: TypeRankSpec,
+    ) -> Result<u64, RemoteTypeError> {
+        let result = client
             .type_rank_start(&TypeRankStart {
                 session: self.lease.request().session.clone(),
                 spec,
             })
             .await?;
+        check_watermark(result.watermark, self.summary.watermark)?;
+        Ok(result.token)
+    }
+
+    async fn finish_rank(
+        &self,
+        client: &Client,
+        token: u64,
+        limit: u32,
+    ) -> Result<RankedTypeWindow, RemoteTypeError> {
         let watermark = self.summary.watermark;
-        check_watermark(token.watermark, watermark)?;
         let mut request = TypeRankRequest {
             session: self.lease.request().session.clone(),
-            token: token.token,
+            token,
             offset: 0,
         };
         loop {

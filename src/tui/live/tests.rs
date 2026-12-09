@@ -117,7 +117,13 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     fs::create_dir_all(root.join("nested")).unwrap();
     let root = fs::canonicalize(root).unwrap();
     for number in 0..257 {
-        fs::write(root.join("nested").join(format!("file-{number:03}")), b"a").unwrap();
+        let suffix = if number % 2 == 0 { "one" } else { "two" };
+        fs::write(
+            root.join("nested")
+                .join(format!("file-{number:03}.{suffix}")),
+            b"a",
+        )
+        .unwrap();
     }
     let db = Index::open(temp.path().join("index.sqlite")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -214,7 +220,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     paged_app.enable_remote_types();
     paged_app.prepare_types();
     assert!(paged_app.types.is_none());
-    assert!(paged_app.install_remote_types(type_index));
+    assert!(paged_app.install_remote_types_for_navigation(type_index, None));
     paged_app.prepare_types();
     assert!(paged_app.types.as_ref().unwrap().index().is_remote());
     assert_eq!(
@@ -232,6 +238,70 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .sum::<usize>(),
         257
     );
+    let mut session =
+        crate::file_type::RankedTypeSession::open(&client, source, source, first.page.watermark)
+            .await
+            .unwrap();
+    let window = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: None,
+    };
+    assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+    let panel = paged_app.types.as_mut().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Next);
+    let last = panel.selected().cloned().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Previous);
+    assert_ne!(panel.selected(), Some(&last));
+    let replacement = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: Some(last.clone()),
+    };
+    assert!(paged_app.install_remote_types_for_navigation(replacement.index, Some(&navigation)));
+    assert_eq!(paged_app.types.as_ref().unwrap().selected(), Some(&last));
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    paged_app.panels.set_focus(crate::tui::panels::Pane::Types);
+    paged_app
+        .event(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            Rect::new(0, 0, 120, 40),
+            0.5,
+        )
+        .unwrap();
+    assert_eq!(
+        paged_app.ranked_navigation.take().unwrap().page,
+        crate::tui::types::RankedTypePage::Last
+    );
+    session.close(&client).await.unwrap();
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);
@@ -385,6 +455,18 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
+    let hit = crate::query::Hit {
+        root: root.clone(),
+        indexed: last.page.children[0].clone(),
+        matched: crate::query::Match::Name,
+        candidate_category: None,
+        candidate_reason: None,
+    };
+    let jumped = paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+        .await
+        .unwrap();
+    assert!(jumped.entry(hit.indexed.entry.id).is_some());
+    assert!(jumped.children(nested).count() <= 256);
     let view = &mut feed.view;
     time::timeout(WAIT, async {
         loop {
@@ -412,6 +494,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(
+        paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+            .await
+            .is_err()
+    );
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
@@ -503,7 +590,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
-    fs::remove_file(root.join("nested/file-256")).unwrap();
+    fs::remove_file(root.join("nested/file-256.one")).unwrap();
     fs::remove_file(root.join("nested/new-file")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     api.publish(

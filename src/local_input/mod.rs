@@ -12,10 +12,10 @@ use zdirstat::{
 };
 
 #[cfg(unix)]
-#[path = "local_input/unix.rs"]
+#[path = "unix.rs"]
 mod platform;
 #[cfg(windows)]
-#[path = "local_input/windows.rs"]
+#[path = "windows.rs"]
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {

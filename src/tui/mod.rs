@@ -13,6 +13,7 @@ mod live;
 mod map_input;
 mod native_open;
 mod paged_live;
+pub mod paged_refresh;
 pub mod panels;
 mod renderer;
 mod search;
