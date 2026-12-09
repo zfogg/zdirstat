@@ -381,7 +381,10 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         api::{
             Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
         },
-        cleanup::{CleanupMode, CleanupOutcome, IndexedEvidence, IndexedNameState, IndexedReview},
+        cleanup::{
+            CleanupMode, CleanupOutcome, IndexedEvidence, IndexedMarks, IndexedNameState,
+            IndexedReview,
+        },
     };
 
     struct FixtureRefresh(PathBuf);
@@ -422,7 +425,22 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
             created: entry.created_at,
         }
     };
-    let marks = vec![mark(&folder), mark(&folder.join("a"))];
+    let folder_mark = mark(&folder);
+    let a_mark = mark(&folder.join("a"));
+    let b_mark = mark(&folder.join("b"));
+    let mut union = IndexedMarks::new(temp.path()).unwrap();
+    union.append(&[folder_mark, a_mark.clone()]).unwrap();
+    let mut conflict = a_mark.clone();
+    conflict.kind = zdirstat::snapshot::EntryKind::Directory;
+    assert!(union.append(&[b_mark.clone(), conflict]).is_err());
+    assert_eq!(union.len(), 2, "a rejected batch leaves no partial marks");
+    union.append(&[a_mark, b_mark]).unwrap();
+    assert_eq!(
+        union.len(),
+        3,
+        "same path deduplicates and hard-link names remain distinct"
+    );
+    assert!(union.page(0, 513).is_err());
     drop(read);
     let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
     let bound = ListenerConfig {
@@ -442,14 +460,19 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         })
         .await
         .unwrap();
-    client
-        .selection_append(&SelectionAppend {
-            session: session.session.clone(),
-            offset: 0,
-            marks,
-        })
-        .await
-        .unwrap();
+    let mut offset = 0;
+    while offset < union.len() {
+        let marks = union.page(offset, 1).unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset,
+                marks,
+            })
+            .await
+            .unwrap();
+        offset += 1;
+    }
     let summary = client.selection_finish(&session).await.unwrap();
     let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
         .await
