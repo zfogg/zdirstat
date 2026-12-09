@@ -1,4 +1,7 @@
 mod input;
+mod paged;
+
+pub use paged::{INDEXED_MAP_PAGE_SIZE, run_indexed_directory, run_indexed_directory_appearance};
 
 use input::MapInput;
 
@@ -911,6 +914,85 @@ pub fn run_local_appearance(
     )
 }
 
+/// Compatibility entry point for callers supplying an owned set of roots.
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_roots_configured_at(
+        &snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compatibility launch settings")]
+pub fn run_local_configured_at(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    run_local_configured(
+        snapshot, options, renderer, config, scope, palette, fps, index,
+    )
+}
+
+pub fn run_map_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_map_configured_at(
+        snapshots,
+        options,
+        config,
+        scope,
+        appearance,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compatibility launch settings")]
+pub fn run_map_configured_at(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    let palette = appearance.palette(&io::stdout());
+    run_local_appearance(
+        &snapshots,
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        index,
+        appearance,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Launch options plus optional local cleanup provenance"
@@ -1039,6 +1121,41 @@ pub fn run_indexed_appearance(
         palette,
         fps,
         appearance.eligible(),
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the indexed root exceeds the full snapshot limit")]
+pub struct IndexedMapLimit;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Compatibility indexed launch settings"
+)]
+pub fn run_indexed_with_local_files_appearance(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    options: Options,
+    config: Config,
+    scope: Scope,
+    appearance: crate::appearance::Appearance,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    let palette = appearance.palette(&io::stdout());
+    run_indexed_appearance(
+        client,
+        root,
+        canonical,
+        local_file_root,
+        options,
+        TerminalMapSource::new(palette),
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
     )
 }
 

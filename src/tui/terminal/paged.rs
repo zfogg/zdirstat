@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::{MapInput, cell_aspect, with_appearance};
+use super::{MapInput, cell_aspect, with_terminal_appearance};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -74,7 +74,7 @@ fn run_indexed_directory_inner(
     automatic: bool,
     mut fetch: impl FnMut(&DirectoryRequest) -> Result<DirectoryPage, ApiError>,
 ) -> Result<(), FrameError> {
-    with_appearance(
+    with_terminal_appearance(
         "the indexed disk map",
         "map",
         options.mouse,
@@ -111,10 +111,8 @@ fn run_indexed_directory_inner(
                         Some((config.clone(), scope.clone(), palette)),
                         vim,
                         Some(edges),
+                        &mut palette,
                     )?;
-                    if let Some(theme) = input.theme() {
-                        palette.theme = theme;
-                    }
                     let (directory, after, before) = match movement {
                         MapExit::Quit => return Ok(()),
                         MapExit::Directory(id) => (id, None, None),
@@ -201,6 +199,7 @@ fn paged_loop(
     mut configuration: Option<(Config, Scope, TerminalPalette)>,
     vim: bool,
     edges: Option<PageEdges>,
+    palette: &mut TerminalPalette,
 ) -> Result<MapExit, FrameError> {
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
@@ -238,6 +237,7 @@ fn paged_loop(
         let (event, theme) = reader.read(dirty.then_some(next_draw))?;
         if let Some(theme) = theme {
             app.set_theme(theme);
+            palette.theme = theme;
             if let Some((_, _, palette)) = configuration.as_mut() {
                 palette.theme = theme;
             }
