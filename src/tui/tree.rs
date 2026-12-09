@@ -17,7 +17,7 @@ use crate::{
 use super::panels::{CleanupMode, MarkTarget, PaneIntent};
 
 pub use actions::{from_action, represented_by};
-pub(crate) use draw::append_timestamp;
+pub(super) use draw::entry_detail_fields;
 pub use draw::{TreeWidget, entry_details};
 pub use metrics::record_mark_state;
 

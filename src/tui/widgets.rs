@@ -21,7 +21,7 @@ use super::{
     input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
     selection::SelectionSummary,
-    tree::{TreeWidget, append_timestamp, entry_details},
+    tree::{TreeWidget, entry_detail_fields},
     tree_host::TreeHost,
     types::{TypePaint, TypePanel},
 };
@@ -515,7 +515,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             glyphs: self.options.glyphs,
         };
         let group = self.state.group();
-        if self.cached_group != group.map(|(id, _)| id)
+        let group_id = group.map(|(id, _)| id);
+        if self.cached_group != group_id
             || self
                 .cached
                 .as_ref()
@@ -563,7 +564,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 self.reconcile_group = false;
             }
             self.cached = Some((request, frame, visible));
-            self.cached_group = group.map(|(id, _)| id);
+            self.cached_group = group_id;
             self.remember_group();
         }
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
@@ -1345,15 +1346,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
         {
-            let (summary, lines) = entry_details(entry, reference);
-            let mut fields: DetailFields = Vec::new();
-            for line in lines {
-                if line.ends_with(':') || fields.is_empty() {
-                    fields.push(vec![line]);
-                } else {
-                    fields.last_mut().unwrap().push(line);
-                }
-            }
+            let (summary, fields) = entry_detail_fields(entry, reference);
             return (self.selection_path(entry), Details { summary, fields });
         }
         let listed = self.listed_entry();
@@ -1842,9 +1835,15 @@ fn timestamp(
     value: Option<SystemTime>,
     reference: SystemTime,
 ) {
-    let mut block = Vec::new();
-    append_timestamp(&mut block, &format!("{label}:"), value, reference);
-    lines.push(block);
+    if let Some(stamp) = format_local_timestamp(value, reference) {
+        lines.push(vec![
+            format!("{label}:"),
+            stamp.date_time,
+            stamp.relative_age,
+        ]);
+    } else {
+        field(lines, label, "unavailable");
+    }
 }
 
 fn local_date(value: Option<SystemTime>, reference: SystemTime) -> String {
