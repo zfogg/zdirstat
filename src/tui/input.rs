@@ -549,6 +549,19 @@ impl Input {
             .map(|row| row.action)
     }
 
+    pub(super) fn map_history_action(&self, event: KeyEvent) -> Option<Action> {
+        if !self.pages {
+            return None;
+        }
+        let event = normalize(event)?;
+        self.bindings(Context::Map)
+            .find(|(_, row)| {
+                matches!(row.action, Parent | HistoryBack | HistoryForward)
+                    && (row.regular.matches(event) || self.vim && row.vim.matches(event))
+            })
+            .map(|(_, row)| row.action)
+    }
+
     fn bindings(
         &self,
         context: Context,

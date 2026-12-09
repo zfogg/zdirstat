@@ -324,6 +324,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn replace_paged_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        let state = self.state.clone();
+        self.replace_snapshot(snapshot);
+        self.state = state;
+    }
+
+    pub(super) fn restore_pending_state(&mut self, state: MapState) {
+        self.state = state;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
+    }
+
     pub(super) fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,

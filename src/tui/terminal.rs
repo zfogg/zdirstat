@@ -70,6 +70,8 @@ struct Workspace {
     paged_view: PagedView,
     page_loading: bool,
     pending_page: Option<crate::api::DirectoryRequest>,
+    page_history: super::PagedHistory,
+    page_transition: Option<PageTransition>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -110,6 +112,18 @@ struct TypeLoadKey {
     browse: crate::snapshot::EntryId,
     browse_object: Option<crate::snapshot::ObjectId>,
     revision: Revision,
+}
+
+enum PageTransition {
+    Install {
+        directory: crate::snapshot::EntryId,
+        revision: Revision,
+        promote: bool,
+    },
+    Restore {
+        direction: super::HistoryDirection,
+        target: super::HistoryTarget,
+    },
 }
 
 impl TypeLoadKey {
@@ -1010,12 +1024,84 @@ fn event_loop_inner<R: FrameSource>(
                     .as_ref()
                     .is_none_or(|request| request == &frame.request)
             {
-                live_state.snapshot = Some(Arc::new(frame.snapshot.clone()));
-                live_state.revision = Some(frame.page.watermark);
-                workspace.page_loading = false;
-                workspace.pending_page = None;
-                if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
-                    workspace.file_message = None;
+                let snapshot = Arc::new(frame.snapshot.clone());
+                let result = match (workspace.page_transition.take(), &mut app) {
+                    (Some(transition), Some(map)) => {
+                        let current = map.shared_snapshot();
+                        let result = match transition {
+                            PageTransition::Install {
+                                directory,
+                                revision,
+                                promote: true,
+                            } => workspace.page_history.install_promoted(
+                                &mut map.state,
+                                &current,
+                                &snapshot,
+                                directory,
+                                revision,
+                                frame.page.watermark,
+                            ),
+                            PageTransition::Install {
+                                directory,
+                                revision,
+                                promote: false,
+                            } => workspace.page_history.install(
+                                &mut map.state,
+                                &current,
+                                &snapshot,
+                                directory,
+                                revision,
+                                frame.page.watermark,
+                            ),
+                            PageTransition::Restore { direction, target } => {
+                                workspace.page_history.restore(
+                                    &mut map.state,
+                                    &current,
+                                    &snapshot,
+                                    direction,
+                                    &target,
+                                    frame.page.watermark,
+                                )
+                            }
+                        };
+                        if result.is_ok() {
+                            map.replace_paged_snapshot(Arc::clone(&snapshot));
+                        }
+                        result
+                    }
+                    (None, _) => Ok(()),
+                    (Some(_), None) => Err(super::HistoryError::Empty),
+                };
+                match result {
+                    Ok(()) => {
+                        workspace.page_history.set_cursor(super::HistoryCursor {
+                            after: frame.effective_request.after,
+                            before: frame.effective_request.before,
+                        });
+                        live_state.snapshot = Some(snapshot);
+                        live_state.revision = Some(frame.page.watermark);
+                        workspace.page_loading = false;
+                        workspace.pending_page = None;
+                        if workspace.file_message.as_deref() == Some("Loading indexed directory…")
+                        {
+                            workspace.file_message = None;
+                        }
+                    }
+                    Err(error) => {
+                        workspace.file_message =
+                            Some(format!("Page changed; retry navigation ({error:?})"));
+                        if let (Some(feed), Some(current)) =
+                            (&workspace.paged, &workspace.paged_view.frame)
+                        {
+                            let request = current.effective_request.clone();
+                            feed.navigate(request.clone());
+                            workspace.pending_page = Some(request);
+                            workspace.page_loading = true;
+                        } else {
+                            workspace.pending_page = None;
+                            workspace.page_loading = false;
+                        }
+                    }
                 }
             }
             live_state.connected = next.connected;
@@ -1806,6 +1892,32 @@ fn event_loop_inner<R: FrameSource>(
             && !workspace.page_loading
             && let Some(frame) = &workspace.paged_view.frame
         {
+            let direction = match map.input.map_history_action(*key) {
+                Some(Action::Parent | Action::HistoryBack) => Some(super::HistoryDirection::Back),
+                Some(Action::HistoryForward) => Some(super::HistoryDirection::Forward),
+                _ => None,
+            };
+            if let Some(direction) = direction
+                && let Ok(target) = workspace
+                    .page_history
+                    .target(direction, frame.page.watermark)
+            {
+                let request = crate::api::DirectoryRequest {
+                    root: frame.snapshot.root().path.clone(),
+                    directory: Some(target.directory),
+                    after: target.cursor.after,
+                    before: target.cursor.before,
+                    limit: 256,
+                    watermark: None,
+                };
+                workspace.paged.as_ref().unwrap().navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::Restore { direction, target });
+                workspace.page_loading = true;
+                workspace.file_message = Some("Loading indexed directory…".into());
+                dirty = true;
+                continue;
+            }
             let (after, before) = match map.input.map_page_action(*key) {
                 Some(Action::PageDown) => (frame.page.next, None),
                 Some(Action::PageUp) => (None, frame.page.previous),
@@ -1822,6 +1934,11 @@ fn event_loop_inner<R: FrameSource>(
                 };
                 workspace.paged.as_ref().unwrap().navigate(request.clone());
                 workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::Install {
+                    directory: frame.page.directory.entry.id,
+                    revision: frame.page.watermark,
+                    promote: false,
+                });
                 workspace.page_loading = true;
                 workspace.file_message = Some("Loading indexed directory…".into());
                 dirty = true;
@@ -1836,7 +1953,14 @@ fn event_loop_inner<R: FrameSource>(
         {
             continue;
         }
-        let previous_directory = app.as_ref().map(|map| map.state.root());
+        let previous_state = if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.paged.is_some())
+        {
+            app.as_ref().map(|map| map.state.clone())
+        } else {
+            None
+        };
         let outcome = metrics::input(pane, kind, || {
             Ok::<_, FrameError>(if let Some(app) = &mut app {
                 app.event(event, body, aspect)?
@@ -1854,14 +1978,18 @@ fn event_loop_inner<R: FrameSource>(
                 Outcome::Redraw
             })
         })?;
-        if let (Some(workspace), Some(map)) = (&mut workspace, &app)
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(feed) = &workspace.paged
-            && let Some(previous) = previous_directory
-            && previous != map.state.root()
+            && let Some(previous) = previous_state
+            && previous.root() != map.state.root()
         {
+            let directory = map.state.root();
+            let promote = previous.browse_root() != map.state.browse_root();
+            let revision = map.revision;
+            map.restore_pending_state(previous);
             let request = crate::api::DirectoryRequest {
                 root: map.snapshot.root().path.clone(),
-                directory: Some(map.state.root()),
+                directory: Some(directory),
                 after: None,
                 before: None,
                 limit: 256,
@@ -1869,6 +1997,13 @@ fn event_loop_inner<R: FrameSource>(
             };
             feed.navigate(request.clone());
             workspace.pending_page = Some(request);
+            if let Some(revision) = revision {
+                workspace.page_transition = Some(PageTransition::Install {
+                    directory,
+                    revision,
+                    promote,
+                });
+            }
             workspace.page_loading = true;
             workspace.file_message = Some("Loading indexed directory…".into());
             dirty = true;
