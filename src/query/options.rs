@@ -94,7 +94,7 @@ impl Filters {
         Ok(filters)
     }
 
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self
             .min_bytes
             .zip(self.max_bytes)
@@ -116,7 +116,7 @@ impl Filters {
         Ok(())
     }
 
-    pub(super) fn includes(
+    pub(crate) fn includes(
         &self,
         hit: &Hit,
         metric: ByteMetric,

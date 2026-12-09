@@ -86,6 +86,356 @@ fn loaded_window_exposes_an_explicit_gap() {
 }
 
 #[test]
+fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::{Expansion, remote::MAX_CACHED_ENTRIES};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory_template = snapshot.entry(fixture::DOCS).unwrap();
+    let file_template = snapshot.entry(fixture::RECENT).unwrap();
+    let directories: Vec<_> = (0..40)
+        .map(|i| {
+            let mut entry = directory_template.clone();
+            entry.id = EntryId(10_000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("dir-{i:02}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let initial = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &initial, &root, directories.clone(), None);
+    tree.action(TreeAction::SetExpanded(Expansion::ExpandRecursively), 4);
+    for directory in &directories {
+        tree.action(TreeAction::Reveal(directory.id), 4);
+        let requests = tree.pending_requests();
+        assert!(requests.len() <= 5, "offscreen directories were scheduled");
+        for request in requests {
+            let parent = tree.entry(request.directory).unwrap().clone();
+            let index = parent.id.0 - 10_000;
+            let entries: Vec<_> = (0..256)
+                .map(|number| {
+                    let mut entry = file_template.clone();
+                    entry.id = EntryId(100_000 + index * 256 + number);
+                    entry.parent = Some(parent.id);
+                    entry.path = parent.path.join(format!("file-{number:03}"));
+                    entry
+                })
+                .collect();
+            page(&mut tree, &request, &parent, entries, None);
+        }
+        let cached = (0..40)
+            .flat_map(|index| (0..256).map(move |number| EntryId(100_000 + index * 256 + number)))
+            .filter(|id| tree.entry(*id).is_some())
+            .count();
+        assert!(cached + directories.len() < MAX_CACHED_ENTRIES);
+        assert!(tree.visible().len() <= MAX_CACHED_ENTRIES + directories.len() + 1);
+    }
+    assert!(
+        tree.entry(EntryId(100_000)).is_none(),
+        "old offscreen page should be evicted"
+    );
+    tree.action(TreeAction::Reveal(directories[0].id), 4);
+    assert!(tree.visible().iter().any(
+        |row| matches!(row, RemoteRow::Loading { parent, .. } if *parent == directories[0].id)
+    ));
+    assert!(
+        tree.pending_requests()
+            .iter()
+            .any(|request| request.directory == directories[0].id)
+    );
+    let original = EntryId(100_000 + 39 * 256);
+    tree.action(TreeAction::Reveal(original), 4);
+    assert_eq!(tree.cursor(), original);
+    tree.action(
+        TreeAction::SetQuery(zdirstat::tui::tree::TreeQuery {
+            text: "match".into(),
+            pattern: false,
+        }),
+        4,
+    );
+    let search = tree.pending_search().unwrap().clone();
+    let chains: Vec<_> = (0..256)
+        .map(|index| {
+            let mut entry = file_template.clone();
+            entry.id = EntryId(900_000 + index);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("match-{index:03}"));
+            vec![root.clone(), entry]
+        })
+        .collect();
+    tree.accept_search(
+        &search,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: None,
+            next: Some("next".into()),
+            chains,
+        },
+    )
+    .unwrap();
+    assert!((900_000..900_256).contains(&tree.cursor().0));
+    tree.action(TreeAction::Reveal(EntryId(900_255)), 4);
+    tree.action(
+        TreeAction::Move(zdirstat::tui::tree::TreeMotion::NextMatch),
+        4,
+    );
+    let next = tree.pending_search().unwrap().clone();
+    let mut hit = file_template.clone();
+    hit.id = EntryId(999_999);
+    hit.parent = Some(root.id);
+    hit.path = root.path.join("last-match");
+    tree.accept_search(
+        &next,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: Some("next".into()),
+            next: None,
+            chains: vec![vec![root.clone(), hit]],
+        },
+    )
+    .unwrap();
+    tree.action(TreeAction::SetQuery(Default::default()), 4);
+    assert!(tree.entry(tree.cursor()).is_some());
+    tree.action(TreeAction::SetExpanded(Expansion::CollapseRecursively), 4);
+    assert!(tree.entry(tree.cursor()).is_some());
+}
+
+#[test]
+fn same_revision_sort_restores_entries_without_object_ids() {
+    use zdirstat::tui::tree::Expansion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    assert!(root.object.is_none() && directory.object.is_none());
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 4);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
+    tree.action(TreeAction::SetSort(TreeSort::Name), 4);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), directory.id);
+    assert!(
+        tree.pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id)
+    );
+    tree.action(TreeAction::SetSort(TreeSort::Size), 4);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), directory.id);
+    tree.set_metric(ByteMetric::Apparent);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), directory.id);
+    assert!(
+        tree.pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id)
+    );
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    tree.accept_page(
+        &request,
+        DirectoryResult {
+            revision: Revision(8),
+            directory: root.clone(),
+            children: vec![directory.clone()],
+            total: 1,
+            next: None,
+            previous: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        !tree
+            .pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id)
+    );
+}
+
+#[test]
+fn revision_does_not_restore_objectless_child_under_stable_root() {
+    use zdirstat::snapshot::ObjectId;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut root = snapshot.root().clone();
+    root.object = Some(ObjectId { volume: 1, file: 1 });
+    let child = snapshot.entry(fixture::DOCS).unwrap().clone();
+    assert!(child.object.is_none());
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![child.clone()], None);
+    tree.action(TreeAction::Reveal(child.id), 4);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![child], None);
+    assert_eq!(tree.cursor(), root.id);
+}
+
+#[test]
+fn oversized_search_ancestry_is_rejected_without_replacing_the_view() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::TreeQuery;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::DOCS).unwrap();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, Vec::new(), None);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "x".into(),
+            pattern: false,
+        }),
+        4,
+    );
+    let search = tree.pending_search().unwrap().clone();
+    let chains = (0..256)
+        .map(|branch| {
+            let mut chain = vec![root.clone()];
+            let mut parent = root.clone();
+            for level in 0..33 {
+                let mut entry = template.clone();
+                entry.id = EntryId(100_000 + branch * 33 + level);
+                entry.parent = Some(parent.id);
+                entry.path = parent.path.join(format!("b{branch}-l{level}"));
+                parent = entry.clone();
+                chain.push(entry);
+            }
+            chain
+        })
+        .collect();
+    assert_eq!(
+        tree.accept_search(
+            &search,
+            SearchResult {
+                revision: Revision(7),
+                start_cursor: None,
+                next: None,
+                chains
+            }
+        ),
+        Err(FetchError::Capacity)
+    );
+    assert_eq!(tree.cursor(), root.id);
+    assert!(tree.pending_search().is_none());
+    tree.retry_search();
+    assert!(tree.pending_search().is_some());
+}
+
+#[test]
+fn deep_crowded_ancestry_compacts_without_losing_the_cursor() {
+    use zdirstat::snapshot::{EntryId, ObjectId};
+    use zdirstat::tui::tree::{Expansion, TreeMotion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::DOCS).unwrap();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let root_id = root.id;
+    let root_entry = root.clone();
+    let mut parent = root;
+    let mut first_window = Vec::new();
+    for depth in 0..40 {
+        let request = tree
+            .pending_requests()
+            .into_iter()
+            .find(|request| request.directory == parent.id)
+            .unwrap();
+        let children: Vec<_> = (0..256)
+            .map(|index| {
+                let mut entry = template.clone();
+                entry.id = EntryId(200_000 + depth * 256 + index);
+                entry.object = Some(ObjectId {
+                    volume: 1,
+                    file: u128::from(entry.id.0),
+                });
+                entry.parent = Some(parent.id);
+                entry.path = parent.path.join(format!("d{depth:02}-{index:03}"));
+                entry
+            })
+            .collect();
+        if depth == 0 {
+            first_window = children.clone();
+        }
+        tree.accept_page(
+            &request,
+            DirectoryResult {
+                revision: Revision(7),
+                directory: parent.clone(),
+                total: 256,
+                children: children.clone(),
+                next: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+        parent = children[128].clone();
+        tree.action(TreeAction::Reveal(parent.id), 4);
+        tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
+    }
+    assert_eq!(tree.cursor(), parent.id);
+    assert!(
+        tree.visible()
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Gap { parent, .. } if *parent == root_id))
+    );
+    let cached = (0..40)
+        .flat_map(|depth| (0..256).map(move |index| EntryId(200_000 + depth * 256 + index)))
+        .filter(|id| tree.entry(*id).is_some())
+        .count();
+    assert!(cached < zdirstat::tui::tree::remote::MAX_CACHED_ENTRIES);
+    let retained = first_window[128].id;
+    let marks = std::collections::BTreeSet::from([retained]);
+    tree.action(TreeAction::Reveal(retained), 4);
+    tree.action(TreeAction::Move(TreeMotion::Up), 4);
+    let before = tree
+        .pending_requests()
+        .into_iter()
+        .find(|request| request.directory == root_id && request.before == Some(retained))
+        .unwrap();
+    tree.accept_page(
+        &before,
+        DirectoryResult {
+            revision: Revision(7),
+            directory: root_entry.clone(),
+            children: first_window[..128].to_vec(),
+            previous: None,
+            next: Some(first_window[127].id),
+            total: 256,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), first_window[127].id);
+    tree.action(TreeAction::Move(TreeMotion::Down), 4);
+    let after = tree
+        .pending_requests()
+        .into_iter()
+        .find(|request| request.directory == root_id && request.after == Some(first_window[127].id))
+        .unwrap();
+    tree.accept_page(
+        &after,
+        DirectoryResult {
+            revision: Revision(7),
+            directory: root_entry,
+            children: first_window[128..].to_vec(),
+            previous: Some(retained),
+            next: None,
+            total: 256,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), retained);
+    assert!(marks.contains(&retained));
+    assert!(tree.visible().iter().any(
+        |row| matches!(row, RemoteRow::Entry { entry, expanded: true, .. } if entry.id == retained)
+    ));
+}
+
+#[test]
 fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
     let snapshot = fixture::snapshot(Path::new("root"));
     let root = snapshot.root().clone();
@@ -731,6 +1081,13 @@ fn scoped_search_moves_between_bounded_windows_and_discards_old_hits() {
     .unwrap();
     assert_eq!(tree.cursor(), children[255].id);
     assert!(tree.entry(children[299].id).is_none());
+    tree.action(TreeAction::SetQuery(Default::default()), 5);
+    assert!(tree.entry(tree.cursor()).is_some());
+    tree.action(
+        TreeAction::SetExpanded(zdirstat::tui::tree::Expansion::CollapseRecursively),
+        5,
+    );
+    assert!(tree.entry(tree.cursor()).is_some());
 }
 
 #[test]
@@ -891,4 +1248,241 @@ fn search_page_down_continues_after_loading_the_next_result_window() {
     )
     .unwrap();
     assert_eq!(tree.cursor(), children[257].id);
+}
+
+#[test]
+fn invalidated_tree_cursor_cannot_be_reselected_until_new_revision() {
+    use zdirstat::tui::{paged_projection::IdentityChange, tree::TreeMotion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let children: Vec<_> = snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(root.id))
+        .cloned()
+        .collect();
+    let target = children[0].id;
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, children.clone(), None);
+    tree.action(TreeAction::Reveal(target), 10);
+    assert_eq!(tree.cursor(), target);
+    let interests = tree.cursor_interests().unwrap();
+    assert_eq!(interests.first().unwrap().id, target);
+    assert_eq!(interests.last().unwrap().id, root.id);
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: target,
+        disappeared: false,
+        replaced: false,
+        moved: false,
+        unresolved: true,
+    }]));
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        tree.visible()
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Entry { entry, .. } if entry.id == target))
+    );
+    assert_eq!(tree.action(TreeAction::Reveal(target), 10), None);
+    assert_ne!(tree.cursor(), target);
+    tree.action(TreeAction::Move(TreeMotion::Down), 10);
+    assert_ne!(tree.cursor(), target);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, children, None);
+    tree.action(TreeAction::Reveal(target), 10);
+    assert_eq!(tree.cursor(), target);
+}
+
+#[test]
+fn invalidated_expansion_is_not_restored_after_search_or_revision() {
+    use zdirstat::{
+        snapshot::{EntryId, ObjectId},
+        tui::{
+            paged_projection::IdentityChange,
+            tree::{Expansion, TreeQuery},
+        },
+    };
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut root = snapshot.root().clone();
+    root.object = Some(ObjectId { volume: 1, file: 1 });
+    let mut directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    directory.object = Some(ObjectId { volume: 1, file: 2 });
+    let mut descendant = directory.clone();
+    descendant.id = EntryId(900_001);
+    descendant.parent = Some(directory.id);
+    descendant.path = directory.path.join("nested");
+    descendant.object = Some(ObjectId { volume: 1, file: 3 });
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 10);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 10);
+    let request = tree
+        .pending_requests()
+        .into_iter()
+        .find(|r| r.directory == directory.id)
+        .unwrap();
+    page(
+        &mut tree,
+        &request,
+        &directory,
+        vec![descendant.clone()],
+        None,
+    );
+    tree.action(TreeAction::Reveal(descendant.id), 10);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 10);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "file".into(),
+            pattern: false,
+        }),
+        10,
+    );
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: directory.id,
+        disappeared: false,
+        replaced: true,
+        moved: false,
+        unresolved: false,
+    }]));
+    tree.action(TreeAction::SetQuery(Default::default()), 10);
+    assert_eq!(tree.cursor(), root.id);
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    assert_eq!(tree.cursor(), root.id);
+    assert!(
+        !tree
+            .pending_requests()
+            .iter()
+            .any(|request| request.directory == directory.id || request.directory == descendant.id)
+    );
+}
+
+#[test]
+fn unknown_invalidated_path_requires_a_tree_rebuild() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::paged_projection::IdentityChange;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut tree = RemoteTree::new(snapshot.root().clone(), Revision(7), ByteMetric::Allocated);
+    assert!(!tree.invalidate_identities(&[IdentityChange {
+        id: EntryId(900_002),
+        disappeared: true,
+        replaced: false,
+        moved: false,
+        unresolved: false,
+    }]));
+    assert!(tree.action(TreeAction::ToggleMark, 10).is_none());
+    assert!(tree.pending_requests().is_empty());
+    assert!(tree.pending_search().is_none());
+}
+
+#[test]
+fn invalidated_directory_rejects_pending_recursive_page() {
+    use zdirstat::tui::{paged_projection::IdentityChange, tree::Expansion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 10);
+    tree.action(TreeAction::SetExpanded(Expansion::ExpandRecursively), 10);
+    let pending = tree
+        .pending_requests()
+        .into_iter()
+        .find(|r| r.directory == directory.id)
+        .unwrap();
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: directory.id,
+        disappeared: false,
+        replaced: true,
+        moved: false,
+        unresolved: false,
+    }]));
+    assert_eq!(
+        tree.accept_page(
+            &pending,
+            DirectoryResult {
+                revision: Revision(7),
+                directory,
+                previous: None,
+                next: None,
+                total: 0,
+                children: Vec::new(),
+            }
+        ),
+        Err(FetchError::Stale)
+    );
+}
+
+#[test]
+fn clearing_search_after_unrelated_invalidation_keeps_a_valid_cursor() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::{paged_projection::IdentityChange, tree::TreeQuery};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let leaf = snapshot.entry(fixture::RECENT).unwrap().clone();
+    let mut other = directory.clone();
+    other.id = EntryId(900_003);
+    other.path = root.path.join("other");
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &request,
+        &root,
+        vec![directory.clone(), other.clone()],
+        None,
+    );
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "current".into(),
+            pattern: false,
+        }),
+        10,
+    );
+    let search = tree.pending_search().unwrap().clone();
+    tree.accept_search(
+        &search,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: None,
+            next: None,
+            chains: vec![vec![root.clone(), directory.clone(), leaf.clone()]],
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), leaf.id);
+    assert!(tree.invalidate_identities(&[IdentityChange {
+        id: other.id,
+        disappeared: true,
+        replaced: false,
+        moved: false,
+        unresolved: false,
+    }]));
+    tree.action(TreeAction::SetQuery(Default::default()), 10);
+    assert_eq!(tree.cursor(), directory.id);
+    assert_eq!(tree.focused_entry().id, directory.id);
+}
+
+#[test]
+fn invalidated_browse_root_remains_blocked_until_explicit_rebuild() {
+    use zdirstat::tui::paged_projection::IdentityChange;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    assert!(!tree.invalidate_identities(&[IdentityChange {
+        id: root.id,
+        disappeared: true,
+        replaced: false,
+        moved: false,
+        unresolved: false,
+    }]));
+    assert!(tree.action(TreeAction::ToggleMark, 10).is_none());
+    assert_eq!(
+        tree.reset_revision(root, Revision(8)),
+        Err(FetchError::InvalidPage)
+    );
 }

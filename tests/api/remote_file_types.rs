@@ -2,7 +2,12 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use ratatui::layout::Rect;
 use zdirstat::{
     api::{TypeMembers, TypeMembersRequest, TypeSummaryRequest},
-    file_type::{FileTypeIndex, RemoteTypeError, SuffixRules, TypeSort},
+    cleanup::{FilesystemMark, IndexedMarks},
+    file_type::{
+        FileTypeIndex, IndexedCaptureRequest, IndexedCaptureScope, RankedTypeOutcome,
+        RankedTypeRequest, RankedTypeWorker, RemoteTypeError, SuffixRules, TypeSort,
+    },
+    index::selection::SelectionMark,
     snapshot::{ByteMetric, Coverage},
     tui::{
         input::Action,
@@ -33,6 +38,347 @@ async fn fixture_routes(routes: Router) -> (Client, tokio::task::JoinHandle<()>)
     .unwrap();
     let serve = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     (client, serve)
+}
+
+#[tokio::test]
+async fn indexed_capture_unions_pinned_paths_with_all_ranked_type_member_pages() {
+    use zdirstat::index::type_stage::{TypeRankSort, TypeRankSpec};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    let browse_path = root.join("browse");
+    fs::create_dir_all(&browse_path).unwrap();
+    for number in 0..260 {
+        fs::write(browse_path.join(format!("item-{number:04}.txt")), b"T").unwrap();
+    }
+    let bin = browse_path.join("item.bin");
+    fs::write(&bin, b"B").unwrap();
+    let original = browse_path.join("item-0000.txt");
+    let alias = root.join("outside-alias.bin");
+    fs::hard_link(&original, &alias).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let publish = || {
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap().unwrap();
+    };
+    publish();
+    let read = index.read().unwrap();
+    let entry = |path: &Path| read.by_path(&root, path).unwrap().unwrap().entry;
+    let source = entry(&root);
+    let browse = entry(&browse_path);
+    let watermark = read.watermark();
+    let marked_file = entry(&original);
+    let path_marks = [
+        FilesystemMark::from_indexed(
+            &source,
+            &marked_file,
+            vec!["Cache candidate".into(), "Marked file type (.txt)".into()],
+        )
+        .unwrap(),
+        FilesystemMark::from_indexed(&source, &entry(&alias), vec!["Marked from tree".into()])
+            .unwrap(),
+    ];
+    drop(read);
+    let scope = IndexedCaptureScope::new(&source, &browse, watermark).unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut worker = RankedTypeWorker::start(client.clone()).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let capture = |filesystem, types| IndexedCaptureRequest {
+        directory: storage.path().to_owned(),
+        scope: scope.clone(),
+        filesystem,
+        types,
+    };
+
+    let generation = worker.request_indexed_capture(capture(path_marks.to_vec(), None));
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::IndexedCapture(Ok(paths)) = event.outcome else {
+        panic!("expected path-only capture without a Types lease")
+    };
+    assert_eq!(paths.marks.len(), 2);
+    assert_eq!(paths.marks.reasons(&alias).unwrap(), ["Marked from tree"]);
+    drop(paths);
+
+    let generation = worker.request_window(RankedTypeRequest {
+        source: source.clone(),
+        browse: browse.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            metric: ByteMetric::Apparent,
+            sort: TypeRankSort::Type,
+            search: String::new(),
+            after: None,
+            before: None,
+            last: false,
+            limit: 256,
+        },
+    });
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::Window(Ok(window)) = event.outcome else {
+        panic!("expected ranked Types")
+    };
+    let mut panel = TypePanel::new(window.index, ByteMetric::Apparent);
+    let area = Rect::new(0, 0, 60, 20);
+    panel.action(Action::ToggleMark, false, area);
+    panel.action(Action::Move(zdirstat::tui::Direction::Down), false, area);
+    panel.action(Action::ToggleMark, false, area);
+    let frozen = || panel.freeze_ranked_marks().unwrap();
+    let generation = worker.request_indexed_capture(capture(path_marks.to_vec(), frozen()));
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::IndexedCapture(Ok(captured)) = event.outcome else {
+        panic!("expected completed mixed union")
+    };
+    assert!(captured.scope.matches(&source, &browse, watermark));
+    assert_eq!(captured.marks.watermark(), watermark);
+    assert_eq!(captured.marks.len(), 262);
+    let rows = captured.marks.page(0, 512).unwrap();
+    assert_eq!(rows.iter().filter(|row| row.path == original).count(), 1);
+    assert!(
+        rows.iter()
+            .any(|row| row.path == alias && row.object == marked_file.object)
+    );
+    assert_eq!(
+        captured.marks.reasons(&original).unwrap(),
+        ["Cache candidate", "Marked file type (.txt)"]
+    );
+    assert_eq!(
+        captured
+            .marks
+            .reasons(&browse_path.join("item-0259.txt"))
+            .unwrap(),
+        ["Marked file type (.txt)"]
+    );
+    assert_eq!(
+        captured.marks.reasons(&bin).unwrap(),
+        ["Marked file type (.bin)"]
+    );
+    assert_eq!(
+        captured.marks.reasons(&alias).unwrap(),
+        ["Marked from tree"]
+    );
+    // Carry the actual captured union through the indexed review worker and
+    // render the page: both independent reasons must survive the handoff.
+    use zdirstat::tui::cleanup_review::{
+        MixedDockerInput, MixedReviewWorker, MixedWorkerReply, UnstagedMixedWorkerConfig,
+    };
+    let review_worker = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+        directory: storage.path().to_owned(),
+        client: client.clone(),
+        marks: captured.marks,
+        root_identity: source.object,
+        local_root: None,
+        docker: MixedDockerInput::Owned(Vec::new()),
+        expected_docker: 0,
+        engine: zdirstat::docker::DockerEngine::default(),
+        refresh: Box::new(|_| Ok(())),
+        reason: Box::new(|_| "fallback".into()),
+    })
+    .unwrap();
+    let next_reply = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reply) = review_worker.try_reply().unwrap() {
+                    break reply;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let MixedWorkerReply::Ready(mut review) = next_reply().await else {
+        panic!("expected review")
+    };
+    review_worker.submit(review.initial_request()).unwrap();
+    let MixedWorkerReply::Page(page) = next_reply().await else {
+        panic!("expected review page")
+    };
+    review.set_page(page).unwrap();
+    let area = Rect::new(0, 0, 240, 200);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    review.draw(
+        area,
+        &mut buffer,
+        ratatui::style::Style::default(),
+        zdirstat::tui::Glyphs::Utf8,
+    );
+    let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(rendered.contains("Cache candidate; Marked file type (.txt)"));
+    review_worker.cancel();
+    assert!(matches!(
+        next_reply().await,
+        MixedWorkerReply::Closed { error: None }
+    ));
+    drop(review_worker);
+
+    let invalid_reasons =
+        FilesystemMark::from_indexed(&source, &marked_file, vec![String::new()]).unwrap();
+    worker.request_indexed_capture(capture(
+        vec![path_marks[1].clone(), invalid_reasons],
+        frozen(),
+    ));
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::ReviewStorage(_)))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+
+    let mut wrong_root_identity = source.clone();
+    wrong_root_identity.object.as_mut().unwrap().file ^= 1;
+    let wrong_mark =
+        FilesystemMark::from_indexed(&wrong_root_identity, &marked_file, Vec::new()).unwrap();
+    worker.request_indexed_capture(capture(vec![path_marks[1].clone(), wrong_mark], frozen()));
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::IncompleteScope))
+    ));
+    let mut different_root = source.clone();
+    different_root.path = source.path.parent().unwrap().to_owned();
+    let wrong_path =
+        FilesystemMark::from_indexed(&different_root, &marked_file, Vec::new()).unwrap();
+    worker.request_indexed_capture(capture(vec![path_marks[1].clone(), wrong_path], None));
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::IncompleteScope))
+    ));
+    let different_browse = IndexedCaptureScope::new(&source, &source, watermark).unwrap();
+    worker.request_indexed_capture(IndexedCaptureRequest {
+        scope: different_browse,
+        ..capture(path_marks.to_vec(), frozen())
+    });
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::IncompleteScope))
+    ));
+
+    fs::write(browse_path.join("later.txt"), b"new").unwrap();
+    publish();
+    worker.request_indexed_capture(capture(path_marks.to_vec(), frozen()));
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::Changed))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+    let generation = worker.close();
+    assert_eq!(ranked_worker_result(&worker).await.generation, generation);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelling_capture_drops_the_private_union_while_final_scope_check_is_stalled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::api::QueryResult;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    let child = root.join("mark");
+    fs::write(&child, b"marked").unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap().unwrap();
+    let read = index.read().unwrap();
+    let pinned_root = read.by_path(&root, &root).unwrap().unwrap();
+    let child = read.by_path(&root, &child).unwrap().unwrap().entry;
+    let watermark = read.watermark();
+    let scope =
+        IndexedCaptureScope::new(&pinned_root.entry, &pinned_root.entry, watermark).unwrap();
+    let filesystem = vec![
+        FilesystemMark::from_indexed(scope.source(), &child, vec!["Manual flag".into()]).unwrap(),
+    ];
+    let final_check = Arc::new(tokio::sync::Notify::new());
+    let checks = AtomicUsize::new(0);
+    let router = Router::new().route(
+        "/v1/query",
+        post({
+            let checks = Arc::new(checks);
+            let final_check = final_check.clone();
+            move |Json(request): Json<QueryRequest>| {
+                let checks = checks.clone();
+                let final_check = final_check.clone();
+                let root = pinned_root.clone();
+                async move {
+                    assert_eq!(request.watermark, Some(watermark));
+                    match checks.fetch_add(1, Ordering::Relaxed) {
+                        1 => {
+                            final_check.notify_one();
+                            std::future::pending().await
+                        }
+                        3 => (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "code": "watermark_changed", "message": "changed"
+                            })),
+                        )
+                            .into_response(),
+                        _ => Json(QueryResult {
+                            watermark,
+                            entries: vec![root],
+                            next: None,
+                        })
+                        .into_response(),
+                    }
+                }
+            }
+        }),
+    );
+    let (client, server) = fixture_routes(router).await;
+    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let request = || IndexedCaptureRequest {
+        directory: storage.path().to_owned(),
+        scope: scope.clone(),
+        filesystem: filesystem.clone(),
+        types: None,
+    };
+    let generation = worker.request_indexed_capture(request());
+    tokio::time::timeout(WAIT, final_check.notified())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 1);
+    assert!(worker.try_result().is_none());
+    assert!(!worker.cancel_indexed_capture(generation.wrapping_add(1)));
+    assert!(worker.cancel_indexed_capture(generation));
+    tokio::time::timeout(WAIT, async {
+        while fs::read_dir(storage.path()).unwrap().count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancelled capture removes its private union");
+    assert!(worker.try_result().is_none());
+    let next = worker.request_indexed_capture(request());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, next);
+    assert!(matches!(
+        event.outcome,
+        RankedTypeOutcome::IndexedCapture(Err(RemoteTypeError::Changed))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+    let next = worker.request_indexed_capture(request());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, next);
+    assert!(matches!(
+        event.outcome,
+        RankedTypeOutcome::IndexedCapture(Ok(_))
+    ));
+    server.abort();
 }
 
 #[tokio::test]
@@ -139,6 +485,51 @@ async fn remote_types_freeze_full_cohorts_and_refuse_partial_resolution() {
             .iter()
             .all(|member| member.indexed.entry.path.starts_with(&browse_path))
     );
+    let storage = tempfile::tempdir().unwrap();
+    let outside_path = root.join("outside.txt");
+    let path_marks = [
+        member(&original_path).indexed.entry.clone(),
+        snapshot
+            .entries()
+            .find(|entry| entry.path == outside_path)
+            .unwrap()
+            .clone(),
+    ]
+    .map(|entry| SelectionMark {
+        path: entry.path,
+        object: entry.object,
+        kind: entry.kind,
+        created: entry.created_at,
+    });
+    let mut marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    marks.append(&root, watermark, &path_marks).unwrap();
+    let marks = frozen
+        .resolve_into_indexed_marks(&client, marks)
+        .await
+        .unwrap();
+    assert_eq!(marks.len(), 262);
+    let stored = marks.page(0, 512).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|row| row.path == original_path)
+            .count(),
+        1
+    );
+    assert!(stored.iter().any(|row| row.path == alias_path));
+    assert!(stored.iter().any(|row| row.path == outside_path));
+    drop(marks);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+
+    let wrong_revision =
+        IndexedMarks::new(storage.path(), &root, Revision(watermark.0 + 1)).unwrap();
+    assert!(matches!(
+        frozen
+            .resolve_into_indexed_marks(&client, wrong_revision)
+            .await,
+        Err(RemoteTypeError::ReviewStorage(_))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
 
     let upstream = client.clone();
     let mut partial_browse = browse.clone();
@@ -224,8 +615,47 @@ async fn remote_types_freeze_full_cohorts_and_refuse_partial_resolution() {
         } else {
             matches!(error, RemoteTypeError::Inconsistent)
         });
+        let marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+        let outcome = frozen.resolve_into_indexed_marks(&faulty, marks).await;
+        assert!(if changed {
+            matches!(outcome, Err(RemoteTypeError::Changed))
+        } else {
+            matches!(outcome, Err(RemoteTypeError::Inconsistent))
+        });
+        assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
         faulty_server.abort();
     }
+
+    let upstream = client.clone();
+    let second_page = Arc::new(tokio::sync::Notify::new());
+    let routes = Router::new().route(
+        "/v1/type-members",
+        post({
+            let second_page = second_page.clone();
+            move |Json(request): Json<TypeMembersRequest>| {
+                let upstream = upstream.clone();
+                let second_page = second_page.clone();
+                async move {
+                    if request.after.is_none() {
+                        return Json(upstream.type_members(&request).await.unwrap());
+                    }
+                    second_page.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }),
+    );
+    let (stalled, stalled_server) = fixture_routes(routes).await;
+    let marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    let mut review = Box::pin(frozen.resolve_into_indexed_marks(&stalled, marks));
+    tokio::select! {
+        _ = &mut review => panic!("the final type member page was never sent"),
+        result = tokio::time::timeout(WAIT, second_page.notified()) => result.unwrap(),
+    }
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 1);
+    drop(review);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+    stalled_server.abort();
 
     fs::write(nested.join("arrived-later.txt"), b"new").unwrap();
     commit();
@@ -542,14 +972,94 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
         review.members[0].indexed.entry.path,
         root.join("file.type0000")
     );
+    let storage = tempfile::tempdir().unwrap();
+    let union = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    let generation =
+        worker.request_indexed_review(panel.freeze_ranked_marks().unwrap().unwrap(), union);
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::IndexedReview(Ok(review)) = event.outcome else {
+        panic!("expected complete off-window evidence in the private mark union");
+    };
+    assert_eq!(review.scope.revision, Some(watermark));
+    assert_eq!(review.marks.len(), 1);
+    assert_eq!(
+        review.marks.page(0, 1).unwrap()[0].path,
+        root.join("file.type0000")
+    );
+    drop(review);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+    let preferred = TypeKey::Extension("type1100".into());
+    assert_eq!(keys(&window.index).last(), Some(&preferred));
+    fs::remove_file(root.join("file.type0000")).unwrap();
+    let (new_source, newer) = scan();
+    let request = |search: &str| RankedTypeRequest {
+        source: new_source.clone(),
+        browse: new_source.clone(),
+        watermark: newer,
+        spec: TypeRankSpec {
+            search: search.into(),
+            limit: 256,
+            ..base.clone()
+        },
+    };
+    let generation = worker.request_window_preserving_focus(request(""), preferred.clone());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::Window(Ok(window)) = event.outcome else {
+        panic!("expected the window containing the preserved selection");
+    };
+    assert_eq!(window.index.scope().revision, Some(newer));
+    assert_eq!(keys(&window.index), std::slice::from_ref(&preferred));
+    assert_eq!(
+        window.previous.as_ref(),
+        Some(&zdirstat::api::TypeKey::Extension("type1100".into()))
+    );
+    assert!(window.next.is_none());
+
+    worker.request_window_preserving_focus(request(""), expected.clone());
+    let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome else {
+        panic!("expected the first window after the selected cohort disappeared");
+    };
+    assert_eq!(keys(&window.index).len(), 256);
+    assert_eq!(
+        keys(&window.index).first(),
+        Some(&TypeKey::Extension("pdf".into()))
+    );
+    assert!(window.previous.is_none() && window.next.is_some());
+
+    for (search, preferred, expected) in [
+        (
+            "APPLICATION/PDF",
+            preferred,
+            vec![TypeKey::Extension("pdf".into())],
+        ),
+        (
+            "type0001",
+            TypeKey::Extension("type0001".into()),
+            vec![TypeKey::Extension("type0001".into())],
+        ),
+        (
+            "no matching cohort",
+            TypeKey::Extension("type0001".into()),
+            Vec::new(),
+        ),
+    ] {
+        worker.request_window_preserving_focus(request(search), preferred);
+        let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome
+        else {
+            panic!("expected a complete window for the current search");
+        };
+        assert_eq!(keys(&window.index), expected);
+        assert!(window.previous.is_none() && window.next.is_none());
+    }
+
     let closed_generation = worker.close();
     let event = ranked_worker_result(&worker).await;
     assert_eq!(event.generation, closed_generation);
     assert!(matches!(event.outcome, RankedTypeOutcome::Closed(Ok(()))));
     drop(worker);
 
-    fs::remove_file(root.join("file.type0000")).unwrap();
-    let (new_source, newer) = scan();
     assert!(matches!(
         session.rank(&client, base.clone()).await,
         Err(RemoteTypeError::Changed)
@@ -656,6 +1166,156 @@ async fn ranked_worker_result(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn ranked_worker_reopens_the_same_revision_after_a_session_expires() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::{
+        api::{AgeBuckets, TypeClosed, TypeRankStart, TypeRankToken, TypeSession},
+        file_type::{RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{
+            BuiltTypes, RankedTypes, TypeBuildPage, TypeRankPage, TypeRankSort, TypeRankSpec,
+        },
+        snapshot::Bytes,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("empty");
+    fs::create_dir(&root).unwrap();
+    let index = Index::open(temp.path().join("expiry.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap().unwrap();
+    let read = index.read().unwrap();
+    let watermark = read.watermark();
+    let directory = read.by_path(&root, &root).unwrap().unwrap();
+    let source = directory.entry.clone();
+    let age = |metric| AgeBuckets {
+        metric,
+        total: Bytes::Known(0),
+        coverage: Coverage::Complete,
+        recent: 0,
+        middle: 0,
+        old: 0,
+        unknown_mtime: 0,
+        other: 0,
+        files_with_incomplete_sizes: 0,
+        unattributed: 0,
+    };
+    let page = TypeBuildPage {
+        watermark,
+        next: None,
+        complete: true,
+        summary: Some(BuiltTypes {
+            watermark,
+            directory,
+            reference_at: std::time::SystemTime::UNIX_EPOCH,
+            files: 0,
+            apparent_age: age(ByteMetric::Apparent),
+            allocated_age: age(ByteMetric::Allocated),
+        }),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post({
+                let starts = starts.clone();
+                move || {
+                    let id = starts.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        Json(TypeSession {
+                            session: id.to_string(),
+                            watermark,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post(move || {
+                let page = page.clone();
+                async move { Json(page) }
+            }),
+        )
+        .route(
+            "/v1/type-session/rank-start",
+            post(move |Json(request): Json<TypeRankStart>| async move {
+                if request.session == "0" {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "code": "missing_type_session", "message": "expired"
+                        })),
+                    )
+                        .into_response();
+                }
+                assert_eq!(request.session, "1");
+                Json(TypeRankToken {
+                    watermark,
+                    token: 1,
+                })
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/type-session/rank",
+            post(move || async move {
+                Json(TypeRankPage {
+                    watermark,
+                    next_offset: None,
+                    result: Some(RankedTypes {
+                        cohorts: Vec::new(),
+                        previous: None,
+                        next: None,
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post(move || async move {
+                Json(TypeClosed {
+                    watermark,
+                    closed: true,
+                })
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let request = || RankedTypeRequest {
+        source: source.clone(),
+        browse: source.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            metric: ByteMetric::Apparent,
+            sort: TypeRankSort::Type,
+            search: String::new(),
+            after: None,
+            before: None,
+            last: false,
+            limit: 256,
+        },
+    };
+    worker.request_window(request());
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Window(Err(RemoteTypeError::SessionUnavailable))
+    ));
+    let generation = worker.request_window(request());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    assert!(matches!(event.outcome, RankedTypeOutcome::Window(Ok(_))));
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    worker.close();
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Closed(Ok(()))
+    ));
+    server.abort();
 }
 
 #[tokio::test]

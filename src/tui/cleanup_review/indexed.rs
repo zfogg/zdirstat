@@ -19,7 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     cleanup::{
         CleanupMode, FrozenDockerMark, IndexedCleanupItem, IndexedCleanupName, IndexedNameState,
-        IndexedReview, MixedDockerResult, MixedIndexedReview,
+        IndexedReview, IndexedReviewUnion, MixedDockerResult, MixedIndexedReview,
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
@@ -63,19 +63,18 @@ pub struct IndexedReviewRow {
 impl IndexedReviewRow {
     /// A Docker row uses its frozen store position as the page cursor.
     pub fn docker(mark: FrozenDockerMark) -> Self {
-        let detail = if mark.candidate {
+        let eligibility = if mark.candidate {
             format!(
-                "{}; eligible in permanent mode; Trash unavailable; standalone estimate {} B",
-                mark.reason,
-                bytes(mark.estimate)
+                "{}; eligible in permanent mode; Trash unavailable",
+                mark.reason
             )
         } else {
-            format!(
-                "{}; eligibility not established; standalone estimate {} B",
-                mark.reason,
-                bytes(mark.estimate)
-            )
+            format!("{}; eligibility not established", mark.reason)
         };
+        let detail = format!(
+            "Standalone estimate: {} B; {eligibility}",
+            bytes(mark.estimate)
+        );
         Self {
             id: EntryId(mark.position),
             label: format!(
@@ -93,7 +92,7 @@ impl IndexedReviewRow {
     pub fn docker_result(item: MixedDockerResult) -> Self {
         let state = format!("{:?}", item.state);
         let mut row = Self::docker(item.mark);
-        row.detail = Some(state);
+        row.detail = Some(format!("{state}; {}", row.detail.unwrap_or_default()));
         row
     }
     /// A target row derived from the reviewed evidence, including its exact
@@ -232,6 +231,30 @@ pub struct IndexedCleanupReview {
 }
 
 impl IndexedCleanupReview {
+    #[cfg(test)]
+    pub(super) fn host_fixture() -> Self {
+        Self::new(Revision(7), CleanupMode::Trash, Bytes::Unknown, None, 1, 1).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn host_fixture_page(&self) -> IndexedPage {
+        IndexedPage {
+            review_id: self.review_id,
+            request_id: 0,
+            revision: self.revision,
+            kind: IndexedPageKind::Targets,
+            offset: 0,
+            total: 1,
+            rows: vec![IndexedReviewRow {
+                id: EntryId(1),
+                label: "example".into(),
+                detail: Some("fixture".into()),
+                member_count: Some(1),
+            }],
+            has_previous: false,
+            has_next: false,
+        }
+    }
     /// Mixed Docker marks are explicitly shown and block this filesystem-only
     /// plan until the host can present and confirm the complete mixed scope.
     pub fn from_plan(plan: &IndexedReview, estimate: Bytes, docker_marks: u64) -> io::Result<Self> {
@@ -255,6 +278,24 @@ impl IndexedCleanupReview {
             filesystem.blocked_reason().map(str::to_owned),
             plan.docker().len(),
             filesystem.evidence().target_count()?,
+        )?;
+        review.mixed = !plan.docker().is_empty();
+        Ok(review)
+    }
+
+    pub fn from_union(plan: &IndexedReviewUnion, estimate: Bytes) -> io::Result<Self> {
+        let blocked = plan
+            .scopes()
+            .iter()
+            .find_map(|scope| scope.blocked_reason())
+            .map(str::to_owned);
+        let mut review = Self::new(
+            plan.revision(),
+            plan.mode(),
+            estimate,
+            blocked,
+            plan.docker().len(),
+            plan.target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
         Ok(review)
@@ -309,6 +350,29 @@ impl IndexedCleanupReview {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn terminal_test_state(&self) -> (bool, CleanupMode, bool, bool, bool) {
+        (
+            self.page.is_some() && !self.busy,
+            self.mode,
+            self.blocked.is_some(),
+            self.choice.is_some(),
+            self.editor.is_some(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_has_removed_result(&self) -> bool {
+        self.result_messages.is_empty()
+            && self.page.as_ref().is_some_and(|page| {
+                matches!(page.kind, IndexedPageKind::Results)
+                    && page
+                        .rows
+                        .iter()
+                        .any(|row| row.detail.as_deref() == Some("Removed"))
+            })
+    }
+
     pub fn review_id(&self) -> u64 {
         self.review_id
     }
@@ -359,6 +423,22 @@ impl IndexedCleanupReview {
             kind: IndexedPageKind::Targets,
             direction: IndexedPageDirection::First,
         }
+    }
+
+    /// Request a mode change through the same worker acknowledgement as the
+    /// interactive mode keys. No confirmation is possible while it is pending.
+    pub fn request_mode(&mut self, mode: CleanupMode) -> Option<IndexedReviewEvent> {
+        if self.busy || self.page.is_none() || self.mode == mode {
+            return None;
+        }
+        self.busy = true;
+        self.pending_mode = Some(mode);
+        self.request_id = self.request_id.saturating_add(1);
+        Some(IndexedReviewEvent::Mode {
+            review_id: self.review_id,
+            request_id: self.request_id,
+            mode,
+        })
     }
 
     /// Reject stale, unexpected, oversized or non-monotonic worker responses.
@@ -752,15 +832,8 @@ impl IndexedCleanupReview {
                 } else {
                     CleanupMode::Permanent
                 };
-                if mode != self.mode {
-                    self.busy = true;
-                    self.pending_mode = Some(mode);
-                    self.request_id = self.request_id.saturating_add(1);
-                    return IndexedReviewEvent::Mode {
-                        review_id: self.review_id,
-                        request_id: self.request_id,
-                        mode,
-                    };
+                if let Some(request) = self.request_mode(mode) {
+                    return request;
                 }
             }
             Some(Action::Activate)
@@ -820,12 +893,10 @@ impl IndexedCleanupReview {
         if area.height == 1 {
             return;
         }
-        let label = if self.mixed {
-            "Estimated filesystem reclaim"
-        } else {
-            "Estimated reclaim"
-        };
-        let mut lines = vec![Line::raw(format!("{label} {} B", bytes(self.estimate)))];
+        let mut lines = vec![Line::raw(format!(
+            "Filesystem estimated reclaim {} B",
+            bytes(self.estimate)
+        ))];
         lines.push(Line::raw(format!("{} targets", self.target_count)));
         if self.mode == CleanupMode::Trash && area.height >= 7 {
             lines.push(Line::raw("Space is freed after Trash is emptied"));
@@ -968,6 +1039,48 @@ mod tests {
     }
 
     #[test]
+    fn mixed_review_labels_filesystem_and_standalone_docker_estimates() {
+        let mut review = IndexedCleanupReview::new(
+            Revision(7),
+            CleanupMode::Permanent,
+            Bytes::Partial(100),
+            None,
+            1,
+            1,
+        )
+        .unwrap();
+        review.mixed = true;
+        review.expected = IndexedPageKind::DockerTargets;
+        let object = crate::docker::DockerObject::dangling_test_image("sha256:test");
+        let row = IndexedReviewRow::docker(FrozenDockerMark {
+            position: 0,
+            object: object.object_ref,
+            reason: "Unused image".into(),
+            candidate: true,
+            estimate: Bytes::Unknown,
+        });
+        review
+            .set_page(IndexedPage {
+                review_id: review.review_id(),
+                request_id: 0,
+                revision: Revision(7),
+                kind: IndexedPageKind::DockerTargets,
+                offset: 0,
+                total: 1,
+                rows: vec![row],
+                has_previous: false,
+                has_next: false,
+            })
+            .unwrap();
+        let area = Rect::new(0, 0, 160, 16);
+        let mut buffer = Buffer::empty(area);
+        review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Filesystem estimated reclaim 100+ B"));
+        assert!(text.contains("Standalone estimate: unknown B"));
+    }
+
+    #[test]
     fn mixed_review_switches_sources_and_keeps_default_no() {
         let mut review =
             IndexedCleanupReview::new(Revision(7), CleanupMode::Trash, Bytes::Unknown, None, 1, 1)
@@ -1016,24 +1129,6 @@ mod tests {
             IndexedReviewEvent::Redraw
         );
         assert!(!screen(&review).contains("[No]"));
-    }
-
-    #[test]
-    fn mixed_review_labels_filesystem_total_and_docker_estimate() {
-        use crate::docker::DockerObject;
-        let row = IndexedReviewRow::docker(FrozenDockerMark {
-            position: 0,
-            object: DockerObject::dangling_test_image("fixture").object_ref,
-            reason: "DanglingImage".into(),
-            candidate: true,
-            estimate: Bytes::Known(42),
-        });
-        assert!(row.detail.unwrap().contains("standalone estimate 42 B"));
-        let mut review =
-            IndexedCleanupReview::new(Revision(7), CleanupMode::Trash, Bytes::Known(9), None, 1, 1)
-                .unwrap();
-        review.mixed = true;
-        assert!(screen(&review).contains("Estimated filesystem reclaim 9 B"));
     }
 
     #[test]

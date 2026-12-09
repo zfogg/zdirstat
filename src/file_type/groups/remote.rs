@@ -1,5 +1,6 @@
 use crate::{
-    api::{self, Client, TypeMember, TypeMembersRequest, TypeSummaryRequest},
+    api::{self, Client, TypeMember, TypeMembers, TypeMembersRequest, TypeSummaryRequest},
+    cleanup::{IndexedMarks, MAX_REASON_BYTES},
     index::{Revision, native_path_key},
     snapshot::Entry,
     telemetry::Outcome,
@@ -26,6 +27,8 @@ pub enum RemoteTypeError {
     RankUnavailable,
     #[error("the remote file type response was incomplete or inconsistent")]
     Inconsistent,
+    #[error("the indexed file type evidence could not be staged for review")]
+    ReviewStorage(#[source] std::io::Error),
     #[error(transparent)]
     Api(api::Error),
 }
@@ -243,22 +246,75 @@ impl RemoteTypeReview {
     /// Resolve every captured key at the displayed watermark. The result is
     /// returned only after all pages and the expected member counts validate.
     pub async fn resolve(&self, client: &Client) -> Result<Vec<TypeMember>, RemoteTypeError> {
+        let mut entries = Vec::new();
+        let mut ids = HashSet::new();
+        self.resolve_pages(client, |page| {
+            for member in page.entries {
+                if !ids.insert(member.indexed.entry.id) {
+                    return Err(RemoteTypeError::Inconsistent);
+                }
+                entries.push(member);
+            }
+            Ok(())
+        })
+        .await?;
+        entries.sort_unstable_by_key(|member| member.indexed.entry.id);
+        Ok(entries)
+    }
+
+    /// Transfer the private union into the resolver. The caller receives it
+    /// only after every frozen key's complete membership has been verified.
+    pub async fn resolve_into_indexed_marks(
+        &self,
+        client: &Client,
+        mut marks: IndexedMarks,
+    ) -> Result<IndexedMarks, RemoteTypeError> {
+        marks
+            .append(&self.scope.source, self.watermark, &[])
+            .map_err(RemoteTypeError::ReviewStorage)?;
+        self.resolve_pages(client, |page| {
+            let reasons: Vec<_> = page
+                .entries
+                .iter()
+                .map(|member| {
+                    vec![type_reason(
+                        &SuffixRules.classify(&member.indexed.entry.path),
+                    )]
+                })
+                .collect();
+            marks
+                .append_type_members_with_reasons(&self.scope.source, &page, &reasons)
+                .map_err(RemoteTypeError::ReviewStorage)
+        })
+        .await?;
+        Ok(marks)
+    }
+
+    /// A sink may consume validated pages as they arrive. Its output must
+    /// remain private until the final member count for every key is verified.
+    async fn resolve_pages(
+        &self,
+        client: &Client,
+        mut append: impl FnMut(TypeMembers) -> Result<(), RemoteTypeError>,
+    ) -> Result<(), RemoteTypeError> {
         let operation = self.telemetry.operation("file_types.review");
-        let result = self.fetch_members(client).await;
+        let result = self.fetch_members(client, &mut append).await;
         if let Some(operation) = operation {
-            if let Ok(entries) = &result {
-                self.telemetry.review_targets(&operation, entries.len());
+            if let Ok(count) = &result {
+                self.telemetry.review_targets(&operation, *count);
             }
             operation.finish(outcome(&result));
         }
-        result
+        result.map(|_| ())
     }
 
-    async fn fetch_members(&self, client: &Client) -> Result<Vec<TypeMember>, RemoteTypeError> {
+    async fn fetch_members(
+        &self,
+        client: &Client,
+        append: &mut impl FnMut(TypeMembers) -> Result<(), RemoteTypeError>,
+    ) -> Result<usize, RemoteTypeError> {
         let keys: Vec<_> = self.counts.iter().collect();
-        let mut result = Vec::new();
-        let mut ids = HashSet::new();
-        let mut paths = HashSet::new();
+        let mut total = 0usize;
         for batch in keys.chunks(api::MAX_QUERY_PAGE as usize) {
             let mut remaining: BTreeMap<_, _> =
                 batch.iter().map(|&(key, count)| (key, *count)).collect();
@@ -284,15 +340,14 @@ impl RemoteTypeReview {
                 {
                     return Err(RemoteTypeError::Inconsistent);
                 }
+                // Keys are disjoint across batches, so a path cannot occur
+                // in another batch after its native suffix is validated.
                 let mut previous = request.after.as_deref().map(native_path_key);
-                for member in page.entries {
-                    self.validate_member(&member)?;
+                for member in &page.entries {
+                    self.validate_member(member)?;
                     let entry = &member.indexed.entry;
                     let path_key = native_path_key(&entry.path);
-                    if previous.as_ref().is_some_and(|cursor| *cursor >= path_key)
-                        || !ids.insert(entry.id)
-                        || !paths.insert(entry.path.clone())
-                    {
+                    if previous.as_ref().is_some_and(|cursor| *cursor >= path_key) {
                         return Err(RemoteTypeError::Inconsistent);
                     }
                     previous = Some(path_key);
@@ -301,9 +356,13 @@ impl RemoteTypeReview {
                         .get_mut(&key)
                         .ok_or(RemoteTypeError::Inconsistent)?;
                     *count = count.checked_sub(1).ok_or(RemoteTypeError::Inconsistent)?;
-                    result.push(member);
                 }
-                let Some(next) = page.next else {
+                let next = page.next.clone();
+                total = total
+                    .checked_add(page.entries.len())
+                    .ok_or(RemoteTypeError::Inconsistent)?;
+                append(page)?;
+                let Some(next) = next else {
                     break;
                 };
                 request.after = Some(next);
@@ -312,8 +371,7 @@ impl RemoteTypeReview {
                 return Err(RemoteTypeError::Inconsistent);
             }
         }
-        result.sort_unstable_by_key(|member| member.indexed.entry.id);
-        Ok(result)
+        Ok(total)
     }
 
     fn validate_member(&self, member: &TypeMember) -> Result<(), RemoteTypeError> {
@@ -349,6 +407,24 @@ impl RemoteTypeReview {
             return Err(RemoteTypeError::IncompleteScope);
         }
         Ok(())
+    }
+}
+
+fn type_reason(key: &TypeKey) -> String {
+    // Valid text is escaped later by the terminal renderer. An extension
+    // with invalid text needs a lossless display label to retain its bytes.
+    let label = match key {
+        TypeKey::Extension(extension) => extension.to_str().map_or_else(
+            || key.label(Glyphs::Utf8).into_owned(),
+            |extension| format!(".{extension}"),
+        ),
+        TypeKey::NoExtension => key.label(Glyphs::Utf8).into_owned(),
+    };
+    let reason = format!("Marked file type ({label})");
+    if reason.len() <= MAX_REASON_BYTES {
+        reason
+    } else {
+        "Marked file type".to_owned()
     }
 }
 

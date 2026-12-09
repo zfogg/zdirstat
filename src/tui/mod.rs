@@ -1,5 +1,6 @@
 //! Read-only snapshot navigation and terminal presentation.
 
+pub mod candidates;
 mod cleanup;
 pub mod cleanup_job;
 pub mod cleanup_review;
@@ -12,7 +13,10 @@ pub mod input;
 mod live;
 mod map_input;
 mod native_open;
+pub mod paged_interest;
 mod paged_live;
+pub mod paged_projection;
+pub mod paged_refresh;
 pub mod panels;
 mod renderer;
 mod search;
@@ -28,6 +32,13 @@ pub mod types;
 mod volumes;
 mod widgets;
 
+/// Managed interactive search with bounded map-jump hydration.
+pub fn managed_paged_search(
+    client: crate::api::Client,
+) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(client)?))
+}
+
 pub use renderer::TerminalMapSource;
 pub use search::{run_search, run_search_at};
 pub use state::{
@@ -36,10 +47,11 @@ pub use state::{
 };
 pub use terminal::{
     INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at, run_indexed,
-    run_indexed_appearance, run_indexed_directory, run_indexed_directory_appearance,
-    run_indexed_with_local_files, run_indexed_with_local_files_appearance, run_local_appearance,
-    run_local_configured, run_local_configured_at, run_local_roots_configured, run_map_configured,
-    run_map_configured_at, run_roots_configured, run_roots_configured_at, run_with_vim,
+    run_indexed_appearance, run_indexed_appearance_with_local_cleanup, run_indexed_directory,
+    run_indexed_directory_appearance, run_indexed_with_local_files,
+    run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
+    run_local_configured_at, run_local_roots_configured, run_map_configured, run_map_configured_at,
+    run_roots_configured, run_roots_configured_at, run_with_vim,
 };
 pub use volumes::{run_volumes, run_volumes_at};
 pub use widgets::MapApp;

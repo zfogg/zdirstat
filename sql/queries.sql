@@ -206,3 +206,48 @@ SELECT cohort FROM type_stage_cohorts WHERE key = :key;
 
 -- name: PageTypeStageCohorts :many
 SELECT position, cohort FROM type_stage_cohorts WHERE position > :after ORDER BY position LIMIT :limit;
+
+-- name: InsertCandidateStageNode :exec
+INSERT INTO candidate_stage_nodes(position, entry, data) VALUES (:position, :entry, :data);
+
+-- name: UpdateCandidateStageNode :exec
+UPDATE candidate_stage_nodes SET data = :data WHERE entry = :entry;
+
+-- name: ReadCandidateStageNode :one
+SELECT data FROM candidate_stage_nodes WHERE entry = :entry;
+
+-- name: PageCandidateStageNodes :many
+SELECT position, data FROM candidate_stage_nodes WHERE position > :after ORDER BY position LIMIT :limit;
+
+-- name: ReverseCandidateStageNodes :many
+SELECT position, data FROM candidate_stage_nodes WHERE position < :before ORDER BY position DESC LIMIT :limit;
+
+-- name: ReadCandidateStageObject :one
+SELECT data FROM candidate_stage_objects WHERE object = :object;
+
+-- name: WriteCandidateStageObject :exec
+INSERT INTO candidate_stage_objects(object, data) VALUES (:object, :data) ON CONFLICT(object) DO UPDATE SET data = excluded.data;
+
+-- name: InsertCandidateEstimateSelection :exec
+INSERT OR IGNORE INTO candidate_estimate_selection(entry) VALUES (:entry);
+
+-- name: FindCandidateEstimateSelection :one
+SELECT entry FROM candidate_estimate_selection WHERE entry = :entry;
+
+-- name: ReadCandidateEstimateObject :one
+SELECT data FROM candidate_estimate_objects WHERE object = :object;
+
+-- name: InsertCandidateEstimateObject :exec
+INSERT INTO candidate_estimate_objects(position, object, data) VALUES (:position, :object, :data);
+
+-- name: UpdateCandidateEstimateObject :exec
+UPDATE candidate_estimate_objects SET data = :data WHERE object = :object;
+
+-- name: PageCandidateEstimateObjects :many
+SELECT position, data FROM candidate_estimate_objects WHERE position > :after ORDER BY position LIMIT :limit;
+
+-- name: InsertCandidateStageIssue :exec
+INSERT OR IGNORE INTO candidate_stage_issues(path) VALUES (:path);
+
+-- name: FindCandidateStageIssue :one
+SELECT path FROM candidate_stage_issues WHERE path = :path;

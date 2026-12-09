@@ -46,6 +46,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RESPONSE: usize = 512 * 1024 * 1024;
+const MAX_SEMANTIC_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -187,6 +188,20 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn semantic_replay(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v1/semantic-replay", request, false).await
+    }
+
+    pub async fn semantic_replay_v2(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v2/semantic-replay", request, false).await
+    }
+
     pub async fn selection_start(
         &self,
         request: &super::SelectionStart,
@@ -241,6 +256,86 @@ impl Client {
         request: &super::SortedDirectoryRequest,
     ) -> Result<super::SortedDirectoryPage, Error> {
         self.post("/v1/sorted-directory", request, false).await
+    }
+
+    pub async fn candidate_session_start(
+        &self,
+        request: &super::CandidateSessionStart,
+    ) -> Result<super::CandidateSession, Error> {
+        self.post("/v1/candidate-session/start", request, false)
+            .await
+    }
+    pub async fn candidate_session_build(
+        &self,
+        request: &super::CandidateBuildRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateBuildPage, Error> {
+        self.post("/v1/candidate-session/build", request, false)
+            .await
+    }
+    pub async fn candidate_rank_start(
+        &self,
+        request: &super::CandidateRankStart,
+    ) -> Result<super::CandidateRankToken, Error> {
+        self.post("/v1/candidate-session/rank-start", request, false)
+            .await
+    }
+    pub async fn candidate_rank(
+        &self,
+        request: &super::CandidateRankRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateRankPage, Error> {
+        self.post("/v1/candidate-session/rank", request, false)
+            .await
+    }
+    pub async fn candidate_lookup(
+        &self,
+        request: &super::CandidateLookupRequest,
+    ) -> Result<super::CandidateLookup, Error> {
+        self.post("/v1/candidate-session/lookup", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_start(
+        &self,
+        request: &super::CandidateEstimateStart,
+    ) -> Result<super::CandidateEstimateToken, Error> {
+        self.post("/v1/candidate-session/estimate-start", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_append(
+        &self,
+        request: &super::CandidateEstimateAppend,
+    ) -> Result<super::CandidateEstimateOffset, Error> {
+        self.post("/v1/candidate-session/estimate-append", request, false)
+            .await
+    }
+    pub async fn candidate_estimate(
+        &self,
+        request: &super::CandidateEstimateRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateEstimatePage, Error> {
+        self.post("/v1/candidate-session/estimate", request, false)
+            .await
+    }
+
+    pub async fn candidate_search_start(
+        &self,
+        request: &super::CandidateSearchStart,
+    ) -> Result<super::CandidateSearchToken, Error> {
+        self.post("/v1/candidate-session/search-start", request, false)
+            .await
+    }
+    pub async fn candidate_search(
+        &self,
+        request: &super::CandidateSearchRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateSearchPage, Error> {
+        self.post("/v1/candidate-session/search", request, false)
+            .await
+    }
+
+    pub async fn candidate_session_close(
+        &self,
+        request: &super::CandidateSessionRef,
+    ) -> Result<super::CandidateClosed, Error> {
+        self.post("/v1/candidate-session/close", request, false)
+            .await
     }
 
     pub async fn type_session_start(
@@ -397,6 +492,16 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, false).await
+    }
+
+    /// Subscribe with oversized commits announced for bounded semantic replay.
+    /// Use `recv_deferred` and acknowledge only after applying each revision.
+    pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, true).await
+    }
+
+    async fn subscribe_mode(&self, after: Revision, semantic: bool) -> Result<Subscription, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.upgrade",
             &Context::current(),
@@ -405,9 +510,12 @@ impl Client {
         operation.attribute("http.route", "/v1/stream");
         let result = timeout(CONNECT_TIMEOUT, async {
             let scheme = if self.tls.is_some() { "wss" } else { "ws" };
-            let mut request = format!("{scheme}://{}/v1/stream?after={}", self.authority, after.0)
-                .into_client_request()
-                .map_err(protocol)?;
+            let mut request = format!(
+                "{scheme}://{}/v1/stream?after={}&semantic={semantic}",
+                self.authority, after.0
+            )
+            .into_client_request()
+            .map_err(protocol)?;
             request
                 .headers_mut()
                 .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
@@ -428,6 +536,7 @@ impl Client {
             Ok(Subscription {
                 stream,
                 received: after,
+                pending: None,
                 finished: false,
             })
         })
@@ -528,7 +637,11 @@ impl Client {
             let result = async {
                 let response = sender.send_request(request).await.map_err(http_error)?;
                 let status = response.status();
-                let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+                let response_limit = match path {
+                    "/v1/semantic-replay" | "/v2/semantic-replay" => MAX_SEMANTIC_RESPONSE,
+                    _ => MAX_RESPONSE,
+                };
+                let bytes = Limited::new(response.into_body(), response_limit)
                     .collect()
                     .await
                     .map_err(protocol)?
@@ -628,18 +741,70 @@ fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
 pub struct Subscription {
     stream: WebSocketStream<Socket>,
     received: Revision,
+    pending: Option<Revision>,
     finished: bool,
 }
 
 impl Subscription {
     /// Receive in wire order. The consumer persists its own watermark after applying a commit.
     pub async fn recv(&mut self) -> Result<StreamEvent, Error> {
+        let event = self.recv_deferred().await?;
+        if let StreamEvent::Commit { commit } = &event {
+            self.acknowledge(commit.revision).await?;
+        }
+        Ok(event)
+    }
+
+    /// Receive a revision without acknowledging it. A caller must apply the
+    /// complete commit and acknowledge it before receiving another event.
+    pub async fn recv_deferred(&mut self) -> Result<StreamEvent, Error> {
         if self.finished {
             return Err(Error::Disconnected);
+        }
+        if self.pending.is_some() {
+            return Err(protocol("a committed revision is awaiting acknowledgement"));
         }
         timeout(STREAM_TIMEOUT, self.receive())
             .await
             .map_err(|_| Error::Timeout)?
+    }
+
+    /// Acknowledge exactly the pending revision after successful application.
+    pub async fn acknowledge(&mut self, revision: Revision) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "acknowledgement does not match the pending revision",
+            ));
+        }
+        let ack = serde_json::to_string(&StreamAck { ack: revision }).map_err(protocol)?;
+        timeout(STREAM_TIMEOUT, self.stream.send(Message::Text(ack.into())))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(websocket_error)?;
+        self.received = revision;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Renew a paged revision's delivery deadline without acknowledging it.
+    pub async fn replay_progress(&mut self, revision: Revision, ordinal: u64) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "replay progress does not match the pending revision",
+            ));
+        }
+        let message = serde_json::to_string(&super::StreamReplayProgress {
+            progress: revision,
+            ordinal,
+        })
+        .map_err(protocol)?;
+        timeout(
+            STREAM_TIMEOUT,
+            self.stream.send(Message::Text(message.into())),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(websocket_error)
     }
 
     async fn receive(&mut self) -> Result<StreamEvent, Error> {
@@ -664,15 +829,18 @@ impl Subscription {
                                     received: commit.revision,
                                 });
                             }
-                            let ack = serde_json::to_string(&StreamAck {
-                                ack: commit.revision,
-                            })
-                            .map_err(protocol)?;
-                            self.stream
-                                .send(Message::Text(ack.into()))
-                                .await
-                                .map_err(websocket_error)?;
-                            self.received = commit.revision;
+                            self.pending = Some(commit.revision);
+                        }
+                        StreamEvent::CommitPaged { revision } => {
+                            let expected = Revision(self.received.0.saturating_add(1));
+                            if *revision != expected {
+                                self.finished = true;
+                                return Err(Error::UnexpectedRevision {
+                                    expected,
+                                    received: *revision,
+                                });
+                            }
+                            self.pending = Some(*revision);
                         }
                         StreamEvent::Resnapshot { .. } => self.finished = true,
                         _ => {}

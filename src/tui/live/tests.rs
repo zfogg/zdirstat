@@ -23,6 +23,27 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[test]
+fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
+    let root = PathBuf::from("root");
+    let delta = crate::index::RootDelta {
+        root: root.clone(),
+        entries: Vec::new(),
+        reference_at: std::time::UNIX_EPOCH,
+        completed_scan: None,
+        subtree_scans: Vec::new(),
+    };
+    let mut commit = crate::index::Commit {
+        revision: Revision(2),
+        roots: vec![delta.clone()],
+    };
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(1), &root, &commit).is_ok());
+    commit.roots.push(delta);
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(1), &root, &commit).is_err());
+    commit.roots.clear();
+    assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
+}
+
 fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("root/branch")).unwrap();
@@ -33,6 +54,739 @@ fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     db.commit(&[update]).unwrap();
     let snapshot = db.read().unwrap().snapshot(&root).unwrap().unwrap();
     (temp, root, db, snapshot)
+}
+
+#[tokio::test]
+async fn paged_worker_replays_changed_interest_before_acknowledging() {
+    let (_temp, root, db, _) = indexed_tree();
+    fs::write(root.join("branch/marked"), b"marked").unwrap();
+    let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[scan]).unwrap();
+    let read = db.read().unwrap();
+    let snapshot = read.snapshot(&root).unwrap().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    let file = read
+        .by_path(&root, &root.join("branch/file"))
+        .unwrap()
+        .unwrap();
+    let marked = read
+        .by_path(&root, &root.join("branch/marked"))
+        .unwrap()
+        .unwrap();
+    drop(read);
+    let removed = file.entry.id;
+    let marked_id = marked.entry.id;
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    selection.flag_filesystem(
+        crate::cleanup::FilesystemMark::from_indexed(
+            &root_entry.entry,
+            &marked.entry,
+            vec!["reason from candidate".into()],
+        )
+        .unwrap(),
+    );
+    let mut moved = marked.clone();
+    moved.entry.path = root.join("branch/moved");
+    let mut replacement = file.clone();
+    replacement.entry.object = marked.entry.object;
+    let update = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(
+            &root,
+            3,
+            vec![
+                EntryDelta::Remove(removed),
+                EntryDelta::Upsert(Box::new(moved)),
+            ],
+        ),
+    })
+    .unwrap();
+    let recreate = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 4, vec![EntryDelta::Upsert(Box::new(replacement))]),
+    })
+    .unwrap();
+    let (trace, mut events) = mpsc::unbounded_channel::<String>();
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let root_entry = root_entry.clone();
+                let branch = branch.clone();
+                let reference_at = snapshot.times().reference_at;
+                move || {
+                    let root_entry = root_entry.clone();
+                    let branch = branch.clone();
+                    async move {
+                        Json(crate::api::DirectoryPage {
+                            watermark: Revision(2),
+                            reference_at,
+                            directory: root_entry,
+                            children: vec![branch],
+                            next: None,
+                            previous: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post({
+                let root_entry = root_entry.clone();
+                move || {
+                    let root_entry = root_entry.clone();
+                    async move {
+                        Json(crate::api::QueryResult {
+                            watermark: Revision(2),
+                            entries: vec![root_entry],
+                            next: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route(
+            "/v1/stream",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| {
+                    let trace = trace.clone();
+                    let update = update.clone();
+                    let recreate = recreate.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let after = params["after"].clone();
+                            trace.send(format!("after={after}")).unwrap();
+                            socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&StreamEvent::Ready {
+                                        watermark: Revision(4),
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            if after == "2" {
+                                socket.send(Message::Text(update.into())).await.unwrap();
+                            }
+                            if let Some(Ok(Message::Text(message))) = socket.recv().await {
+                                let _ = trace.send(format!("ack={message}"));
+                                socket.send(Message::Text(recreate.into())).await.unwrap();
+                                if let Some(Ok(Message::Text(message))) = socket.recv().await {
+                                    let _ = trace.send(format!("ack={message}"));
+                                }
+                            }
+                        })
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        request,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let frame = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    feed.update_interest(
+        root.clone(),
+        Revision(2),
+        frame.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    );
+    assert_eq!(
+        time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
+        "after=2"
+    );
+    time::timeout(WAIT, async {
+        while !feed.stage_pending() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This focus is outside the map page. The unapproved first transaction
+    // must be discarded, then replayed with the new pinned evidence.
+    feed.update_interest(
+        root,
+        Revision(2),
+        frame.request.clone(),
+        vec![file.entry, marked.entry],
+        0,
+        true,
+    );
+    assert_eq!(
+        time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
+        "after=2"
+    );
+    time::timeout(WAIT, async {
+        loop {
+            feed.poll_stage();
+            let replayed = {
+                let view = feed.view.borrow();
+                view.identity_changes
+                    .iter()
+                    .any(|change| change.id == removed && change.disappeared && change.replaced)
+                    && view
+                        .identity_changes
+                        .iter()
+                        .any(|change| change.id == marked_id && change.moved)
+            };
+            if replayed {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let acknowledged = time::timeout(WAIT, events.recv()).await.unwrap().unwrap();
+    assert!(acknowledged.starts_with("ack="), "{acknowledged}");
+    assert!(
+        time::timeout(WAIT, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("ack=")
+    );
+    assert_eq!(
+        selection.filesystem()[0].reasons(),
+        &["reason from candidate"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_paged_baseline_enters_unresolved_recovery() {
+    let (_temp, root, db, _) = indexed_tree();
+    let api = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&format!("http://{address}"), None, None).unwrap(),
+        request,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let initial = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut evicted = initial.request.clone();
+    evicted.after = Some(EntryId(u64::MAX));
+    feed.update_interest(
+        root.clone(),
+        initial.page.watermark,
+        evicted,
+        Vec::new(),
+        0,
+        true,
+    );
+    let unresolved = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.identity_changes.iter().any(|change| change.unresolved) {
+                break view;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        unresolved
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("unresolved")
+    );
+    let revision = unresolved.transition_revision.unwrap();
+    feed.invalidate_interest();
+    feed.acknowledge_identities(revision, unresolved.transition_epoch);
+    let fresh = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view.frame.filter(|frame| !Arc::ptr_eq(frame, &initial)) {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    feed.update_interest(
+        root,
+        fresh.page.watermark,
+        fresh.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    );
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().connected {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn evicted_paged_baseline_enters_unresolved_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    for index in 0..20 {
+        fs::write(root.join(format!("item-{index:02}")), b"x").unwrap();
+    }
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[scan]).unwrap();
+    let api = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 1,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&format!("http://{address}"), None, None).unwrap(),
+        request,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let mut frame = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let initial = frame.clone();
+    for _ in 0..16 {
+        feed.update_interest(
+            root.clone(),
+            frame.page.watermark,
+            frame.request.clone(),
+            Vec::new(),
+            0,
+            true,
+        );
+        time::timeout(WAIT, async {
+            loop {
+                feed.poll_stage();
+                let view = feed.view.borrow_and_update().clone();
+                if feed.interest_ready(&view) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut next = frame.request.clone();
+        next.after = Some(frame.page.next.expect("more pages in fixture"));
+        feed.navigate(next.clone());
+        frame = time::timeout(WAIT, async {
+            loop {
+                let view = feed.view.borrow_and_update().clone();
+                if let Some(frame) = view.frame.filter(|frame| frame.request == next) {
+                    break frame;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    feed.update_interest(
+        root,
+        initial.page.watermark,
+        initial.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    );
+    let unresolved = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.identity_changes.iter().any(|change| change.unresolved) {
+                break view;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        unresolved
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("unresolved")
+    );
+    assert!(unresolved.transition_revision.is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_candidates_toggle_the_shared_filesystem_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+    fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    fs::write(root.join(".pytest_cache/item2.pyc"), b"cached").unwrap();
+    fs::write(root.join("ordinary.txt"), b"ordinary").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let snapshot = db.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let api = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let search_client = client.clone();
+    let mut pane = crate::tui::cleanup::RemoteCandidates::new(
+        client,
+        snapshot.root(),
+        snapshot.root(),
+        Revision(1),
+        false,
+    )
+    .unwrap();
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem().len(), 1);
+    assert!(
+        selection.filesystem()[0]
+            .path()
+            .starts_with(root.join(".pytest_cache"))
+    );
+    assert_eq!(
+        pane.event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+            .unwrap(),
+        crate::tui::Outcome::Flag
+    );
+    assert!(selection.filesystem().is_empty());
+    pane.event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(selection.filesystem()[0].path().ends_with("item.pyc"));
+    pane.event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    pane.event(&key(KeyCode::Esc, KeyModifiers::NONE), &mut selection)
+        .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem()[0].path(), root.join(".pytest_cache"));
+    let source = snapshot.root().clone();
+    let nested_scope = snapshot
+        .entries()
+        .find(|entry| entry.path == root.join(".pytest_cache"))
+        .unwrap()
+        .clone();
+    let (category, sorted) = tokio::task::spawn_blocking(move || {
+        let backend = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client.clone(),
+            &source,
+            &source,
+            Revision(1),
+        )
+        .unwrap();
+        let query = crate::query::Query {
+            view: crate::query::View::Search,
+            text: "item".into(),
+            scope: Some(source.path.clone()),
+            metric: crate::snapshot::ByteMetric::Apparent,
+            filters: crate::query::Filters {
+                category: Some("cache".into()),
+                hidden: true,
+                ..Default::default()
+            },
+        };
+        let category = crate::query::Backend::page(&backend, &query, 1, None, &|| false).unwrap();
+        let cursor = category.next.as_deref().expect("more than one candidate");
+        for invalid in [
+            "candidate:zz".to_owned(),
+            format!("candidate:{}", "00".repeat(257)),
+            format!("{cursor}00"),
+            cursor.replacen("candidate:01", "candidate:02", 1),
+        ] {
+            assert!(matches!(
+                crate::query::Backend::page(&backend, &query, 1, Some(&invalid), &|| false),
+                Err(crate::query::Error::Invalid(_))
+            ));
+        }
+        let second =
+            crate::query::Backend::page(&backend, &query, 1, Some(cursor), &|| false).unwrap();
+        assert_ne!(
+            category.hits[0].indexed.entry.id,
+            second.hits[0].indexed.entry.id
+        );
+        let mut changed = query.clone();
+        changed.text = "other".into();
+        assert!(matches!(
+            crate::query::Backend::page(&backend, &changed, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
+        let other_scope = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client.clone(),
+            &source,
+            &nested_scope,
+            Revision(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::query::Backend::page(&other_scope, &query, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
+        let newer = crate::tui::paged_live::PagedSearchBackend::new(
+            search_client,
+            &source,
+            &source,
+            Revision(2),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::query::Backend::page(&newer, &query, 1, Some(cursor), &|| false),
+            Err(crate::query::Error::Restart)
+        ));
+        let sorted = crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::List,
+                text: "".into(),
+                scope: Some(source.path.clone()),
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: crate::query::Filters {
+                    sort: crate::query::Sort::Category,
+                    hidden: true,
+                    ..Default::default()
+                },
+            },
+            50,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        (category, sorted)
+    })
+    .await
+    .unwrap();
+    assert!(!category.hits.is_empty());
+    assert!(
+        category
+            .hits
+            .iter()
+            .all(|hit| hit.candidate_category.is_some())
+    );
+    assert!(
+        sorted
+            .hits
+            .iter()
+            .any(|hit| hit.indexed.entry.path.ends_with("ordinary.txt")
+                && hit.candidate_category.is_none())
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_candidates_retry_after_same_revision_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+    fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let snapshot = db.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+    let mut pane = crate::tui::cleanup::RemoteCandidates::new(
+        client,
+        snapshot.root(),
+        snapshot.root(),
+        Revision(1),
+        false,
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        while !pane.unavailable() {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let api = Api::new(db, Arc::new(Fresh(vec![root]))).unwrap();
+    let bound = ListenerConfig {
+        port,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    assert_eq!(
+        pane.event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut selection)
+            .unwrap(),
+        crate::tui::Outcome::Redraw
+    );
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem().len(), 1);
+    server.abort();
 }
 
 fn response(snapshot: &Snapshot, revision: u64) -> SnapshotResponse {
@@ -117,7 +871,13 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     fs::create_dir_all(root.join("nested")).unwrap();
     let root = fs::canonicalize(root).unwrap();
     for number in 0..257 {
-        fs::write(root.join("nested").join(format!("file-{number:03}")), b"a").unwrap();
+        let suffix = if number % 2 == 0 { "one" } else { "two" };
+        fs::write(
+            root.join("nested")
+                .join(format!("file-{number:03}.{suffix}")),
+            b"a",
+        )
+        .unwrap();
     }
     let db = Index::open(temp.path().join("index.sqlite")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -168,6 +928,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         Duration::from_millis(16),
     )
     .unwrap();
+    let _alias_terminal = alias_feed.drive_test_terminal();
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
@@ -214,7 +975,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     paged_app.enable_remote_types();
     paged_app.prepare_types();
     assert!(paged_app.types.is_none());
-    assert!(paged_app.install_remote_types(type_index));
+    assert!(paged_app.install_remote_types_for_navigation(type_index, None));
     paged_app.prepare_types();
     assert!(paged_app.types.as_ref().unwrap().index().is_remote());
     assert_eq!(
@@ -232,6 +993,136 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .sum::<usize>(),
         257
     );
+    let mut session =
+        crate::file_type::RankedTypeSession::open(&client, source, source, first.page.watermark)
+            .await
+            .unwrap();
+    let window = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: None,
+    };
+    assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+    let panel = paged_app.types.as_mut().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Next);
+    let last = panel.selected().cloned().unwrap();
+    panel.clamp_ranked_edge(crate::tui::types::RankedTypePage::Previous);
+    assert_ne!(panel.selected(), Some(&last));
+    let replacement = session
+        .rank(
+            &client,
+            crate::index::type_stage::TypeRankSpec {
+                metric: crate::snapshot::ByteMetric::Apparent,
+                sort: crate::index::type_stage::TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 256,
+            },
+        )
+        .await
+        .unwrap();
+    let navigation = crate::tui::types::RankedTypeNavigation {
+        page: crate::tui::types::RankedTypePage::First,
+        preferred: Some(last.clone()),
+    };
+    assert!(paged_app.install_remote_types_for_navigation(replacement.index, Some(&navigation)));
+    assert_eq!(paged_app.types.as_ref().unwrap().selected(), Some(&last));
+    paged_app.panels.toggle(crate::tui::panels::Pane::Types);
+    paged_app.panels.set_focus(crate::tui::panels::Pane::Types);
+    paged_app
+        .event(
+            Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            Rect::new(0, 0, 120, 40),
+            0.5,
+        )
+        .unwrap();
+    assert_eq!(
+        paged_app.ranked_navigation.take().unwrap().page,
+        crate::tui::types::RankedTypePage::Last
+    );
+    session.close(&client).await.unwrap();
+    {
+        use crate::tui::input::{Action, Context, Mode};
+        let area = Rect::new(0, 0, 50, 15);
+        let panel = paged_app.types.as_mut().unwrap();
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_some());
+        panel.action(Action::SortPane, false, area);
+        let sort = panel.sort();
+        panel.action(Action::Filter, false, area);
+        assert!(panel.paste("o"));
+        panel.action(Action::Activate, false, area);
+        panel.action(Action::Filter, false, area);
+        assert!(panel.paste("ne"));
+        panel.action(Action::Move(crate::tui::Direction::Left), false, area);
+        panel.action(Action::Move(crate::tui::Direction::Left), false, area);
+
+        paged_app.invalidate_types_history();
+        assert!(paged_app.types.is_none());
+        assert!(!paged_app.remote_types_ready);
+        assert_eq!(paged_app.type_recovery.unresolved_count(), 1);
+        let preferences = paged_app.type_recovery.preferences(source, source);
+        assert_eq!(preferences, (sort, "o".into()));
+
+        // Even a fresh session pinned to the exact former directory identity
+        // and revision cannot prove continuity through the missing history.
+        let mut fresh = crate::file_type::RankedTypeSession::open(
+            &client,
+            source,
+            source,
+            first.page.watermark,
+        )
+        .await
+        .unwrap();
+        let window = fresh
+            .rank(
+                &client,
+                crate::index::type_stage::TypeRankSpec {
+                    metric: crate::snapshot::ByteMetric::Apparent,
+                    sort: preferences.0.into(),
+                    search: preferences.1,
+                    after: None,
+                    before: None,
+                    last: false,
+                    limit: 256,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(paged_app.install_remote_types_for_navigation(window.index, Some(&navigation)));
+        assert_eq!(paged_app.type_recovery.unresolved_count(), 1);
+        let panel = paged_app.types.as_mut().unwrap();
+        assert_eq!(panel.marked_keys().count(), 0);
+        assert!(panel.freeze_ranked_marks().unwrap().is_none());
+        assert_eq!(panel.sort(), sort);
+        assert_eq!(panel.search(), "o");
+        assert_eq!(panel.context(), Context::Editor(Mode::Modeless));
+        assert!(panel.paste("x"));
+        panel.action(Action::Activate, false, area);
+        assert_eq!(panel.search(), "oxne");
+        panel.action(Action::ClearQuery, false, area);
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_some());
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_none());
+        fresh.close(&client).await.unwrap();
+    }
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);
@@ -354,6 +1245,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(last.page.children.len(), 1);
     assert!(last.page.previous.is_some());
     let last_id = last.page.children[0].entry.id;
+    let probe = paged_live::refresh_probe(&client, &root, nested, last_id, last.page.watermark)
+        .await
+        .unwrap();
+    assert_eq!(probe.entry.unwrap().id, last_id);
+    assert!(probe.request.unwrap().after.is_some());
     assert!(matches!(
         paged_live::seek_child(
             &client,
@@ -385,6 +1281,52 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
+    let hit = crate::query::Hit {
+        root: root.clone(),
+        indexed: last.page.children[0].clone(),
+        matched: crate::query::Match::Name,
+        candidate_category: None,
+        candidate_reason: None,
+    };
+    let jumped = paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+        .await
+        .unwrap();
+    assert!(jumped.entry(hit.indexed.entry.id).is_some());
+    assert!(jumped.children(nested).count() <= 256);
+    let search_client = client.clone();
+    let search_root = root.clone();
+    let search_source = first.snapshot.root().clone();
+    let search_browse = first.snapshot.entry(nested).unwrap().clone();
+    let revision = last.page.watermark;
+    let search_page = tokio::task::spawn_blocking(move || {
+        let backend = paged_live::PagedSearchBackend::new(
+            search_client,
+            &search_source,
+            &search_browse,
+            revision,
+        )
+        .unwrap();
+        crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::Search,
+                text: "file-".into(),
+                scope: Some(search_root),
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: Default::default(),
+            },
+            50,
+            None,
+            &|| false,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(search_page.revision, revision);
+    assert_eq!(search_page.hits.len(), 50);
+    assert!(search_page.next.is_some());
     let view = &mut feed.view;
     time::timeout(WAIT, async {
         loop {
@@ -412,6 +1354,40 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(
+        paged_live::paged_search_jump(&client, &hit, last.page.watermark)
+            .await
+            .is_err()
+    );
+    let stale_client = client.clone();
+    let stale_source = first.snapshot.root().clone();
+    let stale_browse = first.snapshot.entry(nested).unwrap().clone();
+    let stale_revision = last.page.watermark;
+    let stale_search = tokio::task::spawn_blocking(move || {
+        let backend = paged_live::PagedSearchBackend::new(
+            stale_client,
+            &stale_source,
+            &stale_browse,
+            stale_revision,
+        )
+        .unwrap();
+        crate::query::Backend::page(
+            &backend,
+            &crate::query::Query {
+                view: crate::query::View::Search,
+                text: "file-".into(),
+                scope: None,
+                metric: crate::snapshot::ByteMetric::Apparent,
+                filters: Default::default(),
+            },
+            50,
+            None,
+            &|| false,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(stale_search, Err(crate::query::Error::Restart)));
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
@@ -503,7 +1479,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
-    fs::remove_file(root.join("nested/file-256")).unwrap();
+    fs::remove_file(root.join("nested/file-256.one")).unwrap();
     fs::remove_file(root.join("nested/new-file")).unwrap();
     let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     api.publish(
@@ -525,6 +1501,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .unwrap(),
         paged_live::SeekResult::Missing
     ));
+    let missing =
+        paged_live::refresh_probe(&client, &root, nested, last_id, fallback.page.watermark)
+            .await
+            .unwrap();
+    assert!(missing.entry.is_none() && missing.request.is_none());
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {
         fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();
@@ -770,9 +1751,9 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
             Json(if n == 0 { first } else { last })
         }))
         .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
-        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
-                let after = params["after"];
+                let after: u64 = params["after"].parse().unwrap();
                 observe.send(format!("after={after}")).unwrap();
                 let ready = serde_json::to_string(&StreamEvent::Ready { watermark: Revision(after) }).unwrap();
                 socket.send(Message::Text(ready.into())).await.unwrap();
@@ -831,6 +1812,635 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
 }
 
 #[tokio::test]
+async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidation() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    drop(read);
+    let selected = branch.entry.id;
+    let observed_revision = Arc::new(AtomicU64::new(1));
+    let mut malformed = commit(&root, 2, Vec::new());
+    malformed.roots.push(malformed.roots[0].clone());
+    let invalid = serde_json::to_string(&StreamEvent::Commit { commit: malformed }).unwrap();
+    let (observe, mut seen) = mpsc::unbounded_channel();
+    let (release, gate) = watch::channel(false);
+    let routes = Router::new()
+        .route("/v1/directory", post({
+            let observed_revision = Arc::clone(&observed_revision);
+            let root_entry = root_entry.clone();
+            let reference_at = snapshot.times().reference_at;
+            move || { let observed_revision = Arc::clone(&observed_revision); let root_entry = root_entry.clone(); let branch = branch.clone(); async move {
+                Json(crate::api::DirectoryPage {
+                    watermark: Revision(observed_revision.load(Ordering::Relaxed)),
+                    reference_at,
+                    directory: root_entry,
+                    children: vec![branch],
+                    next: None,
+                    previous: None,
+                })
+            }}
+        }))
+        .route("/v1/query", post({
+            let observed_revision = Arc::clone(&observed_revision);
+            move || { let observed_revision = Arc::clone(&observed_revision); let root_entry = root_entry.clone(); async move {
+                Json(crate::api::QueryResult {
+                    watermark: Revision(observed_revision.load(Ordering::Relaxed)),
+                    entries: vec![root_entry],
+                    next: None,
+                })
+            }}
+        }))
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let after: u64 = params["after"].parse().unwrap();
+                observe.send(format!("after={after}")).unwrap();
+                socket.send(Message::Text(serde_json::to_string(&StreamEvent::Ready { watermark: Revision(after) }).unwrap().into())).await.unwrap();
+                if after == 1 {
+                    let mut gate = gate;
+                    gate.wait_for(|value| *value).await.unwrap();
+                    observed_revision.store(2, Ordering::Relaxed);
+                    socket.send(Message::Text(invalid.into())).await.unwrap();
+                    if let Some(Ok(Message::Text(ack))) = socket.recv().await { observe.send(ack.to_string()).unwrap(); }
+                } else { std::future::pending::<()>().await; }
+            })
+        }));
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        crate::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let first = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(1))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // This test owns terminal interests and acknowledgement throughout the
+    // gap. A background fixture driver could otherwise overwrite a fresh
+    // interest with a decision made from the previous watch value.
+    assert!(feed.update_interest(
+        root.clone(),
+        first.page.watermark,
+        first.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    ));
+    assert_eq!(
+        time::timeout(WAIT, seen.recv()).await.unwrap().unwrap(),
+        "after=1"
+    );
+    let mut app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    app.select(TileId::Entry(selected));
+    let area = Rect::new(0, 0, 80, 24);
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    let viewport = app.state().viewport();
+    release.send(true).unwrap();
+    let fresh = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(revision) = view.transition_revision {
+                assert!(view.identity_changes.iter().all(|change| change.unresolved));
+                if view
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == selected)
+                {
+                    app.state.clear_selection();
+                }
+                feed.invalidate_interest();
+                feed.acknowledge_identities(revision, view.transition_epoch);
+            }
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(2))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    app.replace_snapshot(Arc::new(fresh.snapshot.clone()));
+    assert!(app.help.is_open());
+    assert_eq!(app.state().selection(), None);
+    assert_eq!(app.state().viewport(), viewport);
+    // The terminal publishes its newly displayed baseline after the gap.
+    // Do not depend on the background fixture driver winning that race.
+    assert!(feed.update_interest(
+        root.clone(),
+        fresh.page.watermark,
+        fresh.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    ));
+    let trace = time::timeout(WAIT, seen.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        trace, "after=2",
+        "malformed commit must not be acknowledged"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn paged_frame_waits_for_applied_revision_before_display() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    drop(read);
+    let selected = branch.entry.id;
+    let latest = Arc::new(AtomicU64::new(1));
+    let (fetch_seen, mut fetched) = mpsc::unbounded_channel();
+    let (start, mut start_gate) = watch::channel(false);
+    let (finish, mut finish_gate) = watch::channel(false);
+    let change2 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 2, Vec::new()),
+    })
+    .unwrap();
+    let change3 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 3, Vec::new()),
+    })
+    .unwrap();
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let latest = latest.clone();
+                let root_entry = root_entry.clone();
+                let reference_at = snapshot.times().reference_at;
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    let branch = branch.clone();
+                    let fetch_seen = fetch_seen.clone();
+                    async move {
+                        let revision = latest.load(Ordering::SeqCst);
+                        if revision == 3 {
+                            let _ = fetch_seen.send(());
+                        }
+                        Json(crate::api::DirectoryPage {
+                            watermark: Revision(revision),
+                            reference_at,
+                            directory: root_entry,
+                            children: vec![branch],
+                            next: None,
+                            previous: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post({
+                let latest = latest.clone();
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    async move {
+                        Json(crate::api::QueryResult {
+                            watermark: Revision(latest.load(Ordering::SeqCst)),
+                            entries: vec![root_entry],
+                            next: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route(
+            "/v1/stream",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    socket
+                        .send(Message::Text(
+                            serde_json::to_string(&StreamEvent::Ready {
+                                watermark: Revision(1),
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    start_gate.wait_for(|value| *value).await.unwrap();
+                    latest.store(3, Ordering::SeqCst);
+                    socket.send(Message::Text(change2.into())).await.unwrap();
+                    finish_gate.wait_for(|value| *value).await.unwrap();
+                    socket.send(Message::Text(change3.into())).await.unwrap();
+                    std::future::pending::<()>().await;
+                })
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        crate::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
+    let first = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed
+                .view
+                .borrow_and_update()
+                .frame
+                .clone()
+                .filter(|frame| frame.page.watermark == Revision(1))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    app.select(TileId::Entry(selected));
+    let area = Rect::new(0, 0, 80, 24);
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    let viewport = app.state().viewport();
+    start.send(true).unwrap();
+    time::timeout(WAIT, fetched.recv()).await.unwrap().unwrap();
+    let early = time::timeout(Duration::from_millis(400), async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.page.watermark == Revision(3))
+            {
+                return true;
+            }
+            if feed.view.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !early,
+        "revision 3 was displayed before its commit was applied"
+    );
+    assert!(app.help.is_open());
+    assert_eq!(app.state().selection(), Some(TileId::Entry(selected)));
+    assert_eq!(app.state().viewport(), viewport);
+    finish.send(true).unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            if feed
+                .view
+                .borrow_and_update()
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.page.watermark == Revision(3))
+            {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn paged_reconnect_replays_before_navigation_and_blocks_on_history_gap() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    drop(read);
+    let selected = branch.entry.id;
+    let latest = Arc::new(AtomicU64::new(1));
+    let (starts, mut starts_seen) = mpsc::unbounded_channel();
+    let (acks, mut acks_seen) = mpsc::unbounded_channel();
+    let (begin, begin_gate) = watch::channel(false);
+    let (gap, gap_gate) = watch::channel(false);
+    let c2 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 2, Vec::new()),
+    })
+    .unwrap();
+    let c3 = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 3, Vec::new()),
+    })
+    .unwrap();
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let latest = latest.clone();
+                let root_entry = root_entry.clone();
+                let reference_at = snapshot.times().reference_at;
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    let branch = branch.clone();
+                    async move {
+                        Json(crate::api::DirectoryPage {
+                            watermark: Revision(latest.load(Ordering::SeqCst)),
+                            reference_at,
+                            directory: root_entry,
+                            children: vec![branch],
+                            next: None,
+                            previous: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post({
+                let latest = latest.clone();
+                move || {
+                    let latest = latest.clone();
+                    let root_entry = root_entry.clone();
+                    async move {
+                        Json(crate::api::QueryResult {
+                            watermark: Revision(latest.load(Ordering::SeqCst)),
+                            entries: vec![root_entry],
+                            next: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route(
+            "/v1/stream",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| {
+                    let starts = starts.clone();
+                    let acks = acks.clone();
+                    let latest = latest.clone();
+                    let mut begin_gate = begin_gate.clone();
+                    let mut gap_gate = gap_gate.clone();
+                    let c2 = c2.clone();
+                    let c3 = c3.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let after: u64 = params["after"].parse().unwrap();
+                            starts.send(after).unwrap();
+                            socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&StreamEvent::Ready {
+                                        watermark: Revision(after),
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            match after {
+                                1 => {
+                                    begin_gate.wait_for(|value| *value).await.unwrap();
+                                    latest.store(3, Ordering::SeqCst);
+                                    socket.send(Message::Text(c2.into())).await.unwrap();
+                                    if let Some(Ok(Message::Text(ack))) = socket.recv().await {
+                                        acks.send(ack.to_string()).unwrap();
+                                    }
+                                    let _ = socket.send(Message::Close(None)).await;
+                                }
+                                2 => {
+                                    socket.send(Message::Text(c3.into())).await.unwrap();
+                                    if let Some(Ok(Message::Text(ack))) = socket.recv().await {
+                                        acks.send(ack.to_string()).unwrap();
+                                    }
+                                    gap_gate.wait_for(|value| *value).await.unwrap();
+                                    latest.store(4, Ordering::SeqCst);
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            serde_json::to_string(&StreamEvent::Resnapshot {
+                                                watermark: Revision(4),
+                                                reason: crate::api::Gap::ReplayLimit,
+                                            })
+                                            .unwrap()
+                                            .into(),
+                                        ))
+                                        .await;
+                                }
+                                3 => {
+                                    gap_gate.wait_for(|value| *value).await.unwrap();
+                                    latest.store(4, Ordering::SeqCst);
+                                    socket
+                                        .send(Message::Text(
+                                            serde_json::to_string(&StreamEvent::Resnapshot {
+                                                watermark: Revision(4),
+                                                reason: crate::api::Gap::ReplayLimit,
+                                            })
+                                            .unwrap()
+                                            .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                }
+                                _ => std::future::pending::<()>().await,
+                            }
+                        })
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        request.clone(),
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
+    let first = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(1))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        time::timeout(WAIT, starts_seen.recv()).await.unwrap(),
+        Some(1)
+    );
+    let mut app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    app.select(TileId::Entry(selected));
+    let area = Rect::new(0, 0, 80, 24);
+    app.event(key(KeyCode::Char('+'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
+        .unwrap();
+    let viewport = app.state().viewport();
+    begin.send(true).unwrap();
+    assert_eq!(
+        time::timeout(WAIT, acks_seen.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "{\"ack\":2}"
+    );
+    assert_eq!(
+        time::timeout(WAIT, starts_seen.recv()).await.unwrap(),
+        Some(2),
+        "reconnect must resume from applied revision 2"
+    );
+    assert_eq!(
+        time::timeout(WAIT, acks_seen.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "{\"ack\":3}"
+    );
+    let view3 = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.observed == Some(Revision(3)) {
+                break view;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view3.observed, Some(Revision(3)));
+    let mut navigation = request;
+    navigation.directory = Some(first.snapshot.root().id);
+    feed.navigate(navigation.clone());
+    time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.frame.as_ref().is_some_and(|frame| {
+                frame.request == navigation && frame.page.watermark == Revision(3)
+            }) {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    gap.send(true).unwrap();
+    let unresolved = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .identity_changes
+                .iter()
+                .any(|change| change.id == selected && change.unresolved)
+            {
+                break view;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unresolved.transition_revision, Some(Revision(3)));
+    assert_ne!(
+        unresolved.frame.as_ref().unwrap().page.watermark,
+        Revision(4)
+    );
+    assert!(app.help.is_open());
+    assert_eq!(app.state().viewport(), viewport);
+    app.state.clear_selection();
+    feed.acknowledge_identities(Revision(3), unresolved.transition_epoch);
+    let fresh = time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if let Some(frame) = view
+                .frame
+                .filter(|frame| frame.page.watermark == Revision(4))
+            {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    app.replace_snapshot(Arc::new(fresh.snapshot.clone()));
+    assert_ne!(app.state().selection(), Some(TileId::Entry(selected)));
+    server.abort();
+}
+
+#[tokio::test]
 async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
@@ -845,9 +2455,9 @@ async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
             }
         }))
         .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
-        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
             ws.on_upgrade(move |mut socket| async move {
-                let after = params["after"];
+                let after: u64 = params["after"].parse().unwrap();
                 observations.send(after).unwrap();
                 let event = if after == 1 {
                     StreamEvent::Resnapshot { watermark: Revision(2050), reason: crate::api::Gap::ReplayLimit }

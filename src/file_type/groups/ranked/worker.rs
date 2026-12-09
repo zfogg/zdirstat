@@ -7,9 +7,12 @@ use std::{
 
 use tokio::sync::watch;
 
+use crate::cleanup::IndexedMarks;
+
 use super::{
-    Client, Entry, RankedTypeMarks, RankedTypeSession, RankedTypeWindow, RemoteTypeError, Revision,
-    TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
+    CapturedIndexedMarks, Client, Entry, IndexedCaptureRequest, RankedTypeMarks, RankedTypeSession,
+    RankedTypeWindow, RemoteTypeError, Revision, TypeKey, TypeRankSpec, TypeScope,
+    TypeSessionLease, api::TypeMember, build, capture::capture,
 };
 
 /// The complete identity and query for one ranked window.
@@ -25,6 +28,11 @@ pub struct ResolvedRankedReview {
     pub members: Vec<TypeMember>,
 }
 
+pub struct ResolvedIndexedRankedReview {
+    pub scope: TypeScope,
+    pub marks: IndexedMarks,
+}
+
 pub struct RankedTypeEvent {
     pub generation: u64,
     pub outcome: RankedTypeOutcome,
@@ -33,14 +41,25 @@ pub struct RankedTypeEvent {
 pub enum RankedTypeOutcome {
     Window(Result<RankedTypeWindow, RemoteTypeError>),
     Review(Result<ResolvedRankedReview, RemoteTypeError>),
+    IndexedReview(Result<ResolvedIndexedRankedReview, RemoteTypeError>),
+    IndexedCapture(Result<Box<CapturedIndexedMarks>, RemoteTypeError>),
     Closed(Result<(), RemoteTypeError>),
 }
 
 #[derive(Clone)]
 enum Work {
-    Window(Arc<RankedTypeRequest>),
+    Window(Arc<RankedTypeRequest>, Option<TypeKey>),
     Review(Arc<RankedTypeMarks>),
+    IndexedReview(Arc<IndexedReviewRequest>),
+    IndexedCapture(Arc<Mutex<Option<IndexedCaptureRequest>>>),
     Close,
+}
+
+struct IndexedReviewRequest {
+    marks: RankedTypeMarks,
+    // The watch channel can clone the command, but only the worker can
+    // take the private union. The resolve future owns it after that point.
+    union: Mutex<Option<IndexedMarks>>,
 }
 
 #[derive(Clone)]
@@ -81,12 +100,47 @@ impl RankedTypeWorker {
     }
 
     pub fn request_window(&mut self, request: RankedTypeRequest) -> u64 {
-        self.submit(Work::Window(Arc::new(request)))
+        self.submit(Work::Window(Arc::new(request), None))
+    }
+
+    /// Refresh a first-page query around the previous selection, or fall
+    /// back to the first window when the selection is no longer eligible.
+    pub fn request_window_preserving_focus(
+        &mut self,
+        request: RankedTypeRequest,
+        preferred: TypeKey,
+    ) -> u64 {
+        self.submit(Work::Window(Arc::new(request), Some(preferred)))
     }
 
     /// Resolve the frozen marks through exact lookup and all member pages.
     pub fn request_review(&mut self, marks: RankedTypeMarks) -> u64 {
         self.submit(Work::Review(Arc::new(marks)))
+    }
+
+    /// Stage exact type members into an existing private union, which may
+    /// already hold pinned path marks. Superseding the request drops the union.
+    pub fn request_indexed_review(&mut self, marks: RankedTypeMarks, union: IndexedMarks) -> u64 {
+        self.submit(Work::IndexedReview(Arc::new(IndexedReviewRequest {
+            marks,
+            union: Mutex::new(Some(union)),
+        })))
+    }
+
+    pub fn request_indexed_capture(&mut self, request: IndexedCaptureRequest) -> u64 {
+        self.submit(Work::IndexedCapture(Arc::new(Mutex::new(Some(request)))))
+    }
+
+    /// Cancel only this capture, leaving the current Types session available.
+    pub fn cancel_indexed_capture(&mut self, generation: u64) -> bool {
+        let command = self.commands.borrow();
+        let current = matches!(&*command, Command::Job(active, Work::IndexedCapture(_)) if *active == generation);
+        drop(command);
+        if current {
+            self.generation = self.generation.wrapping_add(1);
+            self.commands.send_replace(Command::Idle);
+        }
+        current
     }
 
     pub fn close(&mut self) -> u64 {
@@ -101,11 +155,11 @@ impl RankedTypeWorker {
 
     /// Poll one complete result for the most recent request without blocking.
     pub fn try_result(&self) -> Option<RankedTypeEvent> {
-        self.result
-            .try_lock()
-            .ok()?
-            .take()
-            .filter(|event| event.generation == self.generation)
+        let mut result = self.result.try_lock().ok()?;
+        if result.as_ref()?.generation != self.generation {
+            return None;
+        }
+        result.take()
     }
 
     fn submit(&mut self, work: Work) -> u64 {
@@ -128,6 +182,11 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
     let mut session = None;
     loop {
         let command = updates.borrow_and_update().clone();
+        let retired = result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(retired);
         let (generation, work) = match command {
             Command::Stop => break,
             Command::Idle => {
@@ -139,14 +198,38 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
             Command::Job(generation, work) => (generation, work),
         };
         let outcome = match &work {
-            Work::Window(request) => window(&client, &mut session, &mut updates, request)
-                .await
-                .map(RankedTypeOutcome::Window),
+            Work::Window(request, preferred) => window(
+                &client,
+                &mut session,
+                &mut updates,
+                request,
+                preferred.as_ref(),
+            )
+            .await
+            .map(RankedTypeOutcome::Window),
             Work::Review(marks) => {
                 current_only(&mut updates, review(&client, session.as_ref(), marks))
                     .await
                     .map(RankedTypeOutcome::Review)
             }
+            Work::IndexedReview(request) => current_only(
+                &mut updates,
+                indexed_review(&client, session.as_ref(), request),
+            )
+            .await
+            .map(RankedTypeOutcome::IndexedReview),
+            Work::IndexedCapture(request) => current_only(&mut updates, async {
+                let request = request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .ok_or(RemoteTypeError::Inconsistent)?;
+                capture(&client, session.as_ref(), request)
+                    .await
+                    .map(Box::new)
+            })
+            .await
+            .map(RankedTypeOutcome::IndexedCapture),
             Work::Close => Some(RankedTypeOutcome::Closed(
                 close(&client, &mut session).await,
             )),
@@ -174,6 +257,7 @@ async fn window(
     session: &mut Option<RankedTypeSession>,
     updates: &mut watch::Receiver<Command>,
     request: &RankedTypeRequest,
+    preferred: Option<&TypeKey>,
 ) -> Option<Result<RankedTypeWindow, RemoteTypeError>> {
     if !session
         .as_ref()
@@ -222,7 +306,14 @@ async fn window(
         }
     }
     let ranked = session.as_mut().expect("scope has a completed session");
-    let result = current_only(updates, ranked.rank(client, request.spec.clone())).await;
+    let result = current_only(updates, async {
+        let spec = request.spec.clone();
+        match preferred {
+            Some(key) => ranked.rank_preserving_focus(client, spec, key).await,
+            None => ranked.rank(client, spec).await,
+        }
+    })
+    .await;
     if matches!(
         &result,
         Some(Err(
@@ -245,6 +336,26 @@ async fn review(
     Ok(ResolvedRankedReview {
         scope: frozen.scope().clone(),
         members,
+    })
+}
+
+async fn indexed_review(
+    client: &Client,
+    session: Option<&RankedTypeSession>,
+    request: &IndexedReviewRequest,
+) -> Result<ResolvedIndexedRankedReview, RemoteTypeError> {
+    let union = request
+        .union
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .ok_or(RemoteTypeError::Inconsistent)?;
+    let session = session.ok_or(RemoteTypeError::IncompleteScope)?;
+    let frozen = session.freeze_review(client, &request.marks).await?;
+    let marks = frozen.resolve_into_indexed_marks(client, union).await?;
+    Ok(ResolvedIndexedRankedReview {
+        scope: frozen.scope().clone(),
+        marks,
     })
 }
 

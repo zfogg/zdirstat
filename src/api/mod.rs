@@ -1,5 +1,6 @@
 //! Versioned local API and shared foreground/managed listener. See docs/api.md.
 
+mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
 mod foreground;
@@ -25,6 +26,13 @@ pub use type_summary::{
     TypeSummaryRequest,
 };
 
+pub use candidate_sessions::{
+    CandidateBuildRequest, CandidateClosed, CandidateEstimateAppend, CandidateEstimateOffset,
+    CandidateEstimateRequest, CandidateEstimateStart, CandidateEstimateToken, CandidateLookup,
+    CandidateLookupRequest, CandidatePath, CandidateRankRequest, CandidateRankStart,
+    CandidateRankToken, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
+    CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
+};
 pub use client::{Client, Error, Subscription};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
@@ -290,6 +298,22 @@ pub struct CommitChunk {
     pub data: Vec<u8>,
 }
 
+/// A bounded continuation through the semantic events of one journal revision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticReplayRequest {
+    pub revision: Revision,
+    pub ordinal: u64,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticReplayPage {
+    pub revision: Revision,
+    pub ordinal: u64,
+    pub events: Vec<crate::index::SemanticEvent>,
+    pub next: Option<String>,
+}
+
 /// A ranked query evaluated against one committed database read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -307,6 +331,7 @@ pub struct SearchRequest {
 pub enum StreamEvent {
     Ready { watermark: Revision },
     Commit { commit: Commit },
+    CommitPaged { revision: Revision },
     Progress { roots: Vec<Progress> },
     Resnapshot { watermark: Revision, reason: Gap },
 }
@@ -314,6 +339,12 @@ pub enum StreamEvent {
 #[derive(Serialize, Deserialize)]
 struct StreamAck {
     ack: Revision,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StreamReplayProgress {
+    progress: Revision,
+    ordinal: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

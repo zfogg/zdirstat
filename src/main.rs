@@ -24,7 +24,7 @@ use zdirstat::{
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
-    tui::{self, FrameError},
+    tui::{self, FrameError, TerminalMapSource},
     util::env::Environment,
     volumes,
 };
@@ -86,6 +86,11 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires_all(["tui", "indexed"])
                 .help("Allow editing and desktop opening for verified files under the local indexed root"),
+            Arg::new("trust-local-cleanup-index")
+                .long("trust-local-cleanup-index")
+                .action(ArgAction::SetTrue)
+                .requires_all(["tui", "indexed"])
+                .help("Assert that the indexed root was scanned on this machine for reviewed cleanup"),
             Arg::new("root")
                 .long("root")
                 .value_name("PATH")
@@ -674,14 +679,16 @@ fn dispatch(
                 .get_flag("refresh-index")
                 .then(|| api_cli::client(&config, options))
                 .transpose()?;
-            tui::run_map_configured_at(
-                snapshots,
+            tui::run_local_appearance(
+                &snapshots,
                 map_options,
+                TerminalMapSource::new(output_palette),
                 config,
                 config_cli::scope(options),
-                appearance,
+                output_palette,
                 fps,
                 reconcile,
+                appearance,
             )
         })();
         return finish(result, appearance);
@@ -718,32 +725,31 @@ fn dispatch(
     if options.get_flag("tui") && options.get_flag("indexed") {
         let result = (|| {
             let config = config_cli::startup(options)?;
-            let scope = config_cli::scope(options);
             let client = api_cli::client(&config, options)?;
-            let absolute = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = std::fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             let local_files = options
                 .get_flag("local-file-actions")
-                .then(|| local_input::resolve_directory(&absolute))
+                .then(|| local_input::resolve_directory(&root))
                 .transpose()?;
-            let result = tui::run_indexed_with_local_files_appearance(
+            let cleanup_root = options
+                .get_flag("trust-local-cleanup-index")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            tui::run_indexed_appearance_with_local_cleanup(
                 client,
-                absolute,
+                root,
                 canonical,
                 local_files,
+                cleanup_root,
                 map_options,
-                config.clone(),
-                scope.clone(),
-                appearance,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
                 fps,
-            );
-            if matches!(&result, Err(error) if error.is::<tui::IndexedMapLimit>())
-                && !options.get_flag("local-file-actions")
-            {
-                api_cli::open_directory_view(config, options, root, map_options, scope, appearance)
-            } else {
-                result
-            }
+                appearance,
+            )
         })();
         return finish(result, appearance);
     }
@@ -801,14 +807,16 @@ fn dispatch(
                     .get_flag("refresh-index")
                     .then(|| api_cli::client(&config, options))
                     .transpose()?;
-                tui::run_map_configured_at(
-                    vec![snapshot],
+                tui::run_local_appearance(
+                    std::slice::from_ref(&snapshot),
                     map_options,
+                    TerminalMapSource::new(output_palette),
                     config,
                     config_cli::scope(options),
-                    appearance,
+                    output_palette,
                     fps,
                     reconcile,
+                    appearance,
                 )
             }
         };

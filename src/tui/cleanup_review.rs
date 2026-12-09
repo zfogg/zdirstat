@@ -1,14 +1,16 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
 mod indexed;
+mod indexed_host;
 mod worker;
 pub use indexed::{
     IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
     IndexedReviewRow,
 };
+pub use indexed_host::{IndexedReviewHost, IndexedReviewHostEvent};
 pub use worker::{
     MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply, RefreshCallback,
-    UnstagedMixedWorkerConfig, indexed_refresh_callback,
+    UnstagedMixedWorkerConfig, UnstagedUnionWorkerConfig, indexed_refresh_callback,
 };
 
 use std::path::PathBuf;
@@ -106,6 +108,16 @@ impl CleanupReview {
 
     pub fn plan(&self) -> Option<&CleanupPlan> {
         self.plan.as_ref()
+    }
+
+    /// Keep the modal and its draft visible while permanently preventing a
+    /// stale plan from authorizing an operation after a lost index history.
+    pub(super) fn invalidate_scope(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            self.plan = Some(plan.into_read_only_preview());
+        }
+        self.message = Some("Index changed; reopen this review to execute");
+        self.display = None;
     }
 
     pub fn finish(&mut self, results: CleanupResults) {
@@ -342,13 +354,16 @@ impl CleanupReview {
             }
         } else if let Some(plan) = self.plan() {
             header = format!("{title} | {} targets | Esc Cancel", plan.rows().len());
+            if plan.is_read_only() {
+                lines.push("Read-only preview; execution unavailable".into());
+            }
             lines.push(format!(
                 "Estimated reclaim {} B",
                 bytes(plan.filesystem_estimate())
             ));
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
-            } else if self.choice.is_none() {
+            } else if self.choice.is_none() && !plan.is_read_only() {
                 lines.push("Enter Confirm | p Permanent deletion | t Trash".into());
             }
             for row in plan.rows() {

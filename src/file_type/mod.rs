@@ -8,9 +8,10 @@ use std::{
 mod groups;
 pub(crate) mod metrics;
 pub use groups::{
-    FileIcon, FileTypeIndex, FileTypeRow, RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome,
-    RankedTypeRequest, RankedTypeSession, RankedTypeWindow, RankedTypeWorker, RemoteTypeError,
-    RemoteTypeReview, ResolvedRankedReview, TypeScope, TypeSort,
+    CapturedIndexedMarks, FileIcon, FileTypeIndex, FileTypeRow, IndexedCaptureRequest,
+    IndexedCaptureScope, RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest,
+    RankedTypeSession, RankedTypeWindow, RankedTypeWorker, RemoteTypeError, RemoteTypeReview,
+    ResolvedIndexedRankedReview, ResolvedRankedReview, TypeScope, TypeSort,
 };
 
 /// Native, lossless identity of a filename extension cohort.

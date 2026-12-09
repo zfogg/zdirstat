@@ -3,6 +3,8 @@
 mod filesystem;
 mod indexed_docker;
 mod indexed_evidence;
+mod indexed_scopes;
+mod indexed_union;
 mod instrumentation;
 
 use std::{
@@ -20,10 +22,16 @@ pub use indexed_docker::{
     ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
     MixedDockerState, MixedIndexedResults, MixedIndexedReview,
 };
+pub(crate) use indexed_evidence::MAX_REASON_BYTES;
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
     IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
     IndexedReview, NativeCleanupRoot,
+};
+pub use indexed_scopes::{IndexedScopeMarks, normalize_indexed_scopes};
+pub use indexed_union::{
+    ConfirmedIndexedUnion, IndexedReviewUnion, IndexedUnionResults, IndexedUnionScopeResult,
+    IndexedUnionUntouched,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -190,6 +198,10 @@ impl CleanupPlan {
 
     pub fn rows(&self) -> &[CleanupRow] {
         &self.rows
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Change the operation and required confirmation. The reviewed paths,
