@@ -75,7 +75,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
-        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, on_event)
+        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, true, on_event)
     }
 
     pub(crate) fn scan_with_ancestors(
@@ -84,6 +84,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         ancestors: &[Entry],
         worker_limit: usize,
+        keep_partial_on_cancel: bool,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();
@@ -116,6 +117,9 @@ impl NativeSnapshotProvider {
         }
         if scan.cancelled {
             let error = io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled");
+            if !keep_partial_on_cancel {
+                return Err(error);
+            }
             scan.issue(&root, &error);
             if scan.nodes.is_empty() && previous.is_none() {
                 return Err(error);

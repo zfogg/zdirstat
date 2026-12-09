@@ -72,11 +72,14 @@ impl ColorDepth {
 
     /// Query process environment only. Use the destination stream, including stderr for errors.
     pub fn for_stream(choice: ColorChoice, stream: &impl IsTerminal) -> Self {
+        let advertised = env::var_os("COLORTERM")
+            .filter(|value| !value.is_empty())
+            .or_else(|| env::var_os("WT_SESSION").map(|_| "truecolor".into()));
         Self::resolve(
             choice,
             stream.is_terminal(),
             env::var_os("TERM").as_deref(),
-            env::var_os("COLORTERM").as_deref(),
+            advertised.as_deref(),
             env::var_os("NO_COLOR").as_deref(),
         )
     }
@@ -185,11 +188,10 @@ impl Theme {
     }
 
     fn group_ink(self, fill: Token) -> Token {
-        // Dark group swatches carry dark labels. The light theme uses deeper fills and
-        // white labels, except in ANSI16 where both themes use the same five safe pairs.
+        // Pastel map swatches use deep ink in both themes.
         let ink = match self {
-            Self::Dark => token(0x0e1721, 232, AnsiColor::Black),
-            Self::Light => token(0xffffff, 231, AnsiColor::Black),
+            Self::Dark => token(0x16212b, 234, AnsiColor::Black),
+            Self::Light => token(0x20252e, 234, AnsiColor::Black),
         };
         Token {
             ansi16: match fill.ansi16 {
@@ -207,16 +209,16 @@ impl Theme {
         match self {
             Self::Dark => match role {
                 R::Canvas => token(0x0d1420, 233, A::Black),
-                R::Panel => token(0x182335, 235, A::Black),
+                R::Panel => token(0x212a36, 235, A::Black),
                 R::Text => token(0xedf3ff, 255, A::BrightWhite),
                 R::Muted => token(0xa7b9d3, 250, A::White),
                 R::Rule => token(0x415474, 60, A::BrightBlack),
-                R::Focus => token(0x59f2df, 86, A::BrightCyan),
+                R::Focus => token(0xc3daca, 151, A::BrightWhite),
                 R::Success => token(0xbef582, 156, A::BrightGreen),
                 R::Warning => token(0xffda82, 222, A::BrightYellow),
                 R::Error => token(0xffabab, 217, A::BrightRed),
                 R::Selection => token(0x213b50, 24, A::Black),
-                R::SiblingGroup(id) => DARK_GROUPS[(id.0 % 5) as usize],
+                R::SiblingGroup(id) => DARK_GROUPS[(id.0 % 8) as usize],
             },
             Self::Light => match role {
                 R::Canvas => token(0xf7f9fd, 231, A::BrightWhite),
@@ -229,7 +231,7 @@ impl Theme {
                 R::Warning => token(0x7f4805, 130, A::Magenta),
                 R::Error => token(0x9a252c, 88, A::Red),
                 R::Selection => token(0xd5e9f3, 189, A::BrightWhite),
-                R::SiblingGroup(id) => LIGHT_GROUPS[(id.0 % 5) as usize],
+                R::SiblingGroup(id) => LIGHT_GROUPS[(id.0 % 8) as usize],
             },
         }
     }
@@ -237,20 +239,26 @@ impl Theme {
 
 use AnsiColor as A;
 
-const DARK_GROUPS: [Token; 5] = [
-    token(0x63cdc1, 79, A::BrightCyan),
-    token(0x84b6f0, 111, A::Blue),
-    token(0xbaa0f1, 147, A::BrightMagenta),
-    token(0xc9df78, 186, A::BrightGreen),
-    token(0xeec08a, 180, A::White),
+const DARK_GROUPS: [Token; 8] = [
+    token(0x9dbda9, 151, A::BrightCyan),
+    token(0xa2b8d4, 146, A::Blue),
+    token(0xbab0cf, 182, A::BrightMagenta),
+    token(0xc4c69c, 186, A::BrightGreen),
+    token(0xceb091, 180, A::White),
+    token(0xc6a3ad, 175, A::White),
+    token(0x92bcbd, 116, A::BrightCyan),
+    token(0xd1bd98, 187, A::White),
 ];
 
-const LIGHT_GROUPS: [Token; 5] = [
-    token(0x1c6d65, 23, A::BrightCyan),
-    token(0x365e90, 25, A::Blue),
-    token(0x684d91, 60, A::BrightMagenta),
-    token(0x52661b, 58, A::BrightGreen),
-    token(0x80542d, 94, A::White),
+const LIGHT_GROUPS: [Token; 8] = [
+    token(0xc4e4d1, 151, A::BrightCyan),
+    token(0xc6d9f0, 153, A::Blue),
+    token(0xdcd0ed, 182, A::BrightMagenta),
+    token(0xe0e4b9, 187, A::BrightGreen),
+    token(0xf0d4ba, 223, A::White),
+    token(0xefd0d7, 218, A::White),
+    token(0xbddfe1, 152, A::BrightCyan),
+    token(0xf1e1be, 229, A::White),
 ];
 
 #[derive(Clone, Copy)]

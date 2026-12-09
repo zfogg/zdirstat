@@ -61,6 +61,14 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("root")
+                .long("root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires("tui")
+                .conflicts_with_all(["path", "scan", "indexed", "volumes", "view", "candidates"])
+                .help("Open a local root in the map (repeatable; switch roots with [ and ])"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -301,14 +309,16 @@ fn render(
 ) -> Result<(), FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
-        let layout = Treemap::default().with_age_source(age_source).layout(
-            snapshot,
-            LayoutRequest {
-                root,
-                metric,
-                bounds: options.map_bounds(),
-            },
-        )?;
+        let layout = Treemap::with_minimum_footprint(48, 30)
+            .with_age_source(age_source)
+            .layout(
+                snapshot,
+                LayoutRequest {
+                    root,
+                    metric,
+                    bounds: options.map_bounds(),
+                },
+            )?;
         write_png_file(path, snapshot, &layout, options, |role| {
             let style = appearance.theme.png_style(role);
             if appearance.color == ColorChoice::Never {
@@ -399,6 +409,12 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    let status = run_cli();
+    zdirstat::index::flush_telemetry();
+    status
+}
+
+fn run_cli() -> ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
     let tls_password = api_cli::redact_password(&mut args);
     normalize_compatibility(&mut args);
@@ -493,6 +509,32 @@ fn main() -> ExitCode {
         mouse: !options.get_flag("no-mouse"),
         ..tui::Options::default()
     };
+    if let Some(roots) = options.get_many::<PathBuf>("root") {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let mut snapshots = Vec::new();
+            for path in roots {
+                let snapshot = local_input::open(path)?;
+                report_scan(&snapshot, appearance);
+                let native = snapshot.display_path(snapshot.root());
+                if !snapshots
+                    .iter()
+                    .any(|other: &Snapshot| other.display_path(other.root()) == native)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+            tui::run_roots_configured(
+                &snapshots,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.contains_id("view") {
         return finish(
             query_cli::run(options, map_options, output_palette),

@@ -1,9 +1,14 @@
-use super::{storage::*, *};
+use super::{
+    generated::*,
+    queries::{self, ReadQuery, WriteQuery},
+    storage::*,
+    *,
+};
 use crate::{
     accounting::{incomplete, sum},
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug)]
@@ -111,12 +116,20 @@ pub(super) fn commit<'a>(
     let mut rejected = Vec::new();
     for (ticket, update) in updates {
         if isolate_rejections {
-            tx.execute_batch("SAVEPOINT queued_update")?;
+            queries::batch(
+                &tx,
+                "SavepointUpdate",
+                include_str!("../../sql/savepoint_update.sql"),
+            )?;
         }
         match prepare_update(&tx, update, &writers) {
             Ok(writer) => {
                 if isolate_rejections {
-                    tx.execute_batch("RELEASE queued_update")?;
+                    queries::batch(
+                        &tx,
+                        "ReleaseUpdate",
+                        include_str!("../../sql/release_update.sql"),
+                    )?;
                 }
                 match writers.entry(writer.root.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -128,7 +141,11 @@ pub(super) fn commit<'a>(
                 }
             }
             Err(error) if isolate_rejections && error.is_rejected_update() => {
-                tx.execute_batch("ROLLBACK TO queued_update; RELEASE queued_update")?;
+                queries::batch(
+                    &tx,
+                    "RollbackUpdate",
+                    include_str!("../../sql/rollback_update.sql"),
+                )?;
                 rejected.push(super::RejectedUpdate {
                     ticket,
                     root: update.root.clone(),
@@ -144,31 +161,39 @@ pub(super) fn commit<'a>(
         if let Some(delta) = writer.finish()? {
             journal.push(delta);
         } else {
-            tx.execute(
-                "DELETE FROM roots WHERE path=? AND revision=0",
-                [&writer.root.0],
-            )?;
+            DeleteUncommittedRoot::builder()
+                .path(&writer.root.0)
+                .build()
+                .execute(&tx)?;
         }
     }
     if journal.is_empty() {
         tx.commit()?;
         return Ok((None, rejected));
     }
-    let next = (watermark(&tx)?.0 as i64)
+    let previous = watermark(&tx)?.0 as i64;
+    let next = previous
         .checked_add(1)
         .ok_or(Error::Invalid("index revision exhausted"))?;
     let revision = Revision(next as u64);
-    tx.execute("UPDATE state SET revision=?", [next])?;
+    UpdateWatermark::builder()
+        .revision(next)
+        .previous(previous)
+        .build()
+        .execute(&tx)?;
     for root in &journal {
-        tx.execute(
-            "UPDATE roots SET revision=?,reference=? WHERE path=?",
-            params![next, bincode::serialize(&root.reference)?, root.root.0],
-        )?;
+        UpdateRootRevision::builder()
+            .revision(next)
+            .reference(Some(&bincode::serialize(&root.reference)?))
+            .path(&root.root.0)
+            .build()
+            .execute(&tx)?;
     }
-    tx.execute(
-        "INSERT INTO commits(revision,data,format) VALUES (?,?,2)",
-        params![next, bincode::serialize(&journal)?],
-    )?;
+    InsertCommit::builder()
+        .revision(next)
+        .data(&encode_payload("commit journal", &journal)?)
+        .build()
+        .execute(&tx)?;
     let result = commit_record(revision, journal)?;
     tx.commit()?;
     Ok((Some(result), rejected))
@@ -188,10 +213,7 @@ fn prepare_update<'a>(
             expected: update.expected,
         });
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO roots(path,revision) VALUES (?,0)",
-        [&root.0],
-    )?;
+    EnsureRoot::builder().path(&root.0).build().execute(tx)?;
     let mut writer = Writer::new(tx, root);
     match &update.changes {
         Changes::Incremental(changes) => {
@@ -288,14 +310,12 @@ impl<'a> Writer<'a> {
     }
 
     fn clock(&self, path: &NativePath) -> Result<Option<Stamp>, Error> {
-        let previous: Option<Vec<u8>> = self
-            .db
-            .query_row(
-                "SELECT stamp FROM clocks WHERE root=? AND path=?",
-                params![self.root.0, path.0],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let previous = ReadClock::builder()
+            .root(&self.root.0)
+            .path(&path.0)
+            .build()
+            .optional(self.db)?
+            .map(|row| row.stamp);
         previous
             .map(|bytes| Ok(bincode::deserialize(&bytes)?))
             .transpose()
@@ -305,30 +325,34 @@ impl<'a> Writer<'a> {
         if self.clock(path)?.is_some_and(|previous| previous > at) {
             return Err(Error::Stale(path.decode()?));
         }
-        self.db.execute(
-            "INSERT INTO clocks(root,path,stamp) VALUES (?,?,?) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp",
-            params![self.root.0,path.0,bincode::serialize(&at)?],
-        )?;
+        UpsertClock::builder()
+            .root(&self.root.0)
+            .path(&path.0)
+            .stamp(&bincode::serialize(&at)?)
+            .build()
+            .execute(self.db)?;
         Ok(())
     }
 
     fn incarnation(&self, path: &NativePath) -> Result<Option<Stamp>, Error> {
-        let bytes: Option<Option<Vec<u8>>> = self
-            .db
-            .prepare_cached("SELECT incarnation FROM clocks WHERE root=? AND path=?")?
-            .query_row(params![self.root.0, path.0], |row| row.get(0))
-            .optional()?;
-        bytes
-            .flatten()
+        ReadIncarnation::builder()
+            .root(&self.root.0)
+            .path(&path.0)
+            .build()
+            .optional(self.db)?
+            .and_then(|row| row.incarnation)
             .map(|bytes| Ok(bincode::deserialize(&bytes)?))
             .transpose()
     }
 
     fn record_incarnation(&self, path: &NativePath, at: Stamp) -> Result<(), Error> {
         // The caller already stamped the path in this transaction.
-        self.db
-            .prepare_cached("UPDATE clocks SET incarnation=? WHERE root=? AND path=?")?
-            .execute(params![bincode::serialize(&at)?, self.root.0, path.0])?;
+        UpdateIncarnation::builder()
+            .root(&self.root.0)
+            .path(&path.0)
+            .incarnation(Some(&bincode::serialize(&at)?))
+            .build()
+            .execute(self.db)?;
         Ok(())
     }
 
@@ -536,9 +560,11 @@ impl<'a> Writer<'a> {
     }
 
     fn forget_subtree_scan(&self, entry: EntryId) -> Result<(), Error> {
-        self.db
-            .prepare_cached("DELETE FROM subtree_scans WHERE root=? AND entry=?")?
-            .execute(params![self.root.0, entry.0 as i64])?;
+        DeleteSubtreeScan::builder()
+            .root(&self.root.0)
+            .entry(entry.0 as i64)
+            .build()
+            .execute(self.db)?;
         Ok(())
     }
 
@@ -573,28 +599,28 @@ impl<'a> Writer<'a> {
         self.refresh_paths.push(refresh.path.clone());
         if let Some(entry) = refresh.subtree {
             let path = NativePath::new(&refresh.path);
-            self.db.execute(
-                "INSERT INTO subtree_scans(root,entry,path,scan) VALUES (?,?,?,?)
-                 ON CONFLICT(root,entry) DO UPDATE SET path=excluded.path,scan=excluded.scan",
-                params![
-                    self.root.0,
-                    entry.0 as i64,
-                    path.0,
-                    bincode::serialize(&refresh.scan)?
-                ],
-            )?;
+            UpsertSubtreeScan::builder()
+                .root(&self.root.0)
+                .entry(entry.0 as i64)
+                .path(&path.0)
+                .scan(&encode_payload("scan report", &refresh.scan)?)
+                .build()
+                .execute(self.db)?;
             self.subtree_scans.push(StoredSubtreeScan {
                 entry,
                 path,
                 scan: refresh.scan.clone(),
             });
         } else {
-            self.db
-                .execute("DELETE FROM subtree_scans WHERE root=?", [&self.root.0])?;
-            self.db.execute(
-                "UPDATE roots SET scan=? WHERE path=?",
-                params![bincode::serialize(&refresh.scan)?, self.root.0],
-            )?;
+            DeleteRootSubtreeScans::builder()
+                .root(&self.root.0)
+                .build()
+                .execute(self.db)?;
+            UpdateRootScan::builder()
+                .path(&self.root.0)
+                .scan(Some(&encode_payload("scan report", &refresh.scan)?))
+                .build()
+                .execute(self.db)?;
             self.scan = Some(refresh.scan.clone());
         }
         Ok(())
@@ -626,17 +652,15 @@ impl<'a> Writer<'a> {
             metadata,
             rollup: Rollup::default(),
         };
-        self.db.execute(
-            "INSERT INTO entries(root,path,parent,object,data,extension) VALUES (?,?,?,?,?,?)",
-            params![
-                self.root.0,
-                path.0,
-                parent.map(|id| id.0 as i64),
-                object,
-                bincode::serialize(&data)?,
-                extension_for(&path, data.metadata.kind)?
-            ],
-        )?;
+        InsertEntry::builder()
+            .root(&self.root.0)
+            .path(&path.0)
+            .parent(parent.map(|id| id.0 as i64))
+            .object(object.as_deref())
+            .data(&bincode::serialize(&data)?)
+            .extension(extension_for(&path, data.metadata.kind)?.as_deref())
+            .build()
+            .execute(self.db)?;
         let id = EntryId(self.db.last_insert_rowid() as u64);
         self.before.insert(id, None);
         self.dirty.insert(id);
@@ -657,8 +681,10 @@ impl<'a> Writer<'a> {
 
     fn delete(&mut self, record: Record) -> Result<(), Error> {
         self.remember(&record);
-        self.db
-            .execute("DELETE FROM entries WHERE id=?", [record.id.0 as i64])?;
+        DeleteEntry::builder()
+            .id(record.id.0 as i64)
+            .build()
+            .execute(self.db)?;
         Ok(())
     }
 
@@ -666,17 +692,15 @@ impl<'a> Writer<'a> {
         let object = file_object(&record.data.metadata)
             .map(|object| bincode::serialize(&object))
             .transpose()?;
-        self.db.execute(
-            "UPDATE entries SET path=?,parent=?,object=?,data=?,extension=? WHERE id=?",
-            params![
-                record.path.0,
-                record.parent.map(|id| id.0 as i64),
-                object,
-                bincode::serialize(&record.data)?,
-                extension_for(&record.path, record.data.metadata.kind)?,
-                record.id.0 as i64
-            ],
-        )?;
+        UpdateEntry::builder()
+            .id(record.id.0 as i64)
+            .path(&record.path.0)
+            .parent(record.parent.map(|id| id.0 as i64))
+            .object(object.as_deref())
+            .data(&bincode::serialize(&record.data)?)
+            .extension(extension_for(&record.path, record.data.metadata.kind)?.as_deref())
+            .build()
+            .execute(self.db)?;
         Ok(())
     }
 
@@ -777,11 +801,14 @@ impl<'a> Writer<'a> {
         }
         let mut subtree_scans = Vec::new();
         for scan in std::mem::take(&mut self.subtree_scans) {
-            let current: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM subtree_scans WHERE root=? AND entry=? AND path=?)",
-                params![self.root.0, scan.entry.0 as i64, scan.path.0],
-                |row| row.get(0),
-            )?;
+            let current = HasSubtreeScan::builder()
+                .root(&self.root.0)
+                .entry(scan.entry.0 as i64)
+                .path(&scan.path.0)
+                .build()
+                .one(self.db)?
+                .present
+                != 0;
             if current {
                 subtree_scans.push(scan);
             }
