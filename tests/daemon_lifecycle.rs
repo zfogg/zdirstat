@@ -214,7 +214,8 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     assert_eq!(status(&client).unwrap().pid, reopened.0.id());
     let shown = expect_success(fixture.indexed_stdout(&endpoint));
     assert!(shown.contains("8 B"), "{shown}");
-    assert_eq!(status(&client).unwrap().watermark.0, 1);
+    // The retained read above is fixed to its snapshot. The background scan can
+    // publish the new revision before the next request arrives.
     until(|| status(&client).is_some_and(|status| status.watermark.0 > 1));
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
     expect_success(fixture.control("request-stop"));
