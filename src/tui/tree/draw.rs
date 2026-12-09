@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line, widgets::Widget};
 
 use crate::{
@@ -71,8 +73,8 @@ impl TreeWidget<'_> {
             &size(row.entry.subtree_bytes.get(self.state.metric())),
             style,
         );
-        write(buf, modified, &time(row.entry.modified_at), style);
-        write(buf, created, &time(row.entry.created_at), style);
+        write(buf, modified, &column_time(row.entry.modified_at), style);
+        write(buf, created, &column_time(row.entry.created_at), style);
     }
 }
 
@@ -128,16 +130,27 @@ impl Widget for TreeWidget<'_> {
 }
 
 fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
-    let size = if area.width >= 36 { 23 } else { 0 };
-    let time = if area.width >= 78 { 21 } else { 0 };
+    let size: u16 = if area.width >= 36 { 24 } else { 0 };
+    let time: u16 = if area.width >= 78 { 21 } else { 0 };
     let name = area.width - size - 2 * time;
     let at = |offset, width| Rect::new(area.x + offset, area.y, width, area.height);
     (
         at(0, name),
-        at(name, size),
-        at(name + size, time),
-        at(name + size + time, time),
+        at(name, size.saturating_sub(1)),
+        at(name + size, time.saturating_sub(2)),
+        at(name + size + time, time.saturating_sub(2)),
     )
+}
+
+fn column_time(value: Option<SystemTime>) -> String {
+    let Some(value) = value else {
+        return "unknown".into();
+    };
+    let stamp = time(Some(value));
+    stamp
+        .split_once('T')
+        .and_then(|(day, clock)| clock.get(..8).map(|clock| format!("{day} {clock}")))
+        .unwrap_or_else(|| "out of range".into())
 }
 
 fn size(value: Bytes) -> String {
