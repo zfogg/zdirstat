@@ -676,7 +676,7 @@ async fn indexed_cleanup_moves_a_disposable_file_to_native_trash() {
 #[test]
 #[ignore = "extensive"]
 fn indexed_review_pages_a_large_disposable_directory() {
-    use zdirstat::cleanup::{IndexedEvidence, IndexedReview, NativeCleanupRoot};
+    use zdirstat::cleanup::{IndexedEvidence, IndexedMarks, IndexedReview, NativeCleanupRoot};
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("root");
@@ -692,6 +692,33 @@ fn indexed_review_pages_a_large_disposable_directory() {
     let read = index.read().unwrap();
     let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
     let selected = read.by_path(&root, &folder).unwrap().unwrap().entry;
+    let mut marks = IndexedMarks::new(temp.path(), &root, read.watermark()).unwrap();
+    for start in (0..3000).step_by(100) {
+        let page: Vec<_> = (start..start + 100)
+            .map(|i| {
+                let entry = read
+                    .by_path(&root, &folder.join(format!("file-{i:05}")))
+                    .unwrap()
+                    .unwrap()
+                    .entry;
+                SelectionMark {
+                    path: entry.path,
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }
+            })
+            .collect();
+        marks.append(&root, read.watermark(), &page).unwrap();
+        marks.append(&root, read.watermark(), &page).unwrap();
+    }
+    assert_eq!(marks.len(), 3000);
+    let mut offset = 0;
+    while offset < marks.len() {
+        let page = marks.page(offset, 17).unwrap();
+        assert!(!page.is_empty() && page.len() <= 17);
+        offset += page.len() as u64;
+    }
     let mut stage = SelectionStage::new(
         temp.path(),
         root.clone(),
