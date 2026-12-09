@@ -392,6 +392,24 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
             .entries()
             .any(|entry| entry.path.ends_with("remove-me"))
     );
+    let children = client
+        .query(&QueryRequest {
+            root: root.clone(),
+            watermark: Some(updated.revision),
+            query: Query::Page {
+                after: None,
+                limit: 1,
+                filter: PageFilter::Children {
+                    directory: snapshot.root().id,
+                },
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(children.watermark, updated.revision);
+    assert!(children.next.is_none());
+    assert_eq!(children.entries.len(), 1);
+    assert_eq!(children.entries[0].entry.path, root.join("keep"));
 }
 
 struct FakeRefresh(PathBuf);
