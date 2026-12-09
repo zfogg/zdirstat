@@ -48,6 +48,7 @@ pub struct IndexedReviewHost {
     error: Option<String>,
     closing: bool,
     closed: bool,
+    scope_invalid: bool,
     initial_mode: Option<CleanupMode>,
 }
 
@@ -69,6 +70,7 @@ impl IndexedReviewHost {
             error: None,
             closing: false,
             closed: false,
+            scope_invalid: false,
             initial_mode: None,
         }
     }
@@ -81,6 +83,24 @@ impl IndexedReviewHost {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Stop a pending or displayed review whose captured scope is no longer current.
+    pub fn invalidate_scope(&mut self, input: &mut Input) -> bool {
+        if self.scope_invalid {
+            return false;
+        }
+        self.scope_invalid = true;
+        if self.review.is_some() {
+            self.fail("Index changed; this review remains frozen".into());
+            input.clear();
+        } else if !self.closing && !self.closed {
+            self.closing = true;
+            self.worker.cancel();
+            self.fail("Index changed before review; reopen it".into());
+            input.clear();
+        }
+        true
     }
 
     /// Called on every committed revision, even while help is visible.
@@ -124,6 +144,9 @@ impl IndexedReviewHost {
                 }
             };
             changed = true;
+            if self.closing && !matches!(reply, MixedWorkerReply::Closed { .. }) {
+                continue;
+            }
             match reply {
                 MixedWorkerReply::Ready(mut review) if self.review.is_none() && !self.closing => {
                     // The mixed route remains read-only until its separate clearance.
@@ -438,6 +461,45 @@ mod tests {
             })
             .unwrap();
         assert!(format!("{:?}", terminal.backend().buffer()).contains("session start timed out"));
+    }
+
+    #[test]
+    fn scope_change_discards_a_delayed_ready_reply() {
+        let (mut host, state) = setup();
+        let mut input = Input::new(false);
+        host.invalidate_scope(&mut input);
+        assert!(state.borrow().cancelled);
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(
+                IndexedCleanupReview::host_fixture(),
+            )));
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed { error: None });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(state.borrow().requests.is_empty());
+        assert!(host.error().unwrap().contains("Index changed"));
+    }
+
+    #[test]
+    fn scope_change_keeps_an_open_review_frozen() {
+        let (mut host, state) = setup();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(
+                IndexedCleanupReview::host_fixture(),
+            )));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        let mut input = Input::new(false);
+        assert!(host.invalidate_scope(&mut input));
+        assert!(!host.invalidate_scope(&mut input));
+        assert!(host.review.is_some());
+        assert!(!state.borrow().cancelled);
+        assert!(host.error().unwrap().contains("remains frozen"));
     }
 
     #[test]

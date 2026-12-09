@@ -165,6 +165,7 @@ impl IndexedCapture {
 
 struct IndexedModal {
     host: super::cleanup_review::IndexedReviewHost,
+    scope: crate::file_type::IndexedCaptureScope,
     input: Input,
     help: ShortcutHelp,
 }
@@ -1915,6 +1916,7 @@ fn event_loop_inner<R: FrameSource>(
                                 worker,
                                 pending.mode,
                             ),
+                            scope: captured.scope,
                             input: pending.input,
                             help: pending.help,
                         });
@@ -2215,8 +2217,17 @@ fn event_loop_inner<R: FrameSource>(
                 dirty = true;
             }
             if let Some(modal) = &mut workspace.indexed_review {
-                if let Some(revision) = app.as_ref().and_then(|map| map.revision) {
-                    dirty |= modal.host.invalidate_revision(revision, &mut modal.input);
+                let matches = app.as_ref().is_some_and(|map| {
+                    map.revision.is_some_and(|revision| {
+                        map.snapshot
+                            .entry(map.state.browse_root())
+                            .is_some_and(|browse| {
+                                modal.scope.matches(map.snapshot.root(), browse, revision)
+                            })
+                    })
+                });
+                if !matches {
+                    dirty |= modal.host.invalidate_scope(&mut modal.input);
                 }
                 match modal.host.poll() {
                     super::cleanup_review::IndexedReviewHostEvent::Closed => {
