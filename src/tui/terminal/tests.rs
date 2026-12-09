@@ -2167,6 +2167,15 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_root_keys_restore_a_verified_marked_source() {
+        indexed_root_review_case(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_revision_transition_before_union_handoff_blocks_review() {
+        indexed_root_review_case(true).await;
+    }
+
+    async fn indexed_root_review_case(inject_transition: bool) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
             index::Index,
@@ -2227,6 +2236,10 @@ mod paged_host_races {
             watermark: None,
         };
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let updates = feed.test_updates();
+        let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
+        let (handoff_release, release_wait) = mpsc::channel();
+        let handoff = inject_transition.then_some((handoff_entered, release_wait));
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
@@ -2249,6 +2262,7 @@ mod paged_host_races {
                 source_roots_requested: true,
                 selection,
                 selection_jobs_running: ui_running,
+                before_multi_handoff: handoff,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -2330,6 +2344,52 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
+        if inject_transition {
+            handoff_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("multi-source handoff was not reached");
+            updates.send_modify(|view| {
+                view.transition_revision = view.observed;
+                view.identity_changes
+                    .push(crate::tui::paged_projection::IdentityChange {
+                        id: EntryId(1),
+                        disappeared: false,
+                        replaced: false,
+                        moved: false,
+                        unresolved: true,
+                    });
+            });
+            let held_view = updates.borrow();
+            handoff_release.send(()).unwrap();
+            wait(&|state| {
+                !state.capture_open
+                    && !state.review_open
+                    && state.message.as_deref().is_some_and(|message| {
+                        message.contains("changed before multi-source review")
+                    })
+            });
+            drop(held_view);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
         wait(&|state| {
             state.review_targets == Some(2)
                 && state.review_docker == Some(1)
@@ -3220,6 +3280,12 @@ mod paged_host_races {
         pending.interest_ready = Some(token);
         assert!(saved.observe(&feed, &pending));
         assert!(multi_feed_ready(&feed, &pending, Revision(7), &page));
+        let (other_page, _) = make(root.clone(), 7);
+        let mut other_page = Arc::try_unwrap(other_page).ok().unwrap();
+        other_page.request.after = Some(EntryId(99));
+        let mut wrong_page = pending.clone();
+        wrong_page.frame = Some(Arc::new(other_page));
+        assert!(!multi_feed_ready(&feed, &wrong_page, Revision(7), &page));
         let mut transition = pending.clone();
         transition.transition_revision = Some(Revision(7));
         assert!(
