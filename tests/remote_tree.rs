@@ -86,6 +86,183 @@ fn loaded_window_exposes_an_explicit_gap() {
 }
 
 #[test]
+fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::{Expansion, remote::MAX_CACHED_ENTRIES};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory_template = snapshot.entry(fixture::DOCS).unwrap();
+    let file_template = snapshot.entry(fixture::RECENT).unwrap();
+    let directories: Vec<_> = (0..40)
+        .map(|i| {
+            let mut entry = directory_template.clone();
+            entry.id = EntryId(10_000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("dir-{i:02}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let initial = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &initial, &root, directories.clone(), None);
+    tree.action(TreeAction::SetExpanded(Expansion::ExpandRecursively), 4);
+    for directory in &directories {
+        tree.action(TreeAction::Reveal(directory.id), 4);
+        let requests = tree.pending_requests();
+        assert!(requests.len() <= 5, "offscreen directories were scheduled");
+        for request in requests {
+            let parent = tree.entry(request.directory).unwrap().clone();
+            let index = parent.id.0 - 10_000;
+            let entries: Vec<_> = (0..256)
+                .map(|number| {
+                    let mut entry = file_template.clone();
+                    entry.id = EntryId(100_000 + index * 256 + number);
+                    entry.parent = Some(parent.id);
+                    entry.path = parent.path.join(format!("file-{number:03}"));
+                    entry
+                })
+                .collect();
+            page(&mut tree, &request, &parent, entries, None);
+        }
+        let cached = (0..40)
+            .flat_map(|index| (0..256).map(move |number| EntryId(100_000 + index * 256 + number)))
+            .filter(|id| tree.entry(*id).is_some())
+            .count();
+        assert!(cached + directories.len() + 1 <= MAX_CACHED_ENTRIES);
+        assert!(tree.visible().len() <= MAX_CACHED_ENTRIES + directories.len() + 1);
+    }
+    assert!(
+        tree.entry(EntryId(100_000)).is_none(),
+        "old offscreen page should be evicted"
+    );
+    tree.action(TreeAction::Reveal(directories[0].id), 4);
+    assert!(tree.visible().iter().any(
+        |row| matches!(row, RemoteRow::Loading { parent, .. } if *parent == directories[0].id)
+    ));
+    assert!(
+        tree.pending_requests()
+            .iter()
+            .any(|request| request.directory == directories[0].id)
+    );
+}
+
+#[test]
+fn oversized_search_ancestry_is_rejected_without_replacing_the_view() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::TreeQuery;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::DOCS).unwrap();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, Vec::new(), None);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "x".into(),
+            pattern: false,
+        }),
+        4,
+    );
+    let search = tree.pending_search().unwrap().clone();
+    let chains = (0..256)
+        .map(|branch| {
+            let mut chain = vec![root.clone()];
+            let mut parent = root.clone();
+            for level in 0..33 {
+                let mut entry = template.clone();
+                entry.id = EntryId(100_000 + branch * 33 + level);
+                entry.parent = Some(parent.id);
+                entry.path = parent.path.join(format!("b{branch}-l{level}"));
+                parent = entry.clone();
+                chain.push(entry);
+            }
+            chain
+        })
+        .collect();
+    assert_eq!(
+        tree.accept_search(
+            &search,
+            SearchResult {
+                revision: Revision(7),
+                start_cursor: None,
+                next: None,
+                chains
+            }
+        ),
+        Err(FetchError::Capacity)
+    );
+    assert_eq!(tree.cursor(), root.id);
+    assert!(tree.pending_search().is_none());
+    tree.retry_search();
+    assert!(tree.pending_search().is_some());
+}
+
+#[test]
+fn capacity_keeps_the_selected_ancestry_and_exposes_a_retryable_failure() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::Expansion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::DOCS).unwrap();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let mut parent = root;
+    for depth in 0..32 {
+        let request = tree
+            .pending_requests()
+            .into_iter()
+            .find(|request| request.directory == parent.id)
+            .unwrap();
+        let children: Vec<_> = (0..256)
+            .map(|index| {
+                let mut entry = template.clone();
+                entry.id = EntryId(200_000 + depth * 256 + index);
+                entry.parent = Some(parent.id);
+                entry.path = parent.path.join(format!("d{depth:02}-{index:03}"));
+                entry
+            })
+            .collect();
+        let result = tree.accept_page(
+            &request,
+            DirectoryResult {
+                revision: Revision(7),
+                directory: parent.clone(),
+                total: 256,
+                children: children.clone(),
+                next: None,
+                previous: None,
+            },
+        );
+        if depth == 31 {
+            assert_eq!(result, Err(FetchError::Capacity));
+            assert_eq!(tree.cursor(), parent.id);
+            assert!(tree.directory_failed(parent.id));
+            let area = ratatui::layout::Rect::new(0, 0, 80, 6);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            zdirstat::tui::tree::remote::RemoteTreeWidget {
+                state: &tree,
+                glyphs: zdirstat::map::Glyphs::Ascii,
+                focused: true,
+                base: ratatui::style::Style::default(),
+                focus: ratatui::style::Style::default(),
+                marked: &|_| false,
+                highlighted: &|_| false,
+            }
+            .render_at(area, &mut buffer, fixture::reference_time());
+            let screen: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(screen.contains("Cache full"));
+            tree.retry_directory(parent.id);
+            assert!(!tree.directory_failed(parent.id));
+            return;
+        }
+        result.unwrap();
+        parent = children[0].clone();
+        tree.action(TreeAction::Reveal(parent.id), 4);
+        tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
+    }
+    panic!("expected the bounded ancestry limit");
+}
+
+#[test]
 fn stale_and_invalid_pages_cannot_contaminate_a_new_revision() {
     let snapshot = fixture::snapshot(Path::new("root"));
     let root = snapshot.root().clone();
