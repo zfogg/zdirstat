@@ -1,5 +1,6 @@
 use crate::{
     api::{self, Client, TypeMember, TypeMembers, TypeMembersRequest, TypeSummaryRequest},
+    cleanup::IndexedMarks,
     index::{Revision, native_path_key},
     snapshot::Entry,
     telemetry::Outcome,
@@ -26,6 +27,8 @@ pub enum RemoteTypeError {
     RankUnavailable,
     #[error("the remote file type response was incomplete or inconsistent")]
     Inconsistent,
+    #[error("the indexed file type evidence could not be staged for review")]
+    ReviewStorage(#[source] std::io::Error),
     #[error(transparent)]
     Api(api::Error),
 }
@@ -257,6 +260,25 @@ impl RemoteTypeReview {
         .await?;
         entries.sort_unstable_by_key(|member| member.indexed.entry.id);
         Ok(entries)
+    }
+
+    /// Transfer the private union into the resolver. The caller receives it
+    /// only after every frozen key's complete membership has been verified.
+    pub async fn resolve_into_indexed_marks(
+        &self,
+        client: &Client,
+        mut marks: IndexedMarks,
+    ) -> Result<IndexedMarks, RemoteTypeError> {
+        marks
+            .append(&self.scope.source, self.watermark, &[])
+            .map_err(RemoteTypeError::ReviewStorage)?;
+        self.resolve_pages(client, |page| {
+            marks
+                .append_type_members(&self.scope.source, &page)
+                .map_err(RemoteTypeError::ReviewStorage)
+        })
+        .await?;
+        Ok(marks)
     }
 
     /// A sink may consume validated pages as they arrive. Its output must

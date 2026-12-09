@@ -7,6 +7,8 @@ use std::{
 
 use tokio::sync::watch;
 
+use crate::cleanup::IndexedMarks;
+
 use super::{
     Client, Entry, RankedTypeMarks, RankedTypeSession, RankedTypeWindow, RemoteTypeError, Revision,
     TypeKey, TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
@@ -25,6 +27,11 @@ pub struct ResolvedRankedReview {
     pub members: Vec<TypeMember>,
 }
 
+pub struct ResolvedIndexedRankedReview {
+    pub scope: TypeScope,
+    pub marks: IndexedMarks,
+}
+
 pub struct RankedTypeEvent {
     pub generation: u64,
     pub outcome: RankedTypeOutcome,
@@ -33,6 +40,7 @@ pub struct RankedTypeEvent {
 pub enum RankedTypeOutcome {
     Window(Result<RankedTypeWindow, RemoteTypeError>),
     Review(Result<ResolvedRankedReview, RemoteTypeError>),
+    IndexedReview(Result<ResolvedIndexedRankedReview, RemoteTypeError>),
     Closed(Result<(), RemoteTypeError>),
 }
 
@@ -40,7 +48,15 @@ pub enum RankedTypeOutcome {
 enum Work {
     Window(Arc<RankedTypeRequest>, Option<TypeKey>),
     Review(Arc<RankedTypeMarks>),
+    IndexedReview(Arc<IndexedReviewRequest>),
     Close,
+}
+
+struct IndexedReviewRequest {
+    marks: RankedTypeMarks,
+    // The watch channel can clone the command, but only the worker can
+    // take the private union. The resolve future owns it after that point.
+    union: Mutex<Option<IndexedMarks>>,
 }
 
 #[derive(Clone)]
@@ -97,6 +113,15 @@ impl RankedTypeWorker {
     /// Resolve the frozen marks through exact lookup and all member pages.
     pub fn request_review(&mut self, marks: RankedTypeMarks) -> u64 {
         self.submit(Work::Review(Arc::new(marks)))
+    }
+
+    /// Stage exact type members into an existing private union, which may
+    /// already hold pinned path marks. Superseding the request drops the union.
+    pub fn request_indexed_review(&mut self, marks: RankedTypeMarks, union: IndexedMarks) -> u64 {
+        self.submit(Work::IndexedReview(Arc::new(IndexedReviewRequest {
+            marks,
+            union: Mutex::new(Some(union)),
+        })))
     }
 
     pub fn close(&mut self) -> u64 {
@@ -163,6 +188,12 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
                     .await
                     .map(RankedTypeOutcome::Review)
             }
+            Work::IndexedReview(request) => current_only(
+                &mut updates,
+                indexed_review(&client, session.as_ref(), request),
+            )
+            .await
+            .map(RankedTypeOutcome::IndexedReview),
             Work::Close => Some(RankedTypeOutcome::Closed(
                 close(&client, &mut session).await,
             )),
@@ -269,6 +300,26 @@ async fn review(
     Ok(ResolvedRankedReview {
         scope: frozen.scope().clone(),
         members,
+    })
+}
+
+async fn indexed_review(
+    client: &Client,
+    session: Option<&RankedTypeSession>,
+    request: &IndexedReviewRequest,
+) -> Result<ResolvedIndexedRankedReview, RemoteTypeError> {
+    let union = request
+        .union
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .ok_or(RemoteTypeError::Inconsistent)?;
+    let session = session.ok_or(RemoteTypeError::IncompleteScope)?;
+    let frozen = session.freeze_review(client, &request.marks).await?;
+    let marks = frozen.resolve_into_indexed_marks(client, union).await?;
+    Ok(ResolvedIndexedRankedReview {
+        scope: frozen.scope().clone(),
+        marks,
     })
 }
 

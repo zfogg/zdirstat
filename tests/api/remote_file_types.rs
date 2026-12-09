@@ -2,7 +2,9 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use ratatui::layout::Rect;
 use zdirstat::{
     api::{TypeMembers, TypeMembersRequest, TypeSummaryRequest},
+    cleanup::IndexedMarks,
     file_type::{FileTypeIndex, RemoteTypeError, SuffixRules, TypeSort},
+    index::selection::SelectionMark,
     snapshot::{ByteMetric, Coverage},
     tui::{
         input::Action,
@@ -139,6 +141,51 @@ async fn remote_types_freeze_full_cohorts_and_refuse_partial_resolution() {
             .iter()
             .all(|member| member.indexed.entry.path.starts_with(&browse_path))
     );
+    let storage = tempfile::tempdir().unwrap();
+    let outside_path = root.join("outside.txt");
+    let path_marks = [
+        member(&original_path).indexed.entry.clone(),
+        snapshot
+            .entries()
+            .find(|entry| entry.path == outside_path)
+            .unwrap()
+            .clone(),
+    ]
+    .map(|entry| SelectionMark {
+        path: entry.path,
+        object: entry.object,
+        kind: entry.kind,
+        created: entry.created_at,
+    });
+    let mut marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    marks.append(&root, watermark, &path_marks).unwrap();
+    let marks = frozen
+        .resolve_into_indexed_marks(&client, marks)
+        .await
+        .unwrap();
+    assert_eq!(marks.len(), 262);
+    let stored = marks.page(0, 512).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|row| row.path == original_path)
+            .count(),
+        1
+    );
+    assert!(stored.iter().any(|row| row.path == alias_path));
+    assert!(stored.iter().any(|row| row.path == outside_path));
+    drop(marks);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+
+    let wrong_revision =
+        IndexedMarks::new(storage.path(), &root, Revision(watermark.0 + 1)).unwrap();
+    assert!(matches!(
+        frozen
+            .resolve_into_indexed_marks(&client, wrong_revision)
+            .await,
+        Err(RemoteTypeError::ReviewStorage(_))
+    ));
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
 
     let upstream = client.clone();
     let mut partial_browse = browse.clone();
@@ -224,8 +271,47 @@ async fn remote_types_freeze_full_cohorts_and_refuse_partial_resolution() {
         } else {
             matches!(error, RemoteTypeError::Inconsistent)
         });
+        let marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+        let outcome = frozen.resolve_into_indexed_marks(&faulty, marks).await;
+        assert!(if changed {
+            matches!(outcome, Err(RemoteTypeError::Changed))
+        } else {
+            matches!(outcome, Err(RemoteTypeError::Inconsistent))
+        });
+        assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
         faulty_server.abort();
     }
+
+    let upstream = client.clone();
+    let second_page = Arc::new(tokio::sync::Notify::new());
+    let routes = Router::new().route(
+        "/v1/type-members",
+        post({
+            let second_page = second_page.clone();
+            move |Json(request): Json<TypeMembersRequest>| {
+                let upstream = upstream.clone();
+                let second_page = second_page.clone();
+                async move {
+                    if request.after.is_none() {
+                        return Json(upstream.type_members(&request).await.unwrap());
+                    }
+                    second_page.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }),
+    );
+    let (stalled, stalled_server) = fixture_routes(routes).await;
+    let marks = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    let mut review = Box::pin(frozen.resolve_into_indexed_marks(&stalled, marks));
+    tokio::select! {
+        _ = &mut review => panic!("the final type member page was never sent"),
+        result = tokio::time::timeout(WAIT, second_page.notified()) => result.unwrap(),
+    }
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 1);
+    drop(review);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
+    stalled_server.abort();
 
     fs::write(nested.join("arrived-later.txt"), b"new").unwrap();
     commit();
@@ -542,6 +628,23 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
         review.members[0].indexed.entry.path,
         root.join("file.type0000")
     );
+    let storage = tempfile::tempdir().unwrap();
+    let union = IndexedMarks::new(storage.path(), &root, watermark).unwrap();
+    let generation =
+        worker.request_indexed_review(panel.freeze_ranked_marks().unwrap().unwrap(), union);
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::IndexedReview(Ok(review)) = event.outcome else {
+        panic!("expected complete off-window evidence in the private mark union");
+    };
+    assert_eq!(review.scope.revision, Some(watermark));
+    assert_eq!(review.marks.len(), 1);
+    assert_eq!(
+        review.marks.page(0, 1).unwrap()[0].path,
+        root.join("file.type0000")
+    );
+    drop(review);
+    assert_eq!(fs::read_dir(storage.path()).unwrap().count(), 0);
     let preferred = TypeKey::Extension("type1100".into());
     assert_eq!(keys(&window.index).last(), Some(&preferred));
     fs::remove_file(root.join("file.type0000")).unwrap();

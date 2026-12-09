@@ -1,6 +1,7 @@
 mod worker;
 pub use worker::{
-    RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker, ResolvedRankedReview,
+    RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker,
+    ResolvedIndexedRankedReview, ResolvedRankedReview,
 };
 
 use std::{collections::BTreeSet, time::Duration};

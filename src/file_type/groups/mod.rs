@@ -10,7 +10,7 @@ mod ranked;
 mod remote;
 pub use ranked::{
     RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession,
-    RankedTypeWindow, RankedTypeWorker, ResolvedRankedReview,
+    RankedTypeWindow, RankedTypeWorker, ResolvedIndexedRankedReview, ResolvedRankedReview,
 };
 pub use remote::{RemoteTypeError, RemoteTypeReview};
 
