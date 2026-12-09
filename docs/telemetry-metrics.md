@@ -71,6 +71,7 @@ The native gotel Axum adapter measures streamed HTTP response completion with `h
 | `zdirstat.tui.tree.search.duration`, `zdirstat.tui.tree.search.scanned`, `zdirstat.tui.tree.search.matches`           | Histograms                          | `s`, `{entry}`, `{entry}`       | [Tree search indexing](../src/tui/tree.rs)                                                                                                                       |
 | `zdirstat.tui.tree.viewport.duration`, `zdirstat.tui.tree.viewport.rows`                                              | Histograms                          | `s`, `{row}`                    | [Viewport rendering and actual rows painted](../src/tui/tree/draw.rs)                                                                                            |
 | `zdirstat.tui.tree.marks`                                                                                             | Gauge                               | `{path}`                        | `tree.mark.state` is `resolved` or `unresolved` for explicit cleanup marks in the active source. [Standalone tree host](../src/tui/tree_host.rs)                 |
+| `zdirstat.tui.tree.review.events`                                                                                     | Counter                             | `{transition}`                  | `tree.review.transition` open/show_confirmation/cancel_preview/cancel_review/close_results, [standalone tree review](../src/tui/tree_host.rs)                    |
 
 ## Service and index
 

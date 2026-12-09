@@ -19,8 +19,10 @@ use crate::{
     },
     docker::DockerEngine,
     map::{TileId, effective_metric, escape_label},
+    operation_metrics::Count,
     scan::NativeSnapshotProvider,
     snapshot::{ByteMetric, EntryId, Snapshot},
+    telemetry::KeyValue,
 };
 
 use super::{
@@ -32,6 +34,12 @@ use super::{
     tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action, record_mark_state},
     widgets::MapSnapshot,
 };
+
+static REVIEW_UI_EVENTS: Count = Count::new("zdirstat.tui.tree.review.events", "{transition}");
+
+fn review_ui_event(transition: &'static str) {
+    REVIEW_UI_EVENTS.add(1, &[KeyValue::new("tree.review.transition", transition)]);
+}
 
 #[derive(Default)]
 pub(super) struct TreeHost {
@@ -303,6 +311,7 @@ impl<R: FrameSource> MapApp<'_, R> {
         {
             marks.flag_filesystem(mark);
         }
+        review_ui_event("open");
         self.tree.track_cleanup(Activity::Plan, move || {
             CleanupUpdate::Plan(marks.plan(local_snapshot.as_deref(), mode))
         });
@@ -324,6 +333,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                         && self.input.resolve(*key, Context::CleanupProgress)
                             == Some(Action::Escape) =>
                 {
+                    review_ui_event("cancel_preview");
                     pending.cancelled = true;
                     self.reset_input();
                     Outcome::Redraw
@@ -380,6 +390,11 @@ impl<R: FrameSource> MapApp<'_, R> {
             ReviewEvent::Wait => Outcome::Wait,
             ReviewEvent::Redraw => Outcome::Redraw,
             ReviewEvent::Close => {
+                if review.plan().is_some() {
+                    review_ui_event("cancel_review");
+                } else {
+                    review_ui_event("close_results");
+                }
                 self.tree.review = None;
                 self.reset_input();
                 Outcome::Redraw
@@ -439,6 +454,7 @@ impl<R: FrameSource> MapApp<'_, R> {
         self.tree.pending = None;
         match update {
             CleanupUpdate::Plan(plan) => {
+                review_ui_event("show_confirmation");
                 self.tree.review = Some(CleanupReview::new(plan).with_default_no())
             }
             CleanupUpdate::Finished(results, refreshed) => {
