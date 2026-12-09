@@ -533,6 +533,10 @@ mod paged_host_races {
         });
         assert_eq!(state.marks, 0);
         assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        let state = wait(&|state| state.processed_inputs >= 7 && state.marks == 1);
+        assert_eq!(state.active.as_ref(), Some(&file));
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
