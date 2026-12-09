@@ -535,6 +535,71 @@ mod tests {
         let mixed = MixedIndexedReview::new(fs_plan, docker)
             .unwrap()
             .with_mode(CleanupMode::Permanent);
+        {
+            use crate::tui::{
+                cleanup_review::{
+                    IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind,
+                    IndexedReviewEvent, IndexedReviewRow,
+                },
+                input::Input,
+            };
+            use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+            let mut widget = IndexedCleanupReview::from_mixed_plan(&mixed, Bytes::Unknown).unwrap();
+            let id = widget.review_id();
+            let target = mixed
+                .filesystem()
+                .evidence()
+                .targets_page(None, 1)
+                .unwrap()
+                .remove(0);
+            widget
+                .set_page(IndexedPage {
+                    review_id: id,
+                    request_id: 0,
+                    revision,
+                    kind: IndexedPageKind::Targets,
+                    offset: 0,
+                    total: 1,
+                    rows: vec![IndexedReviewRow::target(target, "selected".into()).unwrap()],
+                    has_previous: false,
+                    has_next: false,
+                })
+                .unwrap();
+            let mut input = Input::new(false);
+            let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(
+                widget.event(&mut input, &press(KeyCode::Tab)),
+                IndexedReviewEvent::Page {
+                    review_id: id,
+                    request_id: 1,
+                    kind: IndexedPageKind::DockerTargets,
+                    direction: IndexedPageDirection::First,
+                }
+            );
+            let docker_row = IndexedReviewRow::docker(mixed.docker().page(0, 1).unwrap().remove(0));
+            widget
+                .set_page(IndexedPage {
+                    review_id: id,
+                    request_id: 1,
+                    revision,
+                    kind: IndexedPageKind::DockerTargets,
+                    offset: 0,
+                    total: 1,
+                    rows: vec![docker_row],
+                    has_previous: false,
+                    has_next: false,
+                })
+                .unwrap();
+            assert_eq!(
+                widget.event(&mut input, &press(KeyCode::Enter)),
+                IndexedReviewEvent::Redraw
+            );
+            assert_eq!(
+                widget.event(&mut input, &press(KeyCode::Enter)),
+                IndexedReviewEvent::Redraw
+            );
+            assert!(file.exists(), "the default No cannot mutate the fixture");
+        }
         let mixed = match mixed.confirm("") {
             Ok(_) => panic!("blank confirmation accepted"),
             Err(plan) => *plan,
