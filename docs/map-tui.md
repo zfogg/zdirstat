@@ -1,6 +1,6 @@
 # Read-only disk map
 
-Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **Tab** lists entries, including paths with no measurable area.
+Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **e** lists entries, including paths with no measurable area. **F4** opens Config when launch settings are available.
 
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
@@ -21,6 +21,14 @@ Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **g
 An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand, with at least 33 ms between frame starts. It processes input in order and waits for input while idle.
+
+## Filesystem tree
+
+Press **F2** to show or hide the tree above the map. **Tab** and **Shift+Tab** switch focus between visible panes. In Vim mode, **Ctrl+W** followed by **h/j/k/l** moves focus in that direction. Each browse root keeps its tree cursor, expansion, sort, search, and scroll position.
+
+Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and navigate the hierarchy, **Backspace** to select the parent, and **\*** or **_** to expand or collapse recursively. **s** cycles size, name, modification, and creation sort. **/** searches names and paths through collapsed branches. Add `glob:` to use the shared wildcard matcher. **n/N** cycle matches and **c** clears the search and restores the prior cursor and expansion.
+
+The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. **d** shows both byte metrics, coverage, and the directory's own modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
 ## Development fixture
 

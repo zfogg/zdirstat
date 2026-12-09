@@ -171,11 +171,11 @@ fn map_and_config_commands_respect_the_focused_widget() {
         Some(Action::Pan(Direction::Left))
     );
     assert_eq!(input.resolve(pan, Context::Config), None);
-    let f2 = key(KeyCode::F(2));
-    assert_eq!(input.resolve(f2, Context::Map), None);
+    let f4 = key(KeyCode::F(4));
+    assert_eq!(input.resolve(f4, Context::Map), None);
     input.set_config_available(true);
-    assert_eq!(input.resolve(f2, Context::Map), Some(Action::Config));
-    assert_eq!(input.resolve(f2, Context::Editor(Mode::Modeless)), None);
+    assert_eq!(input.resolve(f4, Context::Map), Some(Action::Config));
+    assert_eq!(input.resolve(f4, Context::Editor(Mode::Modeless)), None);
     for (c, action) in [
         ('/', Action::Filter),
         ('c', Action::Create),

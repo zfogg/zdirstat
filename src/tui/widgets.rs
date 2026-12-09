@@ -18,6 +18,9 @@ use ratatui::{
 use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
     input::{Action, Context, Input, ShortcutHelp},
+    panels::{Pane, Panels},
+    tree::TreeWidget,
+    tree_host::TreeHost,
 };
 use crate::{
     map::{
@@ -46,6 +49,8 @@ pub struct MapApp<'a, R> {
     pub(super) input: Input,
     pub(super) help: ShortcutHelp,
     pub(super) drag: Option<super::map_input::Drag>,
+    pub(super) panels: Panels,
+    pub(super) tree: TreeHost,
 }
 
 pub(super) enum MapSnapshot<'a> {
@@ -86,6 +91,7 @@ pub(super) struct Painted {
     pub open: Option<(Rect, TileId)>,
     pub ancestors: Vec<(Rect, EntryId)>,
     pub rows: Vec<(Rect, EntryId)>,
+    pub tree_rows: Vec<(Rect, EntryId)>,
 }
 
 pub(super) struct EntryList {
@@ -123,6 +129,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             input: Input::default(),
             help: ShortcutHelp::default(),
             drag: None,
+            panels: Panels::default(),
+            tree: TreeHost::default(),
         }
     }
 
@@ -134,6 +142,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let listed = self.listed_entry();
         let old_root = self.state.root();
         self.state.reconcile(&self.snapshot, &snapshot);
+        self.tree.reconcile(&self.snapshot, &snapshot);
         self.snapshot = MapSnapshot::Shared(snapshot);
         self.cached = None;
         self.detail_cache = None;
@@ -183,6 +192,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.cached = None;
         self.detail_cache = None;
         self.groups.clear();
+        self.tree = TreeHost::default();
         self.list = None;
         self.overlay = None;
         self.reconcile_group = true;
@@ -200,7 +210,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn active_entry(&self) -> Option<&Entry> {
-        self.listed_entry()
+        self.tree_cursor()
+            .or_else(|| self.listed_entry())
             .or_else(|| match self.state.selection() {
                 Some(TileId::Entry(id)) => Some(id),
                 _ => None,
@@ -262,7 +273,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         area: Rect,
         aspect: f64,
     ) -> Result<Option<&VisibleTiles>, FrameError> {
-        let pane = Regions::new(area).map;
+        let pane = self.map_pane(area);
         if pane.is_empty() {
             return Ok(None);
         }
@@ -322,6 +333,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
     }
 
+    pub(super) fn map_pane(&self, area: Rect) -> Rect {
+        Regions::new(area, self.panels).map
+    }
+
+    pub(super) fn tree_pane(&self, area: Rect) -> Rect {
+        Regions::new(area, self.panels).tree
+    }
+
     pub fn draw(&mut self, frame: &mut Frame<'_>, cell_aspect: f64) -> Result<(), FrameError> {
         self.draw_in(frame, frame.area(), cell_aspect)
     }
@@ -335,7 +354,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if self.painted.area != Some(area) {
             self.invalidate_pointer_targets();
         }
-        let regions = Regions::new(area);
+        let regions = Regions::new(area, self.panels);
         let mut painted = Painted {
             area: Some(area),
             root: Some(self.state.root()),
@@ -357,6 +376,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if self.list.is_none() && self.overlay.is_none() {
             self.map(area, cell_aspect)?;
+        }
+        if !regions.tree.is_empty() && self.list.is_none() {
+            let page = TreeWidget::row_capacity(regions.tree);
+            self.prepare_tree(page);
+            if self.panels.focus() == Pane::Map {
+                self.reveal_map_selection(page);
+            }
         }
         self.update_details();
         let (path, info) = self.details();
@@ -459,6 +485,38 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             self.draw_map(buf, &regions, colors, &mut painted);
+            if let Some(tree) = self.tree.states.get(&self.state.root())
+                && !regions.tree.is_empty()
+            {
+                let focused = self.panels.focus() == Pane::Tree;
+                let marked = |id| self.tree.marks.contains(&id);
+                let highlighted = |_| false;
+                let widget = TreeWidget {
+                    state: tree,
+                    snapshot: &self.snapshot,
+                    glyphs: self.options.glyphs,
+                    focused,
+                    base: colors.panel,
+                    focus: colors.focus,
+                    marked: &marked,
+                    highlighted: &highlighted,
+                };
+                for (index, row) in tree
+                    .rows(&self.snapshot, TreeWidget::row_capacity(regions.tree))
+                    .enumerate()
+                {
+                    painted.tree_rows.push((
+                        Rect::new(
+                            regions.tree.x,
+                            regions.tree.y + 2 + index as u16,
+                            regions.tree.width,
+                            1,
+                        ),
+                        row.entry.id,
+                    ));
+                }
+                widget.render(regions.tree, buf);
+            }
             if !regions.details.is_empty() {
                 buf.set_style(regions.details, colors.panel);
                 let open = self.state.selection().filter(|id| self.can_open(*id));
@@ -490,6 +548,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             area.width,
             area.bottom() - regions.body.y,
         );
+        self.draw_tree_modal(regions.body, buf, colors.panel, colors.focus);
         self.help
             .draw(help_area, buf, colors.panel, &self.input, context);
         self.painted = painted;
@@ -541,12 +600,26 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let Some((_, map, visible)) = &self.cached else {
             return;
         };
+        let selection = if self.panels.focus() == Pane::Tree {
+            self.tree_cursor().and_then(|entry| {
+                map.layout
+                    .tiles
+                    .iter()
+                    .find(|tile| {
+                        visible.rect(tile.id).is_some()
+                            && super::tree::represented_by(&self.snapshot, entry, tile)
+                    })
+                    .map(|tile| tile.id)
+            })
+        } else {
+            self.state.selection()
+        };
         let styles: HashMap<_, _> = map
             .layout
             .tiles
             .iter()
             .map(|tile| {
-                let style = if self.state.selection() == Some(tile.id) {
+                let style = if selection == Some(tile.id) {
                     self.style(StyleRole::Selection, colors.focus)
                         .add_modifier(Modifier::REVERSED)
                 } else {
@@ -560,7 +633,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 buf.set_style(rect(cell.rect).intersection(regions.map), *style);
             }
         }
-        let marker = self.state.selection().and_then(|id| visible.first_cell(id));
+        let marker = selection.and_then(|id| visible.first_cell(id));
         for (y, row) in (regions.map.top()..regions.map.bottom()).zip(&map.symbols) {
             for (x, symbol) in (regions.map.left()..regions.map.right()).zip(row) {
                 if marker == Some((x, y)) {
@@ -577,7 +650,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             {
                 "Empty directory"
             } else {
-                "No measurable tiles. Tab lists entries."
+                "No measurable tiles. e lists entries."
             };
             text(buf, row(regions.map, 0), message, colors.base);
         }
@@ -625,6 +698,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if context == Context::Entries {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
+        }
+        if context == Context::Tree {
+            return format!(
+                "{} Tree | {} Pane | {} Find | {} Help",
+                key(Action::ToggleTree),
+                key(Action::FocusNext),
+                key(Action::Filter),
+                key(Action::ToggleHelp)
+            );
         }
         let age = format!("{} Age", key(Action::ToggleAge));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
@@ -715,6 +797,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     fn update_details(&mut self) {
         let id = self
             .listed_entry()
+            .or_else(|| self.tree_cursor())
             .map(TileId::Entry)
             .or(self.state.selection())
             .unwrap_or(TileId::Entry(self.state.root()));
@@ -756,6 +839,23 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn details(&self) -> (String, Vec<String>) {
+        if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
+            && let Some(entry) = self.snapshot.entry(id)
+            && let Some(state) = self.tree.states.get(&self.state.root())
+        {
+            let path = self.label(self.snapshot.display_path(entry).as_os_str());
+            let widget = TreeWidget {
+                state,
+                snapshot: &self.snapshot,
+                glyphs: self.options.glyphs,
+                focused: true,
+                base: Style::default(),
+                focus: Style::default(),
+                marked: &|_| false,
+                highlighted: &|_| false,
+            };
+            return (path, widget.details().into_iter().skip(1).collect());
+        }
         let listed = self.listed_entry();
         let selection = listed.map(TileId::Entry).or(self.state.selection());
         let evidence = self.detail_cache.as_ref();
@@ -862,13 +962,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
 struct Regions {
     body: Rect,
+    tree: Rect,
     map: Rect,
     details: Rect,
     legend: Option<Rect>,
 }
 
 impl Regions {
-    fn new(area: Rect) -> Self {
+    fn new(area: Rect, panels: Panels) -> Self {
         let header = if area.height >= 5 {
             4
         } else if area.height == 4 {
@@ -878,11 +979,24 @@ impl Regions {
         };
         let height = area.height.saturating_sub(header + 1);
         let body = Rect::new(area.x, area.y + header, area.width, height);
-        let (mut map, details) = if area.width >= 78 && height >= 8 {
+        let layout = panels.layout(body);
+        let lower = layout.map;
+        let (mut map, details) = if lower == body && area.width >= 78 && height >= 8 {
             let width = area.width - 34;
             (
                 Rect::new(body.x, body.y, width, height),
                 Rect::new(body.x + width + 1, body.y, 33, height),
+            )
+        } else if lower != body && lower.height > 0 {
+            let details_height = match lower.height {
+                0..=3 => 0,
+                4..=8 => 1,
+                _ => 3,
+            };
+            let map_height = lower.height - details_height;
+            (
+                Rect::new(lower.x, lower.y, lower.width, map_height),
+                Rect::new(lower.x, lower.y + map_height, lower.width, details_height),
             )
         } else if area.width >= 16 && height >= 5 {
             let details_height = if height >= 9 { 4 } else { 3 };
@@ -900,6 +1014,7 @@ impl Regions {
         }
         Self {
             body,
+            tree: layout.tree,
             map,
             details,
             legend,
@@ -1143,11 +1258,7 @@ fn rect(area: CellRect) -> Rect {
 }
 
 pub(super) fn body_height(area: Rect) -> u16 {
-    Regions::new(area).body.height
-}
-
-pub(super) fn map_pane(area: Rect) -> Rect {
-    Regions::new(area).map
+    Regions::new(area, Panels::default()).body.height
 }
 
 fn blank(buf: &mut Buffer, area: Rect, style: Style) {

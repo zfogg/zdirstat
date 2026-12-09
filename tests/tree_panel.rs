@@ -1,0 +1,332 @@
+use std::{collections::BTreeSet, path::Path, time::UNIX_EPOCH};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+use zdirstat::{
+    map::Glyphs,
+    palette::{ColorDepth, TerminalPalette, Theme as PaletteTheme},
+    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, ObjectId, Snapshot},
+    tui::{
+        MapApp, Options, Outcome, TerminalMapSource, Theme,
+        panels::{CleanupMode, MarkTarget, Pane, PaneIntent, Panels},
+        tree::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, TreeState},
+    },
+};
+
+#[path = "support/snapshot.rs"]
+mod fixture;
+
+fn apply(tree: &mut TreeState, snapshot: &Snapshot, action: TreeAction) -> Option<PaneIntent> {
+    tree.action(snapshot, action, 8).unwrap()
+}
+
+#[test]
+fn panel_layout_focus_and_space_reclamation() {
+    for (width, height) in [(120, 40), (80, 24), (40, 12)] {
+        let body = Rect::new(3, 2, width, height);
+        let mut panels = Panels::default();
+        assert_eq!(panels.layout(body).map, body);
+        panels.toggle(Pane::Tree);
+        assert_eq!(panels.layout(body).tree.width, width);
+        assert_eq!(panels.layout(body).map.width, width);
+        panels.toggle(Pane::Types);
+        let both = panels.layout(body);
+        assert_eq!(both.map.width, width);
+        assert_eq!(both.map.bottom(), body.bottom());
+        if width == 120 {
+            assert_eq!(both.tree.width, 80);
+            assert_eq!(both.types.width, 39);
+        } else {
+            assert!(both.tree.is_empty());
+            assert_eq!(both.types.width, width);
+        }
+        panels.cycle(true);
+        assert_eq!(panels.focus(), Pane::Tree);
+        assert!(!panels.layout(body).tree.is_empty());
+        panels.toggle(Pane::Tree);
+        assert_eq!(panels.focus(), Pane::Map);
+        assert_eq!(panels.layout(body).types.width, width);
+        panels.toggle(Pane::Types);
+        assert_eq!(panels.layout(body).map, body);
+    }
+}
+
+fn large_snapshot() -> Snapshot {
+    let base = fixture::snapshot(Path::new("tree"));
+    let mut entries = vec![base.root().clone()];
+    let file = base.entry(fixture::RECENT).unwrap();
+    let mut ancestor = fixture::ROOT;
+    let mut path = base.root().path.clone();
+    for id in 2..=130 {
+        path.push("sub");
+        let key = EntryId(id);
+        entries.push(zdirstat::snapshot::Entry {
+            id: key,
+            parent: Some(ancestor),
+            path: path.clone(),
+            kind: EntryKind::Directory,
+            ..file.clone()
+        });
+        ancestor = key;
+    }
+    for folder in 0..1024 {
+        let dir = EntryId(200 + folder * 2);
+        let dir_path = base.root().path.join(format!("folder-{folder:04}"));
+        entries.push(zdirstat::snapshot::Entry {
+            id: dir,
+            parent: Some(fixture::ROOT),
+            path: dir_path.clone(),
+            kind: EntryKind::Directory,
+            created_at: None,
+            ..file.clone()
+        });
+        entries.push(zdirstat::snapshot::Entry {
+            id: EntryId(dir.0 + 1),
+            parent: Some(dir),
+            path: dir_path.join(if folder % 2 == 0 {
+                "needle.txt"
+            } else {
+                "other.txt"
+            }),
+            ..file.clone()
+        });
+    }
+    Snapshot::new(
+        fixture::ROOT,
+        entries,
+        base.times(),
+        base.attribution(),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn five_noncontiguous_marks_survive_search_collapse_sort_and_paging() {
+    let snapshot = large_snapshot();
+    let root = snapshot.root().id;
+    let mut tree = TreeState::new(&snapshot, root, ByteMetric::Apparent);
+    let selected = BTreeSet::from([
+        EntryId(205),
+        EntryId(239),
+        EntryId(243),
+        EntryId(651),
+        EntryId(2029),
+    ]);
+    let mut marks = BTreeSet::new();
+    for &id in &selected {
+        assert_eq!(
+            apply(&mut tree, &snapshot, TreeAction::Reveal(id)),
+            Some(PaneIntent::RevealEntry(id))
+        );
+        if let Some(PaneIntent::ToggleMark(MarkTarget::Entry(id))) =
+            apply(&mut tree, &snapshot, TreeAction::ToggleMark)
+        {
+            assert!(marks.insert(id));
+        }
+    }
+    let before_search = tree.cursor();
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::SetQuery(TreeQuery {
+            text: "needle.txt".into(),
+            pattern: false,
+        }),
+    );
+    assert_eq!(tree.match_count(), 512);
+    assert!(!marks.contains(&tree.cursor().unwrap()));
+    let first = tree.cursor();
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::Move(TreeMotion::PreviousMatch),
+    );
+    assert_ne!(tree.cursor(), first);
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::Move(TreeMotion::NextMatch),
+    );
+    assert_eq!(tree.cursor(), first);
+    apply(&mut tree, &snapshot, TreeAction::SetSort(TreeSort::Created));
+    assert_eq!(tree.rows(&snapshot, 8).count(), 8);
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::SetQuery(TreeQuery::default()),
+    );
+    assert_eq!(tree.cursor(), before_search);
+    apply(&mut tree, &snapshot, TreeAction::Reveal(root));
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::SetExpanded(Expansion::CollapseRecursively),
+    );
+    assert_eq!(tree.rows(&snapshot, 8).count(), 1);
+    apply(
+        &mut tree,
+        &snapshot,
+        TreeAction::SetExpanded(Expansion::ExpandRecursively),
+    );
+    apply(&mut tree, &snapshot, TreeAction::Reveal(EntryId(130)));
+    assert!(
+        tree.rows(&snapshot, 8)
+            .any(|row| row.entry.id == EntryId(130) && row.depth == 129)
+    );
+    apply(&mut tree, &snapshot, TreeAction::Move(TreeMotion::PageDown));
+    assert_eq!(tree.rows(&snapshot, 8).count(), 8);
+    assert_eq!(marks, selected);
+    assert_eq!(
+        apply(
+            &mut tree,
+            &snapshot,
+            TreeAction::ReviewCleanup(CleanupMode::Trash)
+        ),
+        Some(PaneIntent::ReviewCleanup(CleanupMode::Trash))
+    );
+}
+
+#[test]
+fn missing_values_sort_last_and_refresh_uses_verified_identity() {
+    let fixture = fixture::snapshot(Path::new("fixture"));
+    let root = fixture.root().id;
+    let old = Snapshot::new(
+        root,
+        fixture.entries().map(|entry| {
+            let mut entry = entry.clone();
+            entry.object = Some(ObjectId {
+                volume: 4,
+                file: u128::from(entry.id.0),
+            });
+            entry
+        }),
+        fixture.times(),
+        fixture.attribution(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut tree = TreeState::new(&old, root, ByteMetric::Allocated);
+    let order: Vec<_> = tree.rows(&old, 20).map(|row| row.entry.id).collect();
+    assert_eq!(order[1], fixture::DOCS);
+    assert_eq!(order.last(), Some(&fixture::UNKNOWN));
+    apply(&mut tree, &old, TreeAction::Reveal(fixture::RECENT));
+    let replacement = Snapshot::new(
+        EntryId(root.0 + 100),
+        old.entries().map(|entry| {
+            let mut entry = entry.clone();
+            if entry.id == fixture::RECENT {
+                entry.object = Some(ObjectId {
+                    volume: 4,
+                    file: 999,
+                });
+            }
+            entry.id.0 += 100;
+            if let Some(parent) = &mut entry.parent {
+                parent.0 += 100;
+            }
+            entry
+        }),
+        old.times(),
+        old.attribution(),
+        Vec::new(),
+    )
+    .unwrap();
+    tree.reconcile(&old, &replacement);
+    assert_eq!(tree.cursor(), Some(EntryId(fixture::DOCS.0 + 100)));
+    assert_eq!(tree.root(), replacement.root().id);
+}
+
+#[test]
+fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
+    let original = fixture::snapshot(Path::new("seed"));
+    let snapshot = Snapshot::new(
+        original.root().id,
+        original.entries().map(|entry| {
+            let mut entry = entry.clone();
+            if entry.id == fixture::RECENT {
+                entry.path.set_file_name("control-\u{1b}-界.txt");
+                entry.modified_at = Some(UNIX_EPOCH);
+                entry.created_at = None;
+                entry.coverage = Coverage::Partial;
+                entry.subtree_bytes = ByteSizes {
+                    apparent: Bytes::Partial(32),
+                    allocated: Bytes::Unknown,
+                };
+            }
+            entry
+        }),
+        original.times(),
+        original.attribution(),
+        Vec::new(),
+    )
+    .unwrap();
+    for (width, height, vim) in [(120, 40, true), (80, 24, false), (40, 12, true)] {
+        let area = Rect::new(0, 0, width, height);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let options = Options {
+            theme: Theme::Monochrome,
+            glyphs: Glyphs::Ascii,
+            ..Options::default()
+        };
+        let renderer = TerminalMapSource::new(TerminalPalette {
+            theme: PaletteTheme::Dark,
+            depth: ColorDepth::Monochrome,
+        });
+        let mut app = MapApp::new(&snapshot, options, renderer);
+        app.set_vim(vim);
+        let key = |app: &mut MapApp<'_, TerminalMapSource>, code| {
+            app.event(
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                area,
+                2.0,
+            )
+            .unwrap()
+        };
+        let screen = |app: &mut MapApp<'_, TerminalMapSource>,
+                      terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| app.draw(frame, 2.0).unwrap())
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!screen(&mut app, &mut terminal).contains("> Tree"));
+        assert_eq!(key(&mut app, KeyCode::F(2)), Outcome::Redraw);
+        assert!(screen(&mut app, &mut terminal).contains("> Tree"));
+        key(&mut app, KeyCode::Char('/'));
+        app.event(Event::Paste("control".into()), area, 2.0)
+            .unwrap();
+        key(&mut app, KeyCode::Enter);
+        let matched = screen(&mut app, &mut terminal);
+        assert!(matched.contains("1 matches"));
+        assert!(!matched.contains('\u{1b}'));
+        key(&mut app, KeyCode::Char(' '));
+        key(
+            &mut app,
+            if vim {
+                KeyCode::Char('D')
+            } else {
+                KeyCode::Delete
+            },
+        );
+        key(&mut app, KeyCode::F(2));
+        assert!(screen(&mut app, &mut terminal).contains("Trash | 1 marked paths"));
+        key(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app, &mut terminal).contains("> Tree"));
+        key(&mut app, KeyCode::Tab);
+        let viewport = app.state().viewport();
+        key(&mut app, KeyCode::Char('+'));
+        assert_ne!(app.state().viewport(), viewport);
+        key(&mut app, KeyCode::F(2));
+        assert!(!screen(&mut app, &mut terminal).contains("Tree |"));
+        key(&mut app, KeyCode::Char('e'));
+        assert!(screen(&mut app, &mut terminal).contains("Entries ("));
+    }
+}

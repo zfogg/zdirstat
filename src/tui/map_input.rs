@@ -4,6 +4,8 @@ use ratatui::layout::{Position, Rect};
 use super::{
     Direction, FrameError, FrameSource, MapApp, Outcome,
     input::{Action, Context},
+    panels::Pane,
+    tree::{TreeAction, TreeWidget},
     widgets::{EntryList, Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
@@ -21,12 +23,16 @@ enum Hit {
     Ancestor(EntryId),
     Open(TileId),
     Row(EntryId),
+    TreeRow(EntryId),
     Tile(TileId),
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
     pub fn set_vim(&mut self, enabled: bool) {
         self.input.set_vim(enabled);
+        if let Some(editor) = &mut self.tree.editor {
+            editor.set_vim(enabled);
+        }
     }
 
     pub fn set_config_available(&mut self, available: bool) {
@@ -44,7 +50,7 @@ impl<R: FrameSource> MapApp<'_, R> {
         } else if self.list.is_some() {
             Context::Entries
         } else {
-            Context::Map
+            self.tree_context().unwrap_or(Context::Map)
         }
     }
 
@@ -70,6 +76,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         let context = self.context();
         if let Some(outcome) = self.help.event(&mut self.input, &event, context) {
             self.drag = None;
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self.tree_modal_event(&event, area) {
             return Ok(outcome);
         }
         match event {
@@ -116,8 +125,10 @@ impl<R: FrameSource> MapApp<'_, R> {
             }
             Action::OpenSearch => return Ok(Outcome::Search),
             Action::OpenCandidates => return Ok(Outcome::Candidates),
-            Action::ToggleFlag => return Ok(Outcome::Flag),
-            Action::ReviewFlags => return Ok(Outcome::Review),
+            Action::ToggleMark if self.panels.focus() == Pane::Map => return Ok(Outcome::Flag),
+            Action::ReviewCleanup if self.panels.focus() == Pane::Map => {
+                return Ok(Outcome::Review);
+            }
             Action::Details => self.inspect(),
             Action::ToggleAge => {
                 use crate::map::AgeSource;
@@ -135,6 +146,26 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.input.clear();
             }
             _ if self.list.is_some() => return Ok(self.list_action(action, area)),
+            Action::ToggleTree => {
+                self.panels.toggle(Pane::Tree);
+                if self.panels.visible(Pane::Tree) {
+                    self.reveal_map_selection(TreeWidget::row_capacity(self.tree_pane(area)));
+                }
+                self.reset_input();
+            }
+            Action::FocusNext | Action::FocusPrevious => {
+                self.panels.cycle(action == Action::FocusPrevious);
+                self.reset_input();
+            }
+            Action::FocusPane(direction) => {
+                self.panels.move_focus(direction);
+                self.reset_input();
+            }
+            Action::Escape if self.panels.focus() == Pane::Tree => {
+                self.panels.set_focus(Pane::Map);
+                self.reset_input();
+            }
+            _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
             Action::Escape => return Ok(Outcome::Quit),
             Action::Parent => {
                 if !self.state.back(&self.snapshot) {
@@ -150,7 +181,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             }
             Action::ZoomIn | Action::ZoomOut => {
                 let selection = self.state.selection();
-                let pane = cell_rect(super::widgets::map_pane(area));
+                let pane = cell_rect(self.map_pane(area));
                 let anchor = self
                     .map(area, aspect)?
                     .and_then(|visible| visible.anchor(selection?, pane))
@@ -173,7 +204,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                     .and_then(|visible| visible.next(selection, direction))
                 {
                     self.select(next);
-                } else if super::widgets::map_pane(area).is_empty() {
+                } else if self.map_pane(area).is_empty() {
                     self.show_entries();
                 } else {
                     return Ok(Outcome::Wait);
@@ -336,6 +367,13 @@ impl<R: FrameSource> MapApp<'_, R> {
             Some(Hit::Open(id))
         } else if let Some((_, id)) = self
             .painted
+            .tree_rows
+            .iter()
+            .find(|(rect, _)| rect.contains(position))
+        {
+            Some(Hit::TreeRow(*id))
+        } else if let Some((_, id)) = self
+            .painted
             .rows
             .iter()
             .find(|(rect, _)| rect.contains(position))
@@ -377,7 +415,17 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
                 self.select(TileId::Entry(id));
             }
-            Hit::Tile(id) => self.pick(id),
+            Hit::TreeRow(id) => {
+                let page = self.painted.tree_rows.len();
+                self.panels.set_focus(Pane::Tree);
+                self.reset_input();
+                return self.apply_tree(TreeAction::Reveal(id), page);
+            }
+            Hit::Tile(id) => {
+                self.panels.set_focus(Pane::Map);
+                self.pick(id);
+                self.input.clear();
+            }
         }
         Outcome::Redraw
     }
