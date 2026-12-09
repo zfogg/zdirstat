@@ -670,6 +670,8 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         panel.action(Action::ClearQuery, false, area);
         panel.action(Action::ToggleMark, false, area);
         assert!(panel.freeze_ranked_marks().unwrap().is_some());
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.freeze_ranked_marks().unwrap().is_none());
         fresh.close(&client).await.unwrap();
     }
     let marked = &first.page.children[0].entry;
