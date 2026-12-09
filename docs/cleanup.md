@@ -12,7 +12,7 @@ Paths are native absolute or relative to the scan root. Omit `--root` to use the
 
 Preview is the default. With `--execute`, the CLI displays and flushes the plan before reading the confirmation phrase from stdin. Enter `TRASH` for OS Trash or Recycle Bin, or choose `--permanent` and enter `DELETE PERMANENTLY`. A blank line, EOF or a different phrase cancels. The CLI reports each target, paths removed from the source, and any refresh errors. An unresolved target makes the execution exit nonzero, including when another target succeeded.
 
-Each affected local root is rescanned. For a root also served by the index, add `--refresh-index` to run a full reconciliation through the configured API. Reconciliation runs after any earlier scan of the root and confirms completion after committing and publishing. If the scan takes longer than the API wait limit, the CLI reports that reconciliation is still running. An open subscriber receives the resulting revision. The executor uses local scan evidence for filesystem targets. Indexed filesystem paths with unverified host provenance can be reviewed as blocked marks by the TUI host.
+Each affected local root is rescanned. For a root also served by the index, add `--refresh-index` to run a full reconciliation through the configured API. Reconciliation runs after any earlier scan of the root and confirms completion after committing and publishing. If the scan takes longer than the API wait limit, the CLI reports that reconciliation is still running. A live view can follow the root's progress and apply ordered commits, then verify the affected paths in the updated snapshot. A completed progress phase alone is insufficient because an earlier scan may also have finished. The executor uses local scan evidence for filesystem targets. Indexed filesystem paths with unverified host provenance can be reviewed as blocked marks by the TUI host.
 
 ## Docker
 
@@ -29,6 +29,8 @@ Docker operations are permanent. The plan retains the exact image or container I
 Cleanup refuses scan roots, volume boundaries, archive members, symlinks, reparse points and directories with unverified identity, contents or coverage. A whole-directory review freezes the known names. Changes observed at confirmation block that target. Permanent Unix removal checks each name through no-follow parent descriptors and removes directories only when empty. Windows permanent removal acts through a verified file handle.
 
 Native Trash accepts a pathname. It provides no atomic compare-and-move for an object or directory manifest. The executor rechecks the manifest immediately before invoking it, and reports platform failures without a permanent fallback. Concurrent edits during the OS call can affect which content moves. Unix name removal and Docker volume deletion also lack an atomic compare-and-delete for the leaf identity. Docker enforces its own current dependency checks when it receives the request.
+
+On macOS, Trash uses NSFileManager so it also works in SSH sessions. Finder can restore an item by moving it out of Trash.
 
 ## Disposable checks
 

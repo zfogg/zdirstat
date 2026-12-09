@@ -252,12 +252,7 @@ impl CheckedTarget {
     }
 
     pub(super) fn execute(&self, mode: CleanupMode) -> (CleanupOutcome, Vec<PathBuf>) {
-        self.execute_with(
-            mode,
-            || {},
-            |path| trash::delete(path).map_err(|error| error.to_string()),
-            platform::remove,
-        )
+        self.execute_with(mode, || {}, move_to_trash, platform::remove)
     }
 
     fn execute_with(
@@ -282,8 +277,8 @@ impl CheckedTarget {
             if let Err(outcome) = target.check(mount, true) {
                 return (outcome, Vec::new());
             }
-            // The platform operation preserves the item's original location in
-            // Trash; it has no interface for an open file handle or manifest.
+            // Native Trash operates on the source name and has no interface
+            // for an open file handle or manifest.
             return match trash(dunce::simplified(&target.path)) {
                 Ok(()) => (
                     CleanupOutcome::Trashed,
@@ -332,6 +327,29 @@ impl CheckedTarget {
         }
         (CleanupOutcome::Removed, changed)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
+    let parent = path.parent().ok_or("Trash requires a parent directory")?;
+    let name = path.file_name().ok_or("Trash requires a filename")?;
+    let resolved = fs::canonicalize(parent)
+        .map_err(|error| error.to_string())?
+        .join(name);
+    if resolved.to_str().is_none() {
+        return Err("macOS Trash backend requires a Unicode pathname".into());
+    }
+    let mut context = trash::TrashContext::new();
+    // Finder automation prompts are unavailable in an SSH session.
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(resolved).map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| error.to_string())
 }
 
 fn io_outcome(path: &Path, error: io::Error) -> CleanupOutcome {

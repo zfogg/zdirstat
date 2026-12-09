@@ -304,9 +304,10 @@ mod extensive {
             b"recycle only this fixture"
         );
         #[cfg(target_os = "macos")]
-        assert_eq!(
-            fs::read(std::env::home_dir().unwrap().join(".Trash").join(name)).unwrap(),
-            b"recycle only this fixture"
-        );
+        {
+            let trashed = std::env::home_dir().unwrap().join(".Trash").join(name);
+            assert_eq!(fs::read(&trashed).unwrap(), b"recycle only this fixture");
+            fs::rename(trashed, original).unwrap();
+        }
     }
 }
