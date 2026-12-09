@@ -855,6 +855,7 @@ pub(super) async fn follow(
         let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
         let mut dirty = false;
         let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
+        let mut future_frame = None::<PagedSnapshot>;
         loop {
             let event = tokio::select! {
                 result = &mut refresh, if !admitted => {
@@ -870,7 +871,7 @@ pub(super) async fn follow(
                     if let Some(task) = loading.take() { task.abort(); }
                     break;
                 }
-                _ = time::sleep_until(next_load), if dirty && loading.is_none() => {
+                _ = time::sleep_until(next_load), if dirty && loading.is_none() && future_frame.is_none() => {
                     let mut request = requests.borrow().clone();
                     if let Some((alias, resolved)) = &canonical_alias && request.root == *alias {
                         request.root = resolved.clone();
@@ -893,8 +894,18 @@ pub(super) async fn follow(
                     match result.expect("a loading task produced the result") {
                         Ok(Ok(frame)) => {
                             let displayed = frame.page.watermark;
-                            view.frame = Some(Arc::new(frame));
-                            dirty = displayed.0 < observed.0;
+                            if displayed == observed {
+                                view.frame = Some(Arc::new(frame));
+                                dirty = false;
+                            } else if displayed.0 > observed.0 {
+                                // Never display a revision before its stream batch has
+                                // been processed. Keep the old frame while catching up.
+                                future_frame = Some(frame);
+                                dirty = true;
+                            } else {
+                                // A stale fetch cannot replace a newer applied view.
+                                dirty = true;
+                            }
                             update_catchup(&mut view, observed, replay_to, admitted);
                             view.problem = None;
                             next_load = time::Instant::now() + interval;
@@ -940,6 +951,13 @@ pub(super) async fn follow(
                     }
                     observed = commit.revision;
                     view.observed = Some(observed);
+                    if let Some(frame) = future_frame.take() {
+                        if frame.page.watermark == observed {
+                            view.frame = Some(Arc::new(frame));
+                        } else if frame.page.watermark.0 > observed.0 {
+                            future_frame = Some(frame);
+                        }
+                    }
                     dirty = view
                         .frame
                         .as_ref()
