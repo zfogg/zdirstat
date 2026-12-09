@@ -1818,7 +1818,12 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.active.as_ref() == Some(&target) && state.quarantined == 1);
+        wait(&|state| {
+            state.active.as_ref() == Some(&target)
+                && state.quarantined == 1
+                && !state.page_loading
+                && !state.search_open
+        });
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();

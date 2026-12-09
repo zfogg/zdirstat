@@ -161,6 +161,8 @@ struct LoopObservation {
     capture_open: bool,
     review_open: bool,
     review_attempts: usize,
+    page_loading: bool,
+    search_open: bool,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -3036,6 +3038,8 @@ where
                 capture_open: workspace.indexed_capture.is_some(),
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
+                page_loading: workspace.page_loading,
+                search_open: workspace.search_open,
                 search_ready: workspace.search_open
                     && workspace
                         .search
