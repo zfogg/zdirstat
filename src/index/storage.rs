@@ -756,6 +756,31 @@ impl Read {
             })
     }
 
+    /// Page a directory's direct children in entry-ID order within this pinned read.
+    /// The parent entry provides the recursive rollup without reading its children.
+    pub fn children_after(
+        &self,
+        root: &Path,
+        directory: EntryId,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> Result<Vec<IndexedEntry>, Error> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let directory =
+            i64::try_from(directory.0).map_err(|_| Error::Invalid("invalid directory entry ID"))?;
+        let cursor = after.map_or(0, |id| i64::try_from(id.0).unwrap_or(i64::MAX));
+        PageChildren::builder()
+            .root(&root.0)
+            .directory(Some(directory))
+            .after(cursor)
+            .limit(limit.into())
+            .build()
+            .map_bounded(&self.connection, limit, |row| {
+                record(row.id, row.path, row.parent, &row.data)?.indexed()
+            })
+    }
+
     /// Visit entries in the native database path order, starting at an inclusive
     /// path key. A scope limits the indexed range to the exact path and its
     /// descendants. Returns false if that scope has no committed entry.

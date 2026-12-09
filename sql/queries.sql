@@ -16,6 +16,10 @@ SELECT id,path,parent,data FROM entries WHERE root=:root AND id=:id;
 -- name: ListChildren :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND parent=:parent ORDER BY id LIMIT :limit;
 
+-- name: PageChildren :many
+SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit;
+
 -- name: ListAliases :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND object=:object LIMIT :limit;
 

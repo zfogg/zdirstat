@@ -375,6 +375,9 @@ async fn query(
                     }
                     let mut entries = match filter {
                         PageFilter::All => read.entries_after(&root, after, limit + 1)?,
+                        PageFilter::Children { directory } => {
+                            read.children_after(&root, directory, after, limit + 1)?
+                        }
                         PageFilter::NoExtension => {
                             read.entries_by_extension(&root, None, after, limit + 1)?
                         }

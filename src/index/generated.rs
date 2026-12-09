@@ -391,6 +391,117 @@ impl<'a> ListChildrenBuilder<'a, (&'a [u8], Option<i64>, i64)> {
         }
     }
 }
+pub struct PageChildrenRow {
+    pub id: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+    pub data: Vec<u8>,
+}
+impl PageChildrenRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            parent: row.get(2)?,
+            data: row.get(3)?,
+        })
+    }
+}
+pub struct PageChildren<'a> {
+    root: &'a [u8],
+    directory: Option<i64>,
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageChildren<'_> {
+    const NAME: &'static str = "PageChildren";
+    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":directory", &self.directory),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageChildren<'_> {
+    type Row = PageChildrenRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = PageChildrenRow::from_row;
+}
+impl<'a> PageChildren<'a> {
+    pub const fn builder() -> PageChildrenBuilder<'a, ((), (), (), ())> {
+        PageChildrenBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageChildrenBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Directory, After, Limit> PageChildrenBuilder<'a, ((), Directory, After, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageChildrenBuilder<'a, (&'a [u8], Directory, After, Limit)> {
+        let ((), directory, after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageChildrenBuilder {
+            fields: (root, directory, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After, Limit> PageChildrenBuilder<'a, (Root, (), After, Limit)> {
+    pub fn directory(
+        self,
+        directory: Option<i64>,
+    ) -> PageChildrenBuilder<'a, (Root, Option<i64>, After, Limit)> {
+        let (root, (), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageChildrenBuilder {
+            fields: (root, directory, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, Limit> PageChildrenBuilder<'a, (Root, Directory, (), Limit)> {
+    pub fn after(self, after: i64) -> PageChildrenBuilder<'a, (Root, Directory, i64, Limit)> {
+        let (root, directory, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageChildrenBuilder {
+            fields: (root, directory, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Directory, After> PageChildrenBuilder<'a, (Root, Directory, After, ())> {
+    pub fn limit(self, limit: i64) -> PageChildrenBuilder<'a, (Root, Directory, After, i64)> {
+        let (root, directory, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageChildrenBuilder {
+            fields: (root, directory, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
+    pub fn build(self) -> PageChildren<'a> {
+        let (root, directory, after, limit) = self.fields;
+        PageChildren {
+            root,
+            directory,
+            after,
+            limit,
+        }
+    }
+}
 pub struct ListAliasesRow {
     pub id: i64,
     pub path: Vec<u8>,
