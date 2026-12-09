@@ -99,13 +99,13 @@ pub struct UnstagedMixedWorkerConfig {
     pub test_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Multiple frozen source stores. The caller may assert `local` only after
-/// explicit user authorization and verification that the service is local.
+/// Multiple frozen source stores. Each authorized root requires its own
+/// independently established local provenance; one root never authorizes another.
 pub struct UnstagedUnionWorkerConfig {
     pub directory: PathBuf,
     pub client: Client,
     pub scopes: Vec<IndexedScopeMarks>,
-    pub local: bool,
+    pub authorized_local_roots: Vec<NativeCleanupRoot>,
     pub docker: MixedDockerInput,
     pub expected_docker: u64,
     pub engine: DockerEngine,
@@ -976,7 +976,7 @@ async fn run_union(
         directory,
         client,
         scopes,
-        local,
+        authorized_local_roots,
         docker,
         expected_docker,
         engine,
@@ -988,13 +988,19 @@ async fn run_union(
         #[cfg(test)]
         test_stage_probe,
     } = config;
-    if local && !client.local_endpoint() {
+    if !authorized_local_roots.is_empty() && !client.local_endpoint() {
         let _ = replies.send(MixedWorkerReply::Failed {
             request: None,
             error: "local cleanup requires a local indexed endpoint".into(),
         });
         return;
     }
+    let local = !scopes.is_empty()
+        && scopes.iter().all(|scope| {
+            authorized_local_roots
+                .iter()
+                .any(|root| root.matches_indexed(&scope.root))
+        });
     let normalized =
         match normalize_indexed_scopes(&directory, &client, scopes, &mut cancelled).await {
             Ok(scopes) => scopes,
@@ -1050,14 +1056,10 @@ async fn run_union(
     let mut scopes = Vec::new();
     for scope in normalized {
         let local_root = if local {
-            match NativeCleanupRoot::capture(&scope.root.path) {
-                Ok(root) => Some(root),
-                Err(error) => {
-                    let close_error = close_union_sessions(&client, &mut sessions).await;
-                    let _ = replies.send(MixedWorkerReply::Failed { request: None, error: format!("local cleanup root could not be verified: {error}; close: {close_error:?}") });
-                    return;
-                }
-            }
+            authorized_local_roots
+                .iter()
+                .find(|root| root.matches_indexed(&scope.root))
+                .cloned()
         } else {
             None
         };
@@ -1676,7 +1678,10 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes: cancel_scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(Vec::new()),
             expected_docker: 0,
             engine: DockerEngine::default(),
@@ -1707,7 +1712,7 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes: denied_scopes,
-            local: false,
+            authorized_local_roots: vec![NativeCleanupRoot::capture(&roots[0]).unwrap()],
             docker: MixedDockerInput::Owned(Vec::new()),
             expected_docker: 0,
             engine: DockerEngine::default(),
@@ -1721,6 +1726,10 @@ mod tests {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected read-only review"),
         };
+        assert!(
+            denied_widget.terminal_test_state().2,
+            "an unproven second root must block execution"
+        );
         let denied_id = denied_widget.review_id();
         denied_worker
             .submit(denied_widget.initial_request())
@@ -1760,7 +1769,10 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image(
                 "worker-union",
             )]),
@@ -1864,7 +1876,10 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes: failure_scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(Vec::new()),
             expected_docker: 0,
             engine: DockerEngine::default(),
@@ -2026,7 +2041,10 @@ mod tests {
             directory: temp.path().to_owned(),
             client: client.clone(),
             scopes,
-            local: true,
+            authorized_local_roots: roots
+                .iter()
+                .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                .collect(),
             docker: MixedDockerInput::Owned(Vec::new()),
             expected_docker: 0,
             engine: DockerEngine::default(),
