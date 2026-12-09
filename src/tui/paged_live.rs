@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, sync::Arc, thread, time::Duration};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use tokio::{runtime::Builder, sync::watch, time};
 
@@ -227,6 +227,15 @@ impl PagedFeed {
         request: DirectoryRequest,
         interval: Duration,
     ) -> io::Result<Self> {
+        Self::start_with_canonical(client, request, None, interval)
+    }
+
+    pub fn start_with_canonical(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
         let (updates, view) = watch::channel(PagedView::default());
         let (stop, mut stopped) = watch::channel(());
@@ -237,7 +246,7 @@ impl PagedFeed {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped.changed() => {}
-                        _ = follow(client, requests, updates, interval) => {}
+                        _ = follow(client, requests, updates, canonical, interval) => {}
                     }
                 });
             })?;
@@ -271,12 +280,19 @@ pub(super) async fn follow(
     client: Client,
     mut requests: watch::Receiver<DirectoryRequest>,
     updates: watch::Sender<PagedView>,
+    canonical: Option<PathBuf>,
     interval: Duration,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
+    let mut canonical_alias = None::<(PathBuf, PathBuf)>;
     loop {
         let mut request = requests.borrow_and_update().clone();
+        if let Some((alias, resolved)) = &canonical_alias
+            && request.root == *alias
+        {
+            request.root = resolved.clone();
+        }
         request.watermark = None;
         view.refreshing = true;
         updates.send_replace(view.clone());
@@ -287,11 +303,25 @@ pub(super) async fn follow(
             }
             result = async {
                 time::sleep_until(next_load).await;
-                fetch(&client, request).await
+                match fetch(&client, request.clone()).await {
+                    Err(error) if request.directory.is_none()
+                        && error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "invalid_request"))
+                        && canonical.as_ref().is_some_and(|path| path != &request.root) => {
+                            let mut fallback = request.clone();
+                            fallback.root = canonical.clone().unwrap();
+                            fetch(&client, fallback).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
+                        }
+                    result => result.map(|frame| (frame, None)),
+                }
             } => result,
         };
         let frame = match result {
-            Ok(frame) => Arc::new(frame),
+            Ok((frame, alias)) => {
+                if alias.is_some() {
+                    canonical_alias = alias;
+                }
+                Arc::new(frame)
+            }
             Err(error) => {
                 view.connected = false;
                 view.problem = Some(error.to_string());

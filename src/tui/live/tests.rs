@@ -131,6 +131,37 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap();
     let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
     let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut alias_feed = paged_live::PagedFeed::start_with_canonical(
+        client.clone(),
+        DirectoryRequest {
+            root: temp.path().join("unregistered-alias"),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        Some(root.clone()),
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.connected
+                && state
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.snapshot.root().path == root)
+            {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(alias_feed);
     let mut request = DirectoryRequest {
         root: root.clone(),
         directory: Some(nested),
