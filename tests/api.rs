@@ -2368,7 +2368,7 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
         .unwrap()
         .entry;
     drop(read);
-    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
     let bound = ListenerConfig {
         port: 0,
         ..Default::default()
@@ -2381,7 +2381,7 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
     let client = Client::new(&endpoint, None, None).unwrap();
     let session = client
         .selection_start(&SelectionStart {
-            root,
+            root: root.clone(),
             root_identity: root_entry.object,
             watermark: Revision(1),
         })
@@ -2417,5 +2417,39 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
         selected.id
     );
     assert!(client.selection_close(&session).await.unwrap());
+    let stale_session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: stale_session.session.clone(),
+            offset: 0,
+            marks: vec![SelectionMark {
+                path: selected.path,
+                object: selected.object,
+                kind: selected.kind,
+                created: selected.created_at,
+            }],
+        })
+        .await
+        .unwrap();
+    let stale_summary = client.selection_finish(&stale_session).await.unwrap();
+    fs::write(root.join("new-entry"), b"new").unwrap();
+    index
+        .commit(&[index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    assert!(
+        IndexedEvidence::from_session(temp.path(), &client, &stale_session, &stale_summary)
+            .await
+            .is_err()
+    );
+    assert!(client.selection_close(&stale_session).await.unwrap());
     server.abort();
 }
