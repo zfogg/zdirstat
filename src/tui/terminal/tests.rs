@@ -192,6 +192,15 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn event_loop_keeps_off_page_mark_unresolved_after_move_and_recreate() {
+        event_loop_mark_replacement(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_stream_replays_a_mark_changed_before_the_next_input_turn() {
+        event_loop_mark_replacement(true).await;
+    }
+
+    async fn event_loop_mark_replacement(pause_after_flag: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
         struct Fresh(PathBuf);
@@ -243,6 +252,8 @@ mod paged_host_races {
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let (flagged, flag_seen) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::channel();
         let palette = TerminalPalette {
             theme: Theme::Dark,
             depth: ColorDepth::TrueColor,
@@ -253,6 +264,7 @@ mod paged_host_races {
                 client: Some(client),
                 paged: Some(feed),
                 observer: Some(observations),
+                after_flag: pause_after_flag.then_some((flagged, released)),
                 ..Workspace::default()
             };
             let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
@@ -298,13 +310,17 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
-        events
-            .send(key(KeyCode::Backspace, KeyModifiers::NONE))
-            .unwrap();
-        wait(&|state| {
-            state.directory.as_ref() == Some(&root) && state.marks == 1 && state.tracked == 1
-        });
+        if pause_after_flag {
+            flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        } else {
+            wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+            events
+                .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.directory.as_ref() == Some(&root) && state.marks == 1 && state.tracked == 1
+            });
+        }
         fs::write(&replacement, b"new object").unwrap();
         fs::rename(&marked, &moved).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -315,6 +331,9 @@ mod paged_host_races {
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let recreated = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[recreated]).unwrap();
+        if pause_after_flag {
+            release.send(()).unwrap();
+        }
         wait(&|state| state.marks == 1 && state.quarantined == 1);
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
