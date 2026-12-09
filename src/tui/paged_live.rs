@@ -1109,6 +1109,10 @@ impl Drop for PagedFeed {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Paged worker owns independent request, approval, and shutdown channels"
+)]
 pub(super) async fn follow(
     client: Client,
     mut requests: watch::Receiver<DirectoryRequest>,
