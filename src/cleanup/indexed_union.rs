@@ -174,7 +174,7 @@ impl PreflightedIndexedUnion {
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<IndexedUnionResults> {
-        self.execute_with_hooks(refresh, remove, cancelled, |_, _| {})
+        self.execute_with_hooks(refresh, remove, cancelled, |_| {}, |_, _| {})
     }
 
     fn execute_with_hooks(
@@ -182,6 +182,7 @@ impl PreflightedIndexedUnion {
         mut refresh: impl FnMut(&std::path::Path) -> Result<(), String>,
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
         cancelled: &impl Fn() -> bool,
+        mut before_scope: impl FnMut(usize),
         mut before_remove: impl FnMut(usize, &std::path::Path),
     ) -> io::Result<IndexedUnionResults> {
         // Prepare all private result stores before any external mutation.
@@ -196,9 +197,9 @@ impl PreflightedIndexedUnion {
             ));
         }
         let mut results = Vec::with_capacity(self.scopes.len());
-        let mut attempted = false;
         let mut stopped = false;
         for (index, scope) in self.scopes.into_iter().enumerate() {
+            before_scope(index);
             let root = scope
                 .evidence()
                 .root
@@ -206,7 +207,7 @@ impl PreflightedIndexedUnion {
                 .expect("preflighted scope root")
                 .path
                 .clone();
-            if stopped || (!attempted && cancelled()) {
+            if stopped || cancelled() {
                 stopped = true;
                 results.push(IndexedUnionScopeResult::Untouched(Box::new(
                     IndexedUnionUntouched { root, scope },
@@ -218,18 +219,17 @@ impl PreflightedIndexedUnion {
                     |_| Ok(()),
                     |_| {},
                     |path| before_remove(index, path),
-                    &|| !attempted && cancelled(),
+                    cancelled,
                     true,
                 ))
             })?;
-            attempted |= execution.mutation_attempted;
             stopped = execution.execution_error.is_some();
             results.push(IndexedUnionScopeResult::Complete {
                 root,
                 result: Box::new(execution),
             });
         }
-        let docker_error = if stopped || (!attempted && cancelled()) {
+        let docker_error = if stopped || cancelled() {
             None
         } else {
             super::indexed_docker::apply_docker_cancellable(
@@ -237,17 +237,16 @@ impl PreflightedIndexedUnion {
                 self.mode,
                 remove,
                 cancelled,
-                attempted,
+                false,
             )
             .err()
             .map(|error| error.to_string())
         };
         for scope in &mut results {
-            if let IndexedUnionScopeResult::Complete { root, result } = scope
+            if let IndexedUnionScopeResult::Complete { result, .. } = scope
                 && result.mutation_attempted
             {
-                result.refresh_error =
-                    super::instrumentation::refresh(self.mode, true, || refresh(root).err());
+                result.refresh_deferred(self.mode, &mut refresh);
             }
         }
         Ok(IndexedUnionResults {
@@ -370,10 +369,11 @@ mod tests {
             .map(|name| {
                 let root = temp.path().join(name);
                 fs::create_dir(&root).unwrap();
-                fs::write(root.join("file"), b"disposable").unwrap();
                 fs::canonicalize(root).unwrap()
             })
             .collect();
+        fs::write(roots[0].join("file"), b"disposable").unwrap();
+        fs::hard_link(roots[0].join("file"), roots[1].join("file")).unwrap();
         let index = Index::open(temp.path().join("index")).unwrap();
         let scans: Vec<_> = roots
             .iter()
@@ -486,6 +486,7 @@ mod tests {
                 |_| panic!("no mutation needs refresh"),
                 |_| panic!("no Docker marks"),
                 &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+                |_| {},
                 |scope, _| {
                     if scope == 0 {
                         cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -519,6 +520,10 @@ mod tests {
         let union = IndexedReviewUnion::new(scopes, docker)
             .unwrap()
             .with_mode(CleanupMode::Permanent);
+        assert_eq!(
+            union.reclaim_estimate_cancellable(&|| false).unwrap(),
+            crate::snapshot::Bytes::Unknown
+        );
         let union = *union.confirm_cancellable("", &|| false).err().unwrap();
         assert!(roots.iter().all(|root| root.join("file").exists()));
         let displaced = roots[1].join("displaced");
@@ -555,27 +560,39 @@ mod tests {
                     refreshed.push(root.to_owned());
                     Ok(())
                 },
-                |_| {
-                    assert!(roots.iter().all(|root| !root.join("file").exists()));
-                    CleanupOutcome::Removed
-                },
+                |_| panic!("cancellation must leave Docker untouched"),
                 &|| cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
-                |scope, _| {
+                |scope| {
                     if scope == 1 {
                         cancel_after_first.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 },
+                |_, _| {},
             )
             .unwrap();
         assert!(cancel_after_first.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(results.scopes.len(), 2);
         assert!(matches!(
             results.docker_page(0, 1).unwrap()[0].state,
-            super::super::MixedDockerState::Complete(CleanupOutcome::Removed)
+            super::super::MixedDockerState::Untouched
         ));
-        assert!(results.scopes.iter().all(|scope| matches!(scope, IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())));
-        assert_eq!(refreshed, roots);
-        assert!(roots.iter().all(|root| !root.join("file").exists()));
+        assert!(
+            matches!(&results.scopes[0], IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())
+        );
+        match &results.scopes[1] {
+            IndexedUnionScopeResult::Complete { result, .. } => {
+                assert!(result.execution_error.is_some());
+                let owner = result.items_page(None, 1).unwrap()[0].target.owner;
+                assert_eq!(
+                    result.names_page(owner, None, 1).unwrap()[0].state,
+                    super::super::IndexedNameState::Untouched
+                );
+            }
+            IndexedUnionScopeResult::Untouched(_) => (),
+        }
+        assert_eq!(refreshed, vec![roots[0].clone()]);
+        assert!(!roots[0].join("file").exists());
+        assert!(roots[1].join("file").exists());
         for (index, session) in sessions.into_iter().enumerate() {
             if index != 3 {
                 client.selection_close(&session).await.unwrap();
