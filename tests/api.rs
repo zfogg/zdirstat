@@ -1563,7 +1563,7 @@ mod extensive {
 async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
     use zdirstat::{
         api::{SelectionAppend, SelectionStart},
-        cleanup::IndexedEvidence,
+        cleanup::{CleanupMode, IndexedEvidence, IndexedReview},
         index::selection::SelectionMark,
     };
     let temp = tempfile::tempdir().unwrap();
@@ -1634,6 +1634,9 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
             .id,
         selected.id
     );
+    let remote_review = IndexedReview::new(evidence, summary.watermark, None).unwrap();
+    assert!(remote_review.blocked_reason().is_some());
+    assert!(remote_review.confirm("TRASH").is_err());
     assert!(client.selection_close(&session).await.unwrap());
     let stale_session = client
         .selection_start(&SelectionStart {
@@ -1648,7 +1651,7 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
             session: stale_session.session.clone(),
             offset: 0,
             marks: vec![SelectionMark {
-                path: selected.path,
+                path: selected.path.clone(),
                 object: selected.object,
                 kind: selected.kind,
                 created: selected.created_at,
@@ -1657,6 +1660,18 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
         .await
         .unwrap();
     let stale_summary = client.selection_finish(&stale_session).await.unwrap();
+    let stale_evidence =
+        IndexedEvidence::from_session(temp.path(), &client, &stale_session, &stale_summary)
+            .await
+            .unwrap();
+    let local = zdirstat::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(stale_evidence, stale_summary.watermark, Some(&local))
+        .unwrap()
+        .with_mode(CleanupMode::Permanent);
+    let confirmed = match review.confirm("DELETE PERMANENTLY") {
+        Ok(value) => value,
+        Err(_) => panic!("valid local review was blocked"),
+    };
     fs::write(root.join("new-entry"), b"new").unwrap();
     index
         .commit(&[index
@@ -1668,6 +1683,8 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
             .await
             .is_err()
     );
+    assert!(confirmed.execute(|_| Ok(())).await.is_err());
+    assert!(selected.path.exists());
     assert!(client.selection_close(&stale_session).await.unwrap());
     server.abort();
 }
