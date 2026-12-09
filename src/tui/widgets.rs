@@ -84,6 +84,7 @@ pub struct MapApp<'a, R> {
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
     pub(super) remote_tree: Option<super::tree::remote::RemoteTree>,
+    pub(super) indexed_page: bool,
     remote_selection: CleanupSelection,
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
@@ -193,6 +194,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             panels: Panels::default(),
             tree: TreeHost::default(),
             remote_tree: None,
+            indexed_page: false,
             remote_selection: CleanupSelection::default(),
             types: None,
             revision: None,
@@ -470,6 +472,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.remote_types_message = None;
         self.types = None;
         self.types_dirty = false;
+    }
+
+    pub(super) fn mark_indexed_page(&mut self) {
+        self.indexed_page = true;
     }
 
     pub(super) fn install_remote_types(&mut self, index: FileTypeIndex) -> bool {
