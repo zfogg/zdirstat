@@ -955,6 +955,13 @@ fn event_loop<R: FrameSource>(
                     browse_object: browse.object,
                     revision,
                 };
+                if workspace
+                    .type_failed
+                    .as_ref()
+                    .is_some_and(|failed| failed != &key)
+                {
+                    workspace.type_failed = None;
+                }
                 let current = map.types.as_ref().is_some_and(|panel| {
                     let scope = panel.index().scope();
                     panel.index().is_remote()
