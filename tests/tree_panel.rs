@@ -1,7 +1,13 @@
-use std::{collections::BTreeSet, path::Path, time::UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+use ratatui::{
+    Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Style, widgets::Widget,
+};
 use zdirstat::{
     map::Glyphs,
     palette::{ColorDepth, TerminalPalette, Theme as PaletteTheme},
@@ -9,12 +15,70 @@ use zdirstat::{
     tui::{
         MapApp, Options, Outcome, TerminalMapSource, Theme,
         panels::{CleanupMode, MarkTarget, Pane, PaneIntent, Panels},
-        tree::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, TreeState},
+        tree::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, TreeState, TreeWidget},
     },
 };
 
 #[path = "support/snapshot.rs"]
 mod fixture;
+
+#[test]
+fn tree_time_columns_leave_a_gutter_and_details_keep_subseconds() {
+    let base = fixture::snapshot(Path::new("seed"));
+    let snapshot = Snapshot::new(
+        base.root().id,
+        base.entries().map(|entry| {
+            let mut entry = entry.clone();
+            if entry.id == fixture::RECENT {
+                entry.modified_at = Some(UNIX_EPOCH + Duration::new(0, 123_456_700));
+                entry.created_at = Some(UNIX_EPOCH + Duration::new(1, 456_789_100));
+            }
+            entry
+        }),
+        base.times(),
+        base.attribution(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut state = TreeState::new(&snapshot, snapshot.root().id, ByteMetric::Allocated);
+    state.reveal_entries(&snapshot, [fixture::RECENT], 8);
+    let widget = TreeWidget {
+        state: &state,
+        snapshot: &snapshot,
+        glyphs: Glyphs::Ascii,
+        focused: true,
+        base: Style::default(),
+        focus: Style::default(),
+        marked: &|_| false,
+        highlighted: &|_| false,
+    };
+    let details = widget.details();
+    assert!(
+        details
+            .iter()
+            .any(|line| line == "Modified 1970-01-01T00:00:00.1234567Z"),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|line| line == "Created 1970-01-01T00:00:01.4567891Z"),
+        "{details:?}"
+    );
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buf = Buffer::empty(area);
+    widget.render(area, &mut buf);
+    let formatted = buf.content().chunks(usize::from(area.width)).any(|row| {
+        row.iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("1970-01-01 00:00:00  1970-01-01 00:00:01")
+    });
+    assert!(
+        formatted,
+        "the rendered timestamps must have a separating gutter"
+    );
+}
 
 fn apply(tree: &mut TreeState, snapshot: &Snapshot, action: TreeAction) -> Option<PaneIntent> {
     tree.action(snapshot, action, 8).unwrap()
