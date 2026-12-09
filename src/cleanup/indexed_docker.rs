@@ -522,6 +522,91 @@ mod tests {
             .await
             .unwrap();
         let summary = client.selection_finish(&session).await.unwrap();
+        let cancelled_session = client
+            .selection_start(&SelectionStart {
+                root: root.clone(),
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        assert!(
+            IndexedEvidence::from_session_cancellable(
+                temp.path(),
+                &client,
+                &cancelled_session,
+                &summary,
+                std::future::ready(()),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(client.selection_close(&cancelled_session).await.is_err());
+        // Hold an actual page request open, cancel only after it arrived, and
+        // verify that the worker waits for the close request before returning.
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let page_arrived = arrived.clone();
+        let close_seen = closed.clone();
+        let routes = axum::Router::new()
+            .route(
+                "/v1/selection/page",
+                axum::routing::post(move || {
+                    let arrived = page_arrived.clone();
+                    async move {
+                        arrived.notify_one();
+                        std::future::pending::<axum::Json<bool>>().await
+                    }
+                }),
+            )
+            .route(
+                "/v1/selection/close",
+                axum::routing::post(move || {
+                    let closed = close_seen.clone();
+                    async move {
+                        closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(true)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let stalled_client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let stalled_server =
+            tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let stalled_session = crate::api::SelectionSession {
+            session: "fixture".into(),
+        };
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            IndexedEvidence::from_session_cancellable(
+                temp.path(),
+                &stalled_client,
+                &stalled_session,
+                &summary,
+                arrived.notified(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(cancelled.is_none());
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("zdirstat-review-")
+        }));
+        stalled_server.abort();
         let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
             .await
             .unwrap();
