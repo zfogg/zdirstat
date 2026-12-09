@@ -6,7 +6,8 @@ use crate::{
     index::{
         Revision,
         selection::{
-            InventoryEntry, InventoryPage, SelectionMember, SelectionPage, SelectionResult,
+            InventoryEntry, InventoryPage, SelectionMark, SelectionMember, SelectionPage,
+            SelectionResult,
         },
     },
     snapshot::{Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId},
@@ -51,6 +52,109 @@ impl NativeCleanupRoot {
 }
 
 const PAGE_LIMIT: usize = 512;
+
+/// Disk-backed union of marks from paged sources at one root and revision.
+///
+/// The caller must ensure that all source pages belong to the same root and
+/// watermark before appending them. Distinct names of the same object stay
+/// distinct; a repeated name with conflicting identity fails the whole batch.
+pub struct IndexedMarks {
+    connection: Connection,
+    _file: tempfile::TempPath,
+    count: u64,
+}
+
+impl IndexedMarks {
+    pub fn new(directory: &Path) -> io::Result<Self> {
+        let file = tempfile::Builder::new()
+            .prefix("zdirstat-marks-")
+            .suffix(".sqlite")
+            .tempfile_in(directory)?
+            .into_temp_path();
+        let connection = Connection::open(&file).map_err(database)?;
+        connection.execute_batch(
+            "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL);",
+        ).map_err(database)?;
+        Ok(Self {
+            connection,
+            _file: file,
+            count: 0,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Add one bounded source page atomically.
+    pub fn append(&mut self, marks: &[SelectionMark]) -> io::Result<()> {
+        if marks.len() > PAGE_LIMIT {
+            return Err(error("mark page exceeds the limit"));
+        }
+        let transaction = self.connection.transaction().map_err(database)?;
+        let mut count = self.count;
+        for mark in marks {
+            let path = crate::index::native_path_key(&mark.path);
+            let previous: Option<Vec<u8>> = transaction
+                .query_row("SELECT data FROM marks WHERE path = ?1", [&path], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(database)?;
+            if let Some(previous) = previous {
+                let previous: SelectionMark = decode(&previous)?;
+                if previous.path != mark.path
+                    || previous.object != mark.object
+                    || previous.kind != mark.kind
+                    || previous.created != mark.created
+                {
+                    return Err(error("duplicate path has conflicting identity"));
+                }
+                continue;
+            }
+            if count >= i64::MAX as u64 {
+                return Err(error("too many selection marks"));
+            }
+            let position = count as i64;
+            transaction
+                .execute(
+                    "INSERT INTO marks(position, path, data) VALUES (?1, ?2, ?3)",
+                    params![position, path, encode(mark)?],
+                )
+                .map_err(database)?;
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| error("too many selection marks"))?;
+        }
+        transaction.commit().map_err(database)?;
+        self.count = count;
+        Ok(())
+    }
+
+    /// Page the unique marks in insertion order for `selection_append`.
+    pub fn page(&self, offset: u64, limit: u32) -> io::Result<Vec<SelectionMark>> {
+        if offset > self.count
+            || offset > i64::MAX as u64
+            || limit == 0
+            || limit as usize > PAGE_LIMIT
+        {
+            return Err(error("invalid mark page"));
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT data FROM marks WHERE position >= ?1 ORDER BY position LIMIT ?2")
+            .map_err(database)?;
+        let rows = statement
+            .query_map(params![offset as i64, limit], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map_err(database)?;
+        rows.map(|row| decode(&row.map_err(database)?)).collect()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexedEvidenceError {

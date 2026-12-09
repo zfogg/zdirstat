@@ -17,7 +17,8 @@ use crate::{
 pub use filesystem::FilesystemMark;
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
-    IndexedEvidence, IndexedEvidenceError, IndexedNameState, IndexedReview, NativeCleanupRoot,
+    IndexedEvidence, IndexedEvidenceError, IndexedMarks, IndexedNameState, IndexedReview,
+    NativeCleanupRoot,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
