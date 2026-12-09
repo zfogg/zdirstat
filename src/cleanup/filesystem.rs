@@ -257,6 +257,14 @@ impl CheckedTarget {
         };
         let target = &self.members[0];
         if mode == CleanupMode::Trash {
+            #[cfg(windows)]
+            let _parents = match platform::pin_ancestors(self.ancestors.iter()) {
+                Ok(parents) => parents,
+                Err(error) => return (io_outcome(self.root(), error), Vec::new()),
+            };
+            if let Err(outcome) = target.check(mount, true) {
+                return (outcome, Vec::new());
+            }
             // The platform operation preserves the item's original location in
             // Trash; it has no interface for an open file handle or manifest.
             return match trash(dunce::simplified(&target.path)) {
@@ -421,6 +429,7 @@ pub(super) fn review(
             estimate: Bytes::Unknown,
             blocked: None,
             checked: None,
+            docker_evidence: None,
         };
         let checked = match (local_snapshot, entry) {
             (None, _) => Err("a local scan is required to review filesystem marks"),
@@ -552,22 +561,55 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let group = temp.path().join("reviewed");
         let checked = group_with_manifest(temp.path());
-        let (outcome, removed) = checked.execute_with(
-            CleanupMode::Permanent,
-            || {},
-            |_| panic!("permanent mode must not use Trash"),
-            |member, parents| {
-                if member.kind == EntryKind::File {
-                    platform::remove(member, parents)?;
-                    fs::write(group.join("late"), "outside manifest")?;
-                    Ok(())
-                } else {
-                    platform::remove(member, parents)
-                }
+        let root = checked.root().to_owned();
+        let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path == root.join("reviewed"))
+            .unwrap();
+        let mut selection = super::super::CleanupSelection::default();
+        selection.flag_filesystem(
+            FilesystemMark::from_snapshot(&snapshot, entry.id, Vec::new()).unwrap(),
+        );
+        let confirm = selection
+            .plan(Some(&snapshot), CleanupMode::Permanent)
+            .confirm("DELETE PERMANENTLY")
+            .unwrap();
+        let mut refreshed = false;
+        let results = confirm.execute_with(
+            &crate::docker::DockerEngine::default(),
+            |scope| {
+                assert_eq!(scope, root);
+                assert!(!group.join("original").exists());
+                assert!(group.join("late").exists());
+                refreshed = true;
+                Ok(())
+            },
+            |target, mode| {
+                target.execute_with(
+                    mode,
+                    || {},
+                    |_| panic!("permanent mode must not use Trash"),
+                    |member, parents| {
+                        platform::remove(member, parents)?;
+                        if member.kind == EntryKind::File {
+                            fs::write(group.join("late"), "outside manifest")?;
+                        }
+                        Ok(())
+                    },
+                )
             },
         );
-        assert!(matches!(outcome, CleanupOutcome::Failed(_)), "{outcome:?}");
-        assert_eq!(removed, [checked.root().join("reviewed/original")]);
+        assert!(matches!(
+            results.items[0].outcome,
+            CleanupOutcome::Failed(_)
+        ));
+        assert_eq!(
+            results.items[0].changed_paths,
+            [root.join("reviewed/original")]
+        );
+        assert!(refreshed);
+        assert_eq!(results.refresh[0].error, None);
         assert!(!group.join("original").exists());
         assert!(group.join("late").exists());
     }

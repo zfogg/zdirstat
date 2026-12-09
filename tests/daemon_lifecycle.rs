@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Write,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -7,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zdirstat::api::{Client, Status};
+use zdirstat::api::{Client, RefreshPhase, RefreshReply, Status};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_zdirstat");
 
@@ -224,6 +225,94 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
             .unwrap()
             .is_some_and(|status| status.success())
     });
+}
+
+#[test]
+fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
+    let mut fixture = Fixture::new();
+    // The real managed watcher intentionally ignores events below its state
+    // directory. These two regular files model dropped watcher hints.
+    fixture.data = fixture.root.join("service state");
+    fs::create_dir(&fixture.data).unwrap();
+    let first = fixture.data.join("fixture-old");
+    let second = fixture.data.join("fixture-new");
+    fs::write(&first, "first").unwrap();
+    fs::write(&second, "second").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _daemon = fixture.start();
+    until(|| {
+        status(&client).is_some_and(|status| {
+            status
+                .progress
+                .iter()
+                .any(|progress| progress.phase == RefreshPhase::Complete)
+        })
+    });
+    assert_eq!(
+        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
+        RefreshReply::Fresh
+    );
+    let indexed = || {
+        runtime
+            .block_on(client.snapshot(&fixture.root))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap()
+    };
+    assert!(indexed().entries().any(|entry| entry.path == first));
+    assert!(indexed().entries().any(|entry| entry.path == second));
+    let before = status(&client).unwrap().watermark;
+
+    fs::remove_file(&first).unwrap();
+    assert_eq!(
+        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
+        RefreshReply::Fresh
+    );
+    assert!(indexed().entries().any(|entry| entry.path == first));
+
+    let mut child = Command::new(BINARY)
+        .current_dir(&fixture.directory)
+        .args(["cleanup", "--root"])
+        .arg(&fixture.root)
+        .arg("--path")
+        .arg(&second)
+        .args([
+            "--permanent",
+            "--execute",
+            "--refresh-index",
+            "--endpoint",
+            &endpoint,
+        ])
+        .env_remove("ZDIRSTAT_API_TOKEN_FILE")
+        .env_remove("ZDIRSTAT_API_CA_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"DELETE PERMANENTLY\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = expect_success(output);
+    assert!(text.contains("reconciled the committed index"), "{text}");
+    assert!(!second.exists());
+    assert!(status(&client).unwrap().watermark > before);
+    assert!(
+        !indexed()
+            .entries()
+            .any(|entry| entry.path == first || entry.path == second)
+    );
 }
 
 #[test]

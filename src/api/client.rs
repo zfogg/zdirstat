@@ -24,8 +24,8 @@ use tokio_tungstenite::{
 use url::{Host, Url};
 
 use super::{
-    PATH_FORMAT_HEADER, QueryRequest, QueryResult, RefreshReply, RootRequest, SnapshotResponse,
-    Status, StreamAck, StreamEvent,
+    PATH_FORMAT_HEADER, QueryRequest, QueryResult, ReconcileReply, RefreshReply, RootRequest,
+    SnapshotResponse, Status, StreamAck, StreamEvent,
     codec::path::FORMAT,
     listener::{certificates, read_token, tls_provider},
     server::MAX_STREAM_MESSAGE,
@@ -51,6 +51,8 @@ pub enum Error {
     Transport(#[from] io::Error),
     #[error("API operation timed out")]
     Timeout,
+    #[error("post-mutation reconciliation: {0}")]
+    Reconcile(String),
     #[error("API protocol: {0}")]
     Protocol(String),
     #[error("API returned {status}: {message}")]
@@ -162,6 +164,41 @@ impl Client {
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await
+    }
+
+    /// Request a full scan after a local mutation and wait for its committed
+    /// completion. On a long scan, the server keeps working after reporting
+    /// that reconciliation is still running.
+    pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
+        let status = self.status().await?;
+        let Some(root) = status
+            .roots
+            .into_iter()
+            .find(|registered| dunce::simplified(&registered.root) == dunce::simplified(root))
+        else {
+            return Err(Error::Reconcile(
+                "cleanup root is outside the server's configured scope".into(),
+            ));
+        };
+        let request = RootRequest { root: root.root };
+        let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match self.post("/v1/reconcile", &request, false).await? {
+                ReconcileReply::Complete => return Ok(()),
+                ReconcileReply::Failed(error) => return Err(Error::Reconcile(error)),
+                ReconcileReply::StillRunning => {
+                    return Err(Error::Reconcile(
+                        "full scan was queued and remains in progress".into(),
+                    ));
+                }
+                ReconcileReply::Busy if tokio::time::Instant::now() < admission_deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                ReconcileReply::Busy => {
+                    return Err(Error::Reconcile("refresh queue stayed busy".into()));
+                }
+            }
+        }
     }
 
     pub async fn search(

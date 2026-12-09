@@ -178,6 +178,28 @@ impl NativeEngine {
 
     pub(super) fn remove(&self, selected: &DockerObjectRef, minor: u16) -> Result<(), DockerError> {
         const OPERATION: &str = "remove selected Docker object";
+        let full_hash =
+            |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let valid = match selected.kind {
+            DockerKind::Container => full_hash(&selected.id),
+            DockerKind::Image => selected.id.strip_prefix("sha256:").is_some_and(full_hash),
+            DockerKind::Volume => {
+                selected
+                    .id
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && selected.id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                    })
+            }
+        };
+        if !valid {
+            return Err(DockerError::new(
+                DockerErrorKind::InvalidResponse,
+                OPERATION,
+            ));
+        }
         let (resource, query) = match selected.kind {
             DockerKind::Container => ("containers", "force=false&v=false&link=false"),
             DockerKind::Image => ("images", "force=false&noprune=true"),
@@ -185,29 +207,38 @@ impl NativeEngine {
         };
         // IDs and names are a single URI segment. Use the endpoint that passed
         // identity and dependency checks without rereading the context file.
-        let id =
-            percent_encoding::utf8_percent_encode(&selected.id, percent_encoding::NON_ALPHANUMERIC);
+        let id = &selected.id;
         let route = format!("/v1.{minor}/{resource}/{id}?{query}");
         let client = self.client_for(selected.context.endpoint.clone(), &route, OPERATION)?;
         self.runtime.block_on(async {
             tokio::time::timeout(self.timeout, async {
-                match selected.kind {
+                let result = match selected.kind {
                     DockerKind::Container => {
                         client
-                            .remove_container(&id.to_string(), None::<RemoveContainerOptions>)
+                            .remove_container(id, None::<RemoveContainerOptions>)
                             .await
                     }
-                    DockerKind::Image => client
-                        .remove_image(&id.to_string(), None::<RemoveImageOptions>, None)
-                        .await
-                        .map(|_| ()),
+                    DockerKind::Image => {
+                        let response = client
+                            .remove_image(id, None::<RemoveImageOptions>, None)
+                            .await
+                            .map_err(|error| classify(error, OPERATION))?;
+                        if response
+                            .iter()
+                            .any(|event| event.deleted.as_ref() == Some(id))
+                        {
+                            return Ok(());
+                        }
+                        return Err(DockerError::new(
+                            DockerErrorKind::Incomplete,
+                            "verify selected Docker image was deleted",
+                        ));
+                    }
                     DockerKind::Volume => {
-                        client
-                            .remove_volume(&id.to_string(), None::<RemoveVolumeOptions>)
-                            .await
+                        client.remove_volume(id, None::<RemoveVolumeOptions>).await
                     }
-                }
-                .map_err(|error| classify(error, OPERATION))
+                };
+                result.map_err(|error| classify(error, OPERATION))
             })
             .await
             .map_err(|_| DockerError::new(DockerErrorKind::TimedOut, OPERATION))?
