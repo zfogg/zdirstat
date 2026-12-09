@@ -22,7 +22,7 @@ use super::{
     FrameError,
     tree::{
         TreeSort,
-        remote::{DirectoryFetch, DirectoryResult, SearchFetch},
+        remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
     },
 };
 
@@ -132,11 +132,12 @@ pub(super) async fn tree_directory(
     })
 }
 
-/// Read all result pages before replacing the tree's visible search result.
+/// Resolve a bounded result window, replaying cursor pages when needed.
 pub(super) async fn tree_search(
     client: &Client,
     request: &SearchFetch,
-) -> Result<Vec<Vec<crate::snapshot::Entry>>, FrameError> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SearchResult, FrameError> {
     let filters = crate::query::Filters {
         pattern: request.query.pattern,
         ..Default::default()
@@ -152,23 +153,48 @@ pub(super) async fn tree_search(
             metric: crate::snapshot::ByteMetric::Apparent,
             filters,
         },
-        cursor: None,
-        limit: 256,
+        cursor: match &request.position {
+            SearchPosition::After(cursor) => Some(cursor.clone()),
+            _ => None,
+        },
+        limit: request.limit,
     };
     let mut seen = HashSet::new();
-    let mut paths = Vec::new();
     loop {
+        if cancelled() {
+            return Err("tree search cancelled".into());
+        }
         let page = client.scoped_search(&query).await?;
+        if cancelled() {
+            return Err("tree search cancelled".into());
+        }
         if page.revision != request.revision {
             return Err("tree search revision changed".into());
         }
+        if page.hits.len() > request.limit as usize {
+            return Err("tree search page exceeded its limit".into());
+        }
+        let done = match &request.position {
+            SearchPosition::First | SearchPosition::After(_) => true,
+            SearchPosition::Before(cursor) => page.next.as_ref() == Some(cursor),
+            SearchPosition::Last => page.next.is_none(),
+        };
+        let mut paths = Vec::new();
         for hit in page.hits {
             let mut ancestry: Vec<_> = hit.ancestry.into_iter().map(|item| item.entry).collect();
             ancestry.reverse();
             paths.push(ancestry);
         }
+        if done {
+            return Ok(SearchResult {
+                revision: page.revision,
+                start_cursor: query.cursor,
+                next: page.next,
+                chains: paths,
+            });
+        }
         match page.next {
-            None => return Ok(paths),
+            None => return Err("tree search cursor is no longer reachable".into()),
             Some(next) if seen.insert(next.clone()) => query.cursor = Some(next),
             Some(_) => return Err("tree search repeated its cursor".into()),
         }

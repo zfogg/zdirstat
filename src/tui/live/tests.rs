@@ -259,15 +259,40 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             text: "file-".into(),
             pattern: false,
         },
+        position: crate::tui::tree::remote::SearchPosition::First,
+        limit: 256,
     };
-    let matches = paged_live::tree_search(&client, &search_request)
+    let matches = paged_live::tree_search(&client, &search_request, &|| false)
         .await
         .unwrap();
-    assert_eq!(matches.len(), 257);
+    assert_eq!(matches.chains.len(), 256);
     assert!(
         matches
+            .chains
             .iter()
             .all(|chain| chain.first().unwrap().id == nested)
+    );
+    let mut search_last = search_request.clone();
+    search_last.position = crate::tui::tree::remote::SearchPosition::Last;
+    assert!(
+        paged_live::tree_search(&client, &search_last, &|| true)
+            .await
+            .is_err()
+    );
+    let last_matches = paged_live::tree_search(&client, &search_last, &|| false)
+        .await
+        .unwrap();
+    assert_eq!(last_matches.chains.len(), 1);
+    let mut search_before = search_request.clone();
+    search_before.position =
+        crate::tui::tree::remote::SearchPosition::Before(last_matches.start_cursor.unwrap());
+    assert_eq!(
+        paged_live::tree_search(&client, &search_before, &|| false)
+            .await
+            .unwrap()
+            .chains
+            .len(),
+        256
     );
     request.after = first.page.next;
     request.watermark = Some(first.page.watermark);
@@ -317,7 +342,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .is_err()
     );
     assert!(
-        paged_live::tree_search(&client, &search_request)
+        paged_live::tree_search(&client, &search_request, &|| false)
             .await
             .is_err()
     );
