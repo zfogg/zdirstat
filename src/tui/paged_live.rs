@@ -61,6 +61,10 @@ struct IssueFragment {
     utf8_tail: Vec<u8>,
 }
 
+fn valid_fragment_length(length: u64) -> bool {
+    (64 * 1024 + 1..=32 * 1024 * 1024).contains(&length)
+}
+
 impl IssueFragment {
     fn chunk(&mut self, offset: u64, data_hex: &str) -> Result<(), &'static str> {
         if offset != self.offset || data_hex.is_empty() || data_hex.len() > 128 * 1024 {
@@ -91,7 +95,7 @@ impl IssueFragment {
 
 #[cfg(test)]
 mod semantic_fragment_tests {
-    use super::IssueFragment;
+    use super::{IssueFragment, valid_fragment_length};
 
     #[test]
     fn validates_fragment_offsets_limits_and_split_utf8() {
@@ -113,6 +117,14 @@ mod semantic_fragment_tests {
         };
         assert!(invalid.chunk(0, "ff61").is_err());
         assert!(invalid.chunk(0, &"00".repeat(65537)).is_err());
+    }
+
+    #[test]
+    fn fragment_length_matches_writer_and_protocol_boundaries() {
+        assert!(!valid_fragment_length(64 * 1024));
+        assert!(valid_fragment_length(64 * 1024 + 1));
+        assert!(valid_fragment_length(32 * 1024 * 1024));
+        assert!(!valid_fragment_length(32 * 1024 * 1024 + 1));
     }
 }
 
@@ -204,7 +216,7 @@ async fn apply_semantic_revision(
                     if in_root
                         && in_scan
                         && issue.is_none()
-                        && (64 * 1024 + 1..=32 * 1024 * 1024).contains(&message_bytes) =>
+                        && valid_fragment_length(message_bytes) =>
                 {
                     issue = Some(IssueFragment {
                         length: message_bytes,
