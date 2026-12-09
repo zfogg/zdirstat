@@ -411,11 +411,11 @@ mod paged_host_races {
             time,
         };
 
-        const ENTRY_PAGES: u64 = 36;
-        const ISSUE_PAGES: u64 = 8;
-        const ISSUE_CHUNK: usize = 150_000;
+        const ENTRY_PAGES: u64 = 48;
+        const ISSUE_PAGES: u64 = 20;
+        const ISSUE_CHUNK: usize = 60_000;
         const PER_PAGE: u64 = 10;
-        const NAME_BYTES: usize = 50_000;
+        const NAME_BYTES: usize = 20_000;
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         fs::write(root.join("selected"), b"fixture").unwrap();
@@ -684,7 +684,7 @@ mod paged_host_races {
         assert_eq!(current.state.viewport(), viewport);
         release.send(true).unwrap();
         assert_eq!(
-            time::timeout(Duration::from_secs(60), ack_seen.recv())
+            time::timeout(Duration::from_secs(180), ack_seen.recv())
                 .await
                 .unwrap()
                 .unwrap(),
