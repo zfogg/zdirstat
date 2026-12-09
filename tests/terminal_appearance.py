@@ -146,7 +146,7 @@ def interactive(exe, root, env):
         phase = len(term.output)
         term.write(b"\x1b]11;bad+q?\x07" + BLACK + b"?")
         term.until(b"? / Esc Close help")
-        term.write(b"q")
+        term.write(b"?q")
         output = term.finish()
         assert output.count(QUERY) == 2
         assert DARK in output[phase:] and b"rgb:" not in output
@@ -156,7 +156,7 @@ def interactive(exe, root, env):
         time.sleep(0.18)
         term.write(WHITE + b"+-+-?")
         term.until(b"? / Esc Close help")
-        term.write(b"\x03")
+        term.write(b"?\x03")
         output = term.finish()
         assert output.count(QUERY) == 1 and LIGHT not in output
 
