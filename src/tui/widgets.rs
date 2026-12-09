@@ -400,11 +400,18 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .saturating_sub(self.flags.len()),
         );
         self.selection_summary = if self.remote_tree.is_some() {
-            None
+            SelectionSummary::pending(selection)
         } else {
             SelectionSummary::new(&self.snapshot, selection, &self.flags)
         };
         self.flags_dirty = false;
+    }
+
+    pub(super) fn install_remote_selection(
+        &mut self,
+        result: &crate::index::selection::SelectionResult,
+    ) {
+        self.selection_summary = Some(SelectionSummary::indexed(result));
     }
 
     pub(super) fn prepare_types(&mut self) {

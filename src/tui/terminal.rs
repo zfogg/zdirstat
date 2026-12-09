@@ -88,6 +88,14 @@ struct Workspace {
         Job<Result<crate::file_type::FileTypeIndex, String>>,
     )>,
     type_failed: Option<TypeLoadKey>,
+    selection_generation: u64,
+    selection_job: Option<(
+        u64,
+        Revision,
+        Job<Result<crate::index::selection::SelectionResult, String>>,
+    )>,
+    selection_current: Option<(u64, Revision)>,
+    selection_failed: Option<(u64, Revision)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -901,6 +909,63 @@ fn event_loop<R: FrameSource>(
                 }
             }
         }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && map.remote_tree.is_some()
+        {
+            if let Some((generation, revision, job)) = &workspace.selection_job
+                && let Some(result) = job.poll()?
+            {
+                let key = (*generation, *revision);
+                workspace.selection_job = None;
+                if !workspace.flags_changed
+                    && key
+                        == (
+                            workspace.selection_generation,
+                            map.revision.unwrap_or(Revision(0)),
+                        )
+                {
+                    match result {
+                        Ok(summary) => {
+                            map.install_remote_selection(&summary);
+                            workspace.selection_current = Some(key);
+                        }
+                        Err(error) => {
+                            workspace.selection_failed = Some(key);
+                            workspace.file_message =
+                                Some(format!("Selection summary unavailable: {error}"));
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if workspace.selection_job.is_none()
+                && !workspace.flags_changed
+                && !workspace.selection.filesystem().is_empty()
+                && let (Some(revision), Some(client)) = (map.revision, workspace.client.clone())
+            {
+                let key = (workspace.selection_generation, revision);
+                if workspace.selection_current != Some(key)
+                    && workspace.selection_failed != Some(key)
+                {
+                    let root = map.snapshot.root().clone();
+                    let marks = workspace.selection.filesystem().to_vec();
+                    let job = Job::start(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())
+                            .and_then(|runtime| {
+                                runtime
+                                    .block_on(paged_live::selection_summary(
+                                        &client, &root, revision, &marks,
+                                    ))
+                                    .map_err(|error| error.to_string())
+                            })
+                    })?;
+                    workspace.selection_job = Some((key.0, key.1, job));
+                }
+            }
+        }
         if let Some(workspace) = &mut workspace {
             if let Some(job) = &workspace.desktop_open
                 && let Some(result) = job.poll()?
@@ -1072,6 +1137,9 @@ fn event_loop<R: FrameSource>(
                 }
             }
             if let Some(workspace) = &mut workspace {
+                if workspace.flags_changed {
+                    workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+                }
                 if let Some(candidates) = &mut workspace.candidates
                     && (workspace.flags_changed || candidates.flags_dirty)
                 {
@@ -1081,6 +1149,9 @@ fn event_loop<R: FrameSource>(
                     && (workspace.flags_changed || map.flags_dirty)
                 {
                     map.sync_selection(&workspace.selection);
+                    if map.remote_tree.is_some() {
+                        workspace.selection_current = None;
+                    }
                 }
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
@@ -1176,6 +1247,7 @@ fn event_loop<R: FrameSource>(
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
                     || workspace.type_job.is_some()
+                    || workspace.selection_job.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
