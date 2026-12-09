@@ -1680,15 +1680,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
             break;
         }
     }
-    let mut entries: Vec<_> = workspace
-        .mark_evidence
+    let mut entries: Vec<_> = marks
         .iter()
-        .filter(|(path, _)| {
-            marks
-                .iter()
-                .any(|mark| mark.path() == path.as_path() && mark.source_root() == root.path)
-        })
-        .map(|(_, (_, entry))| entry.clone())
+        .filter(|mark| mark.source_root() == root.path)
+        .filter_map(|mark| workspace.mark_evidence.get(mark.path()))
+        .map(|(_, entry)| entry.clone())
         .collect();
     let history_interests =
         match workspace
