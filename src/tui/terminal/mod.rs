@@ -126,6 +126,10 @@ struct Workspace {
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
+    allow_indexed_execution: bool,
+    #[cfg(test)]
+    observed_path: Option<PathBuf>,
+    #[cfg(test)]
     observer: Option<std::sync::mpsc::SyncSender<LoopObservation>>,
 }
 
@@ -139,6 +143,11 @@ struct LoopObservation {
     tracked: usize,
     quarantined: usize,
     capture_open: bool,
+    review_open: bool,
+    review_closed: bool,
+    review_results_ready: bool,
+    observed_path_present: Option<bool>,
+    review_state: Option<(bool, CleanupMode, bool, bool, bool)>,
     message: Option<String>,
 }
 
@@ -2369,6 +2378,23 @@ where
                     workspace.quarantined_marks.len()
                 },
                 capture_open: workspace.indexed_capture.is_some(),
+                review_open: workspace.indexed_review.is_some(),
+                review_closed: workspace
+                    .indexed_review
+                    .as_ref()
+                    .is_some_and(|modal| modal.host.terminal_test_closed()),
+                review_results_ready: workspace
+                    .indexed_review
+                    .as_ref()
+                    .is_some_and(|modal| modal.host.terminal_test_results_ready()),
+                observed_path_present: workspace.observed_path.as_ref().and_then(|path| {
+                    app.as_ref()
+                        .map(|map| map.snapshot.entries().any(|entry| &entry.path == path))
+                }),
+                review_state: workspace
+                    .indexed_review
+                    .as_ref()
+                    .and_then(|modal| modal.host.terminal_test_state()),
                 message: workspace.file_message.clone(),
             });
         }
@@ -2592,11 +2618,20 @@ where
                         } else {
                             super::cleanup_review::MixedReviewWorker::start_from_marks(config)?
                         };
+                        let host = super::cleanup_review::IndexedReviewHost::with_initial_mode(
+                            worker,
+                            pending.mode,
+                        );
+                        #[cfg(test)]
+                        let host = {
+                            let mut host = host;
+                            if workspace.allow_indexed_execution {
+                                host.allow_verified_execution_for_test();
+                            }
+                            host
+                        };
                         workspace.indexed_review = Some(IndexedModal {
-                            host: super::cleanup_review::IndexedReviewHost::with_initial_mode(
-                                worker,
-                                pending.mode,
-                            ),
+                            host,
                             scope: captured.scope,
                             input: pending.input,
                             help: pending.help,
