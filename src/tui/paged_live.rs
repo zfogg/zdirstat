@@ -9,7 +9,7 @@ use crate::{
     api::{
         Client, DirectoryPage, DirectoryRequest, DirectorySort, Progress, Query, QueryRequest,
         RefreshReply, ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
-        SortedDirectoryRequest, StreamEvent,
+        SemanticReplayRequest, SortedDirectoryRequest, StreamEvent, Subscription,
     },
     index::{IndexedEntry, Revision},
     operation_metrics::{Count, Distribution, Level, Size},
@@ -50,6 +50,77 @@ pub(super) fn validate_paged_commit(
         return Err("Duplicate root delta in index revision");
     }
     Ok(())
+}
+
+/// Apply a complete semantic revision atomically. Empty progress pages do not
+/// complete a revision; only the explicit end event paired with a final cursor
+/// may commit the private reducer transaction.
+async fn apply_semantic_revision(
+    client: &Client,
+    stream: &mut Subscription,
+    reducer: &mut super::paged_projection::PagedProjection,
+    revision: Revision,
+) -> Result<(), String> {
+    use crate::index::SemanticEvent;
+    let mut transaction = reducer.begin(revision).map_err(|error| error.to_string())?;
+    let mut ordinal = 0u64;
+    let mut cursor = None;
+    let mut in_root = false;
+    let mut in_scan = false;
+    loop {
+        let page = client
+            .semantic_replay(&SemanticReplayRequest {
+                revision,
+                ordinal,
+                cursor,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if page.revision != revision || page.ordinal != ordinal {
+            return Err("Invalid semantic replay page".into());
+        }
+        let mut ended = false;
+        for event in page.events {
+            if ended {
+                return Err("Events after semantic revision end".into());
+            }
+            match event {
+                SemanticEvent::Root { path } if !in_root && !in_scan => {
+                    transaction
+                        .begin_root(&path)
+                        .map_err(|error| error.to_string())?;
+                    in_root = true;
+                }
+                SemanticEvent::Entry(delta) if in_root && !in_scan => transaction
+                    .push(&delta)
+                    .map_err(|error| error.to_string())?,
+                SemanticEvent::Reference { .. } if in_root && !in_scan => {}
+                SemanticEvent::ScanBegin { .. } if in_root && !in_scan => in_scan = true,
+                SemanticEvent::ScanIssue(_) if in_root && in_scan => {}
+                SemanticEvent::ScanEnd if in_root && in_scan => in_scan = false,
+                SemanticEvent::RootEnd if in_root && !in_scan => {
+                    transaction.end_root().map_err(|error| error.to_string())?;
+                    in_root = false;
+                }
+                SemanticEvent::End if !in_root && !in_scan => ended = true,
+                _ => return Err("Invalid semantic replay event order".into()),
+            }
+        }
+        if ended {
+            if page.next.is_some() {
+                return Err("Semantic revision ended before final page".into());
+            }
+            return transaction.finish().map_err(|error| error.to_string());
+        }
+        cursor = Some(page.next.ok_or("Semantic revision missing end event")?);
+        ordinal = ordinal
+            .checked_add(1)
+            .ok_or("Semantic replay ordinal overflow")?;
+        stream
+            .replay_progress(revision, ordinal)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
 }
 
 /// Search result pages use the shared backend, while jumps resolve only the
@@ -906,7 +977,7 @@ pub(super) async fn follow(
             next_load = time::Instant::now() + interval;
             (reducer, revision, refresh_root)
         };
-        let mut stream = match client.subscribe(revision).await {
+        let mut stream = match client.subscribe_semantic(revision).await {
             Ok(stream) => stream,
             Err(error) => {
                 view.connected = false;
@@ -1054,27 +1125,44 @@ pub(super) async fn follow(
                         .find(|progress| progress.root == refresh_root);
                     updates.send_replace(view.clone());
                 }
-                Ok(StreamEvent::Commit { commit }) => {
-                    if let Err(error) = validate_paged_commit(observed, &refresh_root, &commit) {
-                        admitted_root = None;
-                        view.connected = false;
-                        view.refreshing = true;
-                        view.problem = Some(error.into());
-                        updates.send_replace(view.clone());
-                        resnapshot_required = true;
-                        break;
-                    }
-                    let applied = (|| -> io::Result<()> {
-                        let mut transaction = reducer.begin(commit.revision)?;
-                        for root in &commit.roots {
-                            transaction.begin_root(&root.root)?;
-                            for change in &root.entries {
-                                transaction.push(change)?;
-                            }
-                            transaction.end_root()?;
+                Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
+                    let (revision, applied) = match event {
+                        StreamEvent::Commit { commit } => {
+                            let revision = commit.revision;
+                            let applied = validate_paged_commit(observed, &refresh_root, &commit)
+                                .map_err(str::to_owned)
+                                .and_then(|()| {
+                                    (|| -> io::Result<()> {
+                                        let mut transaction = reducer.begin(revision)?;
+                                        for root in &commit.roots {
+                                            transaction.begin_root(&root.root)?;
+                                            for change in &root.entries {
+                                                transaction.push(change)?;
+                                            }
+                                            transaction.end_root()?;
+                                        }
+                                        transaction.finish()
+                                    })()
+                                    .map_err(|error| error.to_string())
+                                });
+                            (revision, applied)
                         }
-                        transaction.finish()
-                    })();
+                        StreamEvent::CommitPaged { revision } => {
+                            let applied = if observed.0.checked_add(1) == Some(revision.0) {
+                                apply_semantic_revision(
+                                    &client,
+                                    &mut stream,
+                                    &mut reducer,
+                                    revision,
+                                )
+                                .await
+                            } else {
+                                Err("Nonconsecutive index revision".into())
+                            };
+                            (revision, applied)
+                        }
+                        _ => unreachable!(),
+                    };
                     if let Err(error) = applied {
                         admitted_root = None;
                         view.connected = false;
@@ -1084,7 +1172,7 @@ pub(super) async fn follow(
                         resnapshot_required = true;
                         break;
                     }
-                    observed = commit.revision;
+                    observed = revision;
                     view.observed = Some(observed);
                     for change in reducer.identity_changes() {
                         if let Some(existing) = view
@@ -1142,7 +1230,7 @@ pub(super) async fn follow(
                         break;
                     }
                 }
-                Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. }) => {
+                Ok(StreamEvent::Resnapshot { .. }) => {
                     admitted_root = None;
                     resnapshot_required = true;
                     break;
