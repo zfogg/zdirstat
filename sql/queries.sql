@@ -16,9 +16,16 @@ SELECT id,path,parent,data FROM entries WHERE root=:root AND id=:id;
 -- name: ListChildren :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND parent=:parent ORDER BY id LIMIT :limit;
 
+-- name: VisitChildRollups :many
+SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id;
+
 -- name: PageChildren :many
 SELECT id,path,parent,data FROM entries
 WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit;
+
+-- name: PagePreviousChildren :many
+SELECT id,path,parent,data FROM entries
+WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit;
 
 -- name: ListAliases :many
 SELECT id,path,parent,data FROM entries WHERE root=:root AND object=:object LIMIT :limit;
@@ -78,11 +85,19 @@ WHERE s.root=:root AND s.path=e.path ORDER BY s.entry LIMIT :limit;
 
 -- name: PageCommits :many
 SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data, format,
-       CAST(length(data) AS INTEGER) AS size
+       CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size
 FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit;
 
--- name: ReadCommitSize :one
+-- name: PageLegacyCommits :many
+SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data,
+       format, CAST(length(data) AS INTEGER) AS size
+FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit;
+
+-- name: ReadLegacyCommitSize :one
 SELECT CAST(length(data) AS INTEGER) AS size FROM commits WHERE revision=:revision;
+
+-- name: ReadCommitSize :one
+SELECT CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size FROM commits WHERE revision=:revision;
 
 -- name: DeleteUncommittedRoot :exec
 DELETE FROM roots WHERE path=:path AND revision=0;
@@ -94,7 +109,16 @@ UPDATE state SET revision=:revision WHERE revision=:previous;
 UPDATE roots SET revision=:revision,reference=:reference WHERE path=:path;
 
 -- name: InsertCommit :exec
-INSERT INTO commits(revision,data,format) VALUES (:revision,:data,2);
+INSERT INTO commits(revision,data,format,payload_size) VALUES (:revision,x'',3,:payload_size);
+
+-- name: InsertCommitChunk :exec
+INSERT INTO commit_chunks(revision,ordinal,data) VALUES (:revision,:ordinal,:data);
+
+-- name: ReadCommitChunk :one
+SELECT data FROM commit_chunks WHERE revision=:revision AND ordinal=:ordinal;
+
+-- name: ReadChunkedCommitSize :one
+SELECT payload_size FROM commits WHERE revision=:revision AND format=3;
 
 -- name: EnsureRoot :exec
 INSERT OR IGNORE INTO roots(path,revision) VALUES (:path,0);
@@ -135,3 +159,21 @@ UPDATE entries SET path=:path,parent=:parent,object=:object,data=:data,extension
 
 -- name: HasSubtreeScan :one
 SELECT CAST(EXISTS(SELECT 1 FROM subtree_scans WHERE root=:root AND entry=:entry AND path=:path) AS INTEGER) AS present;
+
+-- name: AppendScanNode :exec
+INSERT INTO scan_nodes(position,pending,node) VALUES (:position,:pending,:node);
+
+-- name: ReadScanNode :one
+SELECT node FROM scan_nodes WHERE position=:position;
+
+-- name: NextScanDirectory :one
+SELECT position,node FROM scan_nodes WHERE pending=1 ORDER BY position LIMIT 1;
+
+-- name: StoreScannedDirectory :exec
+UPDATE scan_nodes SET pending=0,node=:node WHERE position=:position;
+
+-- name: RewindScanNodes :exec
+DELETE FROM scan_nodes WHERE position>=:first;
+
+-- name: PageScanNodes :many
+SELECT position,node FROM scan_nodes WHERE position>:after ORDER BY position LIMIT :limit;

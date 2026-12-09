@@ -1515,11 +1515,13 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gotel"
 version = "0.14.4"
-source = "git+https://github.com/zfogg/gotel?rev=a6753714247c8f9ca63f3ec1e9568ed06142587b#a6753714247c8f9ca63f3ec1e9568ed06142587b"
+source = "git+https://github.com/zfogg/gotel?rev=1edc69e6b422947c5bd79cdb7fcb4a83d0365a40#1edc69e6b422947c5bd79cdb7fcb4a83d0365a40"
 dependencies = [
  "async-trait",
  "axum",
+ "http",
  "http-body",
+ "libc",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
@@ -1534,6 +1536,7 @@ dependencies = [
  "tokio",
  "tonic",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4424,6 +4427,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "termina"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "881a7f20ade48167027822c52a0aeca879afa3174b15c71997827826bce669f9"
+dependencies = [
+ "bitflags",
+ "parking_lot",
+ "rustix",
+ "signal-hook",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "terminal-colorsaurus"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a46bb5364467da040298c573c8a95dbf9a512efc039630409a03126e3703e90"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "memchr",
+ "mio",
+ "terminal-trx",
+ "windows-sys 0.61.2",
+ "xterm-color",
+]
+
+[[package]]
+name = "terminal-trx"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3f27d9a8a177e57545481faec87acb45c6e854ed1e5a3658ad186c106f38ed"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5479,6 +5521,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "xterm-color"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7008a9d8ba97a7e47d9b2df63fcdb8dade303010c5a7cd5bf2469d4da6eba673"
+
+[[package]]
 name = "yasna"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5540,7 +5588,6 @@ dependencies = [
  "notify",
  "opentelemetry",
  "opentelemetry-proto",
- "opentelemetry_sdk",
  "percent-encoding",
  "pkcs8",
  "plist",
@@ -5553,17 +5600,21 @@ dependencies = [
  "rcgen",
  "rusqlite",
  "russh",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "socket2",
  "ssh2-config",
  "subtle",
  "tar",
  "tempfile",
+ "termina",
+ "terminal-colorsaurus",
  "thiserror",
  "time",
  "tokio",
@@ -5576,6 +5627,7 @@ dependencies = [
  "url",
  "windows-service",
  "windows-sys 0.61.2",
+ "xterm-color",
  "zeroize",
 ]
 

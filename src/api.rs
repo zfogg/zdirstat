@@ -207,6 +207,45 @@ pub struct QueryResult {
     pub next: Option<EntryId>,
 }
 
+/// Direct children and stored rollup of a directory at one committed watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    /// Use None to select the indexed root itself.
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+    pub watermark: Option<Revision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryPage {
+    pub watermark: Revision,
+    #[serde(with = "codec::time")]
+    pub reference_at: SystemTime,
+    pub directory: IndexedEntry,
+    pub children: Vec<IndexedEntry>,
+    pub next: Option<EntryId>,
+    pub previous: Option<EntryId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunkRequest {
+    pub revision: Revision,
+    pub ordinal: u32,
+}
+
+/// A fragment of the version-two journal encoding for one committed revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChunk {
+    pub revision: Revision,
+    pub ordinal: u32,
+    pub encoded_bytes: u64,
+    pub data: Vec<u8>,
+}
+
 /// A ranked query evaluated against one committed database read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

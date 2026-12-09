@@ -35,7 +35,7 @@ The index stores the newest known file mtime and earliest known file birth under
 | Root list, branch report list, or ancestor walk            |                                                                             4,096 rows |
 | Direct entries, extension, or commit page                  |                                                                   4,096 requested rows |
 | Materialized SQL rows and indexed refresh paths/issues     | 64 MiB of text and blob values per read, or 64 MiB of paths and issue text per refresh |
-| Encoded scan reports and journal                           |           32 MiB per new report or commit, and per branch-report or commit replay page |
+| Encoded scan reports and journal                           |        32 MiB per new scan report and per branch-report or complete-commit replay page |
 
 A materialized read requests one extra row to distinguish a full result from an
 overflow. These limits return an error instead of publishing a partial tree or
@@ -83,3 +83,25 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to Spaniel's OTLP/HTTP origin, or set
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to its full traces URL. Query spans appear
 under the process service name (`zdirstat-cli`, `zdirstat-tui`, or `zdirstat-server`).
 Statement labels come from the checked-in queries. Bind values and SQL text stay out of telemetry.
+
+## Staged traversal and replay storage
+
+Managed scans stage observed nodes and the pending directory queue in a
+temporary SQLite file beside the index. The staging writer flushes every 1,024
+observations. The compatibility reconciler opens the prior tree after traversal
+and releases its read transaction before preparing the write. Native identity and directory-boundary checks still determine
+which observations can be reconciled. The staging file is disposable. A failed
+scan leaves the last committed index visible.
+
+Schema version 3 stores new journal payloads in ordered chunks of up to 256 KiB.
+The header and chunks are written by the same transaction as the revision.
+Older journal rows retain their original encoding. The chunk endpoint can read
+a revision larger than the complete-replay page budget one fragment at a time.
+Rolling up a directory
+streams its child records through the parent index.
+
+The current reconciliation bridge converts staged nodes into the existing
+in-memory snapshot, and the compatibility WebSocket reads complete revisions.
+Those paths still have the limits listed above. The indexed TUI loads directory
+pages and stored rollups through the API. Larger roots need a disk-backed
+reconciler and a publication path that avoids rebuilding a complete revision.

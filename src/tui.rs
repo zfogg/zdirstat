@@ -3,6 +3,8 @@
 pub mod cleanup_job;
 pub mod cleanup_review;
 mod config;
+#[cfg(windows)]
+mod console_modes;
 pub mod input;
 mod map_input;
 pub mod panels;
@@ -10,6 +12,8 @@ mod renderer;
 mod search;
 mod state;
 mod terminal;
+#[cfg(unix)]
+mod terminal_input;
 pub mod tree;
 mod tree_host;
 mod volumes;
@@ -19,8 +23,9 @@ pub use renderer::TerminalMapSource;
 pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::{
-    run, run_configured, run_local_configured, run_local_roots_configured, run_roots_configured,
-    run_with_vim,
+    INDEXED_MAP_PAGE_SIZE, run, run_configured, run_indexed_directory,
+    run_indexed_directory_appearance, run_local_configured, run_local_roots_configured,
+    run_map_configured, run_roots_configured, run_with_vim,
 };
 pub use volumes::run_volumes;
 pub use widgets::MapApp;
@@ -50,6 +55,15 @@ pub enum Theme {
     Dark,
     Light,
     Monochrome,
+}
+
+impl From<crate::palette::Theme> for Theme {
+    fn from(theme: crate::palette::Theme) -> Self {
+        match theme {
+            crate::palette::Theme::Light => Self::Light,
+            crate::palette::Theme::Dark => Self::Dark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +164,8 @@ pub trait FrameSource {
     ) -> Result<MapFrame, FrameError> {
         self.frame(snapshot, request)
     }
+
+    fn set_theme(&mut self, _theme: crate::palette::Theme) {}
 
     fn style(&self, _role: StyleRole) -> Option<Style> {
         None
