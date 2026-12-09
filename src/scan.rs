@@ -4,6 +4,7 @@ mod native;
 pub(crate) use native::observe as observe_file;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fs, io,
     ops::ControlFlow,
@@ -14,6 +15,7 @@ use std::{
 };
 
 use crate::accounting::{incomplete, sum};
+use crate::index::staging::DiskTree;
 use crate::operation_metrics::{Count, Distribution, Size};
 use crate::snapshot::{
     ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
@@ -61,6 +63,25 @@ pub enum ScanEvent<'a> {
     },
 }
 
+pub(crate) struct ScanTree {
+    pub snapshot: Snapshot,
+    pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
+}
+
+pub(crate) enum PriorSnapshot<'a> {
+    Ready(Option<&'a Snapshot>),
+    Deferred(&'a mut dyn FnMut() -> io::Result<Option<Snapshot>>),
+}
+
+impl<'a> PriorSnapshot<'a> {
+    fn load(self) -> io::Result<Option<Cow<'a, Snapshot>>> {
+        match self {
+            Self::Ready(snapshot) => Ok(snapshot.map(Cow::Borrowed)),
+            Self::Deferred(load) => Ok(load()?.map(Cow::Owned)),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeSnapshotProvider;
 
@@ -83,25 +104,33 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
-        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, true, on_event)
+        self.scan_with_ancestors(
+            root,
+            PriorSnapshot::Ready(previous),
+            &[],
+            MAX_WORKERS,
+            None,
+            on_event,
+        )
+        .map(|tree| tree.snapshot)
     }
 
     pub(crate) fn scan_with_ancestors(
         &self,
         root: &Path,
-        previous: Option<&Snapshot>,
+        previous: PriorSnapshot<'_>,
         ancestors: &[Entry],
         worker_limit: usize,
-        keep_partial_on_cancel: bool,
+        staging_directory: Option<&Path>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
         if !telemetry::enabled() {
             return self.scan_impl(
                 root,
                 previous,
                 ancestors,
                 worker_limit,
-                keep_partial_on_cancel,
+                staging_directory,
                 on_event,
             );
         }
@@ -121,7 +150,7 @@ impl NativeSnapshotProvider {
             previous,
             ancestors,
             worker_limit,
-            keep_partial_on_cancel,
+            staging_directory,
             |event| {
                 match &event {
                     ScanEvent::Observed(observation) => {
@@ -155,7 +184,8 @@ impl NativeSnapshotProvider {
                 std::slice::from_ref(&scope),
             );
         }
-        if let Ok(snapshot) = &result {
+        if let Ok(tree) = &result {
+            let snapshot = &tree.snapshot;
             issue_count = snapshot.issues().len() as u64;
             let root = snapshot.root();
             for (metric, bytes) in [
@@ -196,15 +226,16 @@ impl NativeSnapshotProvider {
     fn scan_impl(
         &self,
         root: &Path,
-        previous: Option<&Snapshot>,
+        previous: PriorSnapshot<'_>,
         ancestors: &[Entry],
         worker_limit: usize,
-        keep_partial_on_cancel: bool,
+        staging_directory: Option<&Path>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
         let started_at = SystemTime::now();
         let root = absolute_root(root)?;
-        if previous.is_some_and(|snapshot| snapshot.root().path != root) {
+        if matches!(&previous, PriorSnapshot::Ready(Some(snapshot)) if snapshot.root().path != root)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "previous snapshot is for a different scan root",
@@ -215,35 +246,40 @@ impl NativeSnapshotProvider {
         }
         let mut scan = Scan::new(&mut on_event);
         scan.enclosing = ancestors;
+        scan.stage = staging_directory.map(DiskTree::new).transpose()?;
         scan.emit(ScanEvent::Started(&root));
+        let mut root_error = None;
         if !scan.cancelled {
             match native::observe(&root) {
                 Ok((observation, issues)) => {
                     scan.add(None, observation, issues);
-                    scan.walk(worker_limit);
+                    scan.walk(worker_limit)?;
                 }
                 Err(error) => {
                     scan.issue(&root, &error);
-                    if previous.is_none() && !scan.cancelled {
-                        return Err(error);
-                    }
+                    root_error = Some(error);
                 }
             }
         }
         if scan.cancelled {
             let error = io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled");
-            if !keep_partial_on_cancel {
+            if staging_directory.is_some() {
                 return Err(error);
             }
             scan.issue(&root, &error);
-            if scan.nodes.is_empty() && previous.is_none() {
-                return Err(error);
-            }
+            root_error = Some(error);
+        }
+        let previous = previous.load()?;
+        if previous.is_none()
+            && let Some(error) = root_error
+            && (!scan.cancelled || scan.nodes.is_empty())
+        {
+            return Err(error);
         }
         for ancestor in ancestors {
             check_directory(ancestor)?;
         }
-        scan.finish(previous, started_at)
+        scan.finish(previous.as_deref(), started_at)
     }
 }
 
@@ -259,8 +295,10 @@ fn absolute_root(root: &Path) -> io::Result<PathBuf> {
     Ok(std::path::absolute(root)?.components().collect())
 }
 
-struct Node {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Node {
     entry: Entry,
+    links: Option<u64>,
     parent: Option<usize>,
     retain_missing: bool,
 }
@@ -272,6 +310,8 @@ struct Scan<'a, F> {
     enclosing: &'a [Entry],
     cancelled: bool,
     nodes: Vec<Node>,
+    stage: Option<DiskTree>,
+    stage_error: Option<io::Error>,
     directories: VecDeque<usize>,
     issues: Vec<ScanIssue>,
     failed_paths: HashSet<PathBuf>,
@@ -284,6 +324,8 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             enclosing: &[],
             cancelled: false,
             nodes: Vec::new(),
+            stage: None,
+            stage_error: None,
             directories: VecDeque::new(),
             issues: Vec::new(),
             failed_paths: HashSet::new(),
@@ -327,9 +369,18 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             stale: false,
         };
         let mut retain_missing = false;
+        let mut pending = false;
         if entry.kind == EntryKind::Directory {
             entry.coverage = Coverage::Unobserved;
-            if let Some(reason) = self.directory_boundary(parent, entry.object) {
+            let reason = match self.directory_boundary(parent, entry.object) {
+                Ok(reason) => reason,
+                Err(error) => {
+                    self.stage_error = Some(error);
+                    self.cancelled = true;
+                    return;
+                }
+            };
+            if let Some(reason) = reason {
                 self.issue(&entry.path, &io::Error::other(reason));
                 self.emit(ScanEvent::DirectoryFinished {
                     path: &entry.path,
@@ -337,52 +388,85 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
                 });
             } else {
                 retain_missing = true;
-                self.directories.push_back(self.nodes.len());
+                pending = true;
             }
         }
-        self.nodes.push(Node {
+        let node = Node {
             entry,
+            links: observation.links,
             parent,
             retain_missing,
-        });
+        };
+        if let Some(stage) = &mut self.stage {
+            if !self.cancelled
+                && let Err(error) = stage.append(&node, pending)
+            {
+                self.stage_error = Some(error);
+                self.cancelled = true;
+            }
+        } else {
+            if pending {
+                self.directories.push_back(self.nodes.len());
+            }
+            self.nodes.push(node);
+        }
+    }
+
+    fn node(&self, index: usize) -> io::Result<Node> {
+        match &self.stage {
+            Some(stage) => stage.get(index),
+            None => Ok(self.nodes[index].clone()),
+        }
+    }
+
+    fn next_directory(&mut self) -> io::Result<Option<(usize, Node)>> {
+        match &self.stage {
+            Some(stage) => stage.next_directory(),
+            None => Ok(self
+                .directories
+                .pop_front()
+                .map(|index| (index, self.nodes[index].clone()))),
+        }
     }
 
     fn directory_boundary(
         &self,
         mut parent: Option<usize>,
         object: Option<ObjectId>,
-    ) -> Option<&'static str> {
-        let object = object?;
-        let root = self
-            .enclosing
-            .first()
-            .or_else(|| self.nodes.first().map(|node| &node.entry));
-        if root
-            .and_then(|entry| entry.object)
-            .is_some_and(|root| root.volume != object.volume)
-        {
-            return Some("directory is on a different filesystem");
+    ) -> io::Result<Option<&'static str>> {
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        let root_object = match self.enclosing.first() {
+            Some(root) => root.object,
+            None if self.stage.as_ref().map_or(self.nodes.len(), DiskTree::len) > 0 => {
+                self.node(0)?.entry.object
+            }
+            None => None,
+        };
+        if root_object.is_some_and(|root| root.volume != object.volume) {
+            return Ok(Some("directory is on a different filesystem"));
         }
         if self
             .enclosing
             .iter()
             .any(|entry| entry.object == Some(object))
         {
-            return Some("directory repeats an ancestor filesystem object");
+            return Ok(Some("directory repeats an ancestor filesystem object"));
         }
         while let Some(index) = parent {
-            let ancestor = &self.nodes[index];
+            let ancestor = self.node(index)?;
             if ancestor.entry.object == Some(object) {
-                return Some("directory repeats an ancestor filesystem object");
+                return Ok(Some("directory repeats an ancestor filesystem object"));
             }
             parent = ancestor.parent;
         }
-        None
+        Ok(None)
     }
 
-    fn walk(&mut self, worker_limit: usize) {
-        if self.cancelled || self.directories.is_empty() {
-            return;
+    fn walk(&mut self, worker_limit: usize) -> io::Result<()> {
+        if self.cancelled {
+            return self.stage_error.take().map_or(Ok(()), Err);
         }
         let workers = thread::available_parallelism().map_or(1, |count| count.get());
         // One batch at a time bounds both queues and amortizes worker wakeups.
@@ -406,44 +490,56 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             }
             drop(results);
             while !self.cancelled {
-                let Some(index) = self.directories.pop_front() else {
+                let Some((index, mut node)) = self.next_directory()? else {
                     break;
                 };
-                let path = self.nodes[index].entry.path.clone();
-                let first_child = self.nodes.len();
+                let path = node.entry.path.clone();
+                let first_child = self.stage.as_ref().map_or(self.nodes.len(), DiskTree::len);
                 let queued = self.directories.len();
-                let (coverage, retain_missing) =
-                    match self.read_directory(index, &path, &send_paths, &read_results) {
-                        Ok(status) => status,
-                        Err(error) => {
-                            // Previously published children were provisional. Keep the last
-                            // snapshot's subtree for the original directory object instead.
+                let status = self.read_directory(index, &node.entry, &send_paths, &read_results);
+                if let Some(error) = self.stage_error.take() {
+                    return Err(error);
+                }
+                let (coverage, retain_missing) = match status {
+                    Ok(status) => status,
+                    Err(error) => {
+                        // Children from an invalidated enumeration were provisional.
+                        if let Some(stage) = &mut self.stage {
+                            stage.rewind(first_child)?;
+                        } else {
                             self.nodes.truncate(first_child);
                             self.directories.truncate(queued);
-                            self.nodes[index].entry.stale = true;
-                            self.issue(&path, &error);
-                            (Coverage::Unobserved, true)
                         }
-                    };
-                let node = &mut self.nodes[index];
+                        node.entry.stale = true;
+                        self.issue(&path, &error);
+                        (Coverage::Unobserved, true)
+                    }
+                };
                 node.retain_missing = retain_missing;
                 node.entry.coverage = coverage;
+                if let Some(stage) = &self.stage {
+                    stage.finish_directory(index, &node)?;
+                } else {
+                    self.nodes[index] = node;
+                }
                 self.emit(ScanEvent::DirectoryFinished {
                     path: &path,
                     coverage,
                 });
             }
-        });
+            Ok(())
+        })
     }
 
     fn read_directory(
         &mut self,
         parent: usize,
-        path: &Path,
+        directory: &Entry,
         send_paths: &mpsc::Sender<PathBuf>,
         results: &mpsc::Receiver<StatResult>,
     ) -> io::Result<(Coverage, bool)> {
-        check_directory(&self.nodes[parent].entry)?;
+        let path = directory.path.as_path();
+        check_directory(directory)?;
         // POSIX can list names with read permission alone. Resolve "." using
         // the effective credentials so an empty directory without search
         // permission cannot be mistaken for a completely observed one.
@@ -452,7 +548,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         let mut children = match fs::read_dir(path) {
             Ok(children) => children,
             Err(error) => {
-                check_directory(&self.nodes[parent].entry)?;
+                check_directory(directory)?;
                 self.issue(path, &error);
                 return Ok((Coverage::Unobserved, true));
             }
@@ -485,14 +581,14 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             // read_dir owns its enumeration handle, but workers resolve each child
             // by path. Validate the directory before scheduling and after collecting
             // the whole batch, before any result can reach a callback or the snapshot.
-            check_directory(&self.nodes[parent].entry)?;
+            check_directory(directory)?;
             if !self.cancelled && !paths.is_empty() {
                 let pending = paths.len();
                 for path in paths.drain(..) {
                     send_paths.send(path).unwrap();
                 }
                 batch.extend((0..pending).map(|_| results.recv().unwrap()));
-                check_directory(&self.nodes[parent].entry)?;
+                check_directory(directory)?;
             }
             for result in batch.drain(..) {
                 if self.cancelled {
@@ -504,7 +600,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             }
         }
         // A callback can change the directory after the final batch was validated.
-        check_directory(&self.nodes[parent].entry)?;
+        check_directory(directory)?;
         if self.cancelled {
             Ok((Coverage::Partial, true))
         } else {
@@ -530,15 +626,28 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         mut self,
         previous: Option<&Snapshot>,
         started_at: SystemTime,
-    ) -> io::Result<Snapshot> {
+    ) -> io::Result<ScanTree> {
+        let staged = self.stage.is_some();
+        if let Some(stage) = self.stage.take() {
+            self.nodes = stage.into_snapshot_nodes()?;
+        }
         if let Some(previous) = previous {
             self.retain(previous);
         }
         assign_ids(&mut self.nodes, previous)?;
+        let observations = if staged {
+            self.nodes
+                .iter()
+                .filter(|node| !node.entry.stale)
+                .map(|node| (node.entry.id, (node.entry.coverage, node.links)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         account(&mut self.nodes);
         let finished_at = SystemTime::now();
         let root = self.nodes[0].entry.id;
-        Snapshot::new(
+        let snapshot = Snapshot::new(
             root,
             self.nodes.into_iter().map(|node| node.entry),
             SnapshotTimes {
@@ -549,7 +658,11 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             ByteAttribution::OncePerObject,
             self.issues,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+        Ok(ScanTree {
+            snapshot,
+            observations,
+        })
     }
 
     fn retain(&mut self, previous: &Snapshot) {
@@ -586,6 +699,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             current.insert(entry.path.clone(), self.nodes.len());
             self.nodes.push(Node {
                 entry,
+                links: None,
                 parent,
                 retain_missing: true,
             });
@@ -757,7 +871,7 @@ mod tests {
                 node.entry.coverage = Coverage::Complete;
                 node.retain_missing = false;
             }
-            scan.finish(previous, SystemTime::now()).unwrap()
+            scan.finish(previous, SystemTime::now()).unwrap().snapshot
         };
         let forward = make_snapshot(&["a", "z"], None);
         let backward = make_snapshot(&["z", "a"], None);
@@ -819,7 +933,7 @@ mod tests {
         );
         assert_eq!(scan.directories, [0]);
         scan.nodes[0].entry.coverage = Coverage::Complete;
-        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
         assert_eq!(
             completed,
             [
@@ -888,7 +1002,7 @@ mod tests {
             },
             vec![],
         );
-        let snapshot = scan.finish(None, SystemTime::now()).unwrap();
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
         let entry = snapshot.root();
         assert_eq!(entry.coverage, Coverage::Complete);
         assert_eq!(entry.subtree_bytes.apparent, Bytes::Partial(7));
@@ -923,7 +1037,10 @@ mod tests {
         assert!(!scan.record_child(0, (listed.clone(), result)));
         scan.nodes[0].entry.coverage = Coverage::Partial;
         scan.nodes[0].retain_missing = false;
-        let snapshot = scan.finish(Some(&previous), SystemTime::now()).unwrap();
+        let snapshot = scan
+            .finish(Some(&previous), SystemTime::now())
+            .unwrap()
+            .snapshot;
         assert!(events.contains(&(listed.clone(), io::ErrorKind::NotFound)));
         let entry = snapshot
             .entries()

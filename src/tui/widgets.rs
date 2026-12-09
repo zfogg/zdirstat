@@ -40,6 +40,7 @@ pub struct MapApp<'a, R> {
     root_index: usize,
     root_views: Vec<Option<RootView>>,
     selection_summary: Option<(Counts, ByteSizes)>,
+    indexed_page: bool,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
@@ -111,6 +112,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             root_index: 0,
             root_views: (0..roots.len()).map(|_| None).collect(),
             selection_summary: None,
+            indexed_page: false,
             state: MapState::new(snapshot),
             options,
             renderer,
@@ -125,6 +127,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             help: ShortcutHelp::default(),
             drag: None,
         })
+    }
+
+    pub(super) fn mark_indexed_page(&mut self) {
+        self.indexed_page = true;
     }
 
     pub(super) fn switch_root(&mut self, forward: bool) {
@@ -395,6 +401,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     summary
                 }
             };
+            let status = if self.indexed_page {
+                format!("Child page | {status}")
+            } else {
+                status
+            };
             text(buf, row(area, header_row), status, colors.base);
         }
         if area.height > 2 {
@@ -612,6 +623,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if context == Context::Entries {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
+        }
+        if self.indexed_page {
+            return format!(
+                "PgUp/PgDn Page | {} Open | Backspace Parent | {help}",
+                key(Action::Activate)
+            );
         }
         let age = format!("{} Age", key(Action::ToggleAge));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));

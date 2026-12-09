@@ -147,6 +147,8 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route("/v1/directory", post(directory_page))
+            .route("/v1/commit-chunk", post(commit_chunk))
             .route(
                 "/v1/search",
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
@@ -218,6 +220,10 @@ enum Failure {
     BadRequest,
     #[error("root is absent from this index")]
     MissingRoot,
+    #[error("directory is absent from this indexed root")]
+    MissingDirectory,
+    #[error("commit chunk is unavailable for this revision and ordinal")]
+    MissingCommitChunk,
     #[error("root is outside the configured refresh scope")]
     RefreshScope,
     #[error("index watermark changed; restart the query")]
@@ -250,6 +256,8 @@ impl IntoResponse for Failure {
         let (status, code) = match self {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
+            Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
+            Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
@@ -390,6 +398,91 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn directory_page(
+    State(api): State<Api>,
+    request: Result<Json<super::DirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::DirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let page = api
+        .read(move |read| {
+            let watermark = read.watermark();
+            if request
+                .watermark
+                .is_some_and(|expected| expected != watermark)
+            {
+                return Err(Failure::Changed);
+            }
+            let reference_at = read
+                .root_reference(&request.root)?
+                .ok_or(Failure::MissingRoot)?;
+            let directory = match request.directory {
+                Some(id) => read.entry(&request.root, id)?,
+                None => read.by_path(&request.root, &request.root)?,
+            }
+            .filter(|indexed| indexed.entry.kind == crate::snapshot::EntryKind::Directory)
+            .ok_or(Failure::MissingDirectory)?;
+            let mut children = if let Some(before) = request.before {
+                read.children_before(&request.root, directory.entry.id, before, request.limit + 1)?
+            } else {
+                read.children_after(
+                    &request.root,
+                    directory.entry.id,
+                    request.after,
+                    request.limit + 1,
+                )?
+            };
+            let overflow = children.len() > request.limit as usize;
+            if overflow {
+                children.pop();
+            }
+            if request.before.is_some() {
+                children.reverse();
+            }
+            let next = (request.before.is_some() || overflow)
+                .then(|| children.last().map(|child| child.entry.id))
+                .flatten();
+            let previous = (request.after.is_some() || (request.before.is_some() && overflow))
+                .then(|| children.first().map(|child| child.entry.id))
+                .flatten();
+            Ok(super::DirectoryPage {
+                watermark,
+                reference_at,
+                directory,
+                children,
+                next,
+                previous,
+            })
+        })
+        .await?;
+    Ok(Json(page))
+}
+
+async fn commit_chunk(
+    State(api): State<Api>,
+    request: Result<Json<super::CommitChunkRequest>, JsonRejection>,
+) -> Result<Json<super::CommitChunk>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let chunk = api
+        .read(move |read| {
+            let (encoded_bytes, data) = read
+                .commit_chunk(request.revision, request.ordinal)?
+                .ok_or(Failure::MissingCommitChunk)?;
+            Ok(super::CommitChunk {
+                revision: request.revision,
+                ordinal: request.ordinal,
+                encoded_bytes,
+                data,
+            })
+        })
+        .await?;
+    Ok(Json(chunk))
 }
 
 async fn query(

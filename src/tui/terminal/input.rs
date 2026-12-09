@@ -15,6 +15,7 @@ use {
 
 /// The map and its Config route share this one reader for the full session.
 pub(super) struct MapInput {
+    theme: Option<Theme>,
     #[cfg(unix)]
     reader: terminal_input::Reader,
     #[cfg(unix)]
@@ -24,6 +25,7 @@ pub(super) struct MapInput {
 impl MapInput {
     pub(super) fn new(_automatic: bool) -> io::Result<Self> {
         Ok(Self {
+            theme: None,
             #[cfg(unix)]
             reader: terminal_input::Reader::new()?,
             #[cfg(unix)]
@@ -66,6 +68,9 @@ impl MapInput {
                         .cache
                         .as_mut()
                         .and_then(|cache| cache.reply(Instant::now(), &color));
+                    if theme.is_some() {
+                        self.theme = theme;
+                    }
                     Ok((None, theme))
                 }
                 None => Ok((None, None)),
@@ -81,6 +86,10 @@ impl MapInput {
             }
             Ok((Some(event::read()?), None))
         }
+    }
+
+    pub(super) fn theme(&self) -> Option<Theme> {
+        self.theme
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
