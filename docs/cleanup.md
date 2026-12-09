@@ -24,6 +24,8 @@ Only a host that tracks a source as native may capture `NativeCleanupRoot` and s
 
 `IndexedCleanupResults` pages target outcomes and name states. `Changed` records a confirmed source removal. `Uncertain` records a name for which an operation was attempted but its completion could not be recorded, so a caller can refresh and inspect it. A result without an outcome was not reached. A refresh is requested after an attempted mutation, including a partial failure. Forward and reverse page methods let a worker-backed review navigate without accumulating an unbounded cursor history. Indexed byte totals are observed usage; `IndexedReview::reclaim_estimate` separately revalidates local evidence and computes a hard-link-aware allocated-byte estimate in the disk-backed store. Run that calculation on a worker.
 
+The shared `IndexedCleanupReview` presents one bounded page and emits worker requests for pages, mode changes, and confirmation. Construct it from the frozen `IndexedReview` on the worker; this derives the pinned revision, target count, and provenance block from the plan. Each response must echo its review and request identifiers, revision, page offset, total, and boundaries. Target rows are constructed from reviewed evidence with a visible reason; result and name rows derive their status from the recorded outcome. A revision change blocks the review, and confirmation starts with No before requiring the selected mode's phrase. A mixed Docker selection is shown and blocked until the host can review and confirm the complete mixed scope. The host owns worker cancellation, closes the staged session on every exit, and waits for an execution already started to finish its refresh.
+
 ## Docker
 
 ```sh

@@ -589,6 +589,13 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].outcome, Some(CleanupOutcome::Removed));
     let owner = items[0].target.owner;
+    assert_eq!(results.target_count().unwrap(), 1);
+    assert_eq!(results.target_member_count(owner).unwrap(), 3);
+    let outcome_row = zdirstat::tui::cleanup_review::IndexedReviewRow::result(
+        results.items_page(None, 1).unwrap().remove(0),
+    )
+    .unwrap();
+    assert_eq!(outcome_row.id(), owner);
     assert_eq!(
         results.items_before(None, 1).unwrap()[0].target.owner,
         owner
@@ -602,6 +609,10 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
             break;
         }
         assert_eq!(page[0].state, IndexedNameState::Changed);
+        let rendered = zdirstat::tui::cleanup_review::IndexedReviewRow::name(
+            results.names_page(owner, after, 1).unwrap().remove(0),
+        );
+        assert_eq!(rendered.id(), page[0].member.indexed.entry.id);
         after = Some(page[0].member.indexed.entry.id);
         name_ids.push(page[0].member.indexed.entry.id);
         names.push(page[0].member.indexed.entry.path.clone());
@@ -825,6 +836,8 @@ fn indexed_review_pages_a_large_disposable_directory() {
         cursor = page.next;
     }
     let target = evidence.targets_page(None, 1).unwrap().remove(0);
+    assert_eq!(evidence.target_count().unwrap(), 1);
+    assert_eq!(evidence.target_member_count(target.owner).unwrap(), 3001);
     assert!(
         evidence
             .target_members_page(target.owner, None, 513)
