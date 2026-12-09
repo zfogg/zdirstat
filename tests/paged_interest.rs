@@ -36,6 +36,7 @@ fn terminal_approval_rejects_stale_interest_and_unresolved_marks() {
         token: fence.token(),
         entries: vec![],
         unresolved_marks: 0,
+        unresolved_quarantined: false,
     };
     let staged = StagedRevision {
         source: visible.source.clone(),
@@ -46,6 +47,8 @@ fn terminal_approval_rejects_stale_interest_and_unresolved_marks() {
     assert!(staged.matches(&visible, &fence));
     visible.unresolved_marks = 1;
     assert!(!staged.matches(&visible, &fence));
+    visible.unresolved_quarantined = true;
+    assert!(staged.matches(&visible, &fence));
     visible.unresolved_marks = 0;
     visible.token = fence.advance().unwrap();
     assert!(!staged.matches(&visible, &fence));
@@ -59,4 +62,46 @@ fn terminal_approval_rejects_stale_interest_and_unresolved_marks() {
     visible.source = PathBuf::from("root-a");
     visible.displayed = Revision(5);
     assert!(!updated.matches(&visible, &fence));
+}
+
+#[tokio::test]
+async fn stage_approval_waits_for_terminal_and_cancels_on_interest_change() {
+    use std::path::PathBuf;
+    use zdirstat::{
+        index::Revision,
+        tui::paged_interest::{InterestSnapshot, StagedRevision, stage_channel},
+    };
+    let fence = InterestFence::default();
+    let snapshot = InterestSnapshot {
+        source: PathBuf::from("root"),
+        displayed: Revision(1),
+        token: fence.token(),
+        entries: vec![],
+        unresolved_marks: 0,
+        unresolved_quarantined: false,
+    };
+    let proposal = StagedRevision {
+        source: snapshot.source.clone(),
+        displayed: snapshot.displayed,
+        revision: Revision(2),
+        token: snapshot.token,
+    };
+    let (sender, mut receiver) = stage_channel();
+    let worker_fence = fence.clone();
+    let staged = proposal.clone();
+    let worker = tokio::spawn(async move { sender.approve(staged, &worker_fence).await });
+    loop {
+        if receiver.resolve_next(&snapshot, &fence) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(worker.await.unwrap());
+
+    let (sender, _receiver) = stage_channel();
+    let worker_fence = fence.clone();
+    let worker = tokio::spawn(async move { sender.approve(proposal, &worker_fence).await });
+    tokio::task::yield_now().await;
+    fence.advance().unwrap();
+    assert!(!worker.await.unwrap());
 }
