@@ -123,6 +123,8 @@ pub fn run(
         .transpose()?;
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
+    } else if interactive {
+        tui::managed_paged_search(client.clone().expect("managed client"))?
     } else {
         Box::new(query::Managed::new(
             client.clone().expect("managed client"),

@@ -274,6 +274,59 @@ async fn apply_semantic_revision(
 
 /// Search result pages use the shared backend, while jumps resolve only the
 /// selected directory page at the result's original watermark.
+/// Global managed search keeps the shared search API but resolves map jumps
+/// through a bounded, revision-pinned directory page.
+pub(super) struct GlobalPagedSearchBackend {
+    managed: crate::query::Managed,
+    client: Client,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl GlobalPagedSearchBackend {
+    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
+        let managed = crate::query::Managed::new(client.clone())?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| crate::query::Error::Source(Box::new(error)))?;
+        Ok(Self {
+            managed,
+            client,
+            runtime,
+        })
+    }
+}
+
+impl crate::query::Backend for GlobalPagedSearchBackend {
+    fn page(
+        &self,
+        query: &crate::query::Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<crate::query::Page, crate::query::Error> {
+        crate::query::Backend::page(&self.managed, query, limit, cursor, cancel)
+    }
+
+    fn jump(
+        &self,
+        hit: &crate::query::Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, crate::query::Error> {
+        if cancel() {
+            return Err(crate::query::Error::Cancelled);
+        }
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = async { while !cancel() { time::sleep(Duration::from_millis(12)).await; } } => Err(crate::query::Error::Cancelled),
+                result = paged_search_jump(&self.client, hit, revision) => result,
+            }
+        })
+    }
+}
+
 pub(super) struct PagedSearchBackend {
     client: Client,
     runtime: tokio::runtime::Runtime,
@@ -784,6 +837,65 @@ pub(super) async fn seek_child(
     }))
 }
 
+/// Fetch the page containing a search result at the result watermark.
+/// Never treat a retry at a newer watermark as proof of identity continuity.
+pub(super) async fn prepare_source_jump(
+    client: &Client,
+    source: &crate::snapshot::Entry,
+    entry: &crate::snapshot::Entry,
+    revision: Revision,
+) -> Result<PagedSnapshot, FrameError> {
+    use crate::snapshot::EntryKind;
+    if source.object.is_none() || entry.object.is_none() || !entry.path.starts_with(&source.path) {
+        return Err("search result has unresolved source identity".into());
+    }
+    let mut request = if entry.kind == EntryKind::Directory {
+        DirectoryRequest {
+            root: source.path.clone(),
+            directory: Some(entry.id),
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        }
+    } else {
+        let directory = entry
+            .parent
+            .ok_or("search result has no parent directory")?;
+        match seek_child(client, &source.path, directory, entry.id, revision).await? {
+            SeekResult::Found(request) => request,
+            SeekResult::Missing | SeekResult::Moved => {
+                return Err("search result changed; search again".into());
+            }
+        }
+    };
+    request.watermark = Some(revision);
+    let frame = fetch(client, request).await?;
+    if frame.page.watermark != revision {
+        return Err("search result revision changed; search again".into());
+    }
+    let same = |before: &crate::snapshot::Entry, after: &crate::snapshot::Entry| {
+        before.id == after.id
+            && before.path == after.path
+            && before.kind == after.kind
+            && before.object.is_some()
+            && before.object == after.object
+            && !before
+                .created_at
+                .zip(after.created_at)
+                .is_some_and(|(a, b)| a != b)
+    };
+    if !same(source, frame.snapshot.root())
+        || !frame
+            .snapshot
+            .entry(entry.id)
+            .is_some_and(|current| same(entry, current))
+    {
+        return Err("search result identity changed; search again".into());
+    }
+    Ok(frame)
+}
+
 /// Resolve a bounded result window, replaying cursor pages when needed.
 pub(super) async fn tree_search(
     client: &Client,
@@ -934,11 +1046,33 @@ fn remember_baseline(baselines: &mut VecDeque<Arc<PagedSnapshot>>, frame: Arc<Pa
     }
 }
 
+/// Accept an offered host-held frame only for the exact captured source,
+/// request and watermark. A failed offer is never substituted with latest data.
+pub(super) fn retain_offered_baseline(
+    baselines: &mut VecDeque<Arc<PagedSnapshot>>,
+    offered: Option<Arc<PagedSnapshot>>,
+    interest: &InterestSnapshot,
+) -> bool {
+    let Some(frame) = offered else {
+        return false;
+    };
+    if frame.snapshot.root().path != interest.source
+        || frame.page.watermark != interest.displayed
+        || frame.request != interest.page
+        || projection_reducer(&frame).is_err()
+    {
+        return false;
+    }
+    remember_baseline(baselines, frame);
+    true
+}
+
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     request: watch::Sender<DirectoryRequest>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
+    baseline_offer: watch::Sender<Option<Arc<PagedSnapshot>>>,
     fence: InterestFence,
     stages: StageReceiver,
     stop: Option<watch::Sender<()>>,
@@ -1034,6 +1168,7 @@ impl PagedFeed {
         let (request, requests) = watch::channel(request);
         let (identity_ack, _) = watch::channel(None);
         let (interest, _) = watch::channel(None);
+        let (baseline_offer, _) = watch::channel(None);
         let (_, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
         (
@@ -1042,6 +1177,7 @@ impl PagedFeed {
                 request,
                 identity_ack,
                 interest,
+                baseline_offer,
                 fence: InterestFence::default(),
                 stages,
                 stop: None,
@@ -1070,6 +1206,7 @@ impl PagedFeed {
         let (request, requests) = watch::channel(request);
         let (identity_ack, acknowledgements) = watch::channel(None);
         let (interest, interests) = watch::channel(None);
+        let (baseline_offer, baseline_offers) = watch::channel(None);
         let fence = InterestFence::default();
         let worker_fence = fence.clone();
         let (stage_sender, stages) = stage_channel();
@@ -1085,7 +1222,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, worker_fence, stage_sender, updates, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, canonical, interval) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1097,6 +1234,7 @@ impl PagedFeed {
             request,
             identity_ack,
             interest,
+            baseline_offer,
             fence,
             stages,
             stop: Some(stop),
@@ -1161,6 +1299,32 @@ impl PagedFeed {
             unresolved_quarantined,
         }));
         true
+    }
+
+    /// Offer the exact host-retained page and its captured interests together.
+    /// The worker validates the baseline and otherwise enters unresolved recovery.
+    pub fn offer_saved_baseline(
+        &self,
+        frame: Arc<PagedSnapshot>,
+        entries: Vec<crate::snapshot::Entry>,
+        unresolved_marks: usize,
+        unresolved_quarantined: bool,
+    ) -> Option<InterestToken> {
+        let token = self.fence.advance()?;
+        let source = frame.snapshot.root().path.clone();
+        let displayed = frame.page.watermark;
+        let page = frame.request.clone();
+        self.baseline_offer.send_replace(Some(frame));
+        self.interest.send_replace(Some(InterestSnapshot {
+            source,
+            displayed,
+            page,
+            token,
+            entries,
+            unresolved_marks,
+            unresolved_quarantined,
+        }));
+        Some(token)
     }
 
     pub fn poll_stage(&mut self) -> bool {
@@ -1258,6 +1422,7 @@ pub(super) async fn follow(
     mut requests: watch::Receiver<DirectoryRequest>,
     mut acknowledgements: watch::Receiver<Option<(Revision, u64)>>,
     mut interests: watch::Receiver<Option<InterestSnapshot>>,
+    baseline_offers: watch::Receiver<Option<Arc<PagedSnapshot>>>,
     fence: InterestFence,
     stages: StageSender,
     updates: watch::Sender<PagedView>,
@@ -1366,6 +1531,11 @@ pub(super) async fn follow(
         // an older cursor.
         let interest = loop {
             let current = interests.borrow_and_update().clone();
+            if let Some(ref current) = current
+                && fence.current(current.token)
+            {
+                retain_offered_baseline(&mut baselines, baseline_offers.borrow().clone(), current);
+            }
             if let Some(current) = current
                 && fence.current(current.token)
                 && (current.unresolved_marks == 0 || current.unresolved_quarantined)
@@ -1761,6 +1931,11 @@ pub(super) async fn follow(
         }
         if replay_interests {
             let current = interests.borrow_and_update().clone();
+            if let Some(ref current) = current
+                && fence.current(current.token)
+            {
+                retain_offered_baseline(&mut baselines, baseline_offers.borrow().clone(), current);
+            }
             if let Some(current) = current
                 && let Some(frame) = baselines.iter().find(|frame| {
                     current.source == frame.snapshot.root().path

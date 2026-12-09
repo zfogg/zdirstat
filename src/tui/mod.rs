@@ -32,6 +32,13 @@ pub mod types;
 mod volumes;
 mod widgets;
 
+/// Managed interactive search with bounded map-jump hydration.
+pub fn managed_paged_search(
+    client: crate::api::Client,
+) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(client)?))
+}
+
 pub use renderer::TerminalMapSource;
 pub use search::{run_search, run_search_at};
 pub use state::{

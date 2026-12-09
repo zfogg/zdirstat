@@ -133,10 +133,12 @@ pub enum HistoryError {
     UnresolvedEntry(EntryId),
     ReplacedEntry(EntryId),
     InvalidFallback,
+    TooManyInterests,
 }
 
 #[derive(Clone)]
 struct PageIdentity {
+    entry: Entry,
     id: EntryId,
     path: std::path::PathBuf,
     kind: EntryKind,
@@ -147,6 +149,7 @@ struct PageIdentity {
 impl PageIdentity {
     fn from_entry(entry: &Entry) -> Self {
         Self {
+            entry: entry.clone(),
             id: entry.id,
             path: entry.path.clone(),
             kind: entry.kind,
@@ -178,6 +181,7 @@ impl PageIdentity {
 
 #[derive(Clone)]
 struct SavedPage {
+    revision: Revision,
     page: Page,
     identities: Vec<PageIdentity>,
     cursor: HistoryCursor,
@@ -202,6 +206,7 @@ impl PagedHistory {
         state: &MapState,
         snapshot: &Snapshot,
         cursor: HistoryCursor,
+        revision: Revision,
     ) -> Result<SavedPage, HistoryError> {
         let page = state.page();
         let mut ids = vec![state.scan_root, page.root];
@@ -219,6 +224,9 @@ impl PagedHistory {
         }
         ids.sort_unstable();
         ids.dedup();
+        if ids.len() > super::paged_projection::MAX_TRACKED {
+            return Err(HistoryError::TooManyInterests);
+        }
         let identities = ids
             .into_iter()
             .map(|id| {
@@ -229,10 +237,123 @@ impl PagedHistory {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(SavedPage {
+            revision,
             page,
             identities,
             cursor,
         })
+    }
+
+    /// Return only evidence actually captured at this watermark. Older saved
+    /// pages require ordered replay before they can be offered as interests.
+    pub fn interests_at(&self, revision: Revision) -> Result<Vec<Entry>, HistoryError> {
+        let mut entries = std::collections::BTreeMap::new();
+        for page in self.previous.iter().chain(&self.next) {
+            if page.revision != revision {
+                return Err(HistoryError::StaleRevision);
+            }
+            for identity in &page.identities {
+                if identity.object.is_none() {
+                    return Err(HistoryError::UnresolvedEntry(identity.id));
+                }
+                if let Some(old) = entries.insert(identity.id, identity.entry.clone())
+                    && old != identity.entry
+                {
+                    return Err(HistoryError::ReplacedEntry(identity.id));
+                }
+                if entries.len() > super::paged_projection::MAX_TRACKED {
+                    return Err(HistoryError::TooManyInterests);
+                }
+            }
+        }
+        Ok(entries.into_values().collect())
+    }
+
+    /// Add the visible directory, selection, groups, and promoted roots to
+    /// same-watermark history evidence without treating absent entries as gone.
+    pub fn view_interests_at(
+        &self,
+        state: &MapState,
+        snapshot: &Snapshot,
+        revision: Revision,
+    ) -> Result<Vec<Entry>, HistoryError> {
+        let mut entries: std::collections::BTreeMap<_, _> = self
+            .interests_at(revision)?
+            .into_iter()
+            .map(|entry| (entry.id, entry))
+            .collect();
+        let visible = Self::capture(state, snapshot, self.cursor, revision)?;
+        for identity in visible.identities {
+            if identity.object.is_none() {
+                return Err(HistoryError::UnresolvedEntry(identity.id));
+            }
+            if let Some(old) = entries.insert(identity.id, identity.entry.clone())
+                && old != identity.entry
+            {
+                return Err(HistoryError::ReplacedEntry(identity.id));
+            }
+            if entries.len() > super::paged_projection::MAX_TRACKED {
+                return Err(HistoryError::TooManyInterests);
+            }
+        }
+        Ok(entries.into_values().collect())
+    }
+
+    /// Advance saved identities only from the ordered worker post-images.
+    /// Any page with missing, changed or unproven evidence is discarded.
+    pub(super) fn advance_interests(
+        &mut self,
+        from: Revision,
+        to: Revision,
+        entries: &[Entry],
+        changes: &[super::paged_projection::IdentityChange],
+    ) -> usize {
+        let by_id: std::collections::BTreeMap<_, _> =
+            entries.iter().map(|entry| (entry.id, entry)).collect();
+        let before = self.previous.len() + self.next.len();
+        if to < from {
+            self.previous.clear();
+            self.next.clear();
+            return before;
+        }
+        for stack in [&mut self.previous, &mut self.next] {
+            stack.retain_mut(|page| {
+                if page.revision != from {
+                    return false;
+                }
+                let mut identities = Vec::with_capacity(page.identities.len());
+                for old in &page.identities {
+                    if changes.iter().any(|change| {
+                        change.id == old.id
+                            && (change.disappeared
+                                || change.replaced
+                                || change.moved
+                                || change.unresolved)
+                    }) {
+                        return false;
+                    }
+                    let Some(entry) = by_id.get(&old.id) else {
+                        return false;
+                    };
+                    if old.object.is_none()
+                        || entry.object != old.object
+                        || entry.path != old.path
+                        || entry.kind != old.kind
+                        || old
+                            .created_at
+                            .zip(entry.created_at)
+                            .is_some_and(|(before, after)| before != after)
+                    {
+                        return false;
+                    }
+                    identities.push(PageIdentity::from_entry(entry));
+                }
+                page.identities = identities;
+                page.revision = to;
+                true
+            });
+        }
+        before - self.previous.len() - self.next.len()
     }
 
     /// Set the cursor from the request associated with the displayed frame.
@@ -248,8 +369,13 @@ impl PagedHistory {
     }
 
     /// Record a successful transition to another page.
-    pub fn record(&mut self, state: &MapState, snapshot: &Snapshot) -> Result<(), HistoryError> {
-        let saved = Self::capture(state, snapshot, self.cursor)?;
+    pub fn record(
+        &mut self,
+        state: &MapState,
+        snapshot: &Snapshot,
+        revision: Revision,
+    ) -> Result<(), HistoryError> {
+        let saved = Self::capture(state, snapshot, self.cursor, revision)?;
         Self::push(&mut self.previous, saved);
         self.next.clear();
         Ok(())
@@ -303,7 +429,7 @@ impl PagedHistory {
         if !under(fetched, directory, browse_root) {
             return Err(HistoryError::ReplacedEntry(directory));
         }
-        self.record(state, current)?;
+        self.record(state, current, requested_revision)?;
         let mut view = state.views.get(&directory).copied().unwrap_or_default();
         if let Some(TileId::Entry(selected)) = view.selected {
             let valid = current
@@ -487,7 +613,7 @@ impl PagedHistory {
         if root.kind != EntryKind::Directory {
             return Err(HistoryError::ReplacedEntry(root.id));
         }
-        let current = Self::capture(state, current, self.cursor)?;
+        let current = Self::capture(state, current, self.cursor, revision)?;
         let saved = match direction {
             HistoryDirection::Back => {
                 let saved = self.previous.pop().expect("validated history");
@@ -1052,6 +1178,84 @@ mod paged_history_tests {
     }
 
     #[test]
+    fn history_advances_only_with_complete_unchanged_ordered_evidence() {
+        use crate::tui::paged_projection::IdentityChange;
+        let file = entry(3, Some(1), "root/file", EntryKind::File);
+        let snapshot = page([file.clone()]);
+        let mut state = MapState::new(&snapshot);
+        state.select(TileId::Entry(file.id));
+        let mut history = PagedHistory::default();
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        let evidence = history
+            .view_interests_at(&state, &snapshot, Revision(7))
+            .unwrap();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &evidence, &[]),
+            0
+        );
+        assert!(history.interests_at(Revision(8)).is_ok());
+        let change = IdentityChange {
+            id: file.id,
+            disappeared: true,
+            replaced: true,
+            moved: false,
+            unresolved: false,
+        };
+        assert_eq!(
+            history.advance_interests(Revision(8), Revision(9), &evidence, &[change]),
+            1
+        );
+        assert_eq!(
+            history.target(HistoryDirection::Back, Revision(9)),
+            Err(HistoryError::Empty)
+        );
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &[], &[]),
+            1
+        );
+    }
+
+    #[test]
+    fn saved_history_interests_require_matching_capture_watermarks_and_identity() {
+        let file = entry(3, Some(1), "root/file", EntryKind::File);
+        let snapshot = page([file.clone()]);
+        let mut state = MapState::new(&snapshot);
+        state.select(TileId::Entry(file.id));
+        let mut history = PagedHistory::default();
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        history.record(&state, &snapshot, Revision(7)).unwrap();
+        let entries = history
+            .view_interests_at(&state, &snapshot, Revision(7))
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&file));
+        assert_eq!(
+            history.interests_at(Revision(8)),
+            Err(HistoryError::StaleRevision)
+        );
+        let mut replaced = file.clone();
+        replaced.object.as_mut().unwrap().file += 1;
+        let changed = page([replaced]);
+        history.record(&state, &changed, Revision(7)).unwrap();
+        assert_eq!(
+            history.interests_at(Revision(7)),
+            Err(HistoryError::ReplacedEntry(file.id))
+        );
+        let mut unknown = file;
+        unknown.object = None;
+        let unknown_snapshot = page([unknown.clone()]);
+        let mut unknown_history = PagedHistory::default();
+        unknown_history
+            .record(&state, &unknown_snapshot, Revision(7))
+            .unwrap();
+        assert_eq!(
+            unknown_history.interests_at(Revision(7)),
+            Err(HistoryError::UnresolvedEntry(unknown.id))
+        );
+    }
+
+    #[test]
     fn retained_identity_requires_object_and_checks_available_birth_times() {
         let file = entry(2, Some(1), "root/file", EntryKind::File);
         let identity = PageIdentity::from_entry(&file);
@@ -1277,7 +1481,7 @@ mod paged_history_tests {
             .unwrap();
         assert_eq!(target.cursor, second_cursor);
         for _ in 0..100 {
-            history.record(&state, &first).unwrap();
+            history.record(&state, &first, Revision(1)).unwrap();
         }
         assert_eq!(history.previous.len(), PagedHistory::LIMIT);
     }
@@ -1384,7 +1588,7 @@ mod paged_history_tests {
             before: None,
         };
         history.set_cursor(cursor);
-        history.record(&state, &snapshot).unwrap();
+        history.record(&state, &snapshot, Revision(1)).unwrap();
         let target = history.target(HistoryDirection::Back, Revision(1)).unwrap();
         assert_eq!(target.selection, None);
         assert_eq!(target.cursor, cursor);

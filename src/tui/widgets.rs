@@ -65,6 +65,7 @@ impl Details {
 pub struct MapApp<'a, R> {
     pub(super) snapshot: MapSnapshot<'a>,
     local_roots: Vec<Arc<Snapshot>>,
+    indexed_roots: Option<(usize, usize)>,
     root_index: usize,
     local_root_history: Vec<Option<RootHistory>>,
     pub(super) state: MapState,
@@ -178,6 +179,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             state: MapState::new(&snapshot),
             snapshot,
             local_roots: Vec::new(),
+            indexed_roots: None,
             root_index: 0,
             local_root_history: Vec::new(),
             options,
@@ -248,6 +250,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.root_index = next;
     }
 
+    pub(super) fn set_indexed_roots(&mut self, index: usize, count: usize) -> bool {
+        let next = (count > 1).then_some((index, count));
+        let changed = self.indexed_roots != next;
+        self.indexed_roots = next;
+        self.input.set_multiple_roots(count > 1);
+        changed
+    }
+
     fn has_breadcrumbs(&self) -> bool {
         self.state.root() != self.state.browse_root() || self.state.group().is_some()
     }
@@ -257,7 +267,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             area,
             self.panels,
             self.has_breadcrumbs(),
-            self.local_roots.len() > 1,
+            self.local_roots.len() > 1 || self.indexed_roots.is_some(),
         )
     }
 
@@ -771,9 +781,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         };
         let root = self.snapshot.entry(self.state.browse_root()).unwrap();
         let root_path = display_path(self.snapshot.display_path(root), self.options.glyphs);
-        let multiple = self.local_roots.len() > 1;
+        let (root_index, root_count) = self
+            .indexed_roots
+            .unwrap_or((self.root_index, self.local_roots.len()));
+        let multiple = root_count > 1;
         let root_label = if multiple && root.id == self.snapshot.root().id {
-            format!("[{} selected]", self.local_roots.len())
+            format!("[{} selected]", root_count)
         } else {
             root_path.clone()
         };
@@ -796,7 +809,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         path_header(buf, row(area, 1), selected, &path, colors.focus);
         let mut header_row = 2;
         if multiple && header_row < regions.header {
-            let prefix = format!("{}/{} [ ]  ", self.root_index + 1, self.local_roots.len());
+            let prefix = format!("{}/{} [ ]  ", root_index + 1, root_count);
             path_header(
                 buf,
                 row(area, header_row),

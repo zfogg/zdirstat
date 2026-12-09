@@ -1893,6 +1893,1109 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn global_search_enter_jumps_to_another_indexed_root() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let target = b.join("unique-target");
+        fs::write(&target, b"target").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let first = Arc::new(paged_live::fetch(&client, request.clone()).await.unwrap());
+        let mut target_request = request.clone();
+        target_request.root = b.clone();
+        let target_frame = paged_live::fetch(&client, target_request).await.unwrap();
+        let target_entry = target_frame
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == target)
+            .unwrap()
+            .clone();
+        let mut selection = CleanupSelection::default();
+        selection.flag_filesystem(
+            FilesystemMark::from_indexed(target_frame.snapshot.root(), &target_entry, vec![])
+                .unwrap(),
+        );
+        let mut mark_evidence = HashMap::new();
+        mark_evidence.insert(target.clone(), (target_frame.page.watermark, target_entry));
+        let mut map = app(Arc::new(first.snapshot.clone()));
+        map.revision = Some(first.page.watermark);
+        map.input.set_workspace_available(true, true);
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let query = Query {
+            view: View::Search,
+            text: "unique-target".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        };
+        let search = SearchPane::open(
+            crate::tui::managed_paged_search(client.clone()).unwrap(),
+            query,
+            String::new(),
+            50,
+            false,
+            true,
+        )
+        .unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                displayed_page: Some(first.clone()),
+                paged_view: view(first),
+                search: Some(search),
+                search_open: true,
+                starts_in_search: false,
+                source_roots: vec![a, b],
+                source_roots_requested: true,
+                selection,
+                mark_evidence,
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                Some(map),
+                Options::default(),
+                None,
+                Some((workspace, None, palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("waiting for search event: {error}; last {last:?}")
+                    });
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| state.search_ready);
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.active.as_ref() == Some(&target)
+                && state.quarantined == 1
+                && !state.page_loading
+                && !state.search_open
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unresolved history"))
+                && !state.capture_open
+                && state.review_attempts >= 1
+        });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_discovery_retries_after_daemon_reconnects() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let mut workspace = Workspace {
+            client: Some(client),
+            paged: Some(feed),
+            ..Workspace::default()
+        };
+        let mut app: Option<MapApp<'_, TerminalMapSource>> = None;
+        let mut dirty = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workspace.source_roots_retry_at.is_none() {
+            poll_source_roots(&mut workspace, &mut app, &mut dirty).unwrap();
+            assert!(Instant::now() < deadline, "offline request did not fail");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !workspace.source_roots.contains(&b) {
+            poll_source_roots(&mut workspace, &mut app, &mut dirty).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "source discovery did not recover"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(workspace.source_roots.contains(&a));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn indexed_root_keys_restore_a_verified_marked_source() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let marked = a.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        fs::write(b.join("other"), b"other").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let roots = vec![a.clone(), b.clone()];
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                source_roots: roots,
+                source_roots_requested: true,
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("waiting for source event: {error}; last {last:?}")
+                    });
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| state.directory.as_ref() == Some(&a));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        events
+            .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&b) && state.marks == 1 && state.quarantined == 0
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&b.join("other")));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.review_open);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.review_open);
+        events
+            .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&a)
+                && state.active.as_ref() == Some(&marked)
+                && state.marks == 2
+                && state.tracked == 2
+                && state.quarantined == 0
+        });
+        // Move the same object away and back across two committed revisions.
+        // Its matching current metadata must not repair the old mark.
+        let moved = temp.path().join("temporarily-moved");
+        fs::rename(&marked, &moved).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        wait(&|state| state.quarantined == 1);
+        fs::rename(&moved, &marked).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        let restored = db.commit(&[scan]).unwrap().unwrap();
+        let restored_revision = restored.revision;
+        api.publish(&[restored]).unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&a)
+                && state.revision == Some(restored_revision)
+                && state.quarantined == 1
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events
+            .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&b));
+        events
+            .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&a) && state.quarantined == 1);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_attempts >= 2
+                && !state.capture_open
+                && state
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("unresolved history"))
+        });
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_root_search_handoff_keeps_old_frame_until_verified() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let old_path = a.join("old");
+        let target_path = b.join("target");
+        fs::write(&old_path, b"old").unwrap();
+        fs::write(&target_path, b"target").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let read = db.read().unwrap();
+        let target_source = read.by_path(&b, &b).unwrap().unwrap().entry;
+        let target = read.by_path(&b, &target_path).unwrap().unwrap().entry;
+        drop(read);
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let old = Arc::new(paged_live::fetch(&client, request.clone()).await.unwrap());
+        let revision = old.page.watermark;
+        let old_entry = old
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == old_path)
+            .unwrap()
+            .clone();
+        let mut map = app(Arc::new(old.snapshot.clone()));
+        map.revision = Some(revision);
+        map.state.select(crate::map::TileId::Entry(old_entry.id));
+        let (old_feed, _, _) = PagedFeed::fixture(request);
+        let mut workspace = Workspace {
+            client: Some(client.clone()),
+            paged: Some(old_feed),
+            displayed_page: Some(old.clone()),
+            paged_view: view(old.clone()),
+            ..Workspace::default()
+        };
+        toggle_path(
+            &mut workspace.selection,
+            &old.snapshot,
+            old_entry.id,
+            vec![],
+        );
+        workspace
+            .mark_evidence
+            .insert(old_path.clone(), (revision, old_entry));
+        let expected = target.clone();
+        let job = Job::start(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(paged_live::prepare_source_jump(
+                            &client,
+                            &target_source,
+                            &expected,
+                            revision,
+                        ))
+                        .map_err(|error| error.to_string())
+                })
+        })
+        .unwrap();
+        workspace.source_jump = Some(SourceJump::Preparing {
+            entry: Some(target),
+            warning: None,
+            job,
+        });
+        workspace.page_loading = true;
+        let mut map = Some(map);
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cross-root jump did not complete");
+        let current = map.as_ref().unwrap();
+        assert_eq!(current.snapshot.root().path, b);
+        assert_eq!(
+            current.active_entry().map(|entry| &entry.path),
+            Some(&target_path)
+        );
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert_eq!(workspace.selection.filesystem()[0].path(), old_path);
+        assert!(!workspace.quarantined_marks.contains(&old_path));
+        assert!(workspace.saved_sources.get_mut(&a).is_ok());
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved source return did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        assert_eq!(
+            map.as_ref()
+                .unwrap()
+                .active_entry()
+                .map(|entry| &entry.path),
+            Some(&old_path)
+        );
+        assert!(!workspace.quarantined_marks.contains(&old_path));
+        start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second source switch did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, b);
+        // A latest snapshot with the exact same object is not continuity proof.
+        // Fresh-root and global-search jumps share this preparation path.
+        start_fresh_source(
+            &mut workspace,
+            a.clone(),
+            Some("history unavailable".into()),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fresh source fallback did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        assert!(workspace.quarantined_marks.contains(&old_path));
+        workspace
+            .open_review(map.as_mut(), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        assert!(workspace.indexed_capture.is_none());
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .unwrap()
+                .contains("unresolved history")
+        );
+        let selected = map
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == old_path)
+            .unwrap()
+            .id;
+        map.as_mut()
+            .unwrap()
+            .state
+            .select(crate::map::TileId::Entry(selected));
+        start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("return to second source did not complete");
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("quarantined source return did not complete");
+        assert_eq!(
+            map.as_ref()
+                .unwrap()
+                .active_entry()
+                .map(|entry| &entry.path),
+            Some(&old_path)
+        );
+        assert!(workspace.quarantined_marks.contains(&old_path));
+        workspace
+            .open_review(map.as_mut(), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        assert!(workspace.indexed_capture.is_none());
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .unwrap()
+                .contains("unresolved history")
+        );
+        start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second return to second source did not complete");
+        let replacement = temp.path().join("replacement");
+        fs::write(&replacement, b"new object").unwrap();
+        fs::rename(&old_path, a.join("moved")).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        fs::rename(&replacement, &old_path).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("changed source fallback did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        assert!(workspace.quarantined_marks.contains(&old_path));
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .is_some_and(|message| message.contains("fresh view"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_source_replays_real_stream_before_return() {
+        source_replay_case(false).await;
+        source_replay_case(true).await;
+    }
+
+    async fn source_replay_case(replace: bool) {
+        use super::saved_sources::SavedSource;
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+            tui::{MapState, PagedHistory},
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let selected = root.join("selected");
+        fs::write(&selected, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed =
+            PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16)).unwrap();
+        let mut views = feed.view.clone();
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let v = views.borrow_and_update().clone();
+                if let Some(frame) = v.frame {
+                    break frame;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == selected)
+            .unwrap()
+            .id;
+        let expected = first.snapshot.entry(id).unwrap().clone();
+        let prepared = paged_live::prepare_source_jump(
+            &client,
+            first.snapshot.root(),
+            &expected,
+            first.page.watermark,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.page.watermark, first.page.watermark);
+        assert_eq!(prepared.snapshot.entry(id), Some(&expected));
+        let mut state = MapState::new(&first.snapshot);
+        state.select(crate::map::TileId::Entry(id));
+        let mut saved = SavedSource::capture(
+            first.clone(),
+            state,
+            PagedHistory::default(),
+            first.page.watermark,
+            Vec::new(),
+            0,
+            false,
+        );
+        drop(feed);
+        if replace {
+            let replacement = temp.path().join("replacement");
+            fs::write(&replacement, b"new object").unwrap();
+            fs::rename(&selected, root.join("moved")).unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            let commit = db.commit(&[scan]).unwrap().unwrap();
+            api.publish(&[commit]).unwrap();
+            fs::rename(&replacement, &selected).unwrap();
+        } else {
+            fs::write(root.join("other"), b"new").unwrap();
+        }
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let target = commit.revision;
+        api.publish(&[commit]).unwrap();
+        assert!(
+            paged_live::prepare_source_jump(
+                &client,
+                first.snapshot.root(),
+                &expected,
+                first.page.watermark
+            )
+            .await
+            .is_err()
+        );
+        let mut feed = PagedFeed::start(client, request, Duration::from_millis(16)).unwrap();
+        let token = saved.offer(&feed).unwrap();
+        let mut views = feed.view.clone();
+        let mut saw_change = false;
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                feed.poll_stage();
+                let view = views.borrow_and_update().clone();
+                if view.identity_changes.iter().any(|change| {
+                    change.id == id
+                        && (change.disappeared
+                            || change.replaced
+                            || change.moved
+                            || change.unresolved)
+                }) {
+                    saw_change = true;
+                }
+                let allowed = saved.observe(&feed, &view);
+                if let Some(revision) = view.transition_revision {
+                    feed.acknowledge_identities(revision, view.transition_epoch);
+                }
+                if view.interest_ready == Some(token)
+                    && view.observed.is_some_and(|revision| revision >= target)
+                {
+                    break allowed;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved source replay did not catch up");
+        if replace {
+            assert!(saw_change);
+            assert!(!ready);
+        } else {
+            assert!(!saw_change);
+            assert!(ready);
+        }
+        drop(feed);
+        server.abort();
+    }
+
+    #[test]
+    fn saved_source_waits_for_matching_replay_and_eviction_is_unresolved() {
+        use super::saved_sources::{ReturnError, SavedSource, SavedSources};
+        use crate::tui::{HistoryError, MapState, PagedHistory, paged_projection::IdentityChange};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let make = |root: PathBuf, revision| {
+            let snapshot = Arc::new(
+                Snapshot::new(
+                    EntryId(1),
+                    [entry(1, None, root.to_str().unwrap(), EntryKind::Directory)],
+                    SnapshotTimes {
+                        started_at: UNIX_EPOCH,
+                        finished_at: UNIX_EPOCH,
+                        reference_at: UNIX_EPOCH,
+                    },
+                    ByteAttribution::OncePerObject,
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            let mut page = Arc::try_unwrap(frame(&snapshot, EntryId(1), revision))
+                .ok()
+                .unwrap();
+            page.request.root = root;
+            page.effective_request = page.request.clone();
+            let state = MapState::new(&snapshot);
+            (Arc::new(page), state)
+        };
+        let (page, state) = make(root.clone(), 7);
+        let (feed, _, _) = PagedFeed::fixture(page.request.clone());
+        let mut saved = SavedSource::capture(
+            page.clone(),
+            state,
+            PagedHistory::default(),
+            Revision(7),
+            Vec::new(),
+            0,
+            false,
+        );
+        let token = saved.offer(&feed).unwrap();
+        let mut pending = view(page.clone());
+        pending.observed = Some(Revision(7));
+        assert!(!saved.observe(&feed, &pending));
+        pending.interest_ready = Some(token);
+        assert!(saved.observe(&feed, &pending));
+        pending.identity_changes.push(IdentityChange {
+            id: EntryId(1),
+            disappeared: true,
+            replaced: false,
+            moved: false,
+            unresolved: false,
+        });
+        assert!(!saved.observe(&feed, &pending));
+        pending.identity_changes.clear();
+        assert!(
+            !saved.observe(&feed, &pending),
+            "invalidation must remain sticky"
+        );
+        assert!(matches!(saved.offer(&feed), Err(ReturnError::Missing)));
+        let mut sources = SavedSources::default();
+        for n in 0..17 {
+            let (page, state) = make(root.join(n.to_string()), 7);
+            let saved = SavedSource::capture(
+                page,
+                state,
+                PagedHistory::default(),
+                Revision(7),
+                Vec::new(),
+                0,
+                false,
+            );
+            let evicted = sources.save(saved);
+            if n == 16 {
+                assert_eq!(evicted, Some(root.join("0")));
+            } else {
+                assert!(evicted.is_none());
+            }
+        }
+        assert!(matches!(
+            sources.get_mut(&root.join("0")),
+            Err(ReturnError::Missing)
+        ));
+        assert!(sources.get_mut(&root.join("16")).is_ok());
+        let (page, state) = make(root, 8);
+        let mut stale = SavedSource::capture(
+            page,
+            state,
+            PagedHistory::default(),
+            Revision(7),
+            Vec::new(),
+            0,
+            false,
+        );
+        assert!(matches!(
+            stale.offer(&feed),
+            Err(ReturnError::Evidence(HistoryError::StaleRevision))
+        ));
+    }
+
+    #[test]
+    fn offered_source_baseline_requires_exact_source_page_and_watermark() {
+        use crate::tui::paged_interest::{InterestFence, InterestSnapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                [entry(1, None, root.to_str().unwrap(), EntryKind::Directory)],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let mut frame = Arc::try_unwrap(frame(&source, EntryId(1), 7)).ok().unwrap();
+        frame.request.root = root;
+        frame.effective_request = frame.request.clone();
+        let retained = Arc::new(frame);
+        let mut interest = InterestSnapshot {
+            source: source.root().path.clone(),
+            displayed: Revision(7),
+            page: retained.request.clone(),
+            token: InterestFence::default().token(),
+            entries: Vec::new(),
+            unresolved_marks: 0,
+            unresolved_quarantined: false,
+        };
+        let mut baselines = VecDeque::new();
+        assert!(paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        assert_eq!(baselines.len(), 1);
+        interest.displayed = Revision(8);
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        interest.displayed = Revision(7);
+        interest.page.after = Some(EntryId(99));
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained.clone()),
+            &interest
+        ));
+        interest.page = retained.request.clone();
+        interest.source = "another-root".into();
+        assert!(!paged_live::retain_offered_baseline(
+            &mut baselines,
+            Some(retained),
+            &interest
+        ));
+        assert_eq!(baselines.len(), 1);
+    }
+
     #[test]
     fn snapshot_limit_fallback_quarantines_old_identity_before_page_arrives() {
         let old = snapshot(true);
@@ -1905,7 +3008,10 @@ mod paged_host_races {
         };
         let mut prior = app(old.clone());
         prior.state.select(crate::map::TileId::Entry(EntryId(3)));
-        workspace.page_history.record(&prior.state, &old).unwrap();
+        workspace
+            .page_history
+            .record(&prior.state, &old, Revision(1))
+            .unwrap();
         prior
             .event(
                 key(KeyCode::Char('?'), KeyModifiers::NONE),
@@ -2021,7 +3127,10 @@ mod paged_host_races {
                 )
                 .unwrap();
             assert!(prior.help.is_open());
-            workspace.page_history.record(&prior.state, &old).unwrap();
+            workspace
+                .page_history
+                .record(&prior.state, &old, Revision(1))
+                .unwrap();
             assert!(
                 workspace
                     .page_history
@@ -2603,6 +3712,39 @@ mod paged_host_races {
         assert_eq!(docker.len(), 1);
         assert_eq!(selection.filesystem().len(), 1);
         assert_eq!(selection.docker().len(), 1);
+
+        // A separately indexed nested root must not be mistaken for its parent.
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("file"), b"nested").unwrap();
+        let nested_snapshot = NativeSnapshotProvider
+            .scan(&nested, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let nested_entry = nested_snapshot
+            .entries()
+            .find(|entry| entry.path == nested.join("file"))
+            .unwrap();
+        selection.flag_filesystem(
+            FilesystemMark::from_indexed(nested_snapshot.root(), nested_entry, vec![]).unwrap(),
+        );
+        let (files, _) = indexed_capture_targets(
+            &selection,
+            Some(CleanupMode::Trash),
+            false,
+            snapshot.root(),
+            Some(focused),
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), marked_path);
+        let (files, _) = indexed_capture_targets(
+            &selection,
+            Some(CleanupMode::Trash),
+            false,
+            nested_snapshot.root(),
+            Some(nested_entry),
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), nested_entry.path);
     }
 
     #[test]
