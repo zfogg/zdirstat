@@ -77,6 +77,7 @@ struct Workspace {
     page_loading: bool,
     pending_page: Option<crate::api::DirectoryRequest>,
     page_history: super::PagedHistory,
+    history_changes: Vec<super::paged_projection::IdentityChange>,
     page_transition: Option<PageTransition>,
     page_seek: Option<PageSeek>,
     refresh_probe: Option<RefreshProbeJob>,
@@ -1494,6 +1495,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
         workspace.page_history = super::PagedHistory::default();
+        workspace.history_changes.clear();
         workspace.maps.clear();
         workspace.page_transition = None;
         workspace.page_seek = None;
@@ -1659,6 +1661,27 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         .values()
         .map(|(_, entry)| entry.clone())
         .collect();
+    let history_interests =
+        match workspace
+            .page_history
+            .view_interests_at(&map.state, &map.snapshot, revision)
+        {
+            Ok(entries) => Some(entries),
+            Err(_) => {
+                workspace.page_history = super::PagedHistory::default();
+                workspace.history_changes.clear();
+                workspace.file_message =
+                    Some("Older map history is unavailable; cleared unverified pages".into());
+                workspace
+                    .page_history
+                    .view_interests_at(&map.state, &map.snapshot, revision)
+                    .ok()
+            }
+        };
+    let valid_history = history_interests.is_some();
+    if let Some(history) = history_interests {
+        entries.extend(history);
+    }
     let valid_tree = match map.remote_tree.as_ref() {
         Some(tree) if tree.revision() == revision => match tree.cursor_interests() {
             Ok(cursor) => {
@@ -1692,11 +1715,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         if let Some(modal) = &mut workspace.indexed_review {
             modal.host.invalidate_scope(&mut modal.input);
         }
-    } else if !valid_tree || !consistent {
+    } else if !valid_tree || !consistent || !valid_history {
         workspace.file_message =
             Some("Displayed identity evidence is unavailable; waiting for a safe refresh".into());
     }
-    let valid = valid_tree && consistent;
+    let valid = valid_tree && consistent && valid_history;
     workspace.interest_blocked = !valid;
     let _ = feed.update_interest(
         root.path.clone(),
@@ -1766,6 +1789,26 @@ fn accept_paged_view<R: FrameSource>(
     {
         map.state.clear_selection();
         *dirty = true;
+    }
+    for change in &next.identity_changes {
+        if let Some(existing) = workspace
+            .history_changes
+            .iter_mut()
+            .find(|old| old.id == change.id)
+        {
+            existing.disappeared |= change.disappeared;
+            existing.replaced |= change.replaced;
+            existing.moved |= change.moved;
+            existing.unresolved |= change.unresolved;
+        } else {
+            workspace.history_changes.push(change.clone());
+        }
+    }
+    if workspace.history_changes.len() > super::paged_projection::MAX_TRACKED {
+        workspace.page_history = super::PagedHistory::default();
+        workspace.history_changes.clear();
+        workspace.file_message =
+            Some("Map history exceeded its evidence limit; older pages were cleared".into());
     }
     if !next.identity_changes.is_empty()
         && let Some(map) = app.as_mut()
@@ -1978,6 +2021,30 @@ fn accept_paged_view<R: FrameSource>(
         };
         match result {
             Ok(()) => {
+                if let Some(before) = app.as_ref().and_then(|map| map.revision)
+                    && before != frame.page.watermark
+                {
+                    let evidence = next
+                        .interest_evidence
+                        .as_ref()
+                        .filter(|(at, _)| *at == frame.page.watermark);
+                    if let Some((revision, entries)) = evidence {
+                        let removed = workspace.page_history.advance_interests(
+                            before,
+                            *revision,
+                            entries,
+                            &workspace.history_changes,
+                        );
+                        if removed > 0 {
+                            workspace.file_message = Some("Changed map history was cleared".into());
+                        }
+                    } else {
+                        workspace.page_history = super::PagedHistory::default();
+                        workspace.file_message =
+                            Some("Map history could not be verified and was cleared".into());
+                    }
+                    workspace.history_changes.clear();
+                }
                 workspace.page_history.set_cursor(super::HistoryCursor {
                     after: frame.effective_request.after,
                     before: frame.effective_request.before,
@@ -2672,6 +2739,7 @@ fn poll_source_jump<R: FrameSource>(
     map.invalidate_types_history();
     map.revision = Some(frame.page.watermark);
     workspace.page_history = history;
+    workspace.history_changes.clear();
     workspace.paged = Some(feed);
     workspace.paged_view = view;
     workspace.displayed_page = Some(frame.clone());
