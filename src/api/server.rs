@@ -226,17 +226,22 @@ enum Failure {
     SearchInput(&'static str),
     #[error("the first committed scan is pending; retry after the root is indexed")]
     FirstScan,
+    #[error("{0}")]
+    IndexLimit(String),
     #[error("index read failed")]
     Internal,
 }
 
 impl From<index::Error> for Failure {
     fn from(error: index::Error) -> Self {
-        if matches!(error, index::Error::Invalid(_)) {
-            return Self::BadRequest;
+        match error {
+            index::Error::Invalid(_) => Self::BadRequest,
+            index::Error::LimitExceeded { .. } => Self::IndexLimit(error.to_string()),
+            _ => {
+                eprintln!("zdirstat API: {error:?}");
+                Self::Internal
+            }
         }
-        eprintln!("zdirstat API: {error:?}");
-        Self::Internal
     }
 }
 
@@ -249,6 +254,7 @@ impl IntoResponse for Failure {
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
             Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
+            Self::IndexLimit(_) => (StatusCode::UNPROCESSABLE_ENTITY, "index_limit"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "index_read_failed"),
         };
         (
@@ -418,6 +424,9 @@ async fn query(
                     }
                     let mut entries = match filter {
                         PageFilter::All => read.entries_after(&root, after, limit + 1)?,
+                        PageFilter::Children { directory } => {
+                            read.children_after(&root, directory, after, limit + 1)?
+                        }
                         PageFilter::NoExtension => {
                             read.entries_by_extension(&root, None, after, limit + 1)?
                         }
@@ -521,6 +530,14 @@ async fn search(
         Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
         Err(report::Error::Unindexed(_)) if first_scan => Err(Failure::FirstScan),
         Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
+        Err(report::Error::Source(error))
+            if matches!(
+                error.downcast_ref::<index::Error>(),
+                Some(index::Error::LimitExceeded { .. })
+            ) =>
+        {
+            Err(Failure::IndexLimit(error.to_string()))
+        }
         Err(error) => {
             eprintln!("zdirstat API search: {error:?}");
             Err(Failure::Internal)

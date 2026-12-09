@@ -193,6 +193,19 @@ def config_route(exe, root, env):
         assert term.finish().count(QUERY) == 1
 
 
+def multiple_roots(exe, root, env):
+    with tempfile.TemporaryDirectory(prefix="second-appearance-root-") as second:
+        with Terminal([exe, "--tui", "--root", root, "--root", second], env) as term:
+            term.until(QUERY)
+            term.write(WHITE)
+            term.until(LIGHT)
+            term.until(b"Root [2 selected]")
+            term.write(b"]")
+            term.until(b"second-appearance-root-")
+            term.write(b"q")
+            term.finish()
+
+
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     env = {**os.environ, "TERM": "custom-project-terminfo", "COLORTERM": "truecolor"}
@@ -234,6 +247,7 @@ def main():
             term.write(b"q")
             assert term.finish().count(QUERY) == 1
         config_route(executable, root, env)
+        multiple_roots(executable, root, env)
     print("CLI, suppressed paths, and single-reader TUI PTY replay passed")
 
 

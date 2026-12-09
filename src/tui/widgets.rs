@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Component, Path},
+    time::SystemTime,
 };
 
 use ratatui::{
@@ -18,22 +19,32 @@ use super::{
     input::{Action, Context, Input, ShortcutHelp},
 };
 use crate::{
+    display::{bytes, size},
     map::{
         AgeEvidence, AgeSource, CellRect, ModificationBytes, StyleRole, TerminalFrame, Tile,
         TileDetails, TileId, effective_metric, escape_label,
     },
     snapshot::{
-        ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, Snapshot,
+        ARCHIVE_METRIC_LABEL, ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId,
+        EntryKind, Snapshot,
     },
     tui::{MapState, VisibleTiles},
+    util::format::format_local_timestamp,
 };
+
+type DetailFields = Vec<Vec<String>>;
 
 pub struct MapApp<'a, R> {
     pub(super) snapshot: &'a Snapshot,
+    roots: &'a [Snapshot],
+    root_index: usize,
+    root_views: Vec<Option<RootView>>,
+    selection_summary: Option<(Counts, ByteSizes)>,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
     cached: Option<(FrameRequest, MapFrame, VisibleTiles)>,
+    cached_group: Option<TileId>,
     groups: HashMap<TileId, Tile>,
     detail_cache: Option<DetailCache<'a>>,
     pub(super) painted: Painted,
@@ -42,6 +53,11 @@ pub struct MapApp<'a, R> {
     pub(super) input: Input,
     pub(super) help: ShortcutHelp,
     pub(super) drag: Option<super::map_input::Drag>,
+}
+
+struct RootView {
+    state: MapState,
+    groups: HashMap<TileId, Tile>,
 }
 
 struct DetailCache<'a> {
@@ -82,29 +98,103 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
-        Self {
+        Self::from_roots(std::slice::from_ref(snapshot), options, renderer).unwrap()
+    }
+
+    pub fn from_roots(roots: &'a [Snapshot], options: Options, renderer: R) -> Option<Self> {
+        let snapshot = roots.first()?;
+        let mut input = Input::default();
+        input.set_multiple_roots(roots.len() > 1);
+        Some(Self {
             snapshot,
+            roots,
+            root_index: 0,
+            root_views: (0..roots.len()).map(|_| None).collect(),
+            selection_summary: None,
             state: MapState::new(snapshot),
             options,
             renderer,
             cached: None,
+            cached_group: None,
             groups: HashMap::new(),
             detail_cache: None,
             painted: Painted::default(),
             list: None,
             overlay: None,
-            input: Input::default(),
+            input,
             help: ShortcutHelp::default(),
             drag: None,
-        }
+        })
+    }
+
+    pub(super) fn switch_root(&mut self, forward: bool) {
+        let count = self.roots.len();
+        let next = (self.root_index + if forward { 1 } else { count - 1 }) % count;
+        let snapshot = &self.roots[next];
+        let next_view = self.root_views[next].take().unwrap_or_else(|| RootView {
+            state: MapState::new(snapshot),
+            groups: HashMap::new(),
+        });
+        self.root_views[self.root_index] = Some(RootView {
+            state: std::mem::replace(&mut self.state, next_view.state),
+            groups: std::mem::replace(&mut self.groups, next_view.groups),
+        });
+        self.root_index = next;
+        self.snapshot = snapshot;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
+        self.list = None;
+        self.reset_input();
+    }
+
+    fn has_breadcrumbs(&self) -> bool {
+        self.state.root() != self.snapshot.root().id || self.state.group().is_some()
+    }
+
+    fn regions(&self, area: Rect) -> Regions {
+        Regions::new(area, self.has_breadcrumbs(), self.roots.len() > 1)
+    }
+
+    pub(super) fn map_pane(&self, area: Rect) -> Rect {
+        self.regions(area).map
+    }
+
+    pub(super) fn body_height(&self, area: Rect) -> u16 {
+        self.regions(area).body.height
     }
 
     pub fn state(&self) -> &MapState {
         &self.state
     }
 
+    /// Update the presentation of the host's explicit marks, independently of focus.
+    pub fn set_selection_summary(&mut self, summary: Option<(Counts, ByteSizes)>) {
+        self.selection_summary = summary;
+    }
+
+    fn selection_lines(&self) -> Option<[String; 3]> {
+        let (counts, sizes) = self.selection_summary?;
+        let metric = self.area_metric();
+        let label = match metric {
+            ByteMetric::Apparent => "App",
+            ByteMetric::Allocated => "Alloc",
+        };
+        Some([
+            "Selection".into(),
+            format!("Files: {}  Dirs: {}", counts.files, counts.directories),
+            format!("{label}: {}", bytes(sizes.get(metric))),
+        ])
+    }
+
     pub(super) fn show_entries(&mut self) {
-        let mut children: Vec<_> = self.snapshot.children(self.state.root()).collect();
+        let mut children: Vec<_> = match self.state.group() {
+            Some((_, entries)) => entries
+                .iter()
+                .filter_map(|id| self.snapshot.entry(*id))
+                .collect(),
+            None => self.snapshot.children(self.state.root()).collect(),
+        };
         children.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
         let focus = entries
@@ -121,6 +211,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     pub(super) fn group_members(&self, id: TileId) -> Option<Vec<EntryId>> {
         self.groups.get(&id).map(|group| group.members.clone())
+    }
+
+    pub(super) fn open_group_page(&mut self, target: TileId, entries: Vec<EntryId>) {
+        if self.renderer.supports_group_pages() {
+            self.select(target);
+            self.state.open_group(target, entries);
+            self.cached = None;
+            self.list = None;
+        } else {
+            self.list = Some(EntryList {
+                title: "Other items",
+                entries,
+                focus: 0,
+            });
+        }
     }
 
     pub(super) fn select(&mut self, id: TileId) {
@@ -151,7 +256,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         area: Rect,
         aspect: f64,
     ) -> Result<Option<&VisibleTiles>, FrameError> {
-        let pane = Regions::new(area).map;
+        let pane = self.map_pane(area);
         if pane.is_empty() {
             return Ok(None);
         }
@@ -164,14 +269,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             viewport: self.state.viewport(),
             glyphs: self.options.glyphs,
         };
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(previous, _, _)| *previous != request)
+        let group = self.state.group();
+        if self.cached_group != group.map(|(id, _)| id)
+            || self
+                .cached
+                .as_ref()
+                .is_none_or(|(previous, _, _)| *previous != request)
         {
-            let frame = self.renderer.frame(self.snapshot, request)?;
+            let frame = if let Some((_, members)) = group {
+                self.renderer.group_frame(self.snapshot, request, members)?
+            } else {
+                self.renderer.frame(self.snapshot, request)?
+            };
             let visible = VisibleTiles::new(&frame.cells, request.pane);
             self.cached = Some((request, frame, visible));
+            self.cached_group = group.map(|(id, _)| id);
             self.remember_group();
         }
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
@@ -182,7 +294,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if self.painted.area != Some(area) {
             self.invalidate_pointer_targets();
         }
-        let regions = Regions::new(area);
+        let regions = self.regions(area);
         let mut painted = Painted {
             area: Some(area),
             root: Some(self.state.root()),
@@ -206,11 +318,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.map(area, cell_aspect)?;
         }
         self.update_details();
-        let (path, info) = self.details();
+        let now = SystemTime::now();
+        let (path, summary, mut info) = self.details(now);
+        let selection = self.selection_lines();
+        let selection = selection.as_ref().map_or(&[][..], |lines| lines.as_slice());
         let root = self.snapshot.root();
-        let root_path = self.label(self.snapshot.display_path(root).as_os_str());
+        let root_path = display_path(self.snapshot.display_path(root), self.options.glyphs);
+        let multiple = self.roots.len() > 1;
+        let root_label = if multiple {
+            format!("[{} selected]", self.roots.len())
+        } else {
+            root_path.clone()
+        };
         if area.height == 1 {
-            let (root_area, active_area) = if area.width >= 12 && root_path != path {
+            let (root_area, active_area) = if area.width >= 12 {
                 let half = area.width / 2;
                 (
                     Rect::new(area.x, area.y, half, 1),
@@ -219,24 +340,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             } else {
                 (Rect::default(), area)
             };
-            path_header(buf, root_area, "", &root_path, colors.base);
+            path_header(buf, root_area, "Root ", &root_label, colors.base);
             path_header(buf, active_area, "> ", &path, colors.focus);
             self.painted = painted;
             return Ok(());
         }
-        path_header(buf, row(area, 0), "Root ", &root_path, colors.base);
+        path_header(buf, row(area, 0), "Root ", &root_label, colors.base);
         path_header(buf, row(area, 1), "> ", &path, colors.focus);
-        if area.height >= 4 {
-            self.draw_breadcrumbs(buf, row(area, 2), colors, &mut painted);
+        let mut header_row = 2;
+        if multiple && header_row < regions.header {
+            let prefix = format!("{}/{} [ ]  ", self.root_index + 1, self.roots.len());
+            path_header(buf, row(area, header_row), &prefix, &root_path, colors.base);
+            header_row += 1;
         }
-        if area.height >= 5 {
+        if self.has_breadcrumbs() && header_row < regions.header {
+            self.draw_breadcrumbs(buf, row(area, header_row), colors, &mut painted);
+            header_row += 1;
+        }
+        if header_row < regions.header {
             let is_archive = self.snapshot.archive().is_some();
             let metric = self.area_metric();
             let fallback = metric != self.options.metric;
             let current = self.snapshot.entry(self.state.root()).unwrap();
             let coverage = current.coverage.as_str();
             let times = self.snapshot.times();
-            let reference = times.format_reference_utc();
+            let reference = format_local_timestamp(Some(times.reference_at), now)
+                .map_or_else(|| "unavailable".into(), |stamp| stamp.date_time);
             let switched = if fallback { " (fallback)" } else { "" };
             let metric_label = if is_archive {
                 ARCHIVE_METRIC_LABEL
@@ -266,7 +395,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     summary
                 }
             };
-            text(buf, row(area, 3), status, colors.base);
+            text(buf, row(area, header_row), status, colors.base);
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
@@ -274,15 +403,24 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
             let current = self.snapshot.entry(self.state.root()).unwrap();
-            let mut details = info;
-            if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
-                details.push(path);
+            let mut details = summary;
+            details.push(String::new());
+            if !selection.is_empty() {
+                details.extend_from_slice(selection);
+                details.push(String::new());
             }
-            details.push(format!("Directory coverage {}", current.coverage.as_str()));
+            field(&mut info, "Scan root", root_path);
+            field(&mut info, "Selected path", path);
+            field(&mut info, "Directory coverage", current.coverage.as_str());
             let times = self.snapshot.times();
-            details.push(format!("Age reference {}", times.format_reference_utc()));
-            details.push(format!("Scan finished {}", time(Some(times.finished_at))));
-            details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
+            timestamp(&mut info, "Age reference", Some(times.reference_at), now);
+            timestamp(&mut info, "Scan finished", Some(times.finished_at), now);
+            field(
+                &mut info,
+                "Scan-wide issues",
+                self.snapshot.issues().len().to_string(),
+            );
+            details.extend(info.into_iter().flatten());
             let paragraph = Paragraph::new(details.join("\n"))
                 .style(colors.panel)
                 .wrap(Wrap { trim: false });
@@ -308,7 +446,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.draw_map(buf, &regions, colors, &mut painted);
             if !regions.details.is_empty() {
                 buf.set_style(regions.details, colors.panel);
-                let open = self.state.selection().filter(|id| self.can_open(*id));
+                let open = self
+                    .state
+                    .selection()
+                    .filter(|id| self.can_open(*id))
+                    .filter(|_| selection.is_empty() || regions.details.height >= 5);
                 let (details, height) = if let Some(id) = open {
                     let button = row(regions.details, 0);
                     text(buf, button, "[ Open ]", colors.focus);
@@ -319,9 +461,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     (regions.details, regions.details.height)
                 };
                 let body = Rect::new(details.x, details.y, details.width, height);
-                Paragraph::new(info.join("\n"))
-                    .style(colors.panel)
-                    .render(body, buf);
+                draw_details(buf, body, &summary, selection, &info, colors.panel);
             }
         }
         let accent = match self.options.theme {
@@ -374,7 +514,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 ((Line::from(name.as_str()).width() + 3) as u16).min(area.width / count as u16);
             let rect = Rect::new(x, area.y, width, 1);
             text(buf, rect, format!(" {name} "), colors.panel);
-            if entry.id != current.id {
+            if entry.id != current.id || self.state.group().is_some() {
                 painted.ancestors.push((rect, entry.id));
             }
             x += width;
@@ -519,6 +659,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 key(Action::Activate)
             );
         }
+        let history = " | Ctrl+[/] History";
+        if caption.len() + history.len() <= usize::from(width) {
+            caption.push_str(history);
+        }
         caption
     }
 
@@ -528,7 +672,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     fn entry_name(&self, entry: &Entry) -> String {
         let path = self.snapshot.display_path(entry);
-        self.label(path.file_name().unwrap_or(path.as_os_str()))
+        path.file_name().map_or_else(
+            || display_path(path, self.options.glyphs),
+            |name| self.label(name),
+        )
     }
 
     fn listed_entry(&self) -> Option<EntryId> {
@@ -557,6 +704,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .listed_entry()
             .map(TileId::Entry)
             .or(self.state.selection())
+            .or(self.state.group().map(|(id, _)| id))
             .unwrap_or(TileId::Entry(self.state.root()));
         let group = self.groups.get(&id);
         let members = group.map_or(&[][..], |tile| tile.members.as_slice());
@@ -592,52 +740,58 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    fn details(&self) -> (String, Vec<String>) {
+    fn relative_path(&self, entry: &Entry) -> String {
+        let relative = entry
+            .path
+            .strip_prefix(&self.snapshot.root().path)
+            .unwrap_or(&entry.path);
+        if relative.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            display_path(relative, self.options.glyphs)
+        }
+    }
+
+    fn details(&self, now: SystemTime) -> (String, Vec<String>, DetailFields) {
         let listed = self.listed_entry();
-        let selection = listed.map(TileId::Entry).or(self.state.selection());
+        let selection = listed
+            .map(TileId::Entry)
+            .or(self.state.selection())
+            .or(self.state.group().map(|(id, _)| id));
         let evidence = self.detail_cache.as_ref().map(|cache| &cache.details);
         if let Some(TileId::Group(id)) = selection
             && let Some(group) = evidence
             && let Some(parent) = self.snapshot.entry(id.parent)
         {
-            let path = format!(
-                "{} / Other items",
-                self.label(self.snapshot.display_path(parent).as_os_str())
-            );
-            let mut info = vec![
-                format!(
-                    "Apparent {} | Allocated {}",
-                    bytes(group.attributed.apparent),
-                    bytes(group.attributed.allocated),
-                ),
-                format!(
-                    "{} members | {} files | {} dirs",
-                    group.children.len(),
-                    group.counts.files,
-                    group.counts.directories,
-                ),
+            let relative = self.relative_path(parent);
+            let mut path = format!("Other items ({})", group.children.len());
+            if relative != "." {
+                path = format!("{relative} / {path}");
+            }
+            let summary = vec![
+                format!("Alloc: {}", bytes(group.attributed.allocated)),
+                format!("App: {}", bytes(group.attributed.apparent)),
+                format!("Members: {}", group.children.len()),
+                format!("Files: {}", group.counts.files),
+                format!("Dirs: {}", group.counts.directories),
             ];
-            append_age(&mut info, group.age, self.options.age_source, true);
-            return (path, info);
+            let mut info = Vec::new();
+            append_age(&mut info, group.age, self.options.age_source, true, now);
+            return (path, summary, info);
         }
         let entry = match selection {
             Some(TileId::Entry(id)) => self.snapshot.entry(id),
             _ => None,
         }
         .unwrap_or_else(|| self.snapshot.entry(self.state.root()).unwrap());
-        let mut info = vec![
-            format!(
-                "App {} | Alloc {}",
-                bytes(entry.subtree_bytes.apparent),
-                bytes(entry.subtree_bytes.allocated)
-            ),
-            format!(
-                "{} files | {} dirs | {}",
-                entry.descendants.files,
-                entry.descendants.directories,
-                entry.coverage.as_str()
-            ),
+        let summary = vec![
+            format!("Alloc: {}", bytes(entry.subtree_bytes.allocated)),
+            format!("App: {}", bytes(entry.subtree_bytes.apparent)),
+            format!("Files: {}", entry.descendants.files),
+            format!("Dirs: {}", entry.descendants.directories),
+            format!("Coverage: {}", entry.coverage.as_str()),
         ];
+        let mut info = Vec::new();
         if self.overlay.is_some()
             && let Some(breakdown) = self
                 .detail_cache
@@ -652,6 +806,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 details.age,
                 self.options.age_source,
                 entry.kind == EntryKind::Directory,
+                now,
             );
         }
         let birth_label = if entry.kind == EntryKind::Directory {
@@ -659,26 +814,30 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         } else {
             "Birth time"
         };
-        info.extend([
-            format!("Modified {}", time(entry.modified_at)),
-            format!("{birth_label} {}", time(entry.created_at)),
-            format!("Observed {}", time(entry.observed_at)),
-        ]);
+        timestamp(&mut info, "Modified", entry.modified_at, now);
+        timestamp(&mut info, birth_label, entry.created_at, now);
+        timestamp(&mut info, "Observed", entry.observed_at, now);
         if entry.observed_bytes != entry.subtree_bytes {
-            info.push(format!(
-                "Direct app {} | alloc {}",
+            field(
+                &mut info,
+                "Direct apparent",
                 bytes(entry.observed_bytes.apparent),
-                bytes(entry.observed_bytes.allocated)
-            ));
+            );
+            field(
+                &mut info,
+                "Direct allocated",
+                bytes(entry.observed_bytes.allocated),
+            );
         }
         if let Some(archive) = self.snapshot.archive() {
             if entry.id == self.snapshot.root().id {
-                info.push(format!(
-                    "Container file length {} B",
-                    archive.container_bytes()
-                ));
+                field(
+                    &mut info,
+                    "Container file length",
+                    size(archive.container_bytes().into()),
+                );
             } else if let Some(length) = archive.compressed_bytes(entry.id) {
-                info.push(format!("Packed ZIP length {length} B"));
+                field(&mut info, "Packed ZIP length", size(length.into()));
             }
         }
         if selection.is_some()
@@ -688,16 +847,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     && selection.is_some_and(|id| visible.rect(id).is_some())
             })
         {
-            info.push("Selection outside visible map".into());
+            info.push(vec!["Selection outside visible map".into()]);
         }
-        (
-            self.label(self.snapshot.display_path(entry).as_os_str()),
-            info,
-        )
+        (self.relative_path(entry), summary, info)
     }
 }
 
 struct Regions {
+    header: u16,
     body: Rect,
     map: Rect,
     details: Rect,
@@ -705,21 +862,18 @@ struct Regions {
 }
 
 impl Regions {
-    fn new(area: Rect) -> Self {
-        let header = if area.height >= 5 {
-            4
-        } else if area.height == 4 {
-            3
-        } else {
-            2.min(area.height)
-        };
+    fn new(area: Rect, breadcrumbs: bool, multiple: bool) -> Self {
+        let header = (3 + u16::from(breadcrumbs) + u16::from(multiple))
+            .min(area.height.saturating_sub(1).max(2))
+            .min(area.height);
         let height = area.height.saturating_sub(header + 1);
         let body = Rect::new(area.x, area.y + header, area.width, height);
         let (mut map, details) = if area.width >= 78 && height >= 8 {
-            let width = area.width - 34;
+            let details_width = (area.width / 3).clamp(36, 42);
+            let width = area.width - details_width - 1;
             (
                 Rect::new(body.x, body.y, width, height),
-                Rect::new(body.x + width + 1, body.y, 33, height),
+                Rect::new(body.x + width + 1, body.y, details_width, height),
             )
         } else if area.width >= 16 && height >= 5 {
             let details_height = if height >= 9 { 4 } else { 3 };
@@ -736,6 +890,7 @@ impl Regions {
             map.height -= 1;
         }
         Self {
+            header,
             body,
             map,
             details,
@@ -846,14 +1001,141 @@ fn draw_list(
     }
 }
 
-fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, source: AgeSource, aggregate: bool) {
+fn display_path(path: &Path, glyphs: super::Glyphs) -> String {
+    let mut output = String::new();
+    let mut after_name = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    let safe = |part| escape_label(part, glyphs);
+                    output = match prefix.kind() {
+                        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                            format!("{}:", char::from(drive))
+                        }
+                        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                            format!(r"\\{}\{}", safe(server), safe(share))
+                        }
+                        Prefix::DeviceNS(device) => format!(r"\\.\{}", safe(device)),
+                        Prefix::Verbatim(device) => format!(r"\\?\{}", safe(device)),
+                    };
+                }
+                #[cfg(not(windows))]
+                let _ = prefix;
+            }
+            Component::RootDir => {
+                output.push(std::path::MAIN_SEPARATOR);
+                after_name = false;
+            }
+            name => {
+                if after_name {
+                    output.push(std::path::MAIN_SEPARATOR);
+                }
+                output.push_str(&escape_label(name.as_os_str(), glyphs));
+                after_name = true;
+            }
+        }
+    }
+    output
+}
+
+fn field(info: &mut DetailFields, label: &str, value: impl Into<String>) {
+    info.push(vec![format!("{label}:"), value.into()]);
+}
+
+fn timestamp(info: &mut DetailFields, label: &str, value: Option<SystemTime>, now: SystemTime) {
+    if let Some(stamp) = format_local_timestamp(value, now) {
+        info.push(vec![
+            format!("{label}:"),
+            stamp.date_time,
+            stamp.relative_age,
+        ]);
+    } else {
+        field(info, label, "unavailable");
+    }
+}
+
+fn draw_details(
+    buf: &mut Buffer,
+    area: Rect,
+    summary: &[String],
+    selection: &[String],
+    info: &[Vec<String>],
+    style: Style,
+) {
+    let height = usize::from(area.height);
+    let width = usize::from(area.width);
+    let compact = !selection.is_empty() && height <= summary.len() + selection.len() + 2;
+    let mut lines: Vec<&str> = if compact {
+        selection.iter().map(String::as_str).collect()
+    } else {
+        summary.iter().map(String::as_str).collect()
+    };
+    if !selection.is_empty() && !compact {
+        lines.push("");
+        lines.extend(selection.iter().map(String::as_str));
+    }
+    let info_len = 1 + info.iter().map(Vec::len).sum::<usize>();
+    let overflow = lines.len() + info_len > height
+        || lines
+            .iter()
+            .copied()
+            .chain(info.iter().flatten().map(String::as_str))
+            .any(|line| Line::from(line).width() > width);
+    let show_hint = overflow && height > 1 && (!compact || height > selection.len());
+    let shown = height - usize::from(show_hint);
+    if let Some(first) = info.first()
+        && lines.len() + 1 + first.len() <= shown
+    {
+        lines.push("");
+        for group in info {
+            if lines.len() + group.len() > shown {
+                break;
+            }
+            lines.extend(group.iter().map(String::as_str));
+        }
+    }
+    for (index, line) in lines.into_iter().take(shown).enumerate() {
+        let target = row(area, index as u16);
+        let style = if line == "Selection" {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        if Line::from(line).width() > width {
+            let clipped = Rect::new(target.x, target.y, target.width.saturating_sub(3), 1);
+            text(buf, clipped, line.to_owned(), style);
+            if target.width >= 3 {
+                text(
+                    buf,
+                    Rect::new(target.right() - 3, target.y, 3, 1),
+                    "...",
+                    style,
+                );
+            }
+        } else {
+            text(buf, target, line.to_owned(), style);
+        }
+    }
+    if show_hint {
+        text(buf, row(area, area.height - 1), "d  Full details", style);
+    }
+}
+
+fn append_age(
+    info: &mut DetailFields,
+    evidence: AgeEvidence,
+    source: AgeSource,
+    aggregate: bool,
+    now: SystemTime,
+) {
     if aggregate {
-        info.push(source.subtree_label().into());
-        info.push(format!(
-            "{} ({})",
-            time(evidence.age.timestamp),
-            evidence.age.coverage.as_str()
-        ));
+        timestamp(info, source.subtree_label(), evidence.age.timestamp, now);
+        if evidence.age.coverage != Coverage::Complete {
+            field(info, "Age coverage", evidence.age.coverage.as_str());
+        }
     }
     let label = match source {
         AgeSource::Modification => "mtime",
@@ -872,11 +1154,11 @@ fn append_age(info: &mut Vec<String>, evidence: AgeEvidence, source: AgeSource, 
         .filter_map(|(present, caption)| present.then_some(caption))
         .collect::<Vec<_>>();
     if !reasons.is_empty() {
-        info.push(format!("Age evidence: {}", reasons.join(", ")));
+        field(info, "Age evidence", reasons.join(", "));
     }
 }
 
-fn append_modification_bytes(info: &mut Vec<String>, breakdown: ModificationBytes, archive: bool) {
+fn append_modification_bytes(info: &mut DetailFields, breakdown: ModificationBytes, archive: bool) {
     let metric = if archive && breakdown.metric == ByteMetric::Apparent {
         "uncompressed"
     } else {
@@ -885,70 +1167,43 @@ fn append_modification_bytes(info: &mut Vec<String>, breakdown: ModificationByte
             ByteMetric::Allocated => "allocated",
         }
     };
-    info.push(format!("Mtime by bytes ({metric})"));
+    let mut section = vec![format!("Mtime by bytes ({metric})")];
     if breakdown.total != Bytes::Unknown {
-        info.extend([
-            format!("<24h {} B", breakdown.recent),
-            format!("24h-30d {} B", breakdown.middle),
-            format!(">30d {} B", breakdown.old),
-            format!("Unknown mtime {} B", breakdown.unknown_mtime),
-            format!("Overhead / non-file {} B", breakdown.other),
+        section.extend([
+            format!("<24h {}", size(breakdown.recent.into())),
+            format!("24h-30d {}", size(breakdown.middle.into())),
+            format!(">30d {}", size(breakdown.old.into())),
+            format!("Unknown mtime {}", size(breakdown.unknown_mtime.into())),
+            format!("Overhead / non-file {}", size(breakdown.other.into())),
         ]);
         if breakdown.unattributed > 0 {
-            info.push(format!("Unattributed {} B", breakdown.unattributed));
+            section.push(format!(
+                "Unattributed {}",
+                size(breakdown.unattributed.into())
+            ));
         }
     }
-    info.push(format!(
+    section.push(format!(
         "Total {} ({})",
         match breakdown.total {
-            Bytes::Known(value) | Bytes::Partial(value) => format!("{value} B"),
+            Bytes::Known(value) | Bytes::Partial(value) => size(value.into()),
             Bytes::Unknown => "unavailable".into(),
         },
         breakdown.coverage.as_str()
     ));
     if breakdown.files_with_incomplete_sizes > 0 {
-        info.push(format!(
+        section.push(format!(
             "Files with incomplete sizes {}",
             breakdown.files_with_incomplete_sizes,
         ));
     }
-}
-
-fn bytes(bytes: Bytes) -> String {
-    match bytes {
-        Bytes::Known(value) => format!("{value} B"),
-        Bytes::Partial(value) => format!("{value} B partial"),
-        Bytes::Unknown => "unavailable".into(),
-    }
+    info.push(section);
 }
 
 fn metric_name(metric: ByteMetric) -> &'static str {
     match metric {
         ByteMetric::Apparent => "Apparent bytes",
         ByteMetric::Allocated => "Allocated bytes",
-    }
-}
-
-fn time(value: Option<SystemTime>) -> String {
-    value.map_or_else(
-        || "unavailable".into(),
-        |value| format!("{} UTC epoch s", epoch_seconds(value)),
-    )
-}
-
-fn epoch_seconds(value: SystemTime) -> String {
-    let (sign, duration) = match value.duration_since(UNIX_EPOCH) {
-        Ok(duration) => ("", duration),
-        Err(error) => ("-", error.duration()),
-    };
-    if duration.subsec_nanos() == 0 {
-        format!("{sign}{}", duration.as_secs())
-    } else {
-        format!(
-            "{sign}{}.{:09}",
-            duration.as_secs(),
-            duration.subsec_nanos()
-        )
     }
 }
 
@@ -977,14 +1232,6 @@ fn rect(area: CellRect) -> Rect {
         area.right - area.left,
         area.bottom - area.top,
     )
-}
-
-pub(super) fn body_height(area: Rect) -> u16 {
-    Regions::new(area).body.height
-}
-
-pub(super) fn map_pane(area: Rect) -> Rect {
-    Regions::new(area).map
 }
 
 fn blank(buf: &mut Buffer, area: Rect, style: Style) {
@@ -1017,5 +1264,98 @@ pub(super) fn path_header(buf: &mut Buffer, area: Rect, prefix: &str, path: &str
             .right_aligned()
             .style(style)
             .render(Rect::new(area.right() - width, area.y, width, 1), buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::Glyphs;
+
+    #[test]
+    fn details_render_local_times_and_ages_at_wide_and_narrow_widths() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let modified = now - Duration::from_secs(5 * 3600);
+        let created = now + Duration::from_secs(2 * 3600);
+        let local = |time| {
+            chrono::DateTime::<chrono::Local>::from(time)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        };
+        let mut fields = Vec::new();
+        timestamp(&mut fields, "Modified", Some(modified), now);
+        timestamp(&mut fields, "Created", Some(created), now);
+        timestamp(&mut fields, "Observed", None, now);
+        for (width, height) in [(38, 14), (24, 10)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            draw_details(
+                &mut buf,
+                area,
+                &["Alloc: 418.8 MiB".into(), "Coverage: complete".into()],
+                &[],
+                &fields,
+                Style::default(),
+            );
+            let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            for (y, expected) in [
+                (0, "Alloc: 418.8 MiB".into()),
+                (1, "Coverage: complete".into()),
+                (2, String::new()),
+                (3, "Modified:".into()),
+                (4, local(modified)),
+                (5, "5 hours ago".into()),
+                (6, "Created:".into()),
+                (7, local(created)),
+                (8, "in 2 hours".into()),
+            ] {
+                assert_eq!(line(y).trim_end(), expected);
+            }
+            if height == 10 {
+                assert_eq!(line(9).trim_end(), "d  Full details");
+            } else {
+                assert_eq!(line(9).trim_end(), "Observed:");
+                assert_eq!(line(10).trim_end(), "unavailable");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_display_keeps_drive_and_unc_separators() {
+        for (path, expected) in [
+            (
+                r"\\?\C:\Studio library\Design guide.pdf",
+                r"C:\Studio library\Design guide.pdf",
+            ),
+            (
+                r"C:\Studio library\Design guide.pdf",
+                r"C:\Studio library\Design guide.pdf",
+            ),
+            (
+                r"\\?\UNC\server\share\folder\file",
+                r"\\server\share\folder\file",
+            ),
+            (r"\\server\share\folder\file", r"\\server\share\folder\file"),
+            (r"\\?\Volume{abc}\folder", r"\\?\Volume{abc}\folder"),
+            (r"docs\file", r"docs\file"),
+        ] {
+            assert_eq!(display_path(Path::new(path), Glyphs::Utf8), expected);
+        }
+        assert_eq!(
+            display_path(Path::new("C:\\temp\\x\u{1b}"), Glyphs::Utf8),
+            r"C:\temp\x\x1b"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_path_display_escapes_backslashes_in_filenames() {
+        assert_eq!(
+            display_path(Path::new("/root/sub\\name\u{1b}"), Glyphs::Utf8),
+            r"/root/sub\\name\x1b"
+        );
     }
 }

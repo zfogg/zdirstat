@@ -112,7 +112,14 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    run_app(snapshot, options, renderer, vim, None, false)
+    run_app(
+        std::slice::from_ref(snapshot),
+        options,
+        renderer,
+        vim,
+        None,
+        false,
+    )
 }
 
 /// Open the local map and enable the Config route with the launch settings.
@@ -124,9 +131,27 @@ pub fn run_configured(
     scope: Scope,
     palette: TerminalPalette,
 ) -> Result<(), FrameError> {
+    run_roots_configured(
+        std::slice::from_ref(snapshot),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+    )
+}
+
+pub fn run_roots_configured(
+    snapshots: &[Snapshot],
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     run_app(
-        snapshot,
+        snapshots,
         options,
         renderer,
         vim,
@@ -138,7 +163,7 @@ pub fn run_configured(
 /// Open the production map, resolving appearance before Windows native input, or
 /// alongside the sole Unix input reader.
 pub fn run_map_configured(
-    snapshot: &Snapshot,
+    snapshots: &[Snapshot],
     options: Options,
     config: Config,
     scope: Scope,
@@ -156,7 +181,7 @@ pub fn run_map_configured(
         ..options
     };
     run_app(
-        snapshot,
+        snapshots,
         options,
         TerminalMapSource::new(palette),
         vim,
@@ -166,7 +191,7 @@ pub fn run_map_configured(
 }
 
 fn run_app(
-    snapshot: &Snapshot,
+    snapshots: &[Snapshot],
     options: Options,
     renderer: impl FrameSource,
     vim: bool,
@@ -180,7 +205,8 @@ fn run_app(
         automatic,
         |terminal| {
             let mut input = MapInput::new(automatic)?;
-            let mut app = MapApp::new(snapshot, options, renderer);
+            let mut app = MapApp::from_roots(snapshots, options, renderer)
+                .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
             app.set_config_available(configuration.is_some());
             let result = event_loop(terminal, &mut input, app, configuration, vim);

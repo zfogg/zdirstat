@@ -83,7 +83,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
-        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, on_event)
+        self.scan_with_ancestors(root, previous, &[], MAX_WORKERS, true, on_event)
     }
 
     pub(crate) fn scan_with_ancestors(
@@ -92,10 +92,18 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         ancestors: &[Entry],
         worker_limit: usize,
+        keep_partial_on_cancel: bool,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         if !telemetry::enabled() {
-            return self.scan_impl(root, previous, ancestors, worker_limit, on_event);
+            return self.scan_impl(
+                root,
+                previous,
+                ancestors,
+                worker_limit,
+                keep_partial_on_cancel,
+                on_event,
+            );
         }
         let (operation, scope) = if ancestors.is_empty() {
             ("scan", "root")
@@ -108,24 +116,31 @@ impl NativeSnapshotProvider {
         let mut counts = [0_u64; 4];
         let mut issue_count = 0;
         let mut cancelled = false;
-        let result = self.scan_impl(root, previous, ancestors, worker_limit, |event| {
-            match &event {
-                ScanEvent::Observed(observation) => {
-                    let index = match observation.kind {
-                        EntryKind::File => 0,
-                        EntryKind::Directory => 1,
-                        EntryKind::Symlink => 2,
-                        EntryKind::Other => 3,
-                    };
-                    counts[index] += 1;
+        let result = self.scan_impl(
+            root,
+            previous,
+            ancestors,
+            worker_limit,
+            keep_partial_on_cancel,
+            |event| {
+                match &event {
+                    ScanEvent::Observed(observation) => {
+                        let index = match observation.kind {
+                            EntryKind::File => 0,
+                            EntryKind::Directory => 1,
+                            EntryKind::Symlink => 2,
+                            EntryKind::Other => 3,
+                        };
+                        counts[index] += 1;
+                    }
+                    ScanEvent::Issue(_) => issue_count += 1,
+                    _ => {}
                 }
-                ScanEvent::Issue(_) => issue_count += 1,
-                _ => {}
-            }
-            let flow = on_event(event);
-            cancelled |= flow.is_break();
-            flow
-        });
+                let flow = on_event(event);
+                cancelled |= flow.is_break();
+                flow
+            },
+        );
         let scope = KeyValue::new("scan.scope", scope);
         let elapsed = started.elapsed().as_secs_f64();
         for (kind, count) in ["file", "directory", "symlink", "other"]
@@ -184,6 +199,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         ancestors: &[Entry],
         worker_limit: usize,
+        keep_partial_on_cancel: bool,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();
@@ -216,6 +232,9 @@ impl NativeSnapshotProvider {
         }
         if scan.cancelled {
             let error = io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled");
+            if !keep_partial_on_cancel {
+                return Err(error);
+            }
             scan.issue(&root, &error);
             if scan.nodes.is_empty() && previous.is_none() {
                 return Err(error);

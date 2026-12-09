@@ -26,6 +26,33 @@ The index stores apparent and allocated measures with their availability and rec
 
 The index stores the newest known file mtime and earliest known file birth under a directory, alongside the directory's own timestamps. Check coverage when presenting the aggregate, and use the snapshot reference time for age bands and future-time handling. Recomputing affected ancestor chains after a move, metadata change, or deletion allows either time extremum to move backward or forward.
 
+### Memory and query limits
+
+| Operation                                                  |                                                                                  Limit |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------: |
+| Materialized root, subtree, child, or hard-link alias read |                                                                        100,000 entries |
+| Indexed refresh                                            |                       100,000 observations or resulting entries, and 4,096 scan issues |
+| Root list, branch report list, or ancestor walk            |                                                                             4,096 rows |
+| Direct entries, extension, or commit page                  |                                                                   4,096 requested rows |
+| Materialized SQL rows and indexed refresh paths/issues     | 64 MiB of text and blob values per read, or 64 MiB of paths and issue text per refresh |
+| Encoded scan reports and journal                           |           32 MiB per new report or commit, and per branch-report or commit replay page |
+
+A materialized read requests one extra row to distinguish a full result from an
+overflow. These limits return an error instead of publishing a partial tree or
+rollup. An oversized write rolls back and the scheduler rejects its tickets so later
+updates can proceed. The indexed scanner stops when its observation or issue budget runs out
+and preserves the last committed revision. An oversized result can be read using
+a smaller scope or an entry page, and replay consumers can request fewer commits
+when a page exceeds the byte budget. Existing commits that individually exceed
+the replay budget require a fresh snapshot. HTTP index reads return
+`422 index_limit` on overflow.
+
+Full snapshots and refreshes still need memory proportional to the selected
+tree. The limits bound row counts and encoded payloads. Decoded records,
+reconciliation maps, SQLite temporary data, and concurrent readers also use
+memory. Ordinary indexed search streams scoped rows, ranks results
+in a bounded heap, and can examine a large root to find the correct matches.
+
 ## Commit, revision, and watermark contract for #5, #6, and #7
 
 Use one `IndexWriter` per service data directory. Submit work with a caller-assigned ticket and monotonic arrival time. Drive the shared #5 pipeline at its next deadline and on arrivals, and close and drain at shutdown. A successful writer callback commits accepted updates as one transaction and hands the resulting `Commit` to the publication stage. A no-op produces no revision. If a database operation fails, the entire transaction rolls back and the pipeline can retry the original input prefix. Publication failure retains committed records for delivery retry.
@@ -37,3 +64,22 @@ The global watermark starts at zero and advances once per meaningful transaction
 Branch refreshes publish `RootDelta::subtree_scans`. Retrieve an individual report through `completed_subtree_scan`. A whole-root refresh clears branch reports and replaces the full-scan report. Consumers discard a branch report when its entry is removed, moves, or is replaced. Snapshots overlay the branch reports on the issues from the last whole-root scan.
 
 The journal and tombstones currently retain their history. The service can build a retention policy alongside its replay-gap and refresh policy.
+
+## SQL and storage spans
+
+Index SQL uses the same pinned gotel version and process runtime as the rest of zdirstat.
+
+Edit [`sql/queries.sql`](../sql/queries.sql) to change an index query.
+Choose a stable `-- name:` label and write binds as `:parameter`. The generated
+Rust builder has one typed setter for each named parameter. The connection binds
+those names directly in SQLite and reuses its prepared statement cache.
+
+Run `python scripts/generate-index-queries.py` with sqlc v1.31.1 and the repository's
+Rust toolchain. The script runs the pinned sqlc-gen-rust plugin and emits
+`src/index/generated.rs`. Run the same command with `--check` to check for drift.
+`sql` also contains the SQLite-specific setup, migration, and savepoint SQL.
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to Spaniel's OTLP/HTTP origin, or set
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to its full traces URL. Query spans appear
+under the process service name (`zdirstat-cli`, `zdirstat-tui`, or `zdirstat-server`).
+Statement labels come from the checked-in queries. Bind values and SQL text stay out of telemetry.

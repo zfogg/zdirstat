@@ -66,6 +66,14 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("root")
+                .long("root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires("tui")
+                .conflicts_with_all(["path", "scan", "indexed", "volumes", "view", "candidates"])
+                .help("Open a local root in the map (repeatable; switch roots with [ and ])"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -330,14 +338,16 @@ fn render_inner(
 ) -> Result<Option<u64>, FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
-        let layout = Treemap::default().with_age_source(age_source).layout(
-            snapshot,
-            LayoutRequest {
-                root,
-                metric,
-                bounds: options.map_bounds(),
-            },
-        )?;
+        let layout = Treemap::with_minimum_footprint(48, 30)
+            .with_age_source(age_source)
+            .layout(
+                snapshot,
+                LayoutRequest {
+                    root,
+                    metric,
+                    bounds: options.map_bounds(),
+                },
+            )?;
         write_png_file(path, snapshot, &layout, options, |role| {
             let style = appearance.theme.unwrap_or_default().png_style(role);
             if appearance.color == ColorChoice::Never {
@@ -613,6 +623,31 @@ fn dispatch(
         mouse: !options.get_flag("no-mouse"),
         ..tui::Options::default()
     };
+    if let Some(roots) = options.get_many::<PathBuf>("root") {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let mut snapshots = Vec::new();
+            for path in roots {
+                let snapshot = local_input::open(path)?;
+                report_scan(&snapshot, appearance);
+                let native = snapshot.display_path(snapshot.root());
+                if !snapshots
+                    .iter()
+                    .any(|other: &Snapshot| other.display_path(other.root()) == native)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+            tui::run_map_configured(
+                &snapshots,
+                map_options,
+                config,
+                config_cli::scope(options),
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.contains_id("view") {
         return finish(
             query_cli::run(options, map_options, output_palette),
@@ -692,7 +727,7 @@ fn dispatch(
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
                 tui::run_map_configured(
-                    &snapshot,
+                    std::slice::from_ref(&snapshot),
                     map_options,
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),
