@@ -336,7 +336,11 @@ impl IndexedReview {
     /// This performs filesystem I/O and should run on the review worker. Hard
     /// links are counted once, and only when every observed link is selected.
     pub fn reclaim_estimate(&self) -> io::Result<Bytes> {
-        self.revalidate(self.evidence.watermark())?;
+        self.reclaim_estimate_cancellable(&|| false)
+    }
+
+    pub fn reclaim_estimate_cancellable(&self, cancelled: &impl Fn() -> bool) -> io::Result<Bytes> {
+        self.revalidate_cancellable(self.evidence.watermark(), cancelled)?;
         let root = self
             .local_root
             .as_ref()
@@ -349,11 +353,13 @@ impl IndexedReview {
         let result = (|| {
             let mut after = None;
             loop {
+                check_cancelled(cancelled)?;
                 let page = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
                 if page.is_empty() {
                     break;
                 }
                 for member in &page {
+                    check_cancelled(cancelled)?;
                     let entry = &member.indexed.entry;
                     let links = super::filesystem::verify_review_member(root, entry, true)
                         .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
@@ -405,6 +411,7 @@ impl IndexedReview {
             let mut total = 0u64;
             let mut incomplete = false;
             while let Some(row) = rows.next().map_err(database)? {
+                check_cancelled(cancelled)?;
                 let value: Vec<u8> = row.get(0).map_err(database)?;
                 let object: ReclaimObject = decode(&value)?;
                 if object.inconsistent {
@@ -437,6 +444,15 @@ impl IndexedReview {
 
     /// Revalidate the frozen manifest without materializing the selected union.
     pub fn revalidate(&self, current: Revision) -> io::Result<()> {
+        self.revalidate_cancellable(current, &|| false)
+    }
+
+    pub fn revalidate_cancellable(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        check_cancelled(cancelled)?;
         self.evidence.require_revision(current)?;
         let root = self
             .local_root
@@ -450,12 +466,14 @@ impl IndexedReview {
             .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
         let mut offset = 0;
         loop {
+            check_cancelled(cancelled)?;
             let marks = self.evidence.marks_page(offset, PAGE_LIMIT as u32)?;
             if marks.is_empty() {
                 break;
             }
             for mark in &marks {
                 for ancestor in mark.ancestry.iter().skip(1) {
+                    check_cancelled(cancelled)?;
                     super::filesystem::verify_review_member(root, &ancestor.entry, false)
                         .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
                 }
@@ -464,16 +482,19 @@ impl IndexedReview {
         }
         let mut after = None;
         loop {
+            check_cancelled(cancelled)?;
             let members = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
             if members.is_empty() {
                 break;
             }
             for member in &members {
+                check_cancelled(cancelled)?;
                 let entry = &member.indexed.entry;
                 super::filesystem::verify_review_member(root, entry, true)
                     .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
                 if entry.kind == EntryKind::Directory {
                     for child in fs::read_dir(&entry.path)? {
+                        check_cancelled(cancelled)?;
                         let child = child?.path();
                         let exists: bool = self.evidence.connection.query_row(
                             "SELECT EXISTS(SELECT 1 FROM members WHERE path = ?1 AND owner = ?2)",
@@ -488,6 +509,7 @@ impl IndexedReview {
             }
             after = members.last().map(|member| member.indexed.entry.id);
         }
+        check_cancelled(cancelled)?;
         super::filesystem::verify_review_root(root, resolved)
             .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
         Ok(())
@@ -495,15 +517,36 @@ impl IndexedReview {
 
     /// A blank response preserves the review and leaves the default action as No.
     pub fn confirm(self, response: &str) -> Result<ConfirmedIndexedReview, Box<Self>> {
+        self.confirm_cancellable(response, &|| false)
+    }
+
+    pub fn confirm_cancellable(
+        self,
+        response: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ConfirmedIndexedReview, Box<Self>> {
         let accepted = self.blocked_reason().is_none()
             && response == self.mode.confirmation()
-            && self.revalidate(self.evidence.watermark()).is_ok();
+            && self
+                .revalidate_cancellable(self.evidence.watermark(), cancelled)
+                .is_ok();
         super::instrumentation::confirmation(self.mode, accepted, response.is_empty());
         if accepted {
             Ok(ConfirmedIndexedReview(self))
         } else {
             Err(Box::new(self))
         }
+    }
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cleanup review cancelled",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -582,12 +625,15 @@ impl IndexedEvidence {
         if matches!(loaded, Some(Ok(_))) {
             return loaded.expect("checked above").map(Some);
         }
-        tokio::time::timeout(
+        let closed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             client.selection_close(session),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "selection close timed out"))??;
+        if !closed {
+            return Err(io::Error::other("selection close was not confirmed").into());
+        }
         match loaded {
             Some(Err(error)) => Err(error),
             None => Ok(None),

@@ -193,8 +193,16 @@ impl MixedIndexedReview {
     /// One explicit phrase confirms both frozen sources. The filesystem
     /// review performs its full identity and scope verification here.
     pub fn confirm(self, response: &str) -> Result<ConfirmedMixedReview, Box<Self>> {
+        self.confirm_cancellable(response, &|| false)
+    }
+
+    pub fn confirm_cancellable(
+        self,
+        response: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ConfirmedMixedReview, Box<Self>> {
         let Self { filesystem, docker } = self;
-        match filesystem.confirm(response) {
+        match filesystem.confirm_cancellable(response, cancelled) {
             Ok(filesystem) => Ok(ConfirmedMixedReview { filesystem, docker }),
             Err(filesystem) => Err(Box::new(Self {
                 filesystem: *filesystem,
