@@ -58,6 +58,10 @@ pub(super) fn toggle_path(
     let Some(mark) = FilesystemMark::from_snapshot(snapshot, id, reasons) else {
         return;
     };
+    toggle_mark(selection, mark);
+}
+
+pub(super) fn toggle_mark(selection: &mut CleanupSelection, mark: FilesystemMark) {
     if selection
         .filesystem()
         .iter()

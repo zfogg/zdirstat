@@ -22,7 +22,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource,
-    cleanup::{Candidates, Review, toggle_path},
+    cleanup::{Candidates, Review, toggle_mark, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
     file_editor,
@@ -1172,12 +1172,23 @@ fn event_loop<R: FrameSource>(
                 if let (Some(workspace), Some(map)) = (&mut workspace, &app)
                     && let Some(entry) = map.active_entry()
                 {
-                    toggle_path(
-                        &mut workspace.selection,
-                        &map.snapshot,
-                        entry.id,
-                        vec!["Selected path".into()],
-                    );
+                    if map.remote_tree.is_some() && map.panels.focus() == super::panels::Pane::Tree
+                    {
+                        if let Some(mark) = FilesystemMark::from_indexed(
+                            map.snapshot.root(),
+                            entry,
+                            vec!["Selected path".into()],
+                        ) {
+                            toggle_mark(&mut workspace.selection, mark);
+                        }
+                    } else {
+                        toggle_path(
+                            &mut workspace.selection,
+                            &map.snapshot,
+                            entry.id,
+                            vec!["Selected path".into()],
+                        );
+                    }
                     workspace.flags_changed = true;
                     dirty = true;
                 }

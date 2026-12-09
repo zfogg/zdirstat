@@ -83,6 +83,8 @@ pub struct MapApp<'a, R> {
     pub(super) drag: Option<super::map_input::Drag>,
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
+    pub(super) remote_tree: Option<super::tree::remote::RemoteTree>,
+    remote_selection: CleanupSelection,
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
@@ -183,6 +185,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             drag: None,
             panels: Panels::default(),
             tree: TreeHost::default(),
+            remote_tree: None,
+            remote_selection: CleanupSelection::default(),
             types: None,
             revision: None,
             types_dirty: true,
@@ -362,6 +366,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     /// Return the concrete entry under the cursor of the active pane or list.
     pub fn active_entry(&self) -> Option<&Entry> {
+        if self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            return Some(tree.focused_entry());
+        }
         let id = if self.list.is_some() {
             self.listed_entry()
         } else {
@@ -381,6 +390,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
+        self.remote_selection = selection.clone();
         self.flags = super::cleanup::flagged_ids(selection, &self.snapshot);
         super::tree::record_mark_state(
             self.flags.len(),
@@ -847,7 +857,45 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             self.draw_map(buf, &regions, colors, &mut painted);
-            if let Some(tree) = self.tree.states.get(&self.state.browse_root())
+            if let Some(tree) = &self.remote_tree
+                && !regions.tree.is_empty()
+            {
+                use super::tree::remote::{RemoteRow, RemoteTreeWidget};
+                let marked = |entry: &Entry| {
+                    self.remote_selection
+                        .filesystem()
+                        .iter()
+                        .any(|mark| mark.matches_hit(&self.snapshot.root().path, entry))
+                };
+                let highlighted = |_entry: &Entry| false;
+                let widget = RemoteTreeWidget {
+                    state: tree,
+                    glyphs: self.options.glyphs,
+                    focused: self.panels.focus() == Pane::Tree,
+                    base: colors.panel,
+                    focus: colors.focus,
+                    marked: &marked,
+                    highlighted: &highlighted,
+                };
+                for (index, row) in tree
+                    .rows(TreeWidget::row_capacity(regions.tree))
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let RemoteRow::Entry { entry, .. } = row {
+                        painted.tree_rows.push((
+                            Rect::new(
+                                regions.tree.x,
+                                regions.tree.y + 2 + index as u16,
+                                regions.tree.width,
+                                1,
+                            ),
+                            entry.id,
+                        ));
+                    }
+                }
+                widget.render_at(regions.tree, buf, reference);
+            } else if let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
@@ -1389,6 +1437,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn details(&self, reference: SystemTime) -> (String, Details) {
+        if self.list.is_none()
+            && self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            let entry = tree.focused_entry();
+            let (summary, fields) = entry_detail_fields(entry, reference);
+            return (self.selection_path(entry), Details { summary, fields });
+        }
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
         {

@@ -226,6 +226,30 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap();
     assert_eq!(last_tree_page.children.len(), 256);
     assert!(last_tree_page.previous.is_some());
+    let mut remote_tree = crate::tui::tree::remote::RemoteTree::new_in_root(
+        root.clone(),
+        first.page.directory.entry.clone(),
+        first.page.watermark,
+        crate::snapshot::ByteMetric::Apparent,
+    )
+    .unwrap();
+    let remote_request = remote_tree.pending_requests().pop().unwrap();
+    let page = paged_live::tree_directory(&client, &remote_request)
+        .await
+        .unwrap();
+    remote_tree.accept_page(&remote_request, page).unwrap();
+    remote_tree.action(
+        crate::tui::tree::TreeAction::Move(crate::tui::tree::TreeMotion::Down),
+        10,
+    );
+    let focused = remote_tree.focused_entry().id;
+    paged_app.remote_tree = Some(remote_tree);
+    paged_app.panels.toggle(crate::tui::panels::Pane::Tree);
+    assert_eq!(paged_app.active_entry().unwrap().id, focused);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| paged_app.draw(frame, 2.0).unwrap())
+        .unwrap();
     let search_request = crate::tui::tree::remote::SearchFetch {
         generation: 1,
         revision: first.page.watermark,

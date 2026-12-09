@@ -178,6 +178,11 @@ impl TreeHost {
 
 impl<R: FrameSource> MapApp<'_, R> {
     pub(super) fn tree_cursor(&self) -> Option<EntryId> {
+        if self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            return Some(tree.cursor());
+        }
         (self.panels.focus() == Pane::Tree)
             .then(|| self.tree.states.get(&self.state.browse_root())?.cursor())
             .flatten()
@@ -239,7 +244,11 @@ impl<R: FrameSource> MapApp<'_, R> {
         let page = TreeWidget::row_capacity(self.tree_pane(area));
         self.tree.message = None;
         if action == Action::Filter {
-            let query = self.prepare_tree(page).query();
+            let query = if let Some(tree) = &self.remote_tree {
+                tree.query().clone()
+            } else {
+                self.prepare_tree(page).query().clone()
+            };
             let text = query.text.to_string_lossy();
             let draft = if query.pattern {
                 format!("glob:{text}")
@@ -250,7 +259,12 @@ impl<R: FrameSource> MapApp<'_, R> {
             self.reset_input();
             return Outcome::Redraw;
         }
-        let Some(action) = from_action(action, self.prepare_tree(page)) else {
+        let tree_action = if let Some(tree) = &self.remote_tree {
+            super::tree::from_remote_action(action, tree)
+        } else {
+            from_action(action, self.prepare_tree(page))
+        };
+        let Some(action) = tree_action else {
             return Outcome::Wait;
         };
         self.apply_tree(action, page)
@@ -258,6 +272,14 @@ impl<R: FrameSource> MapApp<'_, R> {
 
     pub(super) fn apply_tree(&mut self, action: TreeAction, page: usize) -> Outcome {
         self.tree.message = None;
+        if let Some(tree) = &mut self.remote_tree {
+            return match tree.action(action, page) {
+                Some(PaneIntent::ToggleMark(MarkTarget::Entry(_))) => Outcome::Flag,
+                Some(PaneIntent::ReviewCleanup(CleanupMode::Trash)) => Outcome::Review,
+                Some(PaneIntent::ReviewCleanup(CleanupMode::Permanent)) => Outcome::ReviewPermanent,
+                _ => Outcome::Redraw,
+            };
+        }
         let snapshot = &self.snapshot;
         let state = self.tree.prepare(
             snapshot,
