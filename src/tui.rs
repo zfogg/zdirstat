@@ -7,6 +7,7 @@ mod renderer;
 mod search;
 mod state;
 mod terminal;
+pub mod types;
 mod volumes;
 mod widgets;
 

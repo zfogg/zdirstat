@@ -23,6 +23,7 @@ pub enum Context {
     Map,
     Entries,
     Details,
+    Types,
     Search,
     Cleanup,
     Volumes,
@@ -47,6 +48,12 @@ pub enum Action {
     Quit,
     ToggleHelp,
     ToggleEntries,
+    ToggleTypes,
+    SortPane,
+    PreviousMatch,
+    NextMatch,
+    ToggleMark,
+    ReviewCleanup,
     ToggleAge,
     Details,
     Parent,
@@ -162,6 +169,17 @@ const FOCUS_PREVIOUS: Binding =
 const SEARCH_JUMP: Binding =
     binding!(Activate, "Open selected path in map", "Enter" => [key(Enter)]);
 const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [key(Char('/'))]);
+const TOGGLE_FILE_TYPES: Binding =
+    binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]);
+const FILE_TYPES: &[Binding] = &[
+    binding!(Filter, "Search file types", "/" => [key(Char('/'))]),
+    binding!(NextMatch, "Next type match", "n" => [key(Char('n'))]),
+    binding!(PreviousMatch, "Previous type match", "N" => [key(Char('N'))]),
+    binding!(SortPane, "Sort by size / type / count", "s" => [key(Char('s'))]),
+    binding!(Activate, "Reveal first member in tree", "Enter" => [key(Enter)]),
+    binding!(ToggleMark, "Toggle type mark", "Space" => [key(Char(' '))]),
+    binding!(ReviewCleanup, "Review marked paths", "Delete" => [key(KeyCode::Delete)], "x" => [key(Char('x'))]),
+];
 const MOVE_UP: Binding =
     binding!(Move(Up), "Move up", "Up" => [key(KeyCode::Up)], "k" => [key(Char('k'))]);
 const MOVE_DOWN: Binding =
@@ -240,7 +258,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
     let groups: &[(Group, &[Binding])] = match context {
         Map => &[
             (Group::Global, QUIT),
-            (Group::Global, &[CONFIG_ROUTE]),
+            (Group::Global, &[CONFIG_ROUTE, TOGGLE_FILE_TYPES]),
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
         ],
@@ -255,6 +273,16 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
             (Group::Navigation, SCROLL),
+        ],
+        Types => &[
+            (Group::Global, QUIT),
+            (Group::Global, &[TOGGLE_FILE_TYPES]),
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, FOCUS_NEXT, FOCUS_PREVIOUS],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Navigation, FILE_TYPES),
         ],
         Help => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),

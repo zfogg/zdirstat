@@ -37,6 +37,7 @@ hex = "0.4.3"
 http-body-util = "0.1"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
+mime_guess2 = { version = "=2.3.1", default-features = false }
 notify = "8.2"
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
