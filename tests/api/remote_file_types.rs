@@ -317,7 +317,9 @@ async fn remote_type_budget_accepts_exact_fill_and_refuses_a_fifth_request() {
 #[tokio::test]
 async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
     use zdirstat::{
-        file_type::{RankedTypeSession, TypeKey},
+        file_type::{
+            RankedTypeOutcome, RankedTypeRequest, RankedTypeSession, RankedTypeWorker, TypeKey,
+        },
         index::type_stage::{TypeRankSort, TypeRankSpec},
     };
 
@@ -461,6 +463,40 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
     assert_eq!(keys(&mime.index), [TypeKey::Extension("pdf".into())]);
     assert!(mime.next.is_none() && mime.previous.is_none());
 
+    let mut worker = RankedTypeWorker::start(client.clone()).unwrap();
+    let ranked_generation = worker.request_window(RankedTypeRequest {
+        source: source.clone(),
+        browse: source.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            last: true,
+            ..base.clone()
+        },
+    });
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, ranked_generation);
+    let RankedTypeOutcome::Window(Ok(window)) = event.outcome else {
+        panic!("expected completed last window");
+    };
+    assert!(window.index.row(&expected).is_none());
+    let review_generation = worker.request_review(panel.freeze_ranked_marks().unwrap().unwrap());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, review_generation);
+    let RankedTypeOutcome::Review(Ok(review)) = event.outcome else {
+        panic!("expected exact off-window review");
+    };
+    assert_eq!(review.scope.revision, Some(watermark));
+    assert_eq!(review.members.len(), 1);
+    assert_eq!(
+        review.members[0].indexed.entry.path,
+        root.join("file.type0000")
+    );
+    let closed_generation = worker.close();
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, closed_generation);
+    assert!(matches!(event.outcome, RankedTypeOutcome::Closed(Ok(()))));
+    drop(worker);
+
     fs::remove_file(root.join("file.type0000")).unwrap();
     let (new_source, newer) = scan();
     assert!(matches!(
@@ -552,6 +588,115 @@ async fn dropping_ranked_build_closes_the_started_server_session() {
         .unwrap();
     opening.abort();
     assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
+    tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
+    server.abort();
+}
+
+async fn ranked_worker_result(
+    worker: &zdirstat::file_type::RankedTypeWorker,
+) -> zdirstat::file_type::RankedTypeEvent {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(event) = worker.try_result() {
+                return event;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ranked_worker_supersedes_build_and_closes_before_runtime_drop() {
+    use tokio::sync::Notify;
+    use zdirstat::{
+        api::{TypeBuildRequest, TypeClosed, TypeSession, TypeSessionRef},
+        file_type::{RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{TypeBuildPage, TypeRankSort, TypeRankSpec},
+        scan::NativeSnapshotProvider,
+        snapshot::LocalSnapshotProvider,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = NativeSnapshotProvider
+        .open(temp.path())
+        .unwrap()
+        .root()
+        .clone();
+    let watermark = Revision(7);
+    let entered = Arc::new(Notify::new());
+    let closed = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post(move || async move {
+                Json(TypeSession {
+                    session: "fixture".into(),
+                    watermark,
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post({
+                let entered = entered.clone();
+                move |Json(request): Json<TypeBuildRequest>| async move {
+                    assert_eq!(request.session, "fixture");
+                    entered.notify_one();
+                    std::future::pending::<Json<TypeBuildPage>>().await
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post({
+                let closed = closed.clone();
+                move |Json(request): Json<TypeSessionRef>| async move {
+                    assert_eq!(request.session, "fixture");
+                    closed.notify_one();
+                    Json(TypeClosed {
+                        closed: true,
+                        watermark,
+                    })
+                }
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let request = || RankedTypeRequest {
+        source: source.clone(),
+        browse: source.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            metric: ByteMetric::Apparent,
+            sort: TypeRankSort::Size,
+            search: String::new(),
+            after: None,
+            before: None,
+            last: false,
+            limit: 128,
+        },
+    };
+
+    let first = worker.request_window(request());
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    let close = worker.close();
+    assert_ne!(first, close);
+    tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
+    let result = ranked_worker_result(&worker).await;
+    assert_eq!(result.generation, close);
+    assert!(matches!(result.outcome, RankedTypeOutcome::Closed(Ok(()))));
+
+    worker.request_window(request());
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || drop(worker))
+        .await
+        .unwrap();
     tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
     server.abort();
 }

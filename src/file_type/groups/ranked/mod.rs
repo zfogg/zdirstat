@@ -1,3 +1,8 @@
+mod worker;
+pub use worker::{
+    RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker, ResolvedRankedReview,
+};
+
 use std::collections::BTreeSet;
 
 use crate::{
@@ -29,6 +34,52 @@ struct TypeSessionLease {
 }
 
 impl TypeSessionLease {
+    async fn start(
+        client: &Client,
+        source: &Entry,
+        browse: &Entry,
+        watermark: Revision,
+    ) -> Result<Self, RemoteTypeError> {
+        if source.kind != EntryKind::Directory
+            || browse.kind != EntryKind::Directory
+            || !browse.path.starts_with(&source.path)
+            || (source.id == browse.id) != (source.path == browse.path)
+            || (source.id == browse.id && source != browse)
+        {
+            return Err(RemoteTypeError::Inconsistent);
+        }
+        let session = client
+            .type_session_start(&TypeSessionStart {
+                root: source.path.clone(),
+                browse_id: browse.id,
+                watermark,
+            })
+            .await?;
+        let mut lease = Self {
+            client: client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            request: Some(TypeSessionRef {
+                session: session.session,
+            }),
+        };
+        if let Err(error) = check_watermark(session.watermark, watermark) {
+            let _ = lease.close(client, session.watermark).await;
+            return Err(error);
+        }
+        Ok(lease)
+    }
+
+    async fn close(&mut self, client: &Client, watermark: Revision) -> Result<(), RemoteTypeError> {
+        let result = client.type_session_close(self.request()).await;
+        self.request.take();
+        let closed = result?;
+        check_watermark(closed.watermark, watermark)?;
+        if !closed.closed {
+            return Err(RemoteTypeError::Inconsistent);
+        }
+        Ok(())
+    }
+
     fn request(&self) -> &TypeSessionRef {
         self.request.as_ref().expect("live type session lease")
     }
@@ -79,31 +130,19 @@ impl RankedTypeSession {
         browse: &Entry,
         watermark: Revision,
     ) -> Result<Self, RemoteTypeError> {
-        if source.kind != EntryKind::Directory
-            || browse.kind != EntryKind::Directory
-            || !browse.path.starts_with(&source.path)
-            || (source.id == browse.id) != (source.path == browse.path)
-            || (source.id == browse.id && source != browse)
-        {
-            return Err(RemoteTypeError::Inconsistent);
-        }
-        let session = client
-            .type_session_start(&TypeSessionStart {
-                root: source.path.clone(),
-                browse_id: browse.id,
-                watermark,
-            })
-            .await?;
-        let lease = TypeSessionLease {
-            client: client.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            request: Some(TypeSessionRef {
-                session: session.session,
-            }),
-        };
-        check_watermark(session.watermark, watermark)?;
+        let lease = TypeSessionLease::start(client, source, browse, watermark).await?;
         let summary = build(client, lease.request(), browse, watermark).await?;
-        Ok(Self {
+        Ok(Self::from_ready(lease, source, browse, watermark, summary))
+    }
+
+    fn from_ready(
+        lease: TypeSessionLease,
+        source: &Entry,
+        browse: &Entry,
+        watermark: Revision,
+        summary: BuiltTypes,
+    ) -> Self {
+        Self {
             lease,
             scope: TypeScope {
                 source: source.path.clone(),
@@ -120,7 +159,7 @@ impl RankedTypeSession {
                 source: Source::Remote,
                 subtree: source.id != browse.id,
             },
-        })
+        }
     }
 
     pub fn scope(&self) -> &TypeScope {
@@ -279,13 +318,7 @@ impl RankedTypeSession {
     /// Release the server-side stage. Call when the source, browse scope,
     /// watermark, or owning worker changes.
     pub async fn close(mut self, client: &Client) -> Result<(), RemoteTypeError> {
-        let closed = client.type_session_close(self.lease.request()).await?;
-        self.lease.request.take();
-        check_watermark(closed.watermark, self.summary.watermark)?;
-        if !closed.closed {
-            return Err(RemoteTypeError::Inconsistent);
-        }
-        Ok(())
+        self.lease.close(client, self.summary.watermark).await
     }
 }
 

@@ -8,7 +8,10 @@ use std::{
 
 mod ranked;
 mod remote;
-pub use ranked::{RankedTypeMarks, RankedTypeSession, RankedTypeWindow};
+pub use ranked::{
+    RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession,
+    RankedTypeWindow, RankedTypeWorker, ResolvedRankedReview,
+};
 pub use remote::{RemoteTypeError, RemoteTypeReview};
 
 use super::{
