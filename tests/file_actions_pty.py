@@ -249,7 +249,9 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-keyboard-more-") as temp:
     target.write_text("abc\n")
     fake_bin = p / "bin"
     fake_bin.mkdir()
-    (fake_bin / "vim").symlink_to(VIM)
+    vim = fake_bin / "vim"
+    vim.write_text(f'#!/bin/sh\nexec {shlex.quote(VIM)} -Nu NONE -i NONE "$@"\n')
+    vim.chmod(0o755)
     try:
         start(root, "--no-mouse", EDITOR="unavailable-editor", PATH=str(fake_bin))
         expect("4 B")

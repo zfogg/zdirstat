@@ -219,9 +219,11 @@ fn tui_reports_the_same_snapshot_and_restores_breadcrumb_context() {
     );
     let wide = screen(&mut app, WIDE);
     let status = row(&wide, 3);
+    let reference = chrono::DateTime::<chrono::Local>::from(seed.times().reference_at)
+        .format("%Y-%m-%d %H:%M:%S");
     assert_eq!(
         status.trim_end(),
-        "Dir partial | Allocated bytes | Age reference 2027-01-15T08:00:00Z"
+        format!("Dir partial | Allocated bytes | Age reference {reference}")
     );
     app.event(key(KeyCode::Char('e'), KeyModifiers::NONE), wide.area, 2.0)
         .unwrap();
