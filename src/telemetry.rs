@@ -14,6 +14,8 @@ pub use gotel::{
     propagation::inject_trace_context,
 };
 
+use crate::util::env::Environment;
+
 /// OpenTelemetry instrumentation scope for zdirstat instruments and events.
 pub const INSTRUMENTATION_SCOPE: &str = "zdirstat";
 pub(crate) static INSTRUMENTATION: Instrumentation = Instrumentation::new(
@@ -55,8 +57,15 @@ impl Mode {
     }
 }
 
-/// Initialize the process providers for the selected route.
-pub fn initialize(mode: Mode) -> Option<Runtime> {
+/// Initialize telemetry for the selected route unless launch settings disabled it.
+pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
+    if environment
+        .process("OTEL_SDK_DISABLED")
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
     let mut config = ApplicationConfig::new(mode.service());
     if matches!(mode, Mode::Cli)
         && !process::collector_available(

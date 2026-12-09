@@ -24,6 +24,7 @@ use zdirstat::{
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
     tui::{self, FrameError, TerminalMapSource},
+    util::env::Environment,
     volumes,
 };
 
@@ -548,7 +549,7 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
-    let runtime = telemetry::initialize(mode);
+    let runtime = telemetry::initialize(mode, &Environment::capture());
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
     operation.event(Severity::Info, "command.started", &attributes);
