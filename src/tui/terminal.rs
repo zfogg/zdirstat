@@ -73,10 +73,7 @@ struct Workspace {
     pending_page: Option<crate::api::DirectoryRequest>,
     page_history: super::PagedHistory,
     page_transition: Option<PageTransition>,
-    page_seek: Option<(
-        Arc<paged_live::PagedSnapshot>,
-        Job<Result<paged_live::SeekResult, String>>,
-    )>,
+    page_seek: Option<PageSeek>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
@@ -154,6 +151,11 @@ struct TreeSearchJob {
     request: SearchFetch,
     cancel: Arc<AtomicBool>,
     job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+struct PageSeek {
+    candidate: Arc<paged_live::PagedSnapshot>,
+    job: Job<Result<paged_live::SeekResult, String>>,
 }
 
 struct SelectionJob {
@@ -1116,9 +1118,9 @@ fn event_loop_inner<R: FrameSource>(
                         let revision = target.revision;
                         workspace.page_transition = transition;
                         let candidate = Arc::clone(frame);
-                        workspace.page_seek = Some((
+                        workspace.page_seek = Some(PageSeek {
                             candidate,
-                            Job::start(move || {
+                            job: Job::start(move || {
                                 tokio::runtime::Builder::new_current_thread()
                                     .enable_all()
                                     .build()
@@ -1131,7 +1133,7 @@ fn event_loop_inner<R: FrameSource>(
                                             .map_err(|error| error.to_string())
                                     })
                             })?,
-                        ));
+                        });
                         workspace.file_message = Some("Locating saved selection…".into());
                     }
                     Err(error) => {
@@ -1160,10 +1162,10 @@ fn event_loop_inner<R: FrameSource>(
             metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace
-            && let Some((candidate, job)) = &workspace.page_seek
-            && let Some(result) = job.poll()?
+            && let Some(seek) = &workspace.page_seek
+            && let Some(result) = seek.job.poll()?
         {
-            let candidate = Arc::clone(candidate);
+            let candidate = Arc::clone(&seek.candidate);
             workspace.page_seek = None;
             let mut restored = false;
             if matches!(&result, Ok(paged_live::SeekResult::Missing))
