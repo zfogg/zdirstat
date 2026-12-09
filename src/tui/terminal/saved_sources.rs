@@ -137,6 +137,7 @@ impl SavedSource {
         view.frame.as_ref().is_some_and(|current| {
             current.snapshot.root().path == self.frame.snapshot.root().path
                 && current.request == self.frame.request
+                && current.page.watermark >= self.frame.page.watermark
                 && view.observed == Some(current.page.watermark)
         })
     }

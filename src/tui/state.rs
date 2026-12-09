@@ -311,6 +311,11 @@ impl PagedHistory {
         let by_id: std::collections::BTreeMap<_, _> =
             entries.iter().map(|entry| (entry.id, entry)).collect();
         let before = self.previous.len() + self.next.len();
+        if to < from {
+            self.previous.clear();
+            self.next.clear();
+            return before;
+        }
         for stack in [&mut self.previous, &mut self.next] {
             stack.retain_mut(|page| {
                 if page.revision != from {
