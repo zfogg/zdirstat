@@ -1286,8 +1286,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .or(self.state.selection())
             .or(self.state.group().map(|(id, _)| id))
             .unwrap_or(TileId::Entry(self.state.root()));
-        let group = self.groups.get(&id);
-        let members = group.map_or(&[][..], |tile| tile.members.as_slice());
+        let members = self
+            .state
+            .group()
+            .filter(|(group, _)| *group == id)
+            .map(|(_, members)| members)
+            .or_else(|| self.groups.get(&id).map(|tile| tile.members.as_slice()))
+            .unwrap_or_default();
         let source = self.options.age_source;
         let metric = self.area_metric();
         if !self.detail_cache.as_ref().is_some_and(|cache| {
@@ -1298,8 +1303,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }) {
             let details = match id {
                 TileId::Entry(id) => TileDetails::for_entry_with_age(&self.snapshot, id, source),
-                TileId::Group(_) => {
-                    group.and_then(|tile| tile.details_with_age(&self.snapshot, source))
+                TileId::Group(group) => {
+                    TileDetails::for_group_with_age(&self.snapshot, group.parent, members, source)
                 }
             };
             let by_size = |entry: &&Entry| match entry.subtree_bytes.get(metric) {

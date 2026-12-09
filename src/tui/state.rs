@@ -226,7 +226,7 @@ impl MapState {
             let members: Vec<EntryId> = members
                 .iter()
                 .filter_map(|member| remap(*member))
-                .filter(|member| under(after, member.id, group.parent))
+                .filter(|member| member.parent == Some(group.parent))
                 .map(|member| member.id)
                 .collect();
             let first = *members.first()?;

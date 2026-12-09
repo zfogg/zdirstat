@@ -188,6 +188,58 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
 }
 
 #[test]
+fn open_group_details_follow_surviving_members_after_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let child = root.join("directory");
+    fs::create_dir(&child).unwrap();
+    let anchor = root.join("anchor");
+    let moving = root.join("moving");
+    let survivor = root.join("survivor");
+    fs::write(&anchor, b"four").unwrap();
+    fs::write(&moving, b"moving").unwrap();
+    fs::write(&survivor, b"ten-bytes!").unwrap();
+    let scanner = NativeSnapshotProvider;
+    let before = Arc::new(
+        scanner
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap(),
+    );
+    let anchor_id = id(&before, &anchor);
+    let mut app = MapApp::shared(
+        before.clone(),
+        Options::default(),
+        TerminalMapSource::new(TerminalPalette {
+            theme: PaletteTheme::Dark,
+            depth: ColorDepth::Monochrome,
+        }),
+    );
+    app.open_group_page(
+        TileId::Group(crate::map::GroupId {
+            parent: before.root().id,
+            anchor: anchor_id,
+        }),
+        vec![anchor_id, id(&before, &moving), id(&before, &survivor)],
+    );
+    let original = screen(&mut app);
+    assert!(original[1].contains("Other items"));
+    assert!(original.iter().any(|row| row.contains("App: 20 B")));
+
+    fs::remove_file(anchor).unwrap();
+    fs::rename(moving, child.join("moving")).unwrap();
+    let after = Arc::new(
+        scanner
+            .scan(&root, Some(&before), |_| ControlFlow::Continue(()))
+            .unwrap(),
+    );
+    app.replace_snapshot(after);
+    let refreshed = screen(&mut app);
+    assert!(refreshed[1].contains("Other items"));
+    assert!(refreshed.iter().any(|row| row.contains("Members: 1")));
+    assert!(refreshed.iter().any(|row| row.contains("App: 10 B")));
+}
+
+#[test]
 fn upper_panes_leave_right_details_and_map_aligned_at_wide_sizes() {
     let mut panels = Panels::default();
     let without = Regions::new(WIDE, panels, false, false);
