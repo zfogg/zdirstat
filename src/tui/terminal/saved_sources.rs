@@ -54,6 +54,24 @@ pub(super) struct SavedSource {
 }
 
 impl SavedSource {
+    /// A bounded proof-only copy leaves the user's retained navigation history
+    /// in place while background capture starts or is cancelled.
+    #[allow(
+        dead_code,
+        reason = "Used by the upcoming multi-source review coordinator"
+    )]
+    pub fn proof_copy(&self) -> Self {
+        Self {
+            frame: self.frame.clone(),
+            state: self.state.clone(),
+            history: PagedHistory::default(),
+            interests: self.interests.clone(),
+            unresolved_marks: self.unresolved_marks,
+            unresolved_quarantined: self.unresolved_quarantined,
+            offer: None,
+            invalidated: self.invalidated,
+        }
+    }
     /// All extra identities must be captured at the frame's watermark. Callers
     /// must quarantine any mark for which they do not have such evidence.
     pub fn capture(

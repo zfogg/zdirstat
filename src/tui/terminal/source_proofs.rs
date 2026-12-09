@@ -9,6 +9,12 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -16,7 +22,7 @@ use crate::{
     api::Client,
     cleanup::FilesystemMark,
     index::Revision,
-    snapshot::Entry,
+    snapshot::{Entry, EntryId, ObjectId},
     tui::{paged_live::PagedFeed, paged_projection::MAX_TRACKED},
 };
 
@@ -25,10 +31,29 @@ use super::saved_sources::{ReturnError, SavedSource, VerifiedMarkScope};
 const MAX_SOURCES: usize = 16;
 
 pub(super) struct ProofInput {
-    pub saved: SavedSource,
-    pub marks: Vec<FilesystemMark>,
-    pub evidence: HashMap<PathBuf, (Revision, Entry)>,
-    pub quarantined: HashSet<PathBuf>,
+    saved: SavedSource,
+    marks: Vec<FilesystemMark>,
+    evidence: HashMap<PathBuf, (Revision, Entry)>,
+    quarantined: HashSet<PathBuf>,
+}
+
+impl ProofInput {
+    pub fn new(
+        saved: &SavedSource,
+        marks: Vec<FilesystemMark>,
+        mut evidence: HashMap<PathBuf, (Revision, Entry)>,
+        mut quarantined: HashSet<PathBuf>,
+    ) -> Self {
+        let selected: HashSet<_> = marks.iter().map(|mark| mark.path().to_path_buf()).collect();
+        evidence.retain(|path, _| selected.contains(path));
+        quarantined.retain(|path| selected.contains(path));
+        Self {
+            saved: saved.proof_copy(),
+            marks,
+            evidence,
+            quarantined,
+        }
+    }
 }
 
 struct SourceProof {
@@ -40,15 +65,10 @@ struct SourceProof {
     ready: Option<VerifiedMarkScope>,
 }
 
-pub(super) struct SourceProofs {
+struct SourceProofs {
     target: Revision,
     deadline: Instant,
     sources: Vec<SourceProof>,
-}
-
-pub(super) struct ProofStartError {
-    pub error: io::Error,
-    pub saved: Vec<SavedSource>,
 }
 
 impl SourceProofs {
@@ -58,15 +78,12 @@ impl SourceProofs {
         target: Revision,
         interval: Duration,
         timeout: Duration,
-    ) -> Result<Self, ProofStartError> {
+    ) -> io::Result<Self> {
         if inputs.is_empty()
             || inputs.len() > MAX_SOURCES
             || inputs.iter().map(|input| input.marks.len()).sum::<usize>() > MAX_TRACKED
         {
-            return Err(ProofStartError {
-                error: io::Error::other("too many or no source marks"),
-                saved: inputs.into_iter().map(|input| input.saved).collect(),
-            });
+            return Err(io::Error::other("too many or no source marks"));
         }
         let mut roots = HashSet::new();
         if inputs.iter().any(|input| {
@@ -74,42 +91,18 @@ impl SourceProofs {
                 || !roots.insert(input.saved.frame.snapshot.root().path.clone())
                 || input.saved.frame.page.watermark > target
         }) {
-            return Err(ProofStartError {
-                error: io::Error::other("source baseline is invalid"),
-                saved: inputs.into_iter().map(|input| input.saved).collect(),
-            });
+            return Err(io::Error::other("source baseline is invalid"));
         }
         let mut sources = Vec::with_capacity(inputs.len());
-        let mut remaining = inputs.into_iter();
-        while let Some(mut input) = remaining.next() {
-            let feed = match PagedFeed::start_with_canonical(
+        for mut input in inputs {
+            let feed = PagedFeed::start_with_canonical(
                 client.clone(),
                 input.saved.frame.request.clone(),
                 None,
                 interval,
-            ) {
-                Ok(feed) => feed,
-                Err(error) => {
-                    let saved = sources
-                        .into_iter()
-                        .map(|source: SourceProof| source.saved)
-                        .chain(std::iter::once(input.saved))
-                        .chain(remaining.map(|input| input.saved))
-                        .collect();
-                    return Err(ProofStartError { error, saved });
-                }
-            };
+            )?;
             if input.saved.offer(&feed).is_err() {
-                let saved = sources
-                    .into_iter()
-                    .map(|source: SourceProof| source.saved)
-                    .chain(std::iter::once(input.saved))
-                    .chain(remaining.map(|input| input.saved))
-                    .collect();
-                return Err(ProofStartError {
-                    error: io::Error::other("source evidence is unavailable"),
-                    saved,
-                });
+                return Err(io::Error::other("source evidence is unavailable"));
             }
             sources.push(SourceProof {
                 saved: input.saved,
@@ -134,9 +127,6 @@ impl SourceProofs {
             return Err(ReturnError::Missing);
         }
         for source in &mut self.sources {
-            if source.ready.is_some() {
-                continue;
-            }
             source.feed.poll_stage();
             let view = source.feed.view.borrow_and_update().clone();
             if !view.identity_changes.is_empty() {
@@ -149,6 +139,9 @@ impl SourceProofs {
             }
             if view.observed.is_some_and(|revision| revision > self.target) {
                 return Err(ReturnError::Missing);
+            }
+            if source.ready.is_some() {
+                continue;
             }
             if view.observed != Some(self.target) || !source.feed.interest_ready(&view) {
                 continue;
@@ -172,13 +165,130 @@ impl SourceProofs {
                 .collect(),
         ))
     }
+}
 
-    /// Return saved views even on cancellation so navigating away does not
-    /// silently discard independently retained source histories.
-    pub fn into_saved(self) -> Vec<SavedSource> {
-        self.sources
-            .into_iter()
-            .map(|source| source.saved)
-            .collect()
+/// The host increments generation on every filesystem, Docker, or Types mark
+/// change. Both stream and displayed watermarks must still equal `revision`.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ProofFence {
+    pub generation: u64,
+    pub revision: Revision,
+    pub source: PathBuf,
+    pub source_object: Option<ObjectId>,
+    pub browse: EntryId,
+    pub browse_object: Option<ObjectId>,
+}
+
+pub(super) struct ProofWorker {
+    fence: ProofFence,
+    cancel: Arc<AtomicBool>,
+    reply: Receiver<Result<Vec<VerifiedMarkScope>, String>>,
+}
+
+impl ProofWorker {
+    /// Feed startup, replay, and all joins happen on this worker, never in the
+    /// terminal loop. Inputs must contain `SavedSource::proof_copy()` values.
+    pub fn start(
+        client: Client,
+        inputs: Vec<ProofInput>,
+        fence: ProofFence,
+        interval: Duration,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let (send, reply) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = cancel.clone();
+        let target = fence.revision;
+        thread::Builder::new()
+            .name("zdirstat-source-proofs".into())
+            .spawn(move || {
+                let result = match SourceProofs::start(&client, inputs, target, interval, timeout) {
+                    Ok(mut proofs) => loop {
+                        if stopped.load(Ordering::Acquire) {
+                            break Err("source proof cancelled".into());
+                        }
+                        match proofs.poll() {
+                            Ok(Some(scopes)) => break Ok(scopes),
+                            Ok(None) => thread::sleep(Duration::from_millis(10)),
+                            Err(error) => {
+                                break Err(format!("source proof unavailable: {error:?}"));
+                            }
+                        }
+                    },
+                    Err(error) => Err(error.to_string()),
+                };
+                if !stopped.load(Ordering::Acquire) {
+                    let _ = send.send(result);
+                }
+            })?;
+        Ok(Self {
+            fence,
+            cancel,
+            reply,
+        })
+    }
+
+    pub fn poll(
+        &self,
+        current: &ProofFence,
+        applied: Revision,
+        received: Revision,
+    ) -> io::Result<Option<Result<Vec<VerifiedMarkScope>, String>>> {
+        if current != &self.fence
+            || applied != self.fence.revision
+            || received != self.fence.revision
+        {
+            self.cancel.store(true, Ordering::Release);
+            return Err(io::Error::other("cleanup selection or revision changed"));
+        }
+        match self.reply.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("source proof worker stopped")),
+        }
+    }
+}
+
+impl Drop for ProofWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fence() -> ProofFence {
+        ProofFence {
+            generation: 4,
+            revision: Revision(8),
+            source: PathBuf::from("/source"),
+            source_object: None,
+            browse: EntryId(3),
+            browse_object: None,
+        }
+    }
+
+    #[test]
+    fn ready_result_is_rejected_after_generation_or_stream_advances() {
+        for case in 0..3 {
+            let (send, reply) = mpsc::channel();
+            send.send(Ok(Vec::new())).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker = ProofWorker {
+                fence: fence(),
+                cancel: cancel.clone(),
+                reply,
+            };
+            let mut current = fence();
+            if case == 0 {
+                current.generation += 1;
+            }
+            let applied = if case == 1 { Revision(9) } else { Revision(8) };
+            let received = if case == 2 { Revision(9) } else { Revision(8) };
+            assert!(worker.poll(&current, applied, received).is_err());
+            assert!(cancel.load(Ordering::Acquire));
+        }
     }
 }

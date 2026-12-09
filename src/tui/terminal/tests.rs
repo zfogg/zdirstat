@@ -2986,33 +2986,40 @@ mod paged_host_races {
         }
         drop(feed);
         if !replace {
-            let input = super::source_proofs::ProofInput {
-                saved,
-                marks: vec![mark],
-                evidence,
-                quarantined: HashSet::new(),
+            let delayed_input = super::source_proofs::ProofInput::new(
+                &saved,
+                vec![mark.clone()],
+                evidence.clone(),
+                HashSet::new(),
+            );
+            let input =
+                super::source_proofs::ProofInput::new(&saved, vec![mark], evidence, HashSet::new());
+            let second_input = super::source_proofs::ProofInput::new(
+                &second_saved,
+                vec![second_mark],
+                HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
+                HashSet::new(),
+            );
+            let fence = super::source_proofs::ProofFence {
+                generation: 1,
+                revision: target,
+                source: root.clone(),
+                source_object: first.snapshot.root().object,
+                browse: first.snapshot.root().id,
+                browse_object: first.snapshot.root().object,
             };
-            let second_input = super::source_proofs::ProofInput {
-                saved: second_saved,
-                marks: vec![second_mark],
-                evidence: HashMap::from([(
-                    other_marked.clone(),
-                    (second.page.watermark, second_entry),
-                )]),
-                quarantined: HashSet::new(),
-            };
-            let mut coordinator = super::source_proofs::SourceProofs::start(
-                &client,
+            let coordinator = super::source_proofs::ProofWorker::start(
+                client.clone(),
                 vec![input, second_input],
-                target,
+                fence.clone(),
                 Duration::from_millis(16),
                 Duration::from_secs(20),
             )
-            .unwrap_or_else(|error| panic!("proof start failed: {}", error.error));
+            .unwrap();
             let scopes = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    if let Some(scopes) = coordinator.poll().unwrap() {
-                        break scopes;
+                    if let Some(scopes) = coordinator.poll(&fence, target, target).unwrap() {
+                        break scopes.unwrap();
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -3024,7 +3031,38 @@ mod paged_host_races {
             assert_eq!(scopes[0].marks[0].mark.path, selected);
             assert_eq!(scopes[1].revision, target);
             assert_eq!(scopes[1].marks[0].mark.path, other_marked);
-            assert_eq!(coordinator.into_saved().len(), 2);
+
+            // Hold a real provider connection open: rejecting a changed fence
+            // and dropping the host handle must not wait for the provider.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (accepted, accept_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let provider = std::thread::spawn(move || {
+                let (_stream, _) = listener.accept().unwrap();
+                accepted.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            });
+            let delayed_client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            let delayed = super::source_proofs::ProofWorker::start(
+                delayed_client,
+                vec![delayed_input],
+                fence.clone(),
+                Duration::from_millis(16),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            accept_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("delayed provider was not contacted");
+            let mut changed = fence.clone();
+            changed.generation += 1;
+            let started = Instant::now();
+            assert!(delayed.poll(&changed, target, target).is_err());
+            drop(delayed);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            release.send(()).unwrap();
+            provider.join().unwrap();
         }
         server.abort();
     }
