@@ -142,8 +142,9 @@ fn until(description: &str, mut ready: impl FnMut() -> bool) {
 fn expect_success(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8(output.stdout).unwrap()
 }

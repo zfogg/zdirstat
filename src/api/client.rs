@@ -406,7 +406,12 @@ impl Client {
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
     /// and verify the affected paths against a later committed snapshot.
     pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
-        self.reconcile_mutation(root, None).await
+        self.reconcile_mutation(root, None, false).await
+    }
+
+    /// Reconcile a local scan using its configured root spelling.
+    pub async fn reconcile_after_local_mutation(&self, root: &Path) -> Result<(), Error> {
+        self.reconcile_mutation(root, None, true).await
     }
 
     /// Force observation after editing or deleting one path.
@@ -418,7 +423,7 @@ impl Client {
         let relative = dunce::simplified(path)
             .strip_prefix(dunce::simplified(root))
             .map_err(|_| Error::Reconcile("path is outside the selected root".into()))?;
-        self.reconcile_mutation(root, Some(relative)).await
+        self.reconcile_mutation(root, Some(relative), false).await
     }
 
     pub(crate) fn local_endpoint(&self) -> bool {
@@ -429,16 +434,23 @@ impl Client {
                 .is_ok_and(|ip| ip.is_loopback())
     }
 
-    async fn reconcile_mutation(&self, root: &Path, relative: Option<&Path>) -> Result<(), Error> {
+    async fn reconcile_mutation(
+        &self,
+        root: &Path,
+        relative: Option<&Path>,
+        local_spelling: bool,
+    ) -> Result<(), Error> {
         if !telemetry::enabled() {
-            return self.request_reconciliation(root, relative).await;
+            return self
+                .request_reconciliation(root, relative, local_spelling)
+                .await;
         }
         static COUNT: Count = Count::new("zdirstat.reconcile.count", "{request}");
         static DURATION: Distribution = Distribution::seconds("zdirstat.reconcile.duration");
         let start = Instant::now();
         let operation = telemetry::operation("refresh.reconcile");
         let result = self
-            .request_reconciliation(root, relative)
+            .request_reconciliation(root, relative, local_spelling)
             .with_context(operation.context().clone())
             .await;
         let (label, outcome) = match &result {
@@ -457,13 +469,15 @@ impl Client {
         &self,
         root: &Path,
         relative: Option<&Path>,
+        local_spelling: bool,
     ) -> Result<(), Error> {
         let status = self.status().await?;
-        let Some(root) = status
-            .roots
-            .into_iter()
-            .find(|registered| registered.configured == Some(true) && registered.root == root)
-        else {
+        let Some(root) = status.roots.into_iter().find(|registered| {
+            registered.configured == Some(true)
+                && (registered.root == root
+                    || (local_spelling
+                        && dunce::simplified(&registered.root) == dunce::simplified(root)))
+        }) else {
             return Err(Error::Reconcile(
                 "cleanup root is outside the server's configured scope".into(),
             ));
