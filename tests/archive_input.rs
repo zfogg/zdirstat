@@ -537,7 +537,7 @@ fn archive_metric_and_fallback_match_across_stdout_tui_and_png() {
             .join("\n");
         assert!(rows.contains("shared.zip"));
         assert!(rows.contains(caption), "{caption}: {rows}");
-        assert!(rows.contains("8192"));
+        assert!(rows.contains("8.0 KiB"));
     }
 
     let options = PngOptions::new(480, 240)

@@ -199,12 +199,15 @@ fn resolves_working_directory_home_and_native_positional_paths() {
 #[test]
 fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("other")).unwrap();
     for args in [
         &["--tui", "."][..],
         &[".", "--tui"],
         &["--tui"],
         &["tui", "--scan", "."],
         &["--tui", "--fps", "24"],
+        &["--tui", "--root", "."],
+        &["--tui", "--root", ".", "--root", "other"],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
@@ -229,13 +232,16 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "0"][..],
         &["--fps", "24"],
         &["--indexed", "--tui", "--refresh-index"],
+        &["--root", "."][..],
+        &["--tui", ".", "--root", "other"],
+        &["--tui", "--indexed", "--root", "other"],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
     }
 }
 

@@ -397,7 +397,61 @@ pub fn run_configured_at(
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     configured_map(
-        snapshot, options, renderer, config, scope, palette, fps, None,
+        std::slice::from_ref(snapshot),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        None,
+    )
+}
+
+/// Open several local scans with independent map, tree, and browse history.
+pub fn run_roots_configured(
+    snapshots: &[Snapshot],
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_roots_configured_at(
+        snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Native root launch options and optional indexed refresh"
+)]
+pub fn run_roots_configured_at(
+    snapshots: &[Snapshot],
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    configured_map(
+        snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
     )
 }
 
@@ -420,7 +474,7 @@ pub fn run_local_configured(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        snapshot,
+        std::slice::from_ref(snapshot),
         options,
         renderer,
         config,
@@ -436,7 +490,7 @@ pub fn run_local_configured(
     reason = "Launch options plus optional local cleanup provenance"
 )]
 fn configured_map(
-    snapshot: &Snapshot,
+    snapshots: &[Snapshot],
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -447,13 +501,14 @@ fn configured_map(
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     with_terminal("the disk map", "map", options.mouse, |terminal, session| {
-        let mut app = MapApp::shared(Arc::new(snapshot.clone()), options, renderer);
+        let mut app = MapApp::from_roots(snapshots, options, renderer)
+            .ok_or("the disk map needs at least one root")?;
         app.set_vim(vim);
         app.set_config_available(true);
         app.input.set_types_available(true);
         app.input.set_workspace_available(true, false);
         let workspace = Workspace {
-            local: local.is_some() && snapshot.archive().is_none(),
+            local: local.is_some(),
             reconcile: local.and_then(|local| local.index),
             ..Workspace::default()
         };
@@ -667,9 +722,8 @@ fn event_loop<R: FrameSource>(
             {
                 if let Some(map) = &mut app
                     && let Some((previous, snapshot)) = updated.snapshot
-                    && Arc::ptr_eq(&map.shared_snapshot(), &previous)
                 {
-                    map.replace_snapshot(snapshot);
+                    map.apply_local_refresh(&previous, snapshot);
                 }
                 workspace.file_message = Some(updated.message);
                 workspace.edit_refresh = None;

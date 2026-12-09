@@ -7,7 +7,7 @@ use super::{
     panels::{CleanupMode, Pane},
     tree::{TreeAction, TreeWidget},
     types::TypeIntent,
-    widgets::{EntryList, Overlay, cell_rect},
+    widgets::{Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
 
@@ -141,8 +141,8 @@ impl<R: FrameSource> MapApp<'_, R> {
         area: Rect,
         aspect: f64,
     ) -> Result<Outcome, FrameError> {
+        let page = self.body_height(area).max(1);
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
-            let page = super::widgets::body_height(area).max(1);
             match action {
                 Action::Escape | Action::Details => {
                     self.overlay = None;
@@ -192,6 +192,9 @@ impl<R: FrameSource> MapApp<'_, R> {
                 });
             }
             Action::Details => self.inspect(),
+            Action::PreviousRoot | Action::NextRoot => {
+                self.switch_local_root(action == Action::NextRoot)
+            }
             Action::ToggleAge => {
                 use crate::map::AgeSource;
                 self.options.age_source = match self.options.age_source {
@@ -278,13 +281,19 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::PermanentlyDeleteSelection => {
                 return Ok(self.review_marks(CleanupMode::Permanent));
             }
-            Action::Parent | Action::Escape => {
-                if !self.state.back(&self.snapshot) {
+            Action::Parent | Action::Escape | Action::HistoryBack => {
+                if !self.state.history_back() && !self.state.back(&self.snapshot) {
                     return Ok(if action == Action::Escape {
                         Outcome::Quit
                     } else {
                         Outcome::Wait
                     });
+                }
+                self.reset_input();
+            }
+            Action::HistoryForward => {
+                if !self.state.history_forward() {
+                    return Ok(Outcome::Wait);
                 }
                 self.reset_input();
             }
@@ -331,9 +340,9 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     fn list_action(&mut self, action: Action, area: Rect) -> Outcome {
+        let page = usize::from(self.body_height(area).saturating_sub(1)).max(1);
         let list = self.list.as_mut().unwrap();
         let last = list.entries.len().saturating_sub(1);
-        let page = usize::from(super::widgets::body_height(area).saturating_sub(1)).max(1);
         match action {
             Action::Parent | Action::Escape => self.close_list(),
             Action::Move(Direction::Up) => list.focus = list.focus.saturating_sub(1),
@@ -390,11 +399,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 let Some(entries) = self.group_members(target) else {
                     return Outcome::Wait;
                 };
-                self.list = Some(EntryList {
-                    title: "Other items",
-                    entries,
-                    focus: 0,
-                });
+                self.open_group_page(target, entries);
             }
             _ => return Outcome::Wait,
         }

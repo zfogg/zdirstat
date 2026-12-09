@@ -190,12 +190,12 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
 #[test]
 fn upper_panes_leave_right_details_and_map_aligned_at_wide_sizes() {
     let mut panels = Panels::default();
-    let without = Regions::new(WIDE, panels);
+    let without = Regions::new(WIDE, panels, false, false);
     panels.toggle(Pane::Tree);
-    let tree_only = Regions::new(WIDE, panels);
+    let tree_only = Regions::new(WIDE, panels, false, false);
     assert_eq!(tree_only.tree.width, WIDE.width);
     panels.toggle(Pane::Types);
-    let wide = Regions::new(WIDE, panels);
+    let wide = Regions::new(WIDE, panels, false, false);
     assert!(wide.tree.width > wide.types.width);
     assert_eq!(wide.tree.bottom(), wide.map.top());
     assert_eq!(wide.types.bottom(), wide.details.top());
@@ -203,13 +203,13 @@ fn upper_panes_leave_right_details_and_map_aligned_at_wide_sizes() {
     assert!(wide.map.right() < wide.details.left());
     panels.toggle(Pane::Tree);
     panels.toggle(Pane::Types);
-    let hidden = Regions::new(WIDE, panels);
+    let hidden = Regions::new(WIDE, panels, false, false);
     assert_eq!(hidden.map, without.map);
     assert_eq!(hidden.details, without.details);
 
     panels.toggle(Pane::Tree);
     panels.toggle(Pane::Types);
-    let narrow = Regions::new(Rect::new(0, 0, 40, 12), panels);
+    let narrow = Regions::new(Rect::new(0, 0, 40, 12), panels, false, false);
     assert_eq!(narrow.types.width, 40);
     assert!(narrow.tree.is_empty());
     assert_eq!(narrow.map.top(), narrow.types.bottom());
@@ -380,7 +380,7 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
         if inspect {
             key_in(&mut app, area, KeyCode::Char('d'), KeyModifiers::NONE);
         }
-        let regions = Regions::new(area, app.panels);
+        let regions = app.regions(area);
         let column = if inspect { 0 } else { regions.details.x };
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
         terminal
@@ -396,8 +396,8 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
                     .to_owned()
             })
             .collect();
-        assert_eq!(rows[0], "App: 2.0 KiB");
-        assert!(rows[1].starts_with("Alloc: "));
+        assert!(rows[0].starts_with("Alloc: "));
+        assert_eq!(rows[1], "App: 2.0 KiB");
         assert_eq!(
             &rows[3..13],
             [
@@ -414,4 +414,46 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
             ],
         );
     }
+}
+
+#[test]
+fn an_edit_refresh_updates_an_inactive_root_without_losing_its_cursor() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = fs::canonicalize(temp.path()).unwrap();
+    let roots = [parent.join("first"), parent.join("second")];
+    for directory in &roots {
+        fs::create_dir(directory).unwrap();
+        fs::write(directory.join("same.txt"), b"old").unwrap();
+    }
+    let scan = |root: &Path, previous: Option<&Snapshot>| {
+        NativeSnapshotProvider
+            .scan(root, previous, |_| ControlFlow::Continue(()))
+            .unwrap()
+    };
+    let snapshots = roots.each_ref().map(|root| scan(root, None));
+    let mut app = MapApp::from_roots(
+        &snapshots,
+        Options::default(),
+        TerminalMapSource::new(TerminalPalette {
+            theme: PaletteTheme::Dark,
+            depth: ColorDepth::Monochrome,
+        }),
+    )
+    .unwrap();
+    let previous = app.shared_snapshot();
+    let first = id(&previous, &roots[0].join("same.txt"));
+    app.select(TileId::Entry(first));
+    app.switch_local_root(true);
+    assert_eq!(app.snapshot.root().path, roots[1]);
+    fs::write(roots[0].join("same.txt"), b"updated while inactive").unwrap();
+    let refreshed = Arc::new(scan(&roots[0], Some(&previous)));
+    app.apply_local_refresh(&previous, refreshed);
+    assert_eq!(app.snapshot.root().path, roots[1]);
+    app.switch_local_root(false);
+    assert_eq!(app.state().selection(), Some(TileId::Entry(first)));
+    assert_eq!(
+        app.snapshot.entry(first).unwrap().observed_bytes.apparent,
+        Bytes::Known(22)
+    );
+    assert_eq!(app.snapshot.root().path, roots[0]);
 }

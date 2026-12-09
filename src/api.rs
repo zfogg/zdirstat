@@ -214,6 +214,9 @@ pub enum Query {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PageFilter {
     All,
+    Children {
+        directory: EntryId,
+    },
     NoExtension,
     Extension {
         /// Native suffix without the leading dot.

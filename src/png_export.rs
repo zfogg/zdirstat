@@ -6,7 +6,7 @@
 mod path_label;
 mod raster;
 
-use std::{fmt, io, path::Path};
+use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
     map::{AgeBand, AgeSource, Layout, LayoutRect, StyleRole, TileId},
@@ -163,7 +163,13 @@ pub fn encode_png(
     let muted = color(StyleRole::Muted).ink;
     let rule = color(StyleRole::Rule).ink;
     let panel = color(StyleRole::Panel);
-    let root_path = PathLabel::new(snapshot.display_path(root).as_os_str());
+    let root_display = snapshot.display_path(root);
+    let root_path = PathLabel::new(root_display.as_os_str());
+    let root_title = if root_display.is_absolute() {
+        PathLabel::new(root_display.file_name().unwrap_or(root_display.as_os_str()))
+    } else {
+        PathLabel::new(root_display.as_os_str())
+    };
     let archive = snapshot.archive();
     let metric = match layout.metric {
         ByteMetric::Apparent if archive.is_some() => ARCHIVE_METRIC_LABEL,
@@ -178,12 +184,30 @@ pub fn encode_png(
         "{metric}{fallback} / {}",
         byte_label(root.subtree_bytes.get(layout.metric))
     );
+    let displayed_total = format!(
+        "{metric}{fallback} / {}",
+        crate::display::bytes(root.subtree_bytes.get(layout.metric))
+    );
     let coverage = format!("Coverage: {}", root.coverage.as_str());
     let snapshot_time = snapshot.times().format_reference_utc();
     let missing = layout.entries_without_bytes(snapshot).count();
 
-    canvas.path_text(margin, 11 * scale, 2 * scale, map.width(), text, &root_path);
-    canvas.text(margin, 33 * scale, scale, map.width(), text, &total);
+    canvas.path_text(
+        margin,
+        11 * scale,
+        2 * scale,
+        map.width(),
+        text,
+        &root_title,
+    );
+    canvas.text(
+        margin,
+        33 * scale,
+        scale,
+        map.width(),
+        text,
+        &displayed_total,
+    );
     let coverage_line = if let Some(archive) = archive {
         format!("{coverage} | Container {} B", archive.container_bytes())
     } else {
@@ -210,6 +234,15 @@ pub fn encode_png(
     let mut visible = false;
     let mut groups = 0;
     let mut members = 0;
+    let expanded: HashSet<_> = layout
+        .tiles
+        .iter()
+        .filter_map(|tile| match tile.id {
+            TileId::Entry(id) => snapshot.entry(id).and_then(|entry| entry.parent),
+            TileId::Group(id) => Some(id.parent),
+        })
+        .collect();
+    let mut frames = Vec::new();
     for tile in &layout.tiles {
         if matches!(tile.id, TileId::Group(_)) {
             groups += 1;
@@ -226,6 +259,39 @@ pub fn encode_png(
             continue;
         };
         canvas.fill(interior, fill);
+        if let TileId::Entry(id) = tile.id
+            && expanded.contains(&id)
+        {
+            if id != layout.root {
+                let nested = snapshot
+                    .children(id)
+                    .any(|child| expanded.contains(&child.id));
+                frames.push((rect, if nested { scale + 1 } else { 1 }));
+            }
+            continue;
+        }
+        if interior.width() >= 16 * scale
+            && interior.height() >= 12 * scale
+            && let Some(highlight) = interior.inset(2 * scale)
+        {
+            let tint = |target: u8| {
+                fill.map(|channel| ((u16::from(channel) * 9 + u16::from(target)) / 10) as u8)
+            };
+            canvas.fill(
+                Rect {
+                    bottom: highlight.top + scale,
+                    ..highlight
+                },
+                tint(255),
+            );
+            canvas.fill(
+                Rect {
+                    top: highlight.bottom - scale,
+                    ..highlight
+                },
+                tint(0),
+            );
+        }
 
         let band_height = 7 * scale;
         if interior.height() >= band_height {
@@ -265,7 +331,7 @@ pub fn encode_png(
                 canvas.text(label.left, label.top, scale, label.width(), ink, &name);
             }
         }
-        let bytes = byte_label(tile.weight);
+        let bytes = crate::display::bytes(tile.weight);
         if label.height() >= 20 * scale + band_height && text_width(&bytes, scale) <= label.width()
         {
             canvas.text(
@@ -277,6 +343,11 @@ pub fn encode_png(
                 &bytes,
             );
         }
+    }
+    // Directory frames are painted after descendants so nested sibling regions
+    // stay legible without changing the proportional geometry.
+    for (rect, thickness) in frames.into_iter().rev() {
+        canvas.outline(rect, thickness, rule);
     }
 
     if !visible {

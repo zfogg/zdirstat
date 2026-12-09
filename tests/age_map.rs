@@ -407,4 +407,13 @@ fn birth_details_distinguish_directory_metadata_and_use_fallback_bytes() {
             "{expected} missing from {screen}"
         );
     }
+    assert!(!screen.contains("UTC epoch s"));
+    for seconds in [-1, 1_794_816_000] {
+        let offset = chrono::DateTime::from_timestamp(seconds, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%:z")
+            .to_string();
+        assert!(!screen.contains(&format!(" {offset}")));
+    }
 }

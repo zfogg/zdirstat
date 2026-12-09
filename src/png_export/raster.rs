@@ -69,6 +69,34 @@ impl Canvas {
         }
     }
 
+    pub fn outline(&mut self, rect: Rect, gap: u32, ink: Rgb) {
+        let Some(inner) = rect.inset(gap) else { return };
+        for edge in [
+            Rect {
+                bottom: inner.top,
+                ..rect
+            },
+            Rect {
+                top: inner.bottom,
+                ..rect
+            },
+            Rect {
+                top: inner.top,
+                bottom: inner.bottom,
+                right: inner.left,
+                ..rect
+            },
+            Rect {
+                top: inner.top,
+                bottom: inner.bottom,
+                left: inner.right,
+                ..rect
+            },
+        ] {
+            self.fill(edge, ink);
+        }
+    }
+
     pub fn pattern(&mut self, rect: Rect, band: AgeBand, scale: u32, ink: Rgb) {
         for y in rect.top..rect.bottom {
             for x in rect.left..rect.right {

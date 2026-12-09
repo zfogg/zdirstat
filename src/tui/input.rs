@@ -75,6 +75,10 @@ pub enum Action {
     ToggleAge,
     Details,
     Parent,
+    HistoryBack,
+    HistoryForward,
+    PreviousRoot,
+    NextRoot,
     Pan(Direction),
     ZoomIn,
     ZoomOut,
@@ -288,6 +292,10 @@ const CLEANUP_CONFIRM: &[Binding] = &[
     binding!(ChooseNo, "Select No", "n / Right" => [key(Char('n')), key(KeyCode::Right)]),
     binding!(ToggleConfirmation, "Switch Yes / No", "Tab" => [key(Tab)]),
 ];
+const ROOTS: &[Binding] = &[
+    binding!(PreviousRoot, "Previous scan root", "[" => [key(Char('['))]),
+    binding!(NextRoot, "Next scan root", "]" => [key(Char(']'))]),
+];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -295,7 +303,9 @@ const MAP: &[Binding] = &[
     binding!(Pan(Right), "Pan right", "Shift+Right" => [shift(KeyCode::Right)]),
     binding!(Pan(Up), "Pan up", "Shift+Up" => [shift(KeyCode::Up)]),
     binding!(Pan(Down), "Pan down", "Shift+Down" => [shift(KeyCode::Down)]),
-    binding!(Parent, "Parent directory", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('['))]),
+    binding!(Parent, "Previous map page", "Backspace / Ctrl+[" => [key(KeyCode::Backspace), ctrl(Char('[')), ctrl(KeyCode::Esc)]),
+    // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
+    binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
     binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
     REVIEW_MARKS,
@@ -355,6 +365,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
             (Group::Map, &[EDIT_SELECTED, OPEN_NATIVE]),
+            (Group::Map, ROOTS),
             (Group::Navigation, PANELS),
             (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
@@ -396,6 +407,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
                 Group::Global,
                 &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
             ),
+            (Group::Map, ROOTS),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
@@ -481,6 +493,7 @@ pub struct Input {
     types: bool,
     workspace: bool,
     indexed: bool,
+    multiple_roots: bool,
 }
 
 impl Input {
@@ -523,16 +536,18 @@ impl Input {
         &self,
         context: Context,
     ) -> impl Iterator<Item = (Group, &'static Binding)> + use<> {
-        let (vim, config, types, workspace, indexed) = (
+        let (vim, config, types, workspace, indexed, multiple_roots) = (
             self.vim,
             self.config,
             self.types,
             self.workspace,
             self.indexed,
+            self.multiple_roots,
         );
         bindings(context, vim).filter(move |(_, row)| match row.action {
             Config => config,
             ToggleTypes => types,
+            PreviousRoot | NextRoot => multiple_roots,
             FocusPane(_) => vim,
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
@@ -541,6 +556,10 @@ impl Input {
             }
             _ => true,
         })
+    }
+
+    pub(super) fn set_multiple_roots(&mut self, available: bool) {
+        self.multiple_roots = available;
     }
 
     /// Clear transient input when a widget loses focus, including switches

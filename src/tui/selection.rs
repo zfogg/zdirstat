@@ -3,20 +3,30 @@ use std::collections::HashSet;
 use crate::{
     accounting::{incomplete, sum},
     cleanup::CleanupSelection,
-    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot},
+    snapshot::{ByteMetric, ByteSizes, Bytes, Counts, Coverage, EntryId, EntryKind, Snapshot},
     util::format::{ByteUnits, format_pretty_bytes},
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct SelectionSummary {
-    files: usize,
-    directories: usize,
-    other: usize,
+    files: u64,
+    directories: u64,
+    other: u64,
     unresolved: usize,
     sizes: ByteSizes,
 }
 
 impl SelectionSummary {
+    pub(super) fn from_counts(counts: Counts, sizes: ByteSizes) -> Self {
+        Self {
+            files: counts.files,
+            directories: counts.directories,
+            other: 0,
+            unresolved: 0,
+            sizes,
+        }
+    }
+
     pub fn new(
         snapshot: &Snapshot,
         selection: &CleanupSelection,
@@ -65,9 +75,9 @@ impl SelectionSummary {
             incomplete(sizes)
         };
         Some(Self {
-            files,
-            directories,
-            other: marks.len() - files - directories,
+            files: files as u64,
+            directories: directories as u64,
+            other: (marks.len() - files - directories) as u64,
             unresolved,
             sizes,
         })

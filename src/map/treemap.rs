@@ -28,12 +28,14 @@ impl fmt::Display for LayoutError {
 
 impl Error for LayoutError {}
 
-/// Weighted binary partitioning along the longer physical axis.
+/// Proportional rows packed in physical display coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct Treemap {
     min_width: f64,
     min_height: f64,
     age_source: AgeSource,
+    recursive: bool,
+    limit: usize,
 }
 
 impl Default for Treemap {
@@ -42,6 +44,8 @@ impl Default for Treemap {
             min_width: 1.0,
             min_height: 1.0,
             age_source: AgeSource::default(),
+            recursive: true,
+            limit: usize::MAX,
         }
     }
 }
@@ -53,7 +57,7 @@ impl Treemap {
         Self {
             min_width: f64::from(width),
             min_height: f64::from(height),
-            age_source: AgeSource::default(),
+            ..Self::default()
         }
     }
 
@@ -61,8 +65,14 @@ impl Treemap {
         Self {
             min_width,
             min_height,
-            age_source: AgeSource::default(),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn one_level(mut self) -> Self {
+        self.recursive = false;
+        self.limit = 18;
+        self
     }
 
     pub fn with_age_source(mut self, source: AgeSource) -> Self {
@@ -316,33 +326,81 @@ struct Part {
     members: Vec<EntryId>,
 }
 
-fn split(parts: &[Part], rect: LayoutRect, total: u128, output: &mut Vec<LayoutRect>) {
-    if parts.len() == 1 {
-        output.push(rect);
-        return;
-    }
-    let mut left = parts[0].area_weight;
-    let mut at = 1;
-    for part in &parts[1..parts.len() - 1] {
-        let next = left + part.area_weight;
-        if next.abs_diff(total - next) >= left.abs_diff(total - left) {
-            break;
+fn pack(mut parts: &[Part], mut rect: LayoutRect, mut total: u128) -> Vec<LayoutRect> {
+    let mut output = Vec::with_capacity(parts.len());
+    while let Some(first) = parts.first() {
+        let vertical = rect.width() >= rect.height();
+        let (run, depth) = if vertical {
+            (rect.height(), rect.width())
+        } else {
+            (rect.width(), rect.height())
+        };
+        // The row consumes its exact weight fraction on the long axis.
+        // Choose the row length that keeps its worst rectangle closest to square.
+        let worst = |weight: u128, smallest: u128| {
+            let thickness = depth * (weight as f64 / total as f64);
+            let longest = run * (first.area_weight as f64 / weight as f64);
+            let shortest = run * (smallest as f64 / weight as f64);
+            (longest / thickness).max(thickness / shortest)
+        };
+        let mut weight = first.area_weight;
+        let mut end = 1;
+        let mut score = worst(weight, weight);
+        for part in &parts[1..] {
+            let next = weight + part.area_weight;
+            let next_score = worst(next, part.area_weight);
+            if next_score > score {
+                break;
+            }
+            score = next_score;
+            weight = next;
+            end += 1;
         }
-        at += 1;
-        left = next;
+        let thickness = depth * (weight as f64 / total as f64);
+        let edge = if weight == total {
+            if vertical { rect.right } else { rect.bottom }
+        } else if vertical {
+            (rect.left + thickness).min(rect.right)
+        } else {
+            (rect.top + thickness).min(rect.bottom)
+        };
+        let mut start = if vertical { rect.top } else { rect.left };
+        let start_of_run = start;
+        let mut used = 0;
+        for part in &parts[..end] {
+            used += part.area_weight;
+            let end_of_run = if vertical { rect.bottom } else { rect.right };
+            let stop = if used == weight {
+                end_of_run
+            } else {
+                (start_of_run + run * (used as f64 / weight as f64)).min(end_of_run)
+            };
+            output.push(if vertical {
+                LayoutRect {
+                    left: rect.left,
+                    right: edge,
+                    top: start,
+                    bottom: stop,
+                }
+            } else {
+                LayoutRect {
+                    left: start,
+                    right: stop,
+                    top: rect.top,
+                    bottom: edge,
+                }
+            });
+            start = stop;
+        }
+        if vertical {
+            rect.left = edge;
+        } else {
+            rect.top = edge;
+        }
+        total -= weight;
+        parts = &parts[end..];
     }
-    let fraction = left as f64 / total as f64;
-    let mut first = rect;
-    let mut second = rect;
-    if rect.width() >= rect.height() {
-        first.right = rect.left + rect.width() * fraction;
-        second.left = first.right;
-    } else {
-        first.bottom = rect.top + rect.height() * fraction;
-        second.top = first.bottom;
-    }
-    split(&parts[..at], first, left, output);
-    split(&parts[at..], second, total - left, output);
+    output
 }
 
 struct Siblings<'a> {
@@ -401,11 +459,11 @@ impl Treemap {
     fn partition(
         self,
         parent: &Entry,
-        snapshot: &Snapshot,
+        mut entries: Vec<&Entry>,
         metric: ByteMetric,
         rect: LayoutRect,
+        parent_weight: u64,
     ) -> Vec<(Part, LayoutRect)> {
-        let mut entries: Vec<_> = snapshot.children(parent.id).collect();
         if entries.is_empty() {
             return Vec::new();
         }
@@ -422,7 +480,6 @@ impl Treemap {
         if child_total == 0 {
             return Vec::new();
         }
-        let parent_weight = amount(parent.subtree_bytes.get(metric));
         let overhead = parent_weight.saturating_sub(child_total.try_into().unwrap_or(u64::MAX));
         let total = child_total + u128::from(overhead);
         let min_area = self.min_width * self.min_height;
@@ -435,7 +492,7 @@ impl Treemap {
                 weight > 0 && weight as f64 / total as f64 * canvas_area >= min_area
             })
             .count()
-            .max(1);
+            .clamp(1, self.limit);
         let siblings = Siblings {
             parent: parent.id,
             entries,
@@ -443,16 +500,23 @@ impl Treemap {
             overhead,
         };
         loop {
-            let parts = siblings.parts(standalone);
-            let mut rectangles = Vec::with_capacity(parts.len());
-            split(&parts, rect, total, &mut rectangles);
-            let failed = rectangles[..standalone]
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find(|(_, rect)| !self.fits(**rect));
+            let mut parts = siblings.parts(standalone);
+            parts.sort_by_key(|part| std::cmp::Reverse(part.area_weight));
+            let rectangles = pack(&parts, rect, total);
+            let failed = parts.iter().zip(&rectangles).find_map(|(part, rect)| {
+                let Some(TileId::Entry(id)) = part.id else {
+                    return None;
+                };
+                if self.fits(*rect) {
+                    return None;
+                }
+                siblings.entries[..standalone]
+                    .iter()
+                    .position(|entry| entry.id == id)
+                    .filter(|index| *index > 0)
+            });
             match failed {
-                Some((index, _)) => standalone = index,
+                Some(index) => standalone = index,
                 None => return parts.into_iter().zip(rectangles).collect(),
             }
         }
@@ -463,6 +527,17 @@ impl MapLayout for Treemap {
     type Error = LayoutError;
 
     fn layout(&self, snapshot: &Snapshot, request: LayoutRequest) -> Result<Layout, LayoutError> {
+        self.layout_members(snapshot, request, None)
+    }
+}
+
+impl Treemap {
+    pub(crate) fn layout_members(
+        &self,
+        snapshot: &Snapshot,
+        request: LayoutRequest,
+        members: Option<&[EntryId]>,
+    ) -> Result<Layout, LayoutError> {
         let bounds = request.bounds;
         if ![
             bounds.left,
@@ -491,7 +566,16 @@ impl MapLayout for Treemap {
             bounds,
             tiles: Vec::new(),
         };
-        let weight = root.subtree_bytes.get(metric);
+        let roots = members.map(|ids| {
+            ids.iter()
+                .filter_map(|id| snapshot.entry(*id))
+                .filter(|entry| entry.parent == Some(root.id))
+                .collect::<Vec<_>>()
+        });
+        let weight = roots.as_ref().map_or_else(
+            || root.subtree_bytes.get(metric),
+            |entries| sum_bytes(entries.iter().map(|entry| entry.subtree_bytes.get(metric))),
+        );
         if bounds.width() == 0.0 || bounds.height() == 0.0 || amount(weight) == 0 {
             return Ok(layout);
         }
@@ -506,10 +590,23 @@ impl MapLayout for Treemap {
         }];
         while let Some(tile) = pending.pop() {
             if let TileId::Entry(id) = tile.id
-                && self.fits(tile.rect)
+                && (id == root.id || self.recursive)
+                && (self.fits(tile.rect) || !self.recursive)
             {
-                let parts =
-                    self.partition(snapshot.entry(id).unwrap(), snapshot, metric, tile.rect);
+                let entries = if id == root.id {
+                    roots
+                        .clone()
+                        .unwrap_or_else(|| snapshot.children(id).collect())
+                } else {
+                    snapshot.children(id).collect()
+                };
+                let parts = self.partition(
+                    snapshot.entry(id).unwrap(),
+                    entries,
+                    metric,
+                    tile.rect,
+                    amount(tile.weight),
+                );
                 // An unbranched nested directory remains a single tile at this scale.
                 if id == root.id || parts.len() > 1 {
                     pending.extend(parts.into_iter().rev().filter_map(|(part, rect)| {

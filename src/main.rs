@@ -84,6 +84,14 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires_all(["tui", "indexed"])
                 .help("Allow editing and desktop opening for verified files under the local indexed root"),
+            Arg::new("root")
+                .long("root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires("tui")
+                .conflicts_with_all(["path", "scan", "indexed", "volumes", "view", "candidates"])
+                .help("Open a local root in the map (repeatable; switch roots with [ and ])"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -360,14 +368,16 @@ fn render_inner(
 ) -> Result<Option<u64>, FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
-        let layout = Treemap::default().with_age_source(age_source).layout(
-            snapshot,
-            LayoutRequest {
-                root,
-                metric,
-                bounds: options.map_bounds(),
-            },
-        )?;
+        let layout = Treemap::with_minimum_footprint(48, 30)
+            .with_age_source(age_source)
+            .layout(
+                snapshot,
+                LayoutRequest {
+                    root,
+                    metric,
+                    bounds: options.map_bounds(),
+                },
+            )?;
         write_png_file(path, snapshot, &layout, options, |role| {
             let style = appearance.theme.png_style(role);
             if appearance.color == ColorChoice::Never {
@@ -650,6 +660,38 @@ fn dispatch(
         .get_one::<std::num::NonZeroU16>("fps")
         .copied()
         .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
+    if let Some(roots) = options.get_many::<PathBuf>("root") {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let mut snapshots = Vec::new();
+            for path in roots {
+                let snapshot = local_input::open(path)?;
+                report_scan(&snapshot, appearance);
+                let native = snapshot.display_path(snapshot.root());
+                if !snapshots
+                    .iter()
+                    .any(|other: &Snapshot| other.display_path(other.root()) == native)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+            let reconcile = options
+                .get_flag("refresh-index")
+                .then(|| api_cli::client(&config, options))
+                .transpose()?;
+            tui::run_roots_configured_at(
+                &snapshots,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                reconcile,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.contains_id("view") {
         return finish(
             query_cli::run(options, map_options, output_palette, fps),
