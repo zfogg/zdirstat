@@ -225,9 +225,12 @@ require_install() {
 
 wait_stopped() {
     attempt=0
-    while ! "$executable" daemon stopped --data-dir "$data" 2>/dev/null; do
+    # launchd can still list the old job while bootout is finishing. Wait for
+    # the job to disappear as well as for the daemon to release its index.
+    while { [ "$backend" = launchctl ] && launchctl print "$domain/$label" >/dev/null 2>&1; } ||
+        ! "$executable" daemon stopped --data-dir "$data" 2>/dev/null; do
         attempt=$((attempt + 1))
-        [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to release its index. See $logs."
+        [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to stop and release its index. See $logs."
         sleep 1
     done
 }

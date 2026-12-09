@@ -442,7 +442,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let name = matches.get_one::<String>("service-name").unwrap();
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
+    let parent = zdirstat::telemetry::Context::current();
     service::supervise(scm_name, move |shutdown| {
+        let _parent = parent.attach();
         fs::create_dir_all(&data)?;
         #[cfg(windows)]
         let _log = service::redirect_logs(&data)?;
