@@ -65,11 +65,16 @@ impl IndexedReviewRow {
     pub fn docker(mark: FrozenDockerMark) -> Self {
         let detail = if mark.candidate {
             format!(
-                "{}; eligible in permanent mode; Trash unavailable",
-                mark.reason
+                "{}; eligible in permanent mode; Trash unavailable; standalone estimate {} B",
+                mark.reason,
+                bytes(mark.estimate)
             )
         } else {
-            format!("{}; eligibility not established", mark.reason)
+            format!(
+                "{}; eligibility not established; standalone estimate {} B",
+                mark.reason,
+                bytes(mark.estimate)
+            )
         };
         Self {
             id: EntryId(mark.position),
@@ -815,10 +820,12 @@ impl IndexedCleanupReview {
         if area.height == 1 {
             return;
         }
-        let mut lines = vec![Line::raw(format!(
-            "Estimated reclaim {} B",
-            bytes(self.estimate)
-        ))];
+        let label = if self.mixed {
+            "Estimated filesystem reclaim"
+        } else {
+            "Estimated reclaim"
+        };
+        let mut lines = vec![Line::raw(format!("{label} {} B", bytes(self.estimate)))];
         lines.push(Line::raw(format!("{} targets", self.target_count)));
         if self.mode == CleanupMode::Trash && area.height >= 7 {
             lines.push(Line::raw("Space is freed after Trash is emptied"));
@@ -1009,6 +1016,24 @@ mod tests {
             IndexedReviewEvent::Redraw
         );
         assert!(!screen(&review).contains("[No]"));
+    }
+
+    #[test]
+    fn mixed_review_labels_filesystem_total_and_docker_estimate() {
+        use crate::docker::DockerObject;
+        let row = IndexedReviewRow::docker(FrozenDockerMark {
+            position: 0,
+            object: DockerObject::dangling_test_image("fixture").object_ref,
+            reason: "DanglingImage".into(),
+            candidate: true,
+            estimate: Bytes::Known(42),
+        });
+        assert!(row.detail.unwrap().contains("standalone estimate 42 B"));
+        let mut review =
+            IndexedCleanupReview::new(Revision(7), CleanupMode::Trash, Bytes::Known(9), None, 1, 1)
+                .unwrap();
+        review.mixed = true;
+        assert!(screen(&review).contains("Estimated filesystem reclaim 9 B"));
     }
 
     #[test]
