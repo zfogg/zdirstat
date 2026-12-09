@@ -444,7 +444,11 @@ impl TreeState {
         if !self.query.text.is_empty() {
             self.cursor
                 .expanded
-                .extend(self.search_context.iter().copied());
+                .extend(self.search_context.iter().copied().filter(|&id| {
+                    snapshot
+                        .entry(id)
+                        .is_some_and(|entry| entry.kind == EntryKind::Directory)
+                }));
         }
         self.rebuild(snapshot);
         if let Some(&id) = self.matches.first() {
