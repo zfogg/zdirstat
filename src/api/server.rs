@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -12,7 +12,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Query as Parameters, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, MatchedPath, Query as Parameters, Request, State, WebSocketUpgrade,
         rejection::JsonRejection,
         ws::{Message, WebSocket},
     },
@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use opentelemetry::trace::FutureExt;
 use serde::Deserialize;
 use tokio::{
     sync::{Semaphore, watch},
@@ -35,7 +36,9 @@ use super::{
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
+    operation_metrics::{Count, Distribution, InFlight, Level, Size},
     query as report,
+    telemetry::{self, Context, KeyValue, Severity},
     utils::batcher::MIN_BATCH_INTERVAL,
 };
 
@@ -43,9 +46,20 @@ const REPLAY_LIMIT: u64 = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UNACKED: usize = 8;
+const MAX_CLIENTS: usize = 32;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
+static RESPONSES: Count = Count::new("zdirstat.http.server.responses", "{response}");
+static READER_WAIT: Distribution = Distribution::seconds("zdirstat.http.reader.wait");
+static STREAM_CLIENTS: InFlight = InFlight::new("zdirstat.stream.clients", "{connection}");
+static STREAM_DELIVERIES: Count = Count::new("zdirstat.stream.deliveries", "{message}");
+static STREAM_BYTES: Size = Size::new("zdirstat.stream.message.size", "By");
+static STREAM_LAG: Size = Size::new("zdirstat.stream.lag", "{revision}");
+static CURRENT_LAG: Level = Level::new("zdirstat.stream.lag.current", "{revision}");
+static STREAM_ACK_DELAY: Distribution = Distribution::seconds("zdirstat.stream.ack.duration");
+static STREAM_GAPS: Count = Count::new("zdirstat.stream.resnapshots", "{request}");
+static STREAM_DISCONNECTS: Count = Count::new("zdirstat.stream.disconnects", "{connection}");
 
 #[derive(Clone)]
 pub struct Api {
@@ -59,6 +73,7 @@ struct Shared {
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
+    stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
     #[cfg(test)]
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
@@ -78,7 +93,8 @@ impl Api {
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
                 shutdown: watch::channel(false).0,
-                streams: Arc::new(Semaphore::new(32)),
+                streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
+                stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
                 #[cfg(test)]
                 search_probe: std::sync::Mutex::default(),
@@ -127,7 +143,7 @@ impl Api {
     }
 
     pub(super) fn routes(&self, token: Option<Token>) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
@@ -139,7 +155,14 @@ impl Api {
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
             .layer(DefaultBodyLimit::max(128 * 1024))
-            .layer(middleware::from_fn_with_state(token, require_token))
+            .layer(middleware::from_fn_with_state(token, require_token));
+        if let Some(tracer) = telemetry::axum_tracer() {
+            router.layer(middleware::from_fn(observe_response)).layer(
+                middleware::from_fn_with_state(tracer, gotel::tracers::axum::trace),
+            )
+        } else {
+            router
+        }
     }
 
     async fn read<T: Send + 'static>(
@@ -147,6 +170,8 @@ impl Api {
         operation: impl FnOnce(Read) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         let index = self.inner.index.clone();
+        let started = telemetry::enabled().then(Instant::now);
+        let context = Context::current();
         let permit = self
             .inner
             .readers
@@ -154,13 +179,37 @@ impl Api {
             .acquire_owned()
             .await
             .map_err(|_| Failure::Internal)?;
+        if let Some(started) = started {
+            READER_WAIT.record(started.elapsed().as_secs_f64(), &[]);
+        }
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _attached = context.attach();
             operation(index.read()?)
         })
         .await
         .map_err(|_| Failure::Internal)?
     }
+}
+
+async fn observe_response(request: Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
+    let response = next.run(request).await;
+    RESPONSES.add(
+        1,
+        &[
+            KeyValue::new("http.route", route),
+            KeyValue::new(
+                "http.response.status_code",
+                i64::from(response.status().as_u16()),
+            ),
+        ],
+    );
+    response
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -537,17 +586,27 @@ async fn upgrade(
     let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let parent = Context::current();
     ws.max_message_size(1024)
         .max_frame_size(1024)
         .max_write_buffer_size(MAX_STREAM_MESSAGE + 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            if let Err(error) = stream(socket, api, Revision(after)).await {
+            let _client = STREAM_CLIENTS.enter();
+            let operation = telemetry::operation_with_parent("stream.session", &parent);
+            let result = stream(socket, api, Revision(after))
+                .with_context(operation.context().clone())
+                .await;
+            if let Err(error) = &result {
                 // A failed peer write or close is recoverable via the durable journal.
                 if matches!(error, StreamError::Read(_)) {
                     eprintln!("zdirstat API stream: {error}");
                 }
+                if matches!(error, StreamError::Transport) {
+                    STREAM_DISCONNECTS.add(1, &[KeyValue::new("stream.reason", "transport")]);
+                }
             }
+            operation.finish_result(&result);
         })
 }
 
@@ -577,8 +636,61 @@ async fn resnapshot(
     watermark: Revision,
     reason: Gap,
 ) -> Result<(), StreamError> {
-    event(socket, StreamEvent::Resnapshot { watermark, reason }).await?;
-    send(socket, Message::Close(None)).await
+    let reason_label = match reason {
+        Gap::Ahead => "ahead",
+        Gap::Missing => "missing",
+        Gap::ReplayLimit => "replay_limit",
+        Gap::OversizedCommit => "oversized_commit",
+    };
+    let attributes = [KeyValue::new("stream.reason", reason_label)];
+    let operation = telemetry::operation_with_attributes("stream.resnapshot", &attributes);
+    let result = async {
+        event(socket, StreamEvent::Resnapshot { watermark, reason }).await?;
+        STREAM_GAPS.add(1, &attributes);
+        send(socket, Message::Close(None)).await
+    }
+    .with_context(operation.context().clone())
+    .await;
+    operation.finish_result(&result);
+    result
+}
+
+/// Internal slots are bounded by the existing stream permit count. The gauge
+/// exports only the maximum across clients and contains no client identity.
+struct LagSlot<'a> {
+    slots: &'a Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
+    index: usize,
+}
+
+impl<'a> LagSlot<'a> {
+    fn new(slots: &'a Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>) -> Option<Self> {
+        if !telemetry::enabled() {
+            return None;
+        }
+        let mut states = slots.lock().unwrap();
+        let index = states
+            .iter()
+            .position(Option::is_none)
+            .expect("each stream lag slot is reserved under a stream permit");
+        states[index] = Some((0, 0));
+        Some(Self { slots, index })
+    }
+
+    fn record(&self, state: Option<(u64, u64)>) {
+        let mut states = self.slots.lock().unwrap();
+        states[self.index] = state;
+        let (replay, ack) = states.iter().flatten().fold((0, 0), |current, lag| {
+            (current.0.max(lag.0), current.1.max(lag.1))
+        });
+        CURRENT_LAG.record(replay, &[KeyValue::new("stream.stage", "replay")]);
+        CURRENT_LAG.record(ack, &[KeyValue::new("stream.stage", "ack")]);
+    }
+}
+
+impl Drop for LagSlot<'_> {
+    fn drop(&mut self) {
+        self.record(None);
+    }
 }
 
 struct CommitFrame(Vec<u8>);
@@ -631,6 +743,7 @@ fn read_commit_frame(
 }
 
 async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result<(), StreamError> {
+    let lag = LagSlot::new(&api.inner.stream_lags);
     let mut published = api.inner.published.subscribe();
     let mut progress = api.inner.progress.subscribe();
     let mut shutdown = api.inner.shutdown.subscribe();
@@ -646,9 +759,18 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
     let mut awaiting_pong = false;
     let mut unacked = VecDeque::<(Revision, usize, Instant)>::new();
     let mut unacked_bytes = 0;
+    let mut last_ack = cursor;
+    let mut last_lag = None;
 
     loop {
         let available = *published.borrow_and_update();
+        if let Some(lag) = &lag {
+            let current = Some((available.0.saturating_sub(cursor.0), cursor.0 - last_ack.0));
+            if current != last_lag {
+                lag.record(current);
+                last_lag = current;
+            }
+        }
         if *shutdown.borrow() {
             return send(&mut socket, Message::Close(None)).await;
         }
@@ -661,6 +783,7 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
             _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD => {
+                STREAM_LAG.record(available.0 - cursor.0, &[KeyValue::new("stream.stage", "replay")]);
                 let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
                 let json = match frame {
                     Ok(json) => json,
@@ -668,6 +791,9 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                 };
                 let size = json.len();
                 send(&mut socket, Message::Text(json.into())).await?;
+                let delivery = [KeyValue::new("stream.message", "commit")];
+                STREAM_DELIVERIES.add(1, &delivery);
+                STREAM_BYTES.record(size as u64, &delivery);
                 cursor.0 += 1;
                 unacked_bytes += size;
                 unacked.push_back((cursor, size, Instant::now() + ACK_TIMEOUT));
@@ -676,6 +802,7 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
             _ = sleep_until(next_progress), if pending_progress => {
                 let roots = progress.borrow_and_update().values().map(|progress| progress.as_ref().clone()).collect();
                 event(&mut socket, StreamEvent::Progress { roots }).await?;
+                STREAM_DELIVERIES.add(1, &[KeyValue::new("stream.message", "progress")]);
                 pending_progress = false;
                 next_progress = Instant::now() + MIN_BATCH_INTERVAL;
             }
@@ -684,10 +811,15 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                     return Err(StreamError::Transport);
                 }
                 send(&mut socket, Message::Ping(Default::default())).await?;
+                if let Some(lag) = &lag {
+                    lag.record(last_lag);
+                }
                 awaiting_pong = true;
                 ping = Instant::now() + HEARTBEAT;
             }
             _ = sleep_until(ack_deadline.unwrap_or(ping)), if ack_deadline.is_some() => {
+                STREAM_DISCONNECTS.add(1, &[KeyValue::new("stream.reason", "ack_timeout")]);
+                telemetry::event(Severity::Warn, "stream acknowledgement timeout", &[]);
                 return send(&mut socket, Message::Close(None)).await;
             }
             message = socket.recv() => match message {
@@ -698,16 +830,27 @@ async fn stream(mut socket: WebSocket, api: Api, mut cursor: Revision) -> Result
                     if ack > cursor {
                         return send(&mut socket, Message::Close(None)).await;
                     }
+                    last_ack = last_ack.max(ack);
                     while unacked.front().is_some_and(|&(revision, _, _)| revision <= ack) {
-                        let (_, bytes, _) = unacked.pop_front().expect("an acknowledged revision");
+                        let (_, bytes, deadline) = unacked.pop_front().expect("an acknowledged revision");
+                        STREAM_ACK_DELAY.record(
+                            ACK_TIMEOUT.saturating_sub(deadline.saturating_duration_since(Instant::now())).as_secs_f64(),
+                            &[],
+                        );
                         unacked_bytes -= bytes;
                     }
+                    STREAM_LAG.record(cursor.0 - ack.0, &[KeyValue::new("stream.stage", "ack")]);
                 }
                 Some(Ok(Message::Pong(_))) => awaiting_pong = false,
                 Some(Ok(Message::Ping(data))) => {
                     send(&mut socket, Message::Pong(data)).await?;
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
+                Some(Ok(Message::Close(_))) => return Ok(()),
+                Some(Err(_)) | None => {
+                    STREAM_DISCONNECTS.add(1, &[KeyValue::new("stream.reason", "peer_lost")]);
+                    telemetry::event(Severity::Warn, "stream peer lost", &[]);
+                    return Ok(());
+                }
                 Some(Ok(_)) => return send(&mut socket, Message::Close(None)).await,
             }
         }

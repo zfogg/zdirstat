@@ -16,11 +16,76 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use super::{FrameError, FrameSource, MapApp, Options, Outcome, config::ConfigView};
 use crate::{
     config::{Config, Scope},
+    operation_metrics::{Count, Distribution, measured},
     palette::TerminalPalette,
     snapshot::Snapshot,
+    telemetry::{self, KeyValue},
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+static FRAMES: Count = Count::new("zdirstat.tui.frames", "{frame}");
+static RENDER_TIME: Distribution = Distribution::seconds("zdirstat.tui.render.duration");
+static INPUT: Count = Count::new("zdirstat.tui.input.events", "{event}");
+static INPUT_TIME: Distribution = Distribution::seconds("zdirstat.tui.input.duration");
+static COALESCED: Count = Count::new("zdirstat.tui.frames.coalesced", "{frame}");
+static PANES: Count = Count::new("zdirstat.tui.panes", "{transition}");
+
+pub(super) fn render<T, E>(
+    pane: &'static str,
+    draw: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if !telemetry::enabled() {
+        return draw();
+    }
+    let started = Instant::now();
+    let result = draw();
+    let labels = [
+        KeyValue::new("tui.pane", pane),
+        KeyValue::new(
+            "operation.outcome",
+            if result.is_ok() { "success" } else { "error" },
+        ),
+    ];
+    FRAMES.add(1, &labels);
+    RENDER_TIME.record(started.elapsed().as_secs_f64(), &labels);
+    result
+}
+
+pub(super) fn event_kind(event: &Event) -> &'static str {
+    match event {
+        Event::Key(_) => "key",
+        Event::Mouse(_) => "mouse",
+        Event::Resize(..) => "resize",
+        Event::Paste(_) => "paste",
+        Event::FocusGained | Event::FocusLost => "focus",
+    }
+}
+
+pub(super) fn input<T>(pane: &'static str, kind: &'static str, handle: impl FnOnce() -> T) -> T {
+    if !telemetry::enabled() {
+        return handle();
+    }
+    let started = Instant::now();
+    let result = handle();
+    let labels = [
+        KeyValue::new("tui.pane", pane),
+        KeyValue::new("tui.event", kind),
+    ];
+    INPUT.add(1, &labels);
+    INPUT_TIME.record(started.elapsed().as_secs_f64(), &labels);
+    result
+}
+
+pub(super) fn enter_pane(pane: &'static str) {
+    PANES.add(1, &[KeyValue::new("tui.pane", pane)]);
+}
+
+fn invalidate(dirty: &mut bool, pane: &'static str) {
+    if *dirty {
+        COALESCED.add(1, &[KeyValue::new("tui.pane", pane)]);
+    }
+    *dirty = true;
+}
 
 /// Open an interactive terminal over an existing immutable snapshot.
 pub fn run(
@@ -67,7 +132,7 @@ fn run_app(
     vim: bool,
     configuration: Option<(Config, Scope, TerminalPalette)>,
 ) -> Result<(), FrameError> {
-    with_terminal("the disk map", options.mouse, |terminal| {
+    with_terminal("the disk map", "map", options.mouse, |terminal| {
         let mut app = MapApp::new(snapshot, options, renderer);
         app.set_vim(vim);
         app.set_config_available(configuration.is_some());
@@ -77,18 +142,32 @@ fn run_app(
 
 pub(super) fn with_terminal(
     view: &str,
+    pane: &'static str,
     mouse: bool,
     run: impl FnOnce(&mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other(format!("{view} requires an interactive terminal")).into());
-    }
-    let mut session = Session::default();
-    session.enter(mouse)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run(&mut terminal);
-    let restored = session.restore();
-    result.and(restored.map_err(Into::into))
+    let operation =
+        telemetry::operation_with_attributes("tui.session", &[KeyValue::new("tui.pane", pane)]);
+    let attached = operation.attach();
+    let result = (|| {
+        let (mut session, mut terminal) = measured("tui.startup", || {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::other(format!(
+                    "{view} requires an interactive terminal"
+                )));
+            }
+            let mut session = Session::default();
+            session.enter(mouse)?;
+            Ok((session, Terminal::new(CrosstermBackend::new(io::stdout()))?))
+        })?;
+        enter_pane(pane);
+        let result = run(&mut terminal);
+        let restored = session.restore();
+        result.and(restored.map_err(Into::into))
+    })();
+    drop(attached);
+    operation.finish_result(&result);
+    result
 }
 
 fn event_loop(
@@ -106,19 +185,22 @@ fn event_loop(
     let mut config_open = false;
     loop {
         let now = Instant::now();
+        let pane = if config_open { "config" } else { "map" };
         if dirty && now >= next_draw {
-            terminal.try_draw(|frame| {
-                let current = frame.area();
-                if current != area {
-                    area = current;
-                    aspect = cell_aspect(area.width, area.height);
-                }
-                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-                    view.draw(frame);
-                    Ok(())
-                } else {
-                    app.draw(frame, aspect).map_err(io::Error::other)
-                }
+            render(pane, || {
+                terminal.try_draw(|frame| {
+                    let current = frame.area();
+                    if current != area {
+                        area = current;
+                        aspect = cell_aspect(area.width, area.height);
+                    }
+                    if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                        view.draw(frame);
+                        Ok(())
+                    } else {
+                        app.draw(frame, aspect).map_err(io::Error::other)
+                    }
+                })
             })?;
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
@@ -127,24 +209,26 @@ fn event_loop(
             continue;
         }
         let event = event::read()?;
+        let kind = event_kind(&event);
         if let Event::Resize(width, height) = event {
             area = Rect::new(0, 0, width, height);
             aspect = cell_aspect(width, height);
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
-            match view.event(event) {
+            match input(pane, kind, || view.event(event)) {
                 Outcome::Quit => {
                     config_open = false;
                     app.reset_input();
-                    dirty = true;
+                    enter_pane("map");
+                    invalidate(&mut dirty, "map");
                 }
-                Outcome::Redraw => dirty = true,
+                Outcome::Redraw => invalidate(&mut dirty, pane),
                 _ => {}
             }
             app.set_vim(view.vim());
             continue;
         }
-        match app.event(event, area, aspect)? {
+        match input(pane, kind, || app.event(event, area, aspect))? {
             Outcome::Wait => {}
             Outcome::Config => {
                 if let Some((settings, scope, palette)) = &configuration {
@@ -153,10 +237,11 @@ fn event_loop(
                     });
                     config_open = true;
                     app.reset_input();
-                    dirty = true;
+                    enter_pane("config");
+                    invalidate(&mut dirty, "config");
                 }
             }
-            Outcome::Redraw => dirty = true,
+            Outcome::Redraw => invalidate(&mut dirty, pane),
             Outcome::Quit => return Ok(()),
         }
     }

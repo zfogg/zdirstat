@@ -1,0 +1,21 @@
+version: 1
+id: zdirstat-slow-scans
+name: zdirstat repeated slow scans
+query: |
+  SELECT
+    count(*) AS value
+  FROM spans
+  WHERE
+    service_name IN ('zdirstat-cli', 'zdirstat-tui', 'zdirstat-server')
+    AND regexp_matches(name, '\.scan(\.|$)')
+    AND start_ns >= epoch_ns(current_timestamp) - 600000000000
+    AND duration_ns >= 10000000000
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 2
+pending_for: 1m
+cooldown: 5m
+severity: warning
+annotations:
+  description: At least three scans taking 10 seconds or more in ten minutes.

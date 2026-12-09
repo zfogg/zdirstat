@@ -4,6 +4,8 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::LazyLock,
+    time::Instant,
 };
 
 use clap_builder::{
@@ -19,7 +21,9 @@ use zdirstat::{
     palette::{ColorChoice, ColorDepth, PngStyle, TerminalPalette, Theme},
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
+    telemetry::{self, KeyValue, Mode, Outcome, Severity},
     tui::{self, FrameError, TerminalMapSource},
+    util::env::Environment,
     volumes,
 };
 
@@ -196,6 +200,14 @@ enum Output<'a> {
 }
 
 impl<'a> Output<'a> {
+    fn format(&self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Text(_) => "text",
+            Self::Png(..) => "png",
+        }
+    }
+
     fn resolve(args: &'a ArgMatches, metric: ByteMetric) -> Result<Self, String> {
         let path = args.get_one::<PathBuf>("output-file").map(PathBuf::as_path);
         let format = args.get_one::<String>("format").map(String::as_str);
@@ -299,6 +311,34 @@ fn render(
     glyphs: Glyphs,
     appearance: Appearance,
 ) -> Result<(), FrameError> {
+    let format = output.format();
+    let attributes = [KeyValue::new("output.format", format)];
+    let operation = telemetry::operation_with_attributes("render.output", &attributes);
+    let result = render_inner(snapshot, output, metric, age_source, glyphs, appearance);
+    if let Ok(Some(bytes)) = &result
+        && telemetry::enabled()
+    {
+        static SIZE: LazyLock<gotel::opentelemetry::metrics::Histogram<u64>> =
+            LazyLock::new(|| {
+                telemetry::meter()
+                    .u64_histogram("zdirstat.output.size")
+                    .with_unit("By")
+                    .build()
+            });
+        SIZE.record(*bytes, &attributes);
+    }
+    operation.finish_result(&result);
+    result.map(|_| ())
+}
+
+fn render_inner(
+    snapshot: &Snapshot,
+    output: Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<Option<u64>, FrameError> {
     let root = snapshot.root().id;
     if let Output::Png(path, options) = output {
         let layout = Treemap::default().with_age_source(age_source).layout(
@@ -324,7 +364,10 @@ fn render(
                 style
             }
         })?;
-        return Ok(());
+        return Ok(telemetry::enabled()
+            .then(|| std::fs::metadata(path).ok())
+            .flatten()
+            .map(|file| file.len()));
     }
 
     let stdout = io::stdout();
@@ -354,21 +397,22 @@ fn render(
     if let Output::Text(path) = output {
         let content = text.render(snapshot, &layout, &frame, clip, metric);
         write_text_file(path, &content).map_err(|error| format!("write text {path:?}: {error}"))?;
+        Ok(Some(content.len() as u64))
     } else {
         let palette = appearance.palette(&stdout);
         let content = text.render_styled(snapshot, &layout, &frame, clip, metric, |role| {
             palette.anstyle(role)
         });
         let mut stream = palette.stream(stdout.lock(), appearance.color);
-        if let Err(error) = stream
+        match stream
             .write_all(content.as_bytes())
             .and_then(|()| stream.flush())
-            && error.kind() != io::ErrorKind::BrokenPipe
         {
-            return Err(format!("write stdout: {error}").into());
+            Ok(()) => Ok(Some(content.len() as u64)),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(None),
+            Err(error) => Err(format!("write stdout: {error}").into()),
         }
     }
-    Ok(())
 }
 
 type Dimensions = (u16, u16);
@@ -399,6 +443,7 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    let started = Instant::now();
     let mut args: Vec<_> = env::args_os().collect();
     let tls_password = api_cli::redact_password(&mut args);
     normalize_compatibility(&mut args);
@@ -418,7 +463,7 @@ fn main() -> ExitCode {
                 "{}",
                 error.render().ansi()
             );
-            return ExitCode::SUCCESS;
+            return launch(Mode::Cli, "help", started, || ExitCode::SUCCESS);
         }
         Err(_) => {
             let mut error = command()
@@ -449,9 +494,95 @@ fn main() -> ExitCode {
                 "{}",
                 error.render().ansi()
             );
-            return ExitCode::from(2);
+            return launch(Mode::Cli, "argument_error", started, || ExitCode::from(2));
         }
     };
+    let (mode, route) = route(&matches);
+    launch(mode, route, started, || {
+        dispatch(&matches, appearance, tls_password)
+    })
+}
+
+fn route(matches: &ArgMatches) -> (Mode, &'static str) {
+    match matches.subcommand() {
+        Some(("server", _)) => (Mode::ForegroundServer, "server"),
+        Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
+        Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
+        Some(("config", _)) => (Mode::Cli, "config"),
+        _ => {
+            let interactive = matches.get_flag("tui");
+            let mode = if interactive { Mode::Tui } else { Mode::Cli };
+            let route = if matches.get_flag("candidates") {
+                "candidates"
+            } else if matches.contains_id("view") {
+                match matches.get_one::<String>("view").map(String::as_str) {
+                    Some("list") => "list",
+                    Some("locate") => "locate",
+                    _ => "search",
+                }
+            } else if matches.get_flag("volumes") {
+                "volumes"
+            } else if matches.get_flag("indexed") {
+                "indexed"
+            } else if interactive {
+                "map"
+            } else {
+                "render"
+            };
+            (mode, route)
+        }
+    }
+}
+
+fn launch(
+    mode: Mode,
+    route: &'static str,
+    started: Instant,
+    dispatch: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    let runtime = telemetry::initialize(mode, &Environment::capture());
+    let attributes = [KeyValue::new("command.name", route)];
+    let operation = telemetry::operation_with_attributes("cli.command", &attributes);
+    operation.event(Severity::Info, "command.started", &attributes);
+    if telemetry::enabled() {
+        static STARTUP: LazyLock<gotel::opentelemetry::metrics::Histogram<f64>> =
+            LazyLock::new(|| {
+                telemetry::meter()
+                    .f64_histogram("zdirstat.startup.duration")
+                    .with_unit("s")
+                    .build()
+            });
+        STARTUP.record(started.elapsed().as_secs_f64(), &attributes);
+    }
+    let exit = {
+        let _parent = operation.attach();
+        dispatch()
+    };
+    let outcome = if exit == ExitCode::SUCCESS {
+        Outcome::Success
+    } else {
+        Outcome::Error
+    };
+    operation.event(
+        Severity::Info,
+        "command.completed",
+        &[
+            KeyValue::new("command.name", route),
+            KeyValue::new("operation.outcome", outcome.as_str()),
+        ],
+    );
+    operation.finish(outcome);
+    telemetry::shutdown(runtime);
+    exit
+}
+
+fn dispatch(
+    matches: &ArgMatches,
+    appearance: Appearance,
+    tls_password: Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> ExitCode {
+    let stdout = io::stdout();
+    let output_palette = appearance.palette(&stdout);
     if let Some(("config", config)) = matches.subcommand() {
         return config_cli::finish(config, |message| {
             diagnostic(appearance, StyleRole::Error, message)
@@ -463,7 +594,7 @@ fn main() -> ExitCode {
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);
     }
-    let options = &matches;
+    let options = matches;
     let root = options
         .get_one::<PathBuf>("path")
         .or_else(|| options.get_one::<PathBuf>("scan"))

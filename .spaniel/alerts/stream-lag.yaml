@@ -1,0 +1,31 @@
+version: 1
+id: zdirstat-stream-lag
+name: zdirstat sustained revision lag
+query: |
+  SELECT
+    coalesce(max(value), 0) AS value
+  FROM (
+    SELECT
+      value
+    FROM metrics
+    WHERE
+      service_name = 'zdirstat-server'
+      AND name = 'zdirstat.stream.lag.current'
+      AND timestamp_ns >= epoch_ns(current_timestamp) - 120000000000
+    QUALIFY
+      row_number() OVER (
+        PARTITION BY
+          series_key,
+          attributes
+        ORDER BY timestamp_ns DESC
+      ) = 1
+  )
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 120
+pending_for: 30s
+cooldown: 5m
+severity: warning
+annotations:
+  description: An active stream is more than 120 revisions behind at replay or acknowledgement.

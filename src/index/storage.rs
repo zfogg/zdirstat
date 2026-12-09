@@ -1,4 +1,5 @@
 use super::*;
+use crate::operation_metrics::{measured, measured_as};
 use crate::snapshot::{ByteAttribution, ByteSizes, Counts, EntryKind, ObjectId, SnapshotTimes};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -156,12 +157,26 @@ pub(super) fn connect(path: &Path, write: bool, create: bool) -> Result<Connecti
 }
 
 pub(super) fn watermark(connection: &Connection) -> Result<Revision, Error> {
-    Ok(Revision(
-        connection.query_row("SELECT revision FROM state", [], |row| row.get::<_, i64>(0))? as u64,
-    ))
+    const SQL: &str = "SELECT revision FROM state";
+    let revision = if let Some(traced) = crate::telemetry::sqlite(connection) {
+        traced.query_row(
+            &crate::telemetry::Context::current(),
+            "read_watermark",
+            SQL,
+            [],
+            |row| row.get::<_, i64>(0),
+        )?
+    } else {
+        connection.query_row(SQL, [], |row| row.get::<_, i64>(0))?
+    };
+    Ok(Revision(revision as u64))
 }
 
 pub(super) fn read(path: &Path) -> Result<Read, Error> {
+    measured("sqlite.read.open", || open_read(path))
+}
+
+fn open_read(path: &Path) -> Result<Read, Error> {
     let connection = connect(path, false, false)?;
     connection.execute_batch("BEGIN")?;
     if !matches!(schema_version(&connection)?, 1 | VERSION) {
@@ -972,6 +987,26 @@ impl Read {
     pub(crate) fn snapshot_with(
         &self,
         root: &Path,
+        inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
+        use crate::telemetry::Outcome;
+
+        measured_as(
+            "sqlite.snapshot",
+            || self.snapshot_impl(root, inspect),
+            |result| match result {
+                Ok(_) => Outcome::Success,
+                Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    Outcome::Cancelled
+                }
+                Err(_) => Outcome::Error,
+            },
+        )
+    }
+
+    fn snapshot_impl(
+        &self,
+        root: &Path,
         mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
     ) -> Result<Option<Snapshot>, Error> {
         let root = NativePath::new(&normalized(root)?);
@@ -1067,6 +1102,10 @@ impl Read {
 
     /// Ordered global commits after a consumer watermark, bounded by this read's watermark.
     pub fn commits_after(&self, after: Revision, limit: u32) -> Result<Vec<Commit>, Error> {
+        measured("sqlite.replay", || self.read_commits_after(after, limit))
+    }
+
+    fn read_commits_after(&self, after: Revision, limit: u32) -> Result<Vec<Commit>, Error> {
         if after > self.watermark {
             return Err(Error::Invalid("consumer watermark is ahead of the index"));
         }

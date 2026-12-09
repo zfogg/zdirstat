@@ -1,0 +1,188 @@
+//! Human-readable presentation for measurements and timestamps.
+
+use std::{
+    fmt,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use chrono::{DateTime, Local};
+
+use crate::snapshot::Bytes;
+
+/// Select decimal (SI) or binary (IEC) byte units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteUnits {
+    Si,
+    Iec,
+}
+
+/// Format a byte count to one decimal place once it reaches the chosen unit threshold.
+pub fn format_pretty_bytes(value: u128, units: ByteUnits) -> String {
+    const SI: [&str; 11] = [
+        "B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB", "RB", "QB",
+    ];
+    const IEC: [&str; 9] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
+    let (base, suffixes): (u128, &[&str]) = match units {
+        ByteUnits::Si => (1000, &SI),
+        ByteUnits::Iec => (1024, &IEC),
+    };
+    let mut divisor = 1;
+    let mut index = 0;
+    while index + 1 < suffixes.len() && value / divisor >= base {
+        divisor *= base;
+        index += 1;
+    }
+    if index == 0 {
+        return format!("{value} B");
+    }
+    let whole = value / divisor;
+    let decimal = (value % divisor * 10 + divisor / 2) / divisor;
+    if whole == base - 1 && decimal == 10 && index + 1 < suffixes.len() {
+        return format!("1.0 {}", suffixes[index + 1]);
+    }
+    format!(
+        "{}.{} {}",
+        whole + decimal / 10,
+        decimal % 10,
+        suffixes[index]
+    )
+}
+
+/// Preserve incomplete and unavailable measurements in human-readable output.
+pub fn format_byte_measure(value: Bytes, units: ByteUnits) -> String {
+    match value {
+        Bytes::Known(value) => format_pretty_bytes(value.into(), units),
+        Bytes::Partial(value) => format!("{} partial", format_pretty_bytes(value.into(), units)),
+        Bytes::Unknown => "unavailable".into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTimestamp {
+    pub date_time: String,
+    pub relative_age: String,
+}
+
+impl fmt::Display for LocalTimestamp {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "{} ({})", self.date_time, self.relative_age)
+    }
+}
+
+/// Format the local time at the given instant and its age against the caller's clock.
+pub fn format_local_timestamp(
+    value: Option<SystemTime>,
+    reference: SystemTime,
+) -> Option<LocalTimestamp> {
+    let value = value?;
+    let nanos = match value.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    let utc = DateTime::from_timestamp(
+        nanos.div_euclid(1_000_000_000).try_into().ok()?,
+        nanos.rem_euclid(1_000_000_000) as u32,
+    )?;
+    let local = utc.with_timezone(&Local);
+    let date_time = local
+        .naive_utc()
+        .checked_add_offset(*local.offset())?
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let (future, seconds) = match reference.duration_since(value) {
+        Ok(age) => (false, age.as_secs()),
+        Err(error) => (true, error.duration().as_secs()),
+    };
+    let relative_age = if seconds == 0 {
+        "now".into()
+    } else {
+        let (scale, unit) = [
+            (31_536_000, "year"),
+            (604_800, "week"),
+            (86_400, "day"),
+            (3_600, "hour"),
+            (60, "minute"),
+            (1, "second"),
+        ]
+        .into_iter()
+        .find(|(scale, _)| seconds >= *scale)?;
+        let count = seconds / scale;
+        let plural = if count == 1 { "" } else { "s" };
+        if future {
+            format!("in {count} {unit}{plural}")
+        } else {
+            format!("{count} {unit}{plural} ago")
+        }
+    };
+    Some(LocalTimestamp {
+        date_time,
+        relative_age,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn byte_units_promote_at_the_chosen_threshold() {
+        for (units, base, prefix, next) in [
+            (ByteUnits::Si, 1000, "kB", "MB"),
+            (ByteUnits::Iec, 1024, "KiB", "MiB"),
+        ] {
+            assert_eq!(
+                format_pretty_bytes(base - 1, units),
+                format!("{} B", base - 1)
+            );
+            assert_eq!(format_pretty_bytes(base, units), format!("1.0 {prefix}"));
+            assert_eq!(
+                format_pretty_bytes(base * base - base, units),
+                format!("{}.0 {prefix}", base - 1)
+            );
+            assert_eq!(
+                format_pretty_bytes(base * base - 1, units),
+                format!("1.0 {next}")
+            );
+            assert_eq!(
+                format_pretty_bytes(base * base, units),
+                format!("1.0 {next}")
+            );
+            assert_eq!(
+                format_byte_measure(Bytes::Partial(base as u64), units),
+                format!("1.0 {prefix} partial")
+            );
+            assert_eq!(format_byte_measure(Bytes::Unknown, units), "unavailable");
+        }
+        assert_eq!(format_pretty_bytes(1 << 80, ByteUnits::Iec), "1.0 YiB");
+        assert_eq!(format_pretty_bytes(10u128.pow(30), ByteUnits::Si), "1.0 QB");
+        assert!(format_pretty_bytes(u128::MAX, ByteUnits::Iec).ends_with(" YiB"));
+    }
+
+    #[test]
+    fn timestamp_uses_the_instant_and_the_callers_reference() {
+        let reference = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for (delta, direction, age) in [
+            (1, false, "1 second ago"),
+            (18_000, false, "5 hours ago"),
+            (7_200, true, "in 2 hours"),
+            (0, false, "now"),
+        ] {
+            let delta = Duration::from_secs(delta);
+            let value = if direction {
+                reference + delta
+            } else {
+                reference - delta
+            };
+            let formatted = format_local_timestamp(Some(value), reference).unwrap();
+            let expected = DateTime::<Local>::from(value)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            assert_eq!(formatted.date_time, expected);
+            assert_eq!(formatted.relative_age, age);
+            assert_eq!(formatted.to_string(), format!("{expected} ({age})"));
+        }
+        assert!(format_local_timestamp(None, reference).is_none());
+    }
+}
