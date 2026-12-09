@@ -770,3 +770,34 @@ mod file_action_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_types_and_multiple_roots_bindings_are_enabled_independently() {
+        let mut input = Input::default();
+        let bindings = [
+            (KeyCode::F(3), ToggleTypes, "F3"),
+            (Char(']'), NextRoot, "]"),
+        ];
+
+        for (types, multiple_roots) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            input.set_types_available(types);
+            input.set_multiple_roots(multiple_roots);
+            for ((key, action, label), enabled) in bindings.into_iter().zip([types, multiple_roots])
+            {
+                assert_eq!(
+                    input.resolve(KeyEvent::new(key, KeyModifiers::NONE), Context::Map),
+                    enabled.then_some(action)
+                );
+                assert_eq!(
+                    input.key_label(Context::Map, action),
+                    if enabled { label } else { "" }
+                );
+            }
+        }
+    }
+}
