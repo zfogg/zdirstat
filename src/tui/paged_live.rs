@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, thread, time::Duration};
 
+use opentelemetry::trace::FutureExt;
 use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
@@ -9,7 +10,9 @@ use crate::{
         SortedDirectoryRequest, StreamEvent,
     },
     index::{IndexedEntry, Revision},
+    operation_metrics::{Count, Distribution, Level, Size},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
+    telemetry::{self, KeyValue},
 };
 
 use super::{
@@ -19,6 +22,13 @@ use super::{
         remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
     },
 };
+
+static PAGE_REQUESTS: Count = Count::new("zdirstat.tui.live.page.requests", "{request}");
+static PAGE_DURATION: Distribution = Distribution::seconds("zdirstat.tui.live.page.duration");
+static PAGE_ENTRIES: Size = Size::new("zdirstat.tui.live.page.entries", "{entry}");
+static RECEIVED_REVISION: Level =
+    Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
+static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
 
 /// Stage the exact frozen marks for summary accounting. This result is not a
 /// cleanup plan; its identities must be resolved again during review.
@@ -223,6 +233,15 @@ fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision,
             .frame
             .as_ref()
             .is_none_or(|frame| frame.page.watermark != observed);
+    RECEIVED_REVISION.record(observed.0, &[]);
+    DISPLAY_LAG.record(
+        observed.0.saturating_sub(
+            view.frame
+                .as_ref()
+                .map_or(observed.0, |frame| frame.page.watermark.0),
+        ),
+        &[],
+    );
 }
 
 pub(super) struct PagedFeed {
@@ -251,15 +270,21 @@ impl PagedFeed {
         let (updates, view) = watch::channel(PagedView::default());
         let (stop, mut stopped) = watch::channel(());
         let runtime = Builder::new_current_thread().enable_all().build()?;
+        let parent = telemetry::Context::current();
         let worker = thread::Builder::new()
             .name("zdirstat-paged-live".into())
             .spawn(move || {
-                runtime.block_on(async {
-                    tokio::select! {
-                        _ = stopped.changed() => {}
-                        _ = follow(client, requests, updates, canonical, interval) => {}
+                let operation = telemetry::operation_with_parent("tui.live.follow", &parent);
+                runtime.block_on(
+                    async {
+                        tokio::select! {
+                            _ = stopped.changed() => {}
+                            _ = follow(client, requests, updates, canonical, interval) => {}
+                        }
                     }
-                });
+                    .with_context(operation.context().clone()),
+                );
+                operation.finish(telemetry::Outcome::Success);
             })?;
         Ok(Self {
             view,
@@ -400,7 +425,8 @@ pub(super) async fn follow(
                     }
                     request.watermark = None;
                     let client = client.clone();
-                    loading = Some(tokio::spawn(async move { fetch(&client, request).await }));
+                    let context = telemetry::Context::current();
+                    loading = Some(tokio::spawn(async move { fetch(&client, request).with_context(context).await }));
                     continue;
                 }
                 result = async {
@@ -482,6 +508,30 @@ pub(super) async fn follow(
 }
 
 pub(super) async fn fetch(
+    client: &Client,
+    request: DirectoryRequest,
+) -> Result<PagedSnapshot, FrameError> {
+    let operation = telemetry::operation("tui.live.page");
+    let started = time::Instant::now();
+    let result = fetch_page(client, request)
+        .with_context(operation.context().clone())
+        .await;
+    let labels = [KeyValue::new(
+        "operation.outcome",
+        if result.is_ok() { "success" } else { "error" },
+    )];
+    PAGE_REQUESTS.add(1, &labels);
+    PAGE_DURATION.record(started.elapsed().as_secs_f64(), &labels);
+    if let Ok(frame) = &result {
+        PAGE_ENTRIES.record(frame.page.children.len() as u64, &[]);
+    } else {
+        operation.event(telemetry::Severity::Warn, "tui.live.page.failed", &labels);
+    }
+    operation.finish_result(&result);
+    result
+}
+
+async fn fetch_page(
     client: &Client,
     mut request: DirectoryRequest,
 ) -> Result<PagedSnapshot, FrameError> {
