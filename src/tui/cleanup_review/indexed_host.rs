@@ -75,6 +75,8 @@ pub struct IndexedReviewHost {
     closed: bool,
     scope_invalid: bool,
     initial_mode: Option<CleanupMode>,
+    #[cfg(test)]
+    allow_verified_execution: bool,
 }
 
 impl IndexedReviewHost {
@@ -124,7 +126,35 @@ impl IndexedReviewHost {
             closed: false,
             scope_invalid: false,
             initial_mode: None,
+            #[cfg(test)]
+            allow_verified_execution: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_verified_execution_for_test(&mut self) {
+        self.allow_verified_execution = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_state(&self) -> Option<(bool, CleanupMode, bool, bool, bool)> {
+        self.review
+            .as_ref()
+            .map(IndexedCleanupReview::terminal_test_state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_results_ready(&self) -> bool {
+        self.review.as_ref().is_some_and(|review| {
+            review.context() == Context::IndexedCleanupResults
+                && review.terminal_test_state().0
+                && review.terminal_test_has_removed_result()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn context(&self) -> Context {
@@ -207,8 +237,13 @@ impl IndexedReviewHost {
             }
             match reply {
                 MixedWorkerReply::Ready(mut review) if self.review.is_none() && !self.closing => {
-                    // The mixed route remains read-only until its separate clearance.
+                    // Production remains read-only until separate clearance.
+                    #[cfg(not(test))]
                     review.block("Mixed cleanup execution is not yet available".into());
+                    #[cfg(test)]
+                    if !self.allow_verified_execution {
+                        review.block("Mixed cleanup execution is not yet available".into());
+                    }
                     let request = review.initial_request();
                     self.review = Some(*review);
                     self.submit(request);

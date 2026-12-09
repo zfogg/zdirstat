@@ -332,6 +332,29 @@ impl IndexedCleanupReview {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn terminal_test_state(&self) -> (bool, CleanupMode, bool, bool, bool) {
+        (
+            self.page.is_some() && !self.busy,
+            self.mode,
+            self.blocked.is_some(),
+            self.choice.is_some(),
+            self.editor.is_some(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_test_has_removed_result(&self) -> bool {
+        self.result_messages.is_empty()
+            && self.page.as_ref().is_some_and(|page| {
+                matches!(page.kind, IndexedPageKind::Results)
+                    && page
+                        .rows
+                        .iter()
+                        .any(|row| row.detail.as_deref() == Some("Removed"))
+            })
+    }
+
     pub fn review_id(&self) -> u64 {
         self.review_id
     }

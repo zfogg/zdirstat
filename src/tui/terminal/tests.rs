@@ -487,6 +487,241 @@ mod paged_host_races {
         ui.join().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_confirmed_indexed_cleanup_refreshes_the_live_map() {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply, StreamEvent};
+        use crate::daemon::{RefreshHandle, RefreshRequest, Runtime, Settings};
+        use crate::index::Index;
+        struct Managed(RefreshHandle);
+        impl Refresh for Managed {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.roots()
+            }
+            fn request(&self, root: &Path) -> RefreshReply {
+                match self.0.request_refresh(root) {
+                    RefreshRequest::Queued => RefreshReply::Queued,
+                    RefreshRequest::AlreadyPending => RefreshReply::AlreadyPending,
+                    RefreshRequest::Fresh => RefreshReply::Fresh,
+                    RefreshRequest::UnknownRoot | RefreshRequest::Stopping => RefreshReply::Busy,
+                }
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                self.0.reconcile_after_mutation(root, completion)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let state_dir = root.join("service state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let state_dir = root.join("service state");
+        let file = state_dir.join("terminal-disposable");
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let api = Api::new(index.clone(), Arc::new(Managed(handle.clone()))).unwrap();
+        let publish = api.clone();
+        let (progress, progress_events) = std::sync::mpsc::channel();
+        let _daemon = Runtime::start(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                state_directory: Some(state_dir.clone()),
+                ..Settings::default()
+            },
+            handle,
+            move |commits| publish.publish(commits).map_err(Into::into),
+            move |event| {
+                let _ = progress.send(event);
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = progress_events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("initial daemon scan");
+            if !status.active && status.error.is_none() && status.last_completed.is_some() {
+                break;
+            }
+        }
+        let initial_revision = index.read().unwrap().watermark();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut stream = client.subscribe(initial_revision).await.unwrap();
+        let feed = PagedFeed::start(
+            client.clone(),
+            DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let local_root = root.clone();
+        let observed_path = file.clone();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                local_cleanup_root: Some(local_root),
+                allow_indexed_execution: true,
+                observed_path: Some(observed_path),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("event loop observation");
+                if predicate(&state) {
+                    break state;
+                }
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(initial_revision) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&state_dir));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&state_dir));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&file));
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::CONTROL))
+            .unwrap();
+        wait(&|state| {
+            state.review_state == Some((true, CleanupMode::Permanent, false, false, false))
+        });
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_state == Some((true, CleanupMode::Permanent, false, true, false))
+        });
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_state == Some((true, CleanupMode::Permanent, false, false, false))
+        });
+        assert!(file.exists(), "default No must keep the file");
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_state == Some((true, CleanupMode::Permanent, false, true, false))
+        });
+        events
+            .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+            .unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.review_state == Some((true, CleanupMode::Permanent, false, false, true))
+        });
+        events
+            .send(Event::Paste("DELETE PERMANENTLY".into()))
+            .unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.review_results_ready);
+        assert!(!file.exists());
+        let read = index.read().unwrap();
+        assert!(read.by_path(&root, &file).unwrap().is_none());
+        let target_revision = read.watermark();
+        assert!(target_revision > initial_revision);
+        drop(read);
+        let commit = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match stream.recv().await.unwrap() {
+                    StreamEvent::Commit { commit } if commit.revision >= target_revision => {
+                        break commit.revision;
+                    }
+                    StreamEvent::Resnapshot { reason, .. } => {
+                        panic!("unexpected stream gap: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("post-cleanup commit");
+        wait(&|state| {
+            state.revision.is_some_and(|revision| revision >= commit)
+                && state.directory.as_ref() == Some(&state_dir)
+                && state.observed_path_present == Some(false)
+        });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        let state = wait(&|state| !state.review_open || state.review_closed);
+        if state.review_open {
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.review_open);
+        }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn websocket_delete_recreate_burst_cannot_reselect_stale_tile() {
         use crate::{
