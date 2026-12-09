@@ -471,6 +471,12 @@ mod tests {
             );
             assert!(store.interests(&identities[0].path).is_empty());
             assert!(store.verified(Revision(1)).is_err());
+            assert!(store.unmark(
+                &identities[0].path,
+                &identities[1].path,
+                &TypeKey::NoExtension
+            ));
+            assert_eq!(store.unresolved_count(), 0);
         }
     }
 
