@@ -1424,7 +1424,7 @@ async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
         .collect();
     for span in spans
         .iter()
-        .filter(|span| span.name.starts_with("zdirstat-server.candidates.session."))
+        .filter(|span| span.name.starts_with("zdirstat.candidates.session."))
     {
         for field in span
             .attributes
@@ -1438,20 +1438,24 @@ async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
         }
     }
     for operation in ["start", "build", "rank", "search", "estimate", "lookup"] {
-        let expected = format!("zdirstat-server.candidates.session.{operation}");
+        let expected = format!("zdirstat.candidates.session.{operation}");
         assert!(
             spans.iter().any(|span| span.name == expected),
             "missing {expected}"
         );
     }
-    assert!(spans.iter().any(
-        |span| span.name == "zdirstat-server.candidates.session.build"
-            && attribute(&span.attributes, "candidate.result") == Some("invalid")
-    ));
-    assert!(spans.iter().any(
-        |span| span.name == "zdirstat-server.candidates.session.lookup"
-            && attribute(&span.attributes, "candidate.result") == Some("changed")
-    ));
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.candidates.session.build"
+                && attribute(&span.attributes, "candidate.result") == Some("invalid"))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.candidates.session.lookup"
+                && attribute(&span.attributes, "candidate.result") == Some("changed"))
+    );
     let logs: Vec<_> = captured["/v1/logs"]
         .iter()
         .flat_map(|body| {
@@ -1462,14 +1466,14 @@ async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
         .flat_map(|batch| batch.scope_logs)
         .flat_map(|scope| scope.log_records)
         .collect();
-    assert!(
-        logs.iter()
-            .any(|log| log.event_name == "candidates.session.phase"
-                && spans.iter().any(|span| span.name
-                    == "zdirstat-server.candidates.session.build"
+    assert!(logs.iter().any(|log| {
+        log.event_name == "candidates.session.phase"
+            && spans.iter().any(|span| {
+                span.name == "zdirstat.candidates.session.build"
                     && span.trace_id == log.trace_id
-                    && span.span_id == log.span_id))
-    );
+                    && span.span_id == log.span_id
+            })
+    }));
     let metrics: Vec<_> = captured["/v1/metrics"]
         .iter()
         .flat_map(|body| {
