@@ -959,3 +959,172 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
             })
     }));
 }
+
+#[test]
+fn indexed_cleanup_exports_bounded_outcomes_without_paths() {
+    const WORKER: &str = "ZDIRSTAT_TEST_INDEXED_CLEANUP_TELEMETRY";
+    const PRIVATE: &str = "private-indexed-cleanup-fixture";
+    if std::env::var_os(WORKER).is_some() {
+        use std::{
+            fs,
+            ops::ControlFlow,
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
+        use zdirstat::{
+            api::{
+                Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
+            },
+            cleanup::{CleanupMode, IndexedEvidence, IndexedReview, NativeCleanupRoot},
+            index::{Index, Revision, selection::SelectionMark},
+            telemetry::{self, Mode},
+            util::env::Environment,
+        };
+        struct FixtureRefresh(PathBuf);
+        impl Refresh for FixtureRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join(PRIVATE);
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        drop(read);
+        let telemetry = telemetry::initialize(Mode::Tui, &Environment::capture());
+        assert!(telemetry.is_some());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+            let bound = ListenerConfig {
+                port: 0,
+                ..Default::default()
+            }
+            .bind(api)
+            .await
+            .unwrap();
+            let client =
+                Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+            let server = tokio::spawn(bound.serve(std::future::pending()));
+            let session = client
+                .selection_start(&SelectionStart {
+                    root: root.clone(),
+                    root_identity: root_entry.object,
+                    watermark: Revision(1),
+                })
+                .await
+                .unwrap();
+            client
+                .selection_append(&SelectionAppend {
+                    session: session.session.clone(),
+                    offset: 0,
+                    marks: vec![SelectionMark {
+                        path: file.clone(),
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                })
+                .await
+                .unwrap();
+            let summary = client.selection_finish(&session).await.unwrap();
+            let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+                .await
+                .unwrap();
+            let local = NativeCleanupRoot::capture(&root).unwrap();
+            let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+                .unwrap()
+                .with_mode(CleanupMode::Permanent);
+            let review = match review.confirm("") {
+                Ok(_) => panic!("blank confirmation"),
+                Err(review) => review,
+            };
+            let confirmed = match review.confirm("DELETE PERMANENTLY") {
+                Ok(value) => value,
+                Err(_) => panic!("valid confirmation was blocked"),
+            };
+            let result = confirmed.execute(|_| Ok(())).await.unwrap();
+            assert!(result.execution_error.is_none());
+            assert!(!file.exists());
+            assert!(client.selection_close(&session).await.unwrap());
+            server.abort();
+        });
+        drop(runtime);
+        telemetry::shutdown(telemetry);
+        return;
+    }
+
+    let collector = Collector::start();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    clear_otel(&mut child);
+    let output = run(child
+        .args([
+            "--exact",
+            "indexed_cleanup_exports_bounded_outcomes_without_paths",
+        ])
+        .env(WORKER, "1")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let requests = collector.finish();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+        assert!(
+            !body
+                .windows("DELETE PERMANENTLY".len())
+                .any(|bytes| bytes == b"DELETE PERMANENTLY")
+        );
+    }
+    let spans: Vec<_> = requests["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.cleanup.execute"
+                && attribute(&span.attributes, "cleanup.outcome") == Some("success"))
+    );
+    let metrics: Vec<_> = requests["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|resource| resource.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .collect();
+    assert!(metrics.iter().any(|metric| metric.name == "zdirstat.cleanup.target.count"
+        && matches!(&metric.data, Some(metric::Data::Sum(sum))
+            if sum.data_points.iter().any(|point| attribute(&point.attributes, "cleanup.outcome") == Some("removed")
+                && attribute(&point.attributes, "cleanup.target.kind") == Some("filesystem")))));
+}
