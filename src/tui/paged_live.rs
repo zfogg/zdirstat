@@ -978,7 +978,69 @@ pub(super) struct PagedFeed {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(test)]
+pub(super) struct TestTerminal {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Drop for TestTerminal {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl PagedFeed {
+    /// Simulate the terminal acknowledgement loop for older feed-only tests.
+    /// Tests of the ordering contract use explicit approvals instead.
+    #[cfg(test)]
+    pub fn drive_test_terminal(&mut self) -> TestTerminal {
+        let (_, replacement) = stage_channel();
+        let mut stages = std::mem::replace(&mut self.stages, replacement);
+        let interest = self.interest.clone();
+        let fence = self.fence.clone();
+        let view = self.view.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(frame) = view.borrow().frame.clone() {
+                    let source = frame.snapshot.root().path.clone();
+                    let displayed = frame.page.watermark;
+                    let page = frame.request.clone();
+                    let changed = {
+                        let old = interest.borrow();
+                        old.as_ref().is_none_or(|old| {
+                            old.source != source || old.displayed != displayed || old.page != page
+                        })
+                    };
+                    if changed && let Some(token) = fence.advance() {
+                        interest.send_replace(Some(InterestSnapshot {
+                            source,
+                            displayed,
+                            page,
+                            token,
+                            entries: Vec::new(),
+                            unresolved_marks: 0,
+                            unresolved_quarantined: true,
+                        }));
+                    }
+                }
+                if let Some(snapshot) = interest.borrow().as_ref() {
+                    stages.resolve_next(snapshot, &fence);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        TestTerminal {
+            stop,
+            thread: Some(thread),
+        }
+    }
     #[cfg(test)]
     pub(super) fn fixture(
         request: DirectoryRequest,

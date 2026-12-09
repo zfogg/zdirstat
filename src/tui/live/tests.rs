@@ -704,6 +704,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         Duration::from_millis(16),
     )
     .unwrap();
+    let _alias_terminal = alias_feed.drive_test_terminal();
     time::timeout(WAIT, async {
         loop {
             let state = alias_feed.view.borrow_and_update().clone();
@@ -1056,6 +1057,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
     let hit = crate::query::Hit {
         root: root.clone(),
         indexed: last.page.children[0].clone(),
@@ -1659,6 +1661,7 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
         Duration::from_millis(16),
     )
     .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
     let first = time::timeout(WAIT, async {
         loop {
             let view = feed.view.borrow_and_update().clone();
@@ -1837,6 +1840,7 @@ async fn paged_frame_waits_for_applied_revision_before_display() {
         Duration::from_millis(16),
     )
     .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
     let first = time::timeout(WAIT, async {
         loop {
             if let Some(frame) = feed
@@ -2017,6 +2021,20 @@ async fn paged_reconnect_replays_before_navigation_and_blocks_on_history_gap() {
                                     }
                                     gap_gate.wait_for(|value| *value).await.unwrap();
                                     latest.store(4, Ordering::SeqCst);
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            serde_json::to_string(&StreamEvent::Resnapshot {
+                                                watermark: Revision(4),
+                                                reason: crate::api::Gap::ReplayLimit,
+                                            })
+                                            .unwrap()
+                                            .into(),
+                                        ))
+                                        .await;
+                                }
+                                3 => {
+                                    gap_gate.wait_for(|value| *value).await.unwrap();
+                                    latest.store(4, Ordering::SeqCst);
                                     socket
                                         .send(Message::Text(
                                             serde_json::to_string(&StreamEvent::Resnapshot {
@@ -2055,6 +2073,7 @@ async fn paged_reconnect_replays_before_navigation_and_blocks_on_history_gap() {
         Duration::from_millis(16),
     )
     .unwrap();
+    let _feed_terminal = feed.drive_test_terminal();
     let first = time::timeout(WAIT, async {
         loop {
             let view = feed.view.borrow_and_update().clone();
