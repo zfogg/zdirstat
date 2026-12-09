@@ -94,11 +94,7 @@ struct Workspace {
     )>,
     type_failed: Option<TypeLoadKey>,
     selection_generation: u64,
-    selection_job: Option<(
-        u64,
-        Revision,
-        Job<Result<crate::index::selection::SelectionResult, String>>,
-    )>,
+    selection_job: Option<SelectionJob>,
     selection_current: Option<(u64, Revision)>,
     selection_failed: Option<(u64, Revision)>,
 }
@@ -121,6 +117,12 @@ struct TreeSearchJob {
     request: SearchFetch,
     cancel: Arc<AtomicBool>,
     job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+struct SelectionJob {
+    generation: u64,
+    revision: Revision,
+    job: Job<Result<crate::index::selection::SelectionResult, String>>,
 }
 
 enum TreeWorkError {
@@ -992,10 +994,10 @@ fn event_loop<R: FrameSource>(
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && map.remote_tree.is_some()
         {
-            if let Some((generation, revision, job)) = &workspace.selection_job
-                && let Some(result) = job.poll()?
+            if let Some(job) = &workspace.selection_job
+                && let Some(result) = job.job.poll()?
             {
-                let key = (*generation, *revision);
+                let key = (job.generation, job.revision);
                 workspace.selection_job = None;
                 if !workspace.flags_changed
                     && key
@@ -1042,7 +1044,11 @@ fn event_loop<R: FrameSource>(
                                     .map_err(|error| error.to_string())
                             })
                     })?;
-                    workspace.selection_job = Some((key.0, key.1, job));
+                    workspace.selection_job = Some(SelectionJob {
+                        generation: key.0,
+                        revision: key.1,
+                        job,
+                    });
                 }
             }
         }
@@ -1502,10 +1508,9 @@ fn event_loop<R: FrameSource>(
         }
         if matches!(event, Event::Key(_))
             && let Some(workspace) = &mut workspace
+            && !workspace.page_loading
         {
-            if !workspace.page_loading {
-                dirty |= workspace.file_message.take().is_some();
-            }
+            dirty |= workspace.file_message.take().is_some();
         }
         if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &app, &event)
             && workspace.paged.is_some()
