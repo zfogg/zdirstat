@@ -120,12 +120,15 @@ decoder locates the removal list. Only an explicit end event together with `next
 completes the revision. Apply all its events atomically, then acknowledge the revision.
 
 Pages are limited to one MiB on the wire, and a single encoded journal item is limited to one
-MiB. A cursor is authenticated, bound to its revision and page ordinal, and can be retried
+MiB. The writer can accept a scan issue larger than this replay limit. If one occurs, the
+endpoint returns `422 index_limit`; discard the unfinished revision without acknowledging it
+and resnapshot or report the view unavailable. A cursor is authenticated, bound to its revision and page ordinal, and can be retried
 idempotently while the journal remains available. It expires when the server restarts; restart
 the revision from its beginning. Journal revisions are currently retained rather than pruned.
 The paged stream waits up to 120 seconds for acknowledgement; `replay_progress(revision,
 ordinal)` renews that deadline for strictly increasing completed page ordinals without
-acknowledging the revision. No later revision is sent while a paged revision is outstanding.
+acknowledging the revision. Semantic streams send at most one unacknowledged revision at a time;
+legacy streams retain their existing multi-frame window.
 Missing or legacy non-chunked oversized journals still require a resnapshot. The existing
 writer constructs full change vectors, so bounded replay does not bound producer memory.
 

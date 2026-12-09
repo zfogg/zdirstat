@@ -1806,7 +1806,7 @@ async fn stream(
             _ = shutdown.changed() => {}
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
-            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD && !unacked.iter().any(|(_, _, _, paged, _)| *paged) => {
+            _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD && (!semantic || unacked.is_empty()) => {
                 STREAM_LAG.record(available.0 - cursor.0, &[KeyValue::new("stream.stage", "replay")]);
                 let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
                 let (json, paged) = match frame {

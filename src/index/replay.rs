@@ -679,7 +679,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .times();
-            let connection = Connection::open(database).unwrap();
+            let connection = Connection::open(&database).unwrap();
             let size: i64 = connection
                 .query_row(
                     "SELECT payload_size FROM commits WHERE revision=1",
@@ -717,7 +717,7 @@ mod tests {
             drop(journal);
             drop(connection);
 
-            let api = Api::new(index, Arc::new(NoRefresh(root))).unwrap();
+            let api = Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
             let bound = ListenerConfig {
                 port: 0,
                 ..Default::default()
@@ -728,6 +728,85 @@ mod tests {
             let address = bound.addresses()[0];
             let server = tokio::spawn(bound.serve(std::future::pending()));
             let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            {
+                use futures_util::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+                let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+                let (mut raw, _) = tokio_tungstenite::client_async(
+                    format!("ws://{address}/v1/stream?after=0&semantic=true"),
+                    socket,
+                )
+                .await
+                .unwrap();
+                loop {
+                    let message = raw.next().await.unwrap().unwrap();
+                    if let Message::Text(text) = message
+                        && matches!(
+                            serde_json::from_str::<StreamEvent>(&text).unwrap(),
+                            StreamEvent::Commit { .. }
+                        )
+                    {
+                        break;
+                    }
+                }
+                let next_commit = async {
+                    loop {
+                        let message = raw.next().await.unwrap().unwrap();
+                        if let Message::Text(text) = message
+                            && matches!(
+                                serde_json::from_str::<StreamEvent>(&text).unwrap(),
+                                StreamEvent::CommitPaged { .. }
+                            )
+                        {
+                            break;
+                        }
+                    }
+                };
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(250), next_commit)
+                        .await
+                        .is_err()
+                );
+                raw.send(Message::Text(r#"{"ack":1}"#.into()))
+                    .await
+                    .unwrap();
+                loop {
+                    let message =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), raw.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    if let Message::Text(text) = message
+                        && matches!(
+                            serde_json::from_str::<StreamEvent>(&text).unwrap(),
+                            StreamEvent::CommitPaged {
+                                revision: Revision(2)
+                            }
+                        )
+                    {
+                        break;
+                    }
+                }
+                raw.send(Message::Text(r#"{"progress":2,"ordinal":0}"#.into()))
+                    .await
+                    .unwrap();
+                raw.send(Message::Text(r#"{"ack":2}"#.into()))
+                    .await
+                    .unwrap();
+                raw.send(Message::Ping(Vec::new().into())).await.unwrap();
+                loop {
+                    let message =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), raw.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    if matches!(message, Message::Pong(_)) {
+                        break;
+                    }
+                }
+            }
             let mut stream = client.subscribe_semantic(Revision(1)).await.unwrap();
             assert!(matches!(
                 stream.recv_deferred().await.unwrap(),
@@ -784,8 +863,71 @@ mod tests {
             assert_eq!(entries, 6_000);
             assert_eq!(issues, 2_000);
             stream.acknowledge(Revision(2)).await.unwrap();
+
+            // A writer-valid issue above the replay item cap is an explicit
+            // unavailable revision, never a partially completed report.
+            let connection = Connection::open(&database).unwrap();
+            let size: i64 = connection
+                .query_row(
+                    "SELECT payload_size FROM commits WHERE revision=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut journal = read(&connection, 1, size).unwrap();
+            let issue = ScanIssue {
+                path: root.join("large-issue"),
+                kind: io::ErrorKind::Other,
+                message: "x".repeat(1024 * 1024),
+            };
+            journal[0].scan = Some(crate::index::storage::Scan::new(times, &[issue]));
+            write(&connection, 3, &journal).unwrap();
+            connection
+                .execute("UPDATE state SET revision=3", [])
+                .unwrap();
+            drop(connection);
+            let request = SemanticReplayRequest {
+                revision: Revision(3),
+                ordinal: 0,
+                cursor: None,
+            };
+            assert!(matches!(client.semantic_replay(&request).await,
+                Err(crate::api::Error::Response { status: 422, ref code, .. }) if code == "index_limit"));
             server.abort();
         }
+    }
+
+    #[test]
+    fn writer_valid_large_issue_fails_replay_explicitly() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE commit_chunks (revision INTEGER, ordinal INTEGER, data BLOB);",
+            )
+            .unwrap();
+        let bytes = bincode::serialize(&(
+            NativePath::new(std::path::Path::new("issue")),
+            "Other".to_owned(),
+            "x".repeat(1024 * 1024),
+        ))
+        .unwrap();
+        assert!(bytes.len() < MAX_PAYLOAD_BYTES as usize);
+        for (ordinal, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO commit_chunks VALUES (1, ?1, ?2)",
+                    rusqlite::params![ordinal as i64, chunk],
+                )
+                .unwrap();
+        }
+        let mut reader = ChunkReader::at(&connection, 1, bytes.len(), 0).unwrap();
+        assert!(matches!(
+            issue(&mut reader),
+            Err(Error::LimitExceeded {
+                operation: "semantic replay item",
+                ..
+            })
+        ));
     }
 
     #[test]
