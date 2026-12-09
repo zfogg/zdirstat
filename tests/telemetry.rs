@@ -728,3 +728,143 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
 }
+
+#[test]
+fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
+    const PRIVATE_NAME: &str = "private-cleanup-file-12";
+    const PRIVATE_INPUT: &str = "private-confirmation-input-12";
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(PRIVATE_NAME);
+    std::fs::write(&file, vec![42; 8192]).unwrap();
+    let collector = Collector::start();
+
+    for (phrase, remains) in [
+        (PRIVATE_INPUT, true),
+        ("", true),
+        ("DELETE PERMANENTLY", false),
+    ] {
+        let mut child = zdirstat()
+            .args(["cleanup", "--root"])
+            .arg(root.path())
+            .args(["--path", PRIVATE_NAME, "--permanent", "--execute"])
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{phrase}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(file.exists(), remains);
+    }
+
+    let captured = collector.finish();
+    for body in captured.values().flatten() {
+        for private in [PRIVATE_NAME, PRIVATE_INPUT, "DELETE PERMANENTLY"] {
+            assert!(
+                !body
+                    .windows(private.len())
+                    .any(|part| part == private.as_bytes())
+            );
+        }
+    }
+    let mut decisions = BTreeMap::new();
+    let mut removed = false;
+    let mut durations = BTreeMap::new();
+    for body in &captured["/v1/metrics"] {
+        for batch in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+        {
+            assert_service(&batch.resource);
+            for metric in batch
+                .scope_metrics
+                .into_iter()
+                .flat_map(|scope| scope.metrics)
+            {
+                if metric.name.ends_with(".duration")
+                    && metric.name.starts_with("zdirstat.cleanup.")
+                {
+                    assert_eq!(metric.unit, "s");
+                    durations.insert(metric.name, ());
+                    continue;
+                }
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    continue;
+                };
+                for point in sum.data_points {
+                    if metric.name == "zdirstat.cleanup.confirmation.count" {
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.mode"),
+                            Some("permanent")
+                        );
+                        let label = attribute(&point.attributes, "cleanup.outcome").unwrap();
+                        decisions.insert(label.to_owned(), point.value);
+                    } else if metric.name == "zdirstat.cleanup.target.count" {
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.target.kind"),
+                            Some("filesystem")
+                        );
+                        assert_eq!(
+                            attribute(&point.attributes, "cleanup.outcome"),
+                            Some("removed")
+                        );
+                        removed = true;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        decisions.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["accepted", "cancelled", "rejected"]
+    );
+    assert!(removed);
+    assert_eq!(durations.len(), 3);
+
+    let mut rejected = None;
+    let mut execution = None;
+    for body in &captured["/v1/traces"] {
+        for batch in ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+        {
+            for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
+                if span.name == "zdirstat-cli.cleanup.confirmation"
+                    && attribute(&span.attributes, "cleanup.outcome") == Some("rejected")
+                {
+                    rejected = Some((span.trace_id, span.span_id));
+                } else if span.name == "zdirstat-cli.cleanup.execute" {
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.outcome"),
+                        Some("success")
+                    );
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.mode"),
+                        Some("permanent")
+                    );
+                    assert!(execution.is_none());
+                    execution = span.attributes.into_iter().find_map(|item| {
+                        (item.key == "cleanup.failed_targets").then_some(item.value?.value?)
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(execution, Some(Value::IntValue(0)));
+    let rejected = rejected.expect("rejected cleanup confirmation span");
+    assert!(captured["/v1/logs"].iter().any(|body| {
+        ExportLogsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_logs
+            .into_iter()
+            .flat_map(|batch| batch.scope_logs)
+            .flat_map(|scope| scope.log_records)
+            .any(|log| {
+                log.event_name == "operation.failed"
+                    && log.trace_id == rejected.0
+                    && log.span_id == rejected.1
+            })
+    }));
+}

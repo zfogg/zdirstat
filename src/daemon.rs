@@ -98,9 +98,9 @@ struct RootState {
     reconcile_at: Instant,
     active: bool,
     last_completed: Option<SystemTime>,
+    request_parent: Option<Context>,
     queued_reconcile: Option<ReconcileCompletion>,
     active_reconcile: Option<ReconcileCompletion>,
-    request_parent: Option<Context>,
 }
 
 impl RootState {
@@ -207,9 +207,9 @@ impl RefreshHandle {
                     reconcile_at: now,
                     active: false,
                     last_completed: None,
+                    request_parent: None,
                     queued_reconcile: None,
                     active_reconcile: None,
-                    request_parent: None,
                 };
                 (root, state)
             })
@@ -267,6 +267,7 @@ impl RefreshHandle {
             return false;
         }
         state.queued_reconcile = Some(completion);
+        state.request_parent = telemetry::enabled().then(Context::current);
         state.reconcile_at = Instant::now();
         drop(states);
         self.0.wake();
@@ -753,7 +754,6 @@ fn finish_scan(
         }
         state.active_reconcile.take()
     };
-    let result = status.error.clone().map_or(Ok(()), Err);
     OBSERVATIONS.add(
         status.observed,
         &[KeyValue::new("observation.kind", "observed")],
@@ -766,6 +766,7 @@ fn finish_scan(
     } else {
         Outcome::Success
     };
+    let result = status.error.clone().map_or(Ok(()), Err);
     progress(status);
     if let Some(completion) = completion {
         let _ = completion.send(result);
@@ -825,7 +826,15 @@ fn take_job(
         ScanClass::Reconcile => {
             state.pending.clear();
             state.active_reconcile = state.queued_reconcile.take();
-            (root.clone(), state.reconcile_at, "reconcile")
+            (
+                root.clone(),
+                state.reconcile_at,
+                if state.active_reconcile.is_some() {
+                    "requested"
+                } else {
+                    "reconcile"
+                },
+            )
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),

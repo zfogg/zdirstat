@@ -511,6 +511,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
         Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
         Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
         Some(("config", _)) => (Mode::Cli, "config"),
+        Some(("cleanup", _)) => (Mode::Cli, "cleanup"),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };

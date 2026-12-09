@@ -89,8 +89,10 @@ Rules count actual errors, slow operations, or unexpected disconnects
 inside finite windows. The stalled-refresh rule requires recent evidence of
 queued work and old index data. The revision-lag rule reads recent current
 lag from the server. Idle CLI processes have no periodic heartbeat requirement.
-Deletion-failure alerting follows the cleanup execution lane. The inventory
-dashboard can display its telemetry when it lands.
+The reviewed cleanup dashboard groups execution and refresh by mode and
+outcome. The cleanup failure alert counts backend target and refresh failures
+in the past five minutes. Cancellation, revalidation refusals, and idle
+sessions leave the count at zero.
 
 ## Deployment verification
 
