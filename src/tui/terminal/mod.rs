@@ -1827,6 +1827,16 @@ fn page_input_blocked<R: FrameSource>(
             return matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Enter)
                 || matches!(event, Event::Mouse(_));
         }
+        if let Some(review) = &map.tree.review {
+            if matches!(review.context(), Context::Editor(_)) {
+                return matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Enter)
+                    || matches!(event, Event::Mouse(_));
+            }
+            use crossterm::event::KeyCode;
+            return !matches!(event, Event::Key(key)
+                if key.modifiers.is_empty()
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
+        }
         if map.overlay.is_some() || map.list.is_some() {
             use crossterm::event::KeyCode;
             return !matches!(event, Event::Key(key)

@@ -717,6 +717,17 @@ mod paged_host_races {
         assert!(!page_input_blocked(Some(&workspace), Some(&map), &escape));
         map.event(escape, area, 2.0).unwrap();
         assert!(map.list.is_none());
+        map.tree.review = Some(crate::tui::cleanup_review::CleanupReview::new(
+            CleanupSelection::default()
+                .plan(None, CleanupMode::Trash)
+                .into_read_only_preview(),
+        ));
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(page_input_blocked(Some(&workspace), Some(&map), &enter));
+        let escape = key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!page_input_blocked(Some(&workspace), Some(&map), &escape));
+        map.event(escape, area, 2.0).unwrap();
+        assert!(map.tree.review.is_none());
     }
 
     #[test]
