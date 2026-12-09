@@ -337,6 +337,137 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[test]
+    fn event_loop_fences_a_mark_before_installing_an_already_published_page() {
+        let source = snapshot(true);
+        let initial = frame(&source, EntryId(1), 1);
+        let mut entries: Vec<_> = source.entries().cloned().collect();
+        entries
+            .iter_mut()
+            .find(|entry| entry.id == EntryId(3))
+            .unwrap()
+            .object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        let replacement = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                entries,
+                source.times(),
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let newer = frame(&replacement, EntryId(1), 2);
+        let (feed, _, updates) = PagedFeed::fixture(request(EntryId(1)));
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::sync_channel(128);
+        let (flagged, flag_seen) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::channel();
+        let mut map = app(source);
+        map.input.set_workspace_available(true, true);
+        map.state.select(crate::map::TileId::Entry(EntryId(3)));
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(Client::new("http://127.0.0.1:1/", None, None).unwrap()),
+                paged: Some(feed),
+                displayed_page: Some(initial.clone()),
+                paged_view: view(initial),
+                observer: Some(observations),
+                after_flag: Some((flagged, released)),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                Some(map),
+                Options::default(),
+                None,
+                Some((workspace, None, palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut pending = view(newer.clone());
+        pending.observed = Some(Revision(2));
+        updates.send_replace(pending.clone());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let held = loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if state.observed == Some(Revision(2)) && state.marks == 1 && state.tracked == 1 {
+                break state;
+            }
+        };
+        assert_eq!(
+            held.revision,
+            Some(Revision(1)),
+            "new frame must wait for this mark's replay"
+        );
+        pending.interest_ready = held.interest;
+        pending.transition_revision = Some(Revision(2));
+        pending.transition_epoch = 1;
+        pending
+            .identity_changes
+            .push(super::super::super::paged_projection::IdentityChange {
+                id: EntryId(3),
+                disappeared: true,
+                replaced: true,
+                moved: false,
+                unresolved: false,
+            });
+        updates.send_replace(pending);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for quarantine: {error}; last {last:?}"));
+            if state.quarantined == 1 {
+                break;
+            }
+            last = Some(state);
+        }
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unresolved history"))
+                && !state.capture_open
+            {
+                break;
+            }
+        }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        ui.join().unwrap();
+    }
+
     #[tokio::test]
     async fn websocket_delete_recreate_burst_cannot_reselect_stale_tile() {
         use crate::{

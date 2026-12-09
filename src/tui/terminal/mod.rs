@@ -126,12 +126,18 @@ struct Workspace {
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
     observer: Option<std::sync::mpsc::SyncSender<LoopObservation>>,
+    #[cfg(test)]
+    after_flag: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 #[cfg(test)]
 #[derive(Debug)]
 struct LoopObservation {
     revision: Option<Revision>,
+    observed: Option<Revision>,
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
     marks: usize,
@@ -139,6 +145,7 @@ struct LoopObservation {
     quarantined: usize,
     capture_open: bool,
     message: Option<String>,
+    interest: Option<super::paged_interest::InterestToken>,
 }
 
 struct IndexedCapture {
@@ -1397,6 +1404,9 @@ fn begin_untrusted_reset<R: FrameSource>(
 ) {
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
+        if let Some(feed) = &workspace.paged {
+            feed.invalidate_interest();
+        }
         workspace.mark_evidence.clear();
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
@@ -2278,11 +2288,22 @@ where
             );
             metrics::invalidate(&mut dirty, pane);
         }
+        // Input in the preceding turn may have changed a cursor or mark.
+        // Fence that displayed identity before considering a newer frame.
+        if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+            sync_paged_interests(workspace, map);
+        }
         if let Some(workspace) = &mut workspace
             && let Some(feed) = &mut workspace.paged
             && feed.view.has_changed().map_err(io::Error::other)?
         {
-            let next = feed.view.borrow_and_update().clone();
+            let mut next = feed.view.borrow_and_update().clone();
+            if workspace.displayed_page.is_some() && !feed.interest_ready(&next) {
+                // Sticky transitions still reach the host, but the page that
+                // would replace the user's displayed identity waits until its
+                // generation has been replayed to the stream watermark.
+                next.frame = workspace.paged_view.frame.clone();
+            }
             if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
                 continue;
             }
@@ -2299,6 +2320,7 @@ where
         {
             let _ = observer.try_send(LoopObservation {
                 revision: app.as_ref().and_then(|map| map.revision),
+                observed: workspace.paged_view.observed,
                 directory: app
                     .as_ref()
                     .and_then(|map| map.snapshot.entry(map.state.root()))
@@ -2316,6 +2338,7 @@ where
                 },
                 capture_open: workspace.indexed_capture.is_some(),
                 message: workspace.file_message.clone(),
+                interest: workspace.paged.as_ref().and_then(PagedFeed::interest_token),
             });
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
@@ -3630,6 +3653,11 @@ where
                         );
                     }
                     workspace.flags_changed = true;
+                    #[cfg(test)]
+                    if let Some((started, release)) = &workspace.after_flag {
+                        let _ = started.send(());
+                        let _ = release.recv();
+                    }
                     dirty = true;
                 }
             }

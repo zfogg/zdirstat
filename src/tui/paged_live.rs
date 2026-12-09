@@ -27,7 +27,8 @@ use crate::{
 use super::{
     FrameError,
     paged_interest::{
-        InterestFence, InterestSnapshot, StageReceiver, StageSender, StagedRevision, stage_channel,
+        InterestFence, InterestSnapshot, InterestToken, StageReceiver, StageSender, StagedRevision,
+        stage_channel,
     },
     tree::{
         TreeSort,
@@ -874,6 +875,8 @@ pub(super) struct PagedView {
     /// Exact post-images of interests after ordered application, never a
     /// latest-only lookup. The terminal only consumes these at this revision.
     pub interest_evidence: Option<(Revision, Vec<crate::snapshot::Entry>)>,
+    /// The displayed interest generation for which ordered replay caught up.
+    pub interest_ready: Option<InterestToken>,
     pub connected: bool,
     pub refreshing: bool,
     pub problem: Option<String>,
@@ -972,6 +975,19 @@ impl PagedFeed {
         let stopped = stop.clone();
         let thread = thread::spawn(move || {
             while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let unresolved = view
+                    .borrow()
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.unresolved);
+                if unresolved {
+                    let active = interest.borrow().is_some();
+                    if active && fence.advance().is_some() {
+                        interest.send_replace(None);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 if let Some(frame) = view.borrow().frame.clone() {
                     let source = frame.snapshot.root().path.clone();
                     let displayed = frame.page.watermark;
@@ -1151,6 +1167,23 @@ impl PagedFeed {
             .as_ref()
             .is_some_and(|snapshot| self.stages.resolve_next(snapshot, &self.fence))
     }
+    pub fn interest_ready(&self, view: &PagedView) -> bool {
+        self.interest.borrow().as_ref().is_some_and(|interest| {
+            view.interest_ready == Some(interest.token) && self.fence.current(interest.token)
+        })
+    }
+    pub fn invalidate_interest(&self) {
+        if self.fence.advance().is_some() {
+            self.interest.send_replace(None);
+        }
+    }
+    #[cfg(test)]
+    pub fn interest_token(&self) -> Option<InterestToken> {
+        self.interest
+            .borrow()
+            .as_ref()
+            .map(|interest| interest.token)
+    }
     #[cfg(test)]
     pub fn stage_pending(&self) -> bool {
         self.stages.pending()
@@ -1169,6 +1202,49 @@ impl Drop for PagedFeed {
             let _ = worker.join();
         }
     }
+}
+
+async fn unresolved_barrier(
+    view: &mut PagedView,
+    reducer: &mut super::paged_projection::PagedProjection,
+    observed: Revision,
+    updates: &watch::Sender<PagedView>,
+    acknowledgements: &mut watch::Receiver<Option<(Revision, u64)>>,
+) -> bool {
+    view.connected = false;
+    view.refreshing = true;
+    view.interest_ready = None;
+    view.problem =
+        Some("Index history requires resnapshot; retained identities are unresolved".into());
+    reducer.invalidate_all();
+    for change in reducer.identity_changes() {
+        if let Some(existing) = view
+            .identity_changes
+            .iter_mut()
+            .find(|old| old.id == change.id)
+        {
+            existing.disappeared |= change.disappeared;
+            existing.replaced |= change.replaced;
+            existing.moved |= change.moved;
+            existing.unresolved |= change.unresolved;
+        } else {
+            view.identity_changes.push(change);
+        }
+    }
+    view.transition_revision = Some(observed);
+    view.transition_epoch = view.transition_epoch.wrapping_add(1);
+    updates.send_replace(view.clone());
+    loop {
+        if acknowledgements.changed().await.is_err() {
+            return false;
+        }
+        if *acknowledgements.borrow_and_update() == Some((observed, view.transition_epoch)) {
+            break;
+        }
+    }
+    view.identity_changes.clear();
+    view.transition_revision = None;
+    true
 }
 
 #[expect(
@@ -1199,7 +1275,7 @@ pub(super) async fn follow(
     let mut baselines = VecDeque::<Arc<PagedSnapshot>>::new();
     let mut reducer_interest = None::<InterestSnapshot>;
     let mut replay_failures = 0u8;
-    loop {
+    'reconnect: loop {
         let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
             && request.root == *alias
@@ -1291,12 +1367,27 @@ pub(super) async fn follow(
             if let Some(current) = current
                 && fence.current(current.token)
                 && (current.unresolved_marks == 0 || current.unresolved_quarantined)
-                && baselines.iter().any(|frame| {
+            {
+                if !baselines.iter().any(|frame| {
                     current.source == frame.snapshot.root().path
                         && current.displayed == frame.page.watermark
                         && current.page == frame.request
-                })
-            {
+                }) {
+                    if !unresolved_barrier(
+                        &mut view,
+                        &mut reducer,
+                        revision,
+                        &updates,
+                        &mut acknowledgements,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    baselines.clear();
+                    reducer_interest = None;
+                    continue 'reconnect;
+                }
                 break current;
             }
             tokio::select! {
@@ -1305,6 +1396,8 @@ pub(super) async fn follow(
             }
         };
         if reducer_interest.as_ref() != Some(&interest) {
+            view.interest_ready = None;
+            updates.send_replace(view.clone());
             let frame = baselines
                 .iter()
                 .find(|frame| {
@@ -1488,6 +1581,7 @@ pub(super) async fn follow(
                 Ok(StreamEvent::Ready { watermark }) => {
                     view.connected = true;
                     replay_to = watermark;
+                    view.interest_ready = (observed.0 >= watermark.0).then_some(interest.token);
                     update_catchup(&mut view, observed, replay_to, admitted);
                     view.problem = None;
                     updates.send_replace(view.clone());
@@ -1574,6 +1668,7 @@ pub(super) async fn follow(
                     replay_failures = 0;
                     observed = revision;
                     view.observed = Some(observed);
+                    view.interest_ready = (observed.0 >= replay_to.0).then_some(interest.token);
                     view.interest_evidence = Some((
                         observed,
                         interest
@@ -1680,42 +1775,19 @@ pub(super) async fn follow(
             resnapshot_required = true;
         }
         if resnapshot_required {
-            view.connected = false;
-            view.refreshing = true;
-            view.problem = Some(
-                "Index history requires resnapshot; retained identities are unresolved".into(),
-            );
-            reducer.invalidate_all();
-            for change in reducer.identity_changes() {
-                if let Some(existing) = view
-                    .identity_changes
-                    .iter_mut()
-                    .find(|old| old.id == change.id)
-                {
-                    existing.disappeared |= change.disappeared;
-                    existing.replaced |= change.replaced;
-                    existing.moved |= change.moved;
-                    existing.unresolved |= change.unresolved;
-                } else {
-                    view.identity_changes.push(change);
-                }
+            if !unresolved_barrier(
+                &mut view,
+                &mut reducer,
+                observed,
+                &updates,
+                &mut acknowledgements,
+            )
+            .await
+            {
+                return;
             }
-            view.transition_revision = Some(observed);
-            view.transition_epoch = view.transition_epoch.wrapping_add(1);
-            updates.send_replace(view.clone());
-            // The terminal must first discard or block stale identity state;
-            // no missing revision is silently treated as applied.
-            loop {
-                if acknowledgements.changed().await.is_err() {
-                    return;
-                }
-                if *acknowledgements.borrow_and_update() == Some((observed, view.transition_epoch))
-                {
-                    break;
-                }
-            }
-            view.identity_changes.clear();
-            view.transition_revision = None;
+            baselines.clear();
+            reducer_interest = None;
             continue;
         }
         retained = Some((reducer, observed, refresh_root, baseline_request));
