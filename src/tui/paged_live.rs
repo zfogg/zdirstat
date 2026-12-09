@@ -999,6 +999,23 @@ pub(super) struct PagedView {
     pub progress: Option<Progress>,
 }
 
+/// A received revision/gap invalidates a fixed-revision cleanup proof before
+/// any staged I/O, reducer application, or later PagedView publication.
+fn fence_received_event(
+    gate: &super::paged_proof::PagedProofGate,
+    event: &Result<StreamEvent, crate::api::Error>,
+) {
+    if matches!(
+        event,
+        Ok(StreamEvent::Commit { .. }
+            | StreamEvent::CommitPaged { .. }
+            | StreamEvent::Resnapshot { .. })
+            | Err(_)
+    ) {
+        gate.invalidate_if_armed();
+    }
+}
+
 fn mark_disconnected(view: &mut PagedView) {
     if view.connected {
         view.connection_epoch = view.connection_epoch.saturating_add(1);
@@ -1870,6 +1887,7 @@ pub(super) async fn follow(
                 }
                 event = stream.recv_deferred() => event,
             };
+            fence_received_event(proof_gate, &event);
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
                     view.connected = true;
@@ -2247,6 +2265,34 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[test]
+    fn received_revision_invalidates_before_view_publication() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let initial = super::PagedView {
+            connected: true,
+            ..Default::default()
+        };
+        let (_updates, receiver) = tokio::sync::watch::channel(initial);
+        let gate = super::super::paged_proof::PagedProofGate::default();
+        assert!(gate.arm(&receiver, Arc::new(|view| view.connected)));
+        let valid = Arc::new(AtomicBool::new(true));
+        let signal = Arc::clone(&valid);
+        gate.attach(Arc::new(move || signal.store(false, Ordering::SeqCst)));
+        // No reducer, fetch, or PagedView update has happened at this point.
+        super::fence_received_event(
+            &gate,
+            &Ok(crate::api::StreamEvent::CommitPaged {
+                revision: crate::index::Revision(2),
+            }),
+        );
+        assert!(!valid.load(Ordering::SeqCst));
+        assert!(receiver.borrow().connected);
+        assert!(!gate.valid());
+    }
 
     #[test]
     fn disconnect_epoch_survives_coalescing_and_never_wraps() {
