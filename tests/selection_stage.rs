@@ -477,6 +477,12 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     loop {
         let page = client.type_members(&types).await.unwrap();
         assert!(page.entries.len() <= 1);
+        let mut stale = page.clone();
+        stale.watermark = Revision(2);
+        let before = union.len();
+        assert!(union.append_type_members(&root, &stale).is_err());
+        assert!(union.append_type_members(temp.path(), &page).is_err());
+        assert_eq!(union.len(), before);
         union.append_type_members(&root, &page).unwrap();
         match page.next {
             Some(next) => types.after = Some(next),
