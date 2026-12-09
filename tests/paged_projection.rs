@@ -528,3 +528,16 @@ fn identity_only_interests_never_invent_indexed_metadata() {
             .any(|change| change.id == external.entry.id && change.disappeared)
     );
 }
+
+#[test]
+fn pinned_full_evidence_can_enrich_identity_only_interest() {
+    let (_temp, root, mut projection) = setup();
+    let external = indexed(&root, 299, Some(1));
+    projection
+        .replace_identity_interests(Revision(1), vec![external.entry.clone()])
+        .unwrap();
+    projection
+        .replace_interests(Revision(1), vec![external.clone()])
+        .unwrap();
+    assert_eq!(projection.entry(external.entry.id), Some(&external));
+}
