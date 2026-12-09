@@ -347,6 +347,130 @@ mod paged_host_races {
         assert!(map.as_ref().unwrap().help.is_open());
         assert!(draw(map.as_mut().unwrap()).contains("Help"));
     }
+
+    #[test]
+    fn closing_blocked_group_retries_latest_revision_without_another_index_change() {
+        let old = snapshot(true);
+        let missing = snapshot(false);
+        let original = frame(&old, EntryId(1), 1);
+        let (feed, mut requests, _updates) = PagedFeed::fixture(request(EntryId(1)));
+        let mut map = Some(app(Arc::clone(&old)));
+        let group = crate::map::GroupId {
+            parent: EntryId(1),
+            anchor: EntryId(2),
+        };
+        map.as_mut().unwrap().state.open_group(
+            crate::map::TileId::Group(group),
+            vec![EntryId(2), EntryId(3)],
+        );
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(Arc::clone(&original)),
+            paged_view: view(original),
+            ..Workspace::default()
+        };
+        requests.borrow_and_update();
+        let mut live = LiveView {
+            snapshot: Some(Arc::clone(&old)),
+            revision: Some(Revision(1)),
+            ..LiveView::default()
+        };
+        let mut dirty = false;
+        assert!(
+            accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(frame(&missing, EntryId(1), 2)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert!(workspace.refresh_blocked.is_some());
+        assert_eq!(live.revision, Some(Revision(1)));
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(!requests.has_changed().unwrap());
+        assert!(map.as_mut().unwrap().state.history_back());
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(workspace.refresh_blocked.is_none());
+        assert!(requests.has_changed().unwrap());
+        requests.borrow_and_update();
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(!requests.has_changed().unwrap());
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(frame(&missing, EntryId(1), 2)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert_eq!(live.revision, Some(Revision(2)));
+        assert!(draw(map.as_mut().unwrap()).contains("root"));
+    }
+
+    #[test]
+    fn page_loading_blocks_map_pointer_but_keeps_help_and_exit_available() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let old = snapshot(true);
+        let mut map = app(old);
+        let _ = draw(&mut map);
+        let workspace = Workspace {
+            page_loading: true,
+            ..Workspace::default()
+        };
+        let pointer = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        let initial = map.state.viewport();
+        for event in [&pointer, &click] {
+            if !page_input_blocked(Some(&workspace), Some(&map), event) {
+                map.event(event.clone(), Rect::new(0, 0, 100, 32), 2.0)
+                    .unwrap();
+            }
+            assert_eq!(map.state.viewport(), initial);
+            assert!(page_input_blocked(Some(&workspace), Some(&map), event));
+        }
+        assert!(!page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Char('?'), KeyModifiers::NONE)
+        ));
+        assert!(!page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Char('q'), KeyModifiers::NONE)
+        ));
+        assert!(page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Down, KeyModifiers::NONE)
+        ));
+        let mut help_event = key(KeyCode::Char('?'), KeyModifiers::NONE);
+        map.help.event(&mut map.input, &help_event, Context::Map);
+        assert!(map.help.is_open());
+        assert!(!page_input_blocked(Some(&workspace), Some(&map), &pointer));
+        help_event = key(KeyCode::Esc, KeyModifiers::NONE);
+        map.help.event(&mut map.input, &help_event, Context::Map);
+        assert!(!map.help.is_open());
+        let idle = Workspace::default();
+        assert!(!page_input_blocked(Some(&idle), Some(&map), &pointer));
+        map.event(pointer, Rect::new(0, 0, 100, 32), 2.0).unwrap();
+        assert!(map.state.viewport().scale() > initial.scale());
+    }
 }
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
