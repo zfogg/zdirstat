@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn ready_result_is_rejected_after_generation_or_stream_advances() {
-        for case in 0..3 {
+        for case in 0..4 {
             let (send, reply) = mpsc::channel();
             send.send(Ok(Vec::new())).unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -469,6 +469,9 @@ mod tests {
             let mut current = fence();
             if case == 0 {
                 current.generation += 1;
+            }
+            if case == 3 {
+                current.types_generation = Some(1);
             }
             let applied = if case == 1 { Revision(9) } else { Revision(8) };
             let received = if case == 2 { Revision(9) } else { Revision(8) };

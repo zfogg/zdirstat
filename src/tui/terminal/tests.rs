@@ -2314,6 +2314,7 @@ mod paged_host_races {
             .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.types_marked == 1);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
             .unwrap();
