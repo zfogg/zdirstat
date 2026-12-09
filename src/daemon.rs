@@ -700,6 +700,14 @@ fn drain_writer(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunRes
     Ok(())
 }
 
+fn reconcile_ready(state: &RootState, now: Instant) -> bool {
+    !state.active && (state.queued_reconcile.is_some() || state.reconcile_at <= now)
+}
+
+fn reconcile_class(requested: bool) -> &'static str {
+    if requested { "requested" } else { "reconcile" }
+}
+
 fn sample_state(shared: &Shared, now: Instant) {
     if !telemetry::enabled() {
         return;
@@ -715,7 +723,7 @@ fn sample_state(shared: &Shared, now: Instant) {
         .sum();
     let reconciliation = states
         .values()
-        .filter(|state| !state.active && state.reconcile_at <= now)
+        .filter(|state| reconcile_ready(state, now))
         .count() as u64;
     QUEUE_DEPTH.record(pending, &[KeyValue::new("queue.kind", "pending")]);
     QUEUE_DEPTH.record(retry, &[KeyValue::new("queue.kind", "retry")]);
@@ -852,6 +860,7 @@ fn take_job(
         ScanClass::Reconcile => {
             let mut path = root.clone();
             let mut ready_at = state.reconcile_at;
+            let kind = reconcile_class(state.queued_reconcile.is_some());
             if let Some(request) = state.queued_reconcile.take() {
                 state.active_reconcile = Some(request.completion);
                 state.request_parent = request.parent;
@@ -867,7 +876,7 @@ fn take_job(
                 }
             }
             state.pending.retain(|pending| !pending.starts_with(&path));
-            (path, ready_at, "reconcile")
+            (path, ready_at, kind)
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),
@@ -1146,6 +1155,30 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_reconciliation_is_counted_before_the_periodic_deadline() {
+        let fixture = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![fixture.path().canonicalize().unwrap()]).unwrap();
+        let root = handle.roots().remove(0);
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.reconcile_at = now + Duration::from_secs(3600);
+            assert!(!reconcile_ready(state, now));
+        }
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.reconcile_after_mutation(&root, completion));
+        let states = handle.0.roots.lock().unwrap();
+        assert!(reconcile_ready(states.get(&root).unwrap(), now));
+    }
+
+    #[test]
+    fn requested_reconciliation_has_its_own_metric_class() {
+        assert_eq!(reconcile_class(true), "requested");
+        assert_eq!(reconcile_class(false), "reconcile");
+    }
 
     #[test]
     fn restart_preserves_offline_volume_then_reconciles_the_returning_volume() {

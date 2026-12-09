@@ -416,6 +416,18 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
     );
     key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
     let directory = screen(&mut app);
+    let mut details = directory.clone();
+    key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    details.extend(screen(&mut app));
+    let age = details
+        .iter()
+        .position(|line| line.trim_end() == "Age reference:")
+        .unwrap();
+    let scan_root = details
+        .iter()
+        .position(|line| line.trim_end() == "Scan root:")
+        .unwrap();
+    assert!(age < scan_root);
     let child = directory
         .iter()
         .position(|line| line.trim_end() == "Largest child:")

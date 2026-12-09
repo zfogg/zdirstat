@@ -26,7 +26,7 @@ Some terminals send **Ctrl+[** as **Esc**. In the focused map, **Esc** returns t
 
 Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
-The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and Tab lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
+The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and **e** lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand at up to 60 FPS by default. Use `--fps FPS` to change the draw ceiling.
 
