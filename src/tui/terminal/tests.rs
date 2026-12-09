@@ -406,12 +406,23 @@ mod paged_host_races {
         )
         .unwrap();
         tree.action(TreeAction::Reveal(file_entry.id), 10);
+        assert!(tree.invalidate_identities(&[IdentityChange {
+            id: file_entry.id,
+            disappeared: false,
+            replaced: false,
+            moved: true,
+            unresolved: false,
+        }]));
+        assert_ne!(
+            tree.trusted_focused_entry().map(|entry| entry.id),
+            Some(file_entry.id)
+        );
         assert!(!tree.invalidate_identities(&[IdentityChange {
             id: EntryId(u64::MAX),
             disappeared: true,
             replaced: false,
             moved: false,
-            unresolved: false,
+            unresolved: false
         }]));
         let mut map = app(snapshot.clone());
         map.panels.toggle(Pane::Tree);
@@ -515,7 +526,10 @@ mod paged_host_races {
             .send(key(KeyCode::Enter, KeyModifiers::SHIFT))
             .unwrap();
         let state = wait(&|state| {
-            state.directory.as_ref() == Some(&root) && !state.capture_open && !state.review_open
+            state.processed_inputs >= 5
+                && state.directory.as_ref() == Some(&root)
+                && !state.capture_open
+                && !state.review_open
         });
         assert_eq!(state.marks, 0);
         assert_eq!(fs::read(&file).unwrap(), b"unchanged");
@@ -524,6 +538,7 @@ mod paged_host_races {
             .unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
     }
 
     #[test]

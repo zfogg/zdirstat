@@ -140,6 +140,7 @@ struct Workspace {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
+    processed_inputs: u64,
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
@@ -1730,7 +1731,7 @@ fn accept_paged_view<R: FrameSource>(
     {
         let browse = map.snapshot.entry(map.state.browse_root());
         let invalid_root = next.identity_changes.iter().any(|change| {
-            (change.disappeared || change.replaced || change.unresolved)
+            (change.disappeared || change.replaced || change.moved || change.unresolved)
                 && (change.id == map.state.browse_root()
                     || browse.is_some_and(|root| {
                         map.snapshot
@@ -1777,13 +1778,15 @@ fn accept_paged_view<R: FrameSource>(
         workspace.invalidated_page_ids.extend(
             next.identity_changes
                 .iter()
-                .filter(|change| change.disappeared || change.replaced || change.unresolved)
+                .filter(|change| {
+                    change.disappeared || change.replaced || change.moved || change.unresolved
+                })
                 .map(|change| change.id),
         );
         if let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
             && next.identity_changes.iter().any(|change| {
                 change.id == selected
-                    && (change.disappeared || change.replaced || change.unresolved)
+                    && (change.disappeared || change.replaced || change.moved || change.unresolved)
             })
         {
             map.state.clear_selection();
@@ -2339,6 +2342,8 @@ where
     #[cfg(test)]
     let mut previous_observation = None::<LoopObservation>;
     #[cfg(test)]
+    let mut processed_inputs = 0_u64;
+    #[cfg(test)]
     let mut next_observation = Instant::now();
     metrics::viewport(area.width, area.height);
     loop {
@@ -2411,6 +2416,7 @@ where
             && let Some(observer) = &workspace.observer
         {
             let observation = LoopObservation {
+                processed_inputs,
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -3416,6 +3422,10 @@ where
         let Some(event) = event else {
             continue;
         };
+        #[cfg(test)]
+        {
+            processed_inputs += 1;
+        }
         if event == Event::FocusGained {
             reader.as_mut().expect("reader active").request()?;
         }

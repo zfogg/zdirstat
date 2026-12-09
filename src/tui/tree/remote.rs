@@ -298,10 +298,9 @@ impl RemoteTree {
     /// the browse root is invalid, or the bounded invalidation set is full; the
     /// host must then block actions and rebuild the view.
     pub fn invalidate_identities(&mut self, changes: &[IdentityChange]) -> bool {
-        for change in changes
-            .iter()
-            .filter(|change| change.disappeared || change.replaced || change.unresolved)
-        {
+        for change in changes.iter().filter(|change| {
+            change.disappeared || change.replaced || change.moved || change.unresolved
+        }) {
             if !self.invalidated.contains_key(&change.id) && self.invalidated.len() == MAX_TRACKED {
                 self.untrusted = true;
                 return false;
