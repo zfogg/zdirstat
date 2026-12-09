@@ -1774,6 +1774,8 @@ mod paged_host_races {
             theme: Theme::Dark,
             depth: ColorDepth::TrueColor,
         };
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = running.clone();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
@@ -1787,6 +1789,7 @@ mod paged_host_races {
                 source_roots_requested: true,
                 selection,
                 mark_evidence,
+                selection_jobs_running: ui_running,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -1842,15 +1845,25 @@ mod paged_host_races {
                 && !state.capture_open
                 && state.review_attempts >= 1
         });
-        wait(&|state| state.selection_idle);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("selection workers did not stop");
         shutdown.send(()).unwrap();
-        server.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server did not stop")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1999,12 +2012,15 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let roots = vec![a.clone(), b.clone()];
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = running.clone();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
                 paged: Some(feed),
                 source_roots: roots,
                 source_roots_requested: true,
+                selection_jobs_running: ui_running,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -2115,14 +2131,24 @@ mod paged_host_races {
                     .as_deref()
                     .is_some_and(|message| message.contains("unresolved history"))
         });
-        wait(&|state| state.selection_idle);
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("selection workers did not stop");
         shutdown.send(()).unwrap();
-        server.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server did not stop")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
