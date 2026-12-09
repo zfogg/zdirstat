@@ -1705,12 +1705,12 @@ mod paged_host_races {
         let target_source = read.by_path(&b, &b).unwrap().unwrap().entry;
         let target = read.by_path(&b, &target_path).unwrap().unwrap().entry;
         drop(read);
-        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
         }
-        .bind(api)
+        .bind(api.clone())
         .await
         .unwrap();
         let address = bound
@@ -1776,7 +1776,11 @@ mod paged_host_races {
                 })
         })
         .unwrap();
-        workspace.source_jump = Some(SourceJump::Preparing { entry: target, job });
+        workspace.source_jump = Some(SourceJump::Preparing {
+            entry: Some(target),
+            warning: None,
+            job,
+        });
         workspace.page_loading = true;
         let mut map = Some(map);
         let mut live = LiveView::default();
@@ -1797,16 +1801,93 @@ mod paged_host_races {
         })
         .await
         .expect("cross-root jump did not complete");
-        let map = map.as_ref().unwrap();
-        assert_eq!(map.snapshot.root().path, b);
+        let current = map.as_ref().unwrap();
+        assert_eq!(current.snapshot.root().path, b);
         assert_eq!(
-            map.active_entry().map(|entry| &entry.path),
+            current.active_entry().map(|entry| &entry.path),
             Some(&target_path)
         );
         assert_eq!(workspace.selection.filesystem().len(), 1);
         assert_eq!(workspace.selection.filesystem()[0].path(), old_path);
-        assert!(workspace.quarantine_all_marks);
+        assert!(workspace.quarantined_marks.contains(&old_path));
         assert!(workspace.saved_sources.get_mut(&a).is_ok());
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved source return did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        assert_eq!(
+            map.as_ref()
+                .unwrap()
+                .active_entry()
+                .map(|entry| &entry.path),
+            Some(&old_path)
+        );
+        assert!(!workspace.quarantined_marks.contains(&old_path));
+        start_saved_source(&mut workspace, b.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second source switch did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, b);
+        let replacement = temp.path().join("replacement");
+        fs::write(&replacement, b"new object").unwrap();
+        fs::rename(&old_path, a.join("moved")).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        fs::rename(&replacement, &old_path).unwrap();
+        let scan = db.scan(&a, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        start_saved_source(&mut workspace, a.clone(), Duration::from_millis(16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("changed source fallback did not complete");
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        assert!(workspace.quarantined_marks.contains(&old_path));
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .is_some_and(|message| message.contains("fresh view"))
+        );
         server.abort();
     }
 

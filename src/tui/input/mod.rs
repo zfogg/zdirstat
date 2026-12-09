@@ -593,6 +593,19 @@ impl Input {
             .map(|(_, row)| row.action)
     }
 
+    pub(super) fn map_root_action(&self, event: KeyEvent) -> Option<Action> {
+        if !self.multiple_roots {
+            return None;
+        }
+        let event = normalize(event)?;
+        self.bindings(Context::Map)
+            .find(|(_, row)| {
+                matches!(row.action, PreviousRoot | NextRoot)
+                    && (row.regular.matches(event) || self.vim && row.vim.matches(event))
+            })
+            .map(|(_, row)| row.action)
+    }
+
     fn bindings(
         &self,
         context: Context,

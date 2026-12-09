@@ -117,6 +117,19 @@ impl SavedSource {
         Ok(token)
     }
 
+    /// Return only identities proven at the displayed watermark.
+    pub fn proven_entries(&self, view: &PagedView) -> Result<Vec<Entry>, ReturnError> {
+        let revision = view.observed.ok_or(ReturnError::Missing)?;
+        if revision == self.frame.page.watermark {
+            return self.interests.clone().map_err(ReturnError::Evidence);
+        }
+        view.interest_evidence
+            .as_ref()
+            .filter(|(at, _)| *at == revision)
+            .map(|(_, entries)| entries.clone())
+            .ok_or(ReturnError::Missing)
+    }
+
     pub fn into_state(self) -> (MapState, PagedHistory) {
         (self.state, self.history)
     }
@@ -162,6 +175,14 @@ impl SavedSources {
                 .path
                 .clone()
         })
+    }
+
+    pub fn take(&mut self, source: &Path) -> Option<SavedSource> {
+        let index = self
+            .0
+            .iter()
+            .position(|saved| saved.frame.snapshot.root().path == source)?;
+        self.0.remove(index)
     }
 
     #[allow(
