@@ -17,7 +17,7 @@ use crate::{
 
 use super::panels::{CleanupMode, MarkTarget, PaneIntent};
 
-pub use actions::{from_action, represented_by};
+pub use actions::{from_action, from_remote_action, represented_by};
 pub(super) use draw::entry_detail_fields;
 pub use draw::{TreeWidget, entry_details};
 pub use metrics::record_mark_state;

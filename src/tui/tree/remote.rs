@@ -18,6 +18,9 @@ pub struct DirectoryFetch {
     pub root: PathBuf,
     pub directory: EntryId,
     pub after: Option<EntryId>,
+    pub sort: TreeSort,
+    pub metric: ByteMetric,
+    pub limit: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +148,9 @@ impl RemoteTree {
     pub fn cursor(&self) -> EntryId {
         self.selected
     }
+    pub fn focused_entry(&self) -> &Entry {
+        &self.entries[&self.selected]
+    }
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id)
     }
@@ -216,9 +222,10 @@ impl RemoteTree {
     pub fn accept_search(
         &mut self,
         request: &SearchFetch,
+        revision: Revision,
         chains: Vec<Vec<Entry>>,
     ) -> Result<(), FetchError> {
-        if self.search_request.as_ref() != Some(request) {
+        if self.search_request.as_ref() != Some(request) || revision != self.revision {
             return Err(FetchError::Stale);
         }
         let mut entries: BTreeMap<EntryId, Entry> = BTreeMap::new();
@@ -295,6 +302,9 @@ impl RemoteTree {
                     root: self.root_path.clone(),
                     directory,
                     after: state.next,
+                    sort: self.sort,
+                    metric: self.metric,
+                    limit: 256,
                 };
                 state.requested = Some(request.clone());
                 requests.push(request);
@@ -635,7 +645,18 @@ impl RemoteTree {
                     }
                 }
             }
-            TreeAction::SetSort(sort) => self.sort = sort,
+            TreeAction::SetSort(sort) => {
+                if self.sort != sort {
+                    self.sort = sort;
+                    self.generation = self.generation.wrapping_add(1);
+                    for state in self.children.values_mut().filter(|state| !state.complete) {
+                        *state = Children::default();
+                    }
+                    if let Some(request) = &mut self.search_request {
+                        request.generation = self.generation;
+                    }
+                }
+            }
             TreeAction::SetQuery(query) => {
                 if query.matcher().is_err() {
                     return None;
@@ -687,6 +708,21 @@ pub struct RemoteTreeWidget<'a> {
 }
 
 impl RemoteTreeWidget<'_> {
+    /// The path and details come from the revision-pinned remote node cache.
+    pub fn details(&self, reference: std::time::SystemTime) -> Vec<String> {
+        let entry = self.state.focused_entry();
+        let (summary, fields) = super::entry_details(entry, reference);
+        [crate::map::escape_label(
+            entry.path.as_os_str(),
+            self.glyphs,
+        )]
+        .into_iter()
+        .chain(summary)
+        .chain([String::new()])
+        .chain(fields)
+        .collect()
+    }
+
     pub fn render_at(
         &self,
         area: ratatui::layout::Rect,

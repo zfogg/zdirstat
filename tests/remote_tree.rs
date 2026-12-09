@@ -149,11 +149,12 @@ fn search_waits_for_revision_pinned_ancestry_and_restores_context() {
     assert!(matches!(tree.visible()[1], RemoteRow::Loading { .. }));
     let search = tree.pending_search().unwrap().clone();
     assert_eq!(
-        tree.accept_search(&search, vec![vec![root.clone(), leaf.clone()]]),
+        tree.accept_search(&search, Revision(7), vec![vec![root.clone(), leaf.clone()]]),
         Err(FetchError::InvalidPage)
     );
     tree.accept_search(
         &search,
+        Revision(7),
         vec![vec![root.clone(), directory.clone(), leaf.clone()]],
     )
     .unwrap();
@@ -167,7 +168,10 @@ fn search_waits_for_revision_pinned_ancestry_and_restores_context() {
     assert_eq!(tree.cursor(), leaf.id);
     tree.action(TreeAction::SetQuery(TreeQuery::default()), 4);
     assert_eq!(tree.cursor(), directory.id);
-    assert_eq!(tree.accept_search(&search, vec![]), Err(FetchError::Stale));
+    assert_eq!(
+        tree.accept_search(&search, Revision(7), vec![]),
+        Err(FetchError::Stale)
+    );
 }
 
 #[test]
@@ -233,4 +237,73 @@ fn remote_widget_shows_loading_and_applies_mark_style_in_ascii() {
     assert!(lines[3].contains("Loading"));
     assert!(buffer[(0, 2)].modifier.contains(Modifier::REVERSED));
     assert!(buffer.content().iter().all(|cell| cell.symbol().is_ascii()));
+}
+
+#[test]
+fn large_directory_does_not_navigate_into_incomplete_pages() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::TreeMotion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::RECENT).unwrap();
+    let children: Vec<_> = (0..300)
+        .map(|i| {
+            let mut entry = template.clone();
+            entry.id = EntryId(1000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("child-{i:03}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(10), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &first,
+        &root,
+        children[..256].to_vec(),
+        Some(children[255].id),
+    );
+    tree.action(TreeAction::Move(TreeMotion::Last), 8);
+    assert_eq!(tree.cursor(), root.id);
+    tree.action(TreeAction::Move(TreeMotion::PageDown), 8);
+    assert_eq!(tree.cursor(), root.id);
+    let second = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &second, &root, children[256..].to_vec(), None);
+    tree.action(TreeAction::SetSort(TreeSort::Name), 8);
+    tree.action(TreeAction::Move(TreeMotion::Last), 8);
+    assert_eq!(tree.cursor(), children[299].id);
+    tree.action(TreeAction::Move(TreeMotion::PageUp), 8);
+    assert_eq!(tree.cursor(), children[291].id);
+    assert!(
+        tree.rows(8)
+            .iter()
+            .any(|row| matches!(row, RemoteRow::Entry { entry, .. } if entry.id == tree.cursor()))
+    );
+}
+
+#[test]
+fn changing_sort_invalidates_an_in_flight_sorted_page() {
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let old = tree.pending_requests().pop().unwrap();
+    tree.action(TreeAction::SetSort(TreeSort::Name), 5);
+    let current = tree.pending_requests().pop().unwrap();
+    assert_eq!(current.sort, TreeSort::Name);
+    assert_eq!(current.limit, 256);
+    assert_ne!(old.generation, current.generation);
+    assert_eq!(
+        tree.accept_page(
+            &old,
+            DirectoryResult {
+                revision: Revision(7),
+                directory: root.clone(),
+                children: vec![],
+                next: None,
+            }
+        ),
+        Err(FetchError::Stale)
+    );
+    assert_eq!(tree.cursor(), root.id);
 }
