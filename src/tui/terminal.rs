@@ -96,10 +96,9 @@ struct Workspace {
     tree_requests: VecDeque<DirectoryFetch>,
     tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, TreeWorkError>)>>,
     tree_search: Option<TreeSearchJob>,
-    type_job: Option<(
-        TypeLoadKey,
-        Job<Result<crate::file_type::FileTypeIndex, TreeWorkError>>,
-    )>,
+    type_worker: Option<crate::file_type::RankedTypeWorker>,
+    type_pending: Option<TypePending>,
+    type_cursors: Option<(Option<crate::api::TypeKey>, Option<crate::api::TypeKey>)>,
     type_failed: Option<TypeLoadKey>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
@@ -114,6 +113,12 @@ struct TypeLoadKey {
     browse: crate::snapshot::EntryId,
     browse_object: Option<crate::snapshot::ObjectId>,
     revision: Revision,
+}
+
+struct TypePending {
+    generation: u64,
+    key: TypeLoadKey,
+    navigation: super::types::RankedTypeNavigation,
 }
 
 #[derive(Clone)]
@@ -1354,42 +1359,46 @@ fn event_loop_inner<R: FrameSource>(
             if !map.remote_types {
                 map.enable_remote_types();
             }
-            if let Some((key, job)) = &workspace.type_job
-                && let Some(result) = job.poll()?
+            if let Some(event) = workspace
+                .type_worker
+                .as_ref()
+                .and_then(|worker| worker.try_result())
+                && let Some(TypePending {
+                    generation,
+                    key,
+                    navigation,
+                }) = workspace.type_pending.take()
+                && event.generation == generation
             {
-                let key = key.clone();
-                workspace.type_job = None;
-                match result {
-                    Ok(index) => {
-                        let _ = map.install_remote_types(index);
-                    }
-                    Err(error) if key.matches(map) => {
-                        workspace.type_failed = Some(key);
-                        map.remote_types_ready = false;
-                        match error {
-                            TreeWorkError::Changed => {
-                                if let Some(feed) = &workspace.paged {
-                                    feed.refresh();
-                                }
-                                map.remote_types_message =
-                                    Some("Index changed; refreshing file types…".into());
-                            }
-                            TreeWorkError::Other(error) => {
-                                map.remote_types_message =
-                                    Some(format!("File types unavailable: {error}"));
-                                workspace.file_message =
-                                    Some(format!("File types unavailable: {error}"));
-                            }
+                match event.outcome {
+                    crate::file_type::RankedTypeOutcome::Window(Ok(window)) if key.matches(map) => {
+                        let cursors = (window.previous, window.next);
+                        if map.install_remote_types_for_navigation(window.index, Some(&navigation))
+                        {
+                            workspace.type_cursors = Some(cursors);
                         }
                     }
-                    Err(_) => {}
+                    crate::file_type::RankedTypeOutcome::Window(Err(error)) if key.matches(map) => {
+                        workspace.type_failed = Some(key);
+                        map.remote_types_ready = false;
+                        if matches!(error, crate::file_type::RemoteTypeError::Changed) {
+                            if let Some(feed) = &workspace.paged {
+                                feed.refresh();
+                            }
+                            map.remote_types_message =
+                                Some("Index changed; refreshing file types…".into());
+                        } else {
+                            map.remote_types_message =
+                                Some(format!("File types unavailable: {error}"));
+                        }
+                    }
+                    _ => {}
                 }
                 dirty = true;
             }
-            let source = map.snapshot.root();
-            let browse = map.snapshot.entry(map.state.browse_root());
+            let source = map.snapshot.root().clone();
+            let browse = map.snapshot.entry(map.state.browse_root()).cloned();
             if map.panels.visible(super::panels::Pane::Types)
-                && workspace.type_job.is_none()
                 && let (Some(browse), Some(revision), Some(client)) =
                     (browse, map.revision, workspace.client.clone())
             {
@@ -1409,7 +1418,7 @@ fn event_loop_inner<R: FrameSource>(
                 }
                 let current = map.types.as_ref().is_some_and(|panel| {
                     let scope = panel.index().scope();
-                    panel.index().is_remote()
+                    panel.index().is_ranked()
                         && scope.revision == Some(revision)
                         && scope.root == browse.id
                         && scope.source == source.path
@@ -1420,34 +1429,69 @@ fn event_loop_inner<R: FrameSource>(
                 if !current {
                     map.remote_types_ready = false;
                 }
-                if !current && workspace.type_failed.as_ref() != Some(&key) {
-                    map.remote_types_message = None;
-                    let source = source.clone();
-                    let browse = browse.clone();
-                    workspace.type_job = Some((
+                let requested_navigation = map.ranked_navigation.take();
+                let navigation = requested_navigation.filter(|_| current).or_else(|| {
+                    (!current
+                        && workspace
+                            .type_pending
+                            .as_ref()
+                            .is_none_or(|pending| pending.key != key)
+                        && workspace.type_failed.as_ref() != Some(&key))
+                    .then_some(super::types::RankedTypeNavigation {
+                        page: super::types::RankedTypePage::First,
+                        preferred: None,
+                    })
+                });
+                if let Some(navigation) = navigation {
+                    use super::types::RankedTypePage;
+                    let (previous, next) = workspace.type_cursors.clone().unwrap_or_default();
+                    let (after, before, last) = match navigation.page {
+                        RankedTypePage::First => (None, None, false),
+                        RankedTypePage::Previous if previous.is_some() => (None, previous, false),
+                        RankedTypePage::Next if next.is_some() => (next, None, false),
+                        RankedTypePage::Last => (None, None, true),
+                        _ => continue,
+                    };
+                    let sort = map
+                        .types
+                        .as_ref()
+                        .map_or(crate::file_type::TypeSort::default(), |panel| panel.sort());
+                    let search = map
+                        .types
+                        .as_ref()
+                        .map_or_else(String::new, |panel| panel.search().to_owned());
+                    let metric = crate::map::effective_metric(&browse, options.metric);
+                    let request = crate::file_type::RankedTypeRequest {
+                        source,
+                        browse,
+                        watermark: revision,
+                        spec: crate::index::type_stage::TypeRankSpec {
+                            metric,
+                            sort: sort.into(),
+                            search,
+                            after,
+                            before,
+                            last,
+                            limit: 256,
+                        },
+                    };
+                    let worker = match &mut workspace.type_worker {
+                        Some(worker) => worker,
+                        slot @ None => {
+                            slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
+                        }
+                    };
+                    let generation = worker.request_window(request);
+                    workspace.type_pending = Some(TypePending {
+                        generation,
                         key,
-                        Job::start(move || {
-                            tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .map_err(|error| TreeWorkError::Other(error.to_string()))
-                                .and_then(|runtime| {
-                                    runtime
-                                        .block_on(crate::file_type::FileTypeIndex::fetch_remote(
-                                            &client, &source, &browse, revision,
-                                        ))
-                                        .map_err(|error| match error {
-                                            crate::file_type::RemoteTypeError::Changed => {
-                                                TreeWorkError::Changed
-                                            }
-                                            other => TreeWorkError::Other(other.to_string()),
-                                        })
-                                })
-                        })?,
-                    ));
+                        navigation,
+                    });
+                    map.remote_types_ready = false;
                 }
             }
         }
+
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && map.remote_tree.is_some()
         {
@@ -1846,7 +1890,7 @@ fn event_loop_inner<R: FrameSource>(
                 workspace.search_open
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
-                    || workspace.type_job.is_some()
+                    || workspace.type_pending.is_some()
                     || workspace.selection_job.is_some()
                     || workspace.page_seek.is_some()
                     || workspace.volume_job.is_some()
