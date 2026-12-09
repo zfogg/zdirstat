@@ -31,7 +31,8 @@ fn tile(
         id: TileId::Entry(id),
         age: TileAge {
             band,
-            modified_at: Some(days_ago(age_days)),
+            source: Default::default(),
+            timestamp: Some(days_ago(age_days)),
             coverage: Coverage::Complete,
         },
         style: StyleRole::SiblingGroup(sibling_group),
@@ -45,6 +46,7 @@ fn tile(
 /// The fixture's unknown allocation has no area in this allocated-byte layout.
 pub fn layout() -> Layout {
     Layout {
+        age_source: Default::default(),
         root: ROOT,
         metric: ByteMetric::Allocated,
         bounds: rect(0.0, 0.0, 80.0, 60.0),
@@ -79,7 +81,8 @@ pub fn layout() -> Layout {
                 weight: Bytes::Known(8),
                 age: TileAge {
                     band: AgeBand::Old,
-                    modified_at: Some(days_ago(31)),
+                    source: Default::default(),
+                    timestamp: Some(days_ago(31)),
                     coverage: Coverage::Complete,
                 },
                 style: StyleRole::SiblingGroup(TINY),

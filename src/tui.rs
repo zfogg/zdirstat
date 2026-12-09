@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use ratatui::style::Style;
 
 use crate::{
-    map::{CellRect, Layout, LayoutRect, StyleRole, TerminalFrame, TerminalMetrics},
+    map::{AgeSource, CellRect, Layout, LayoutRect, StyleRole, TerminalFrame, TerminalMetrics},
     snapshot::{ByteMetric, EntryId, Snapshot},
 };
 
@@ -45,6 +45,7 @@ pub enum Theme {
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub metric: ByteMetric,
+    pub age_source: AgeSource,
     pub glyphs: Glyphs,
     /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
@@ -55,6 +56,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             metric: ByteMetric::Allocated,
+            age_source: AgeSource::default(),
             glyphs: Glyphs::Utf8,
             theme: Theme::default(),
             mouse: true,
@@ -66,6 +68,7 @@ impl Default for Options {
 pub struct FrameRequest {
     pub root: EntryId,
     pub metric: ByteMetric,
+    pub age_source: AgeSource,
     /// Absolute terminal cells, including the map pane's screen offset.
     pub pane: CellRect,
     /// Physical height of one cell in units of its width.

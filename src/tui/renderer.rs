@@ -25,14 +25,17 @@ impl FrameSource for TerminalMapSource {
         request: FrameRequest,
     ) -> Result<MapFrame, FrameError> {
         let metrics = request.metrics();
-        let layout = metrics.treemap().layout(
-            snapshot,
-            LayoutRequest {
-                root: request.root,
-                metric: request.metric,
-                bounds: request.layout_bounds(),
-            },
-        )?;
+        let layout = metrics
+            .treemap()
+            .with_age_source(request.age_source)
+            .layout(
+                snapshot,
+                LayoutRequest {
+                    root: request.root,
+                    metric: request.metric,
+                    bounds: request.layout_bounds(),
+                },
+            )?;
         let (origin_column, origin_row) = request.origin_in_cells();
         let cells = TerminalFrame::quantize(
             &layout,
@@ -51,11 +54,12 @@ impl FrameSource for TerminalMapSource {
             .into_iter()
             .map(|row| row.into_iter().map(|cell| cell.symbol).collect())
             .collect();
+        let age_legend = painter.age_legend_for(layout.age_source);
         Ok(MapFrame {
             layout,
             cells,
             symbols,
-            age_legend: painter.age_legend(),
+            age_legend,
         })
     }
 

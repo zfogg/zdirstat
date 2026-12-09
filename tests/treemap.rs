@@ -299,7 +299,7 @@ fn seed_layout_uses_attributed_area_and_keeps_both_byte_figures() {
     assert_eq!(area(recent.rect), area(docs.rect) * 8.0 / 48.0);
     assert_eq!(recent.style, StyleRole::SiblingGroup(seed::DOCS));
     assert_eq!(docs.age.band, AgeBand::Recent);
-    assert_eq!(docs.age.modified_at, Some(seed::reference_time()));
+    assert_eq!(docs.age.timestamp, Some(seed::reference_time()));
     assert_eq!(
         seed::days_ago(2),
         docs.details(&snapshot)
@@ -688,7 +688,7 @@ fn age_boundaries_missing_future_and_recomputed_directory_maximum() {
     assert_eq!(missing.age.coverage, Coverage::Unobserved);
     assert!(missing.missing_timestamp && !missing.future_timestamp);
     let docs = TileDetails::for_entry(&updated, seed::DOCS).unwrap().age;
-    assert_eq!(docs.age.modified_at, Some(seed::days_ago(45)));
+    assert_eq!(docs.age.timestamp, Some(seed::days_ago(45)));
     assert_eq!(docs.age.coverage, Coverage::Partial);
     assert!(docs.future_timestamp);
     let root = TileDetails::for_entry(&updated, seed::ROOT).unwrap().age;

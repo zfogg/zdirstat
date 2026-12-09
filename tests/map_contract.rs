@@ -55,7 +55,7 @@ fn consumers_can_resolve_fixture_layout_and_metadata_without_scanning() {
         },
     );
     assert_eq!(
-        tiles[0].age.modified_at,
+        tiles[0].age.timestamp,
         snapshot.entry(snapshot::RECENT).unwrap().modified_at,
     );
     assert_eq!(tiles[0].age.band, AgeBand::Recent);

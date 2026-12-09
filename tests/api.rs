@@ -234,7 +234,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let map = binary(dir)
         .args(["--indexed", "--api-config"])
         .arg(&config)
-        .args(["--metric", "apparent", "--color", "never"])
+        .args(["--metric", "apparent", "--color", "never", "--age", "birth"])
         .arg(
             Path::new("tree with spaces")
                 .join("..")
@@ -247,10 +247,20 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
         "{}",
         String::from_utf8_lossy(&map.stderr)
     );
-    assert!(String::from_utf8_lossy(&map.stdout).contains("Apparent: 10 B"));
+    let map = String::from_utf8_lossy(&map.stdout);
+    assert!(map.contains("Apparent: 10 B"), "{map}");
+    assert!(map.contains("Birth:"), "{map}");
+    assert!(map.contains("Earliest known descendant creation"), "{map}");
     let old = client.snapshot(&root).await.unwrap();
     assert_eq!(old.watermark, Revision(1));
     let snapshot = old.snapshot.unwrap().into_snapshot().unwrap();
+    let breakdown = zdirstat::map::ModificationBytes::for_directory(
+        &snapshot,
+        snapshot.root().id,
+        zdirstat::snapshot::ByteMetric::Apparent,
+    )
+    .unwrap();
+    assert_eq!(breakdown.recent, 10);
     assert!(
         snapshot
             .entries()

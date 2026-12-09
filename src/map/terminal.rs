@@ -4,7 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    AgeBand, CellRect, CellTile, Layout, LayoutRect, StyleRole, TerminalFrame, TileId, Treemap,
+    AgeBand, AgeSource, CellRect, CellTile, Layout, LayoutRect, StyleRole, TerminalFrame, TileId,
+    Treemap,
 };
 use crate::snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot};
 
@@ -283,26 +284,40 @@ impl TerminalText {
     pub fn legend(self, requested: ByteMetric, effective: ByteMetric) -> String {
         self.legend_with_area(
             requested,
+            AgeSource::default(),
             effective,
             &format!("{} bytes", metric_name(effective)),
         )
     }
 
-    fn legend_with_area(self, requested: ByteMetric, effective: ByteMetric, area: &str) -> String {
+    fn legend_with_area(
+        self,
+        requested: ByteMetric,
+        age_source: AgeSource,
+        effective: ByteMetric,
+        area: &str,
+    ) -> String {
         let fallback = if requested != effective {
             " (allocated unavailable)"
         } else {
             ""
         };
-        let age_legend = self.age_legend();
-        format!("Area: {area}{fallback}\n{age_legend}")
+        let age_legend = self.age_legend_for(age_source);
+        format!(
+            "Area: {area}{fallback}\n{age_legend}\n{}",
+            age_source.subtree_label()
+        )
     }
 
     pub fn age_legend(self) -> String {
+        self.age_legend_for(AgeSource::default())
+    }
+
+    pub fn age_legend_for(self, source: AgeSource) -> String {
         let key = AGE_LABELS
             .map(|(band, label)| format!("{} {label}", self.glyphs.age(band)))
             .join("  ");
-        format!("Mtime: {key}")
+        format!("{}: {key}", source.short_label())
     }
 
     /// Paint the same clipped rectangles used for picking. Rows and columns
@@ -520,11 +535,24 @@ impl TerminalText {
             }
         }
         let legend = if snapshot.archive().is_some() && layout.metric == ByteMetric::Apparent {
-            self.legend_with_area(requested, layout.metric, ARCHIVE_METRIC_LABEL)
+            self.legend_with_area(
+                requested,
+                layout.age_source,
+                layout.metric,
+                ARCHIVE_METRIC_LABEL,
+            )
         } else {
-            self.legend(requested, layout.metric)
+            self.legend_with_area(
+                requested,
+                layout.age_source,
+                layout.metric,
+                &format!("{} bytes", metric_name(layout.metric)),
+            )
         };
         writeln!(output, "{legend}").unwrap();
+        if let Some(coverage) = layout.root_age_coverage() {
+            writeln!(output, "Age evidence coverage: {}", coverage.as_str()).unwrap();
+        }
         output
     }
 }
