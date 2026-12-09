@@ -8,7 +8,7 @@ use crate::{
     index::Revision,
     map::TileId,
     snapshot::{Entry, EntryId, EntryKind, ObjectId, Snapshot},
-    tui::MapState,
+    tui::{MapState, Viewport},
 };
 use std::path::PathBuf;
 
@@ -44,8 +44,11 @@ pub struct PagedRefresh {
     scan_root: Identity,
     directory: Identity,
     browse_root: Identity,
+    selected_tile: Option<TileId>,
     selection: Option<Identity>,
+    group: Option<(TileId, Vec<EntryId>)>,
     group_members: Vec<Identity>,
+    viewport: Viewport,
 }
 
 /// Evidence from an indexed lookup performed at the candidate page's revision.
@@ -96,9 +99,41 @@ impl PagedRefresh {
             scan_root: Identity::from_entry(snapshot.root()),
             directory: identity(state.root())?,
             browse_root: identity(state.browse_root())?,
+            selected_tile: state.selection(),
             selection,
+            group: state.group().map(|(id, members)| (id, members.to_vec())),
             group_members,
+            viewport: state.viewport(),
         })
+    }
+
+    /// Check that input or another update has not changed the displayed view
+    /// while a pinned lookup was in flight. This does not inspect modal input.
+    pub fn still_matches(&self, state: &MapState, snapshot: &Snapshot) -> bool {
+        let group = state.group();
+        let group_matches = match (&self.group, group) {
+            (None, None) => true,
+            (Some((expected_id, expected_members)), Some((id, members))) => {
+                *expected_id == id && expected_members.as_slice() == members
+            }
+            _ => false,
+        };
+        let matches = |identity: &Identity| {
+            snapshot
+                .entry(identity.id)
+                .is_some_and(|entry| identity.matches(entry))
+        };
+        snapshot.root().id == self.scan_root.id
+            && self.scan_root.matches(snapshot.root())
+            && state.root() == self.directory.id
+            && state.browse_root() == self.browse_root.id
+            && state.selection() == self.selected_tile
+            && state.viewport() == self.viewport
+            && group_matches
+            && matches(&self.directory)
+            && matches(&self.browse_root)
+            && self.selection.as_ref().is_none_or(matches)
+            && self.group_members.iter().all(matches)
     }
 
     /// Check a candidate and optional pinned lookup without changing the view.
@@ -377,5 +412,45 @@ mod tests {
             ),
             RefreshDecision::Unavailable
         );
+    }
+
+    #[test]
+    fn pending_refresh_rejects_cursor_viewport_root_group_and_identity_changes() {
+        let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let first = entry(3, Some(1), "root/first", EntryKind::File);
+        let second = entry(4, Some(1), "root/second", EntryKind::File);
+        let snapshot = page([directory.clone(), first.clone(), second.clone()]);
+        let mut original = MapState::new(&snapshot);
+        original.select(TileId::Entry(first.id));
+        let refresh = PagedRefresh::capture(&original, &snapshot, Revision(4)).unwrap();
+        assert!(refresh.still_matches(&original, &snapshot));
+
+        let mut changed = original.clone();
+        changed.select(TileId::Entry(second.id));
+        assert!(!refresh.still_matches(&changed, &snapshot));
+        let mut changed = original.clone();
+        changed.viewport_mut().zoom(true, (0.5, 0.5));
+        assert!(!refresh.still_matches(&changed, &snapshot));
+        let mut changed = original.clone();
+        assert!(changed.open_directory(&snapshot, directory.id));
+        assert!(!refresh.still_matches(&changed, &snapshot));
+        let mut changed = original.clone();
+        let group = crate::map::GroupId {
+            parent: EntryId(1),
+            anchor: first.id,
+        };
+        changed.open_group(TileId::Group(group), vec![first.id, second.id]);
+        assert!(!refresh.still_matches(&changed, &snapshot));
+        let grouped_refresh = PagedRefresh::capture(&changed, &snapshot, Revision(4)).unwrap();
+        let mut changed_members = changed.clone();
+        changed_members.open_group(TileId::Group(group), vec![first.id]);
+        assert!(!grouped_refresh.still_matches(&changed_members, &snapshot));
+        let mut replacement = first.clone();
+        replacement.object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        assert!(!refresh.still_matches(&original, &page([directory, replacement, second])));
+        assert!(refresh.still_matches(&original, &snapshot));
     }
 }
