@@ -427,6 +427,18 @@ impl TypePanel {
         TypeIntent::HighlightType(self.selected().cloned())
     }
 
+    /// Restore a mark set when the host cannot retain the required evidence.
+    pub(super) fn restore_marked_keys(&mut self, keys: &BTreeSet<TypeKey>) {
+        let scope = self.mark_scope();
+        if keys.is_empty() {
+            self.marks.remove(&scope);
+        } else {
+            self.marks.insert(scope, keys.clone());
+        }
+        self.mark_generation = self.mark_generation.wrapping_add(1);
+        self.record_group_state();
+    }
+
     fn toggle_mark(&mut self) -> TypeIntent {
         let operation = self.index.telemetry.operation("file_types.mark");
         let key = if self.index.scope().read_only {

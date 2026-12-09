@@ -5130,7 +5130,7 @@ where
             })
         })?;
         if let (Some(workspace), Some(map), Some((generation, scope, before))) =
-            (&mut workspace, &app, previous_type_marks)
+            (&mut workspace, &mut app, previous_type_marks)
             && let Some(panel) = map.types.as_ref()
             && panel.mark_generation() != generation
             && panel.index().scope() == &scope
@@ -5149,14 +5149,19 @@ where
                         multi_feed_ready(feed, &view, frame.page.watermark, frame)
                     })
             });
-            workspace.type_marks.update(
+            if let Err(error) = workspace.type_marks.update(
                 &scope.source,
                 &scope.browse_path,
                 &before,
                 &after,
                 frame,
                 scope.root,
-            );
+            ) {
+                if let Some(panel) = map.types.as_mut() {
+                    panel.restore_marked_keys(&before);
+                }
+                workspace.file_message = Some(format!("Cannot mark file type: {error}"));
+            }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(feed) = &workspace.paged
