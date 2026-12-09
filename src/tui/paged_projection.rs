@@ -26,6 +26,7 @@ struct Tracked {
     /// silently become the selected object.
     identity: Entry,
     current: Option<IndexedEntry>,
+    current_identity: Option<Entry>,
     disappeared: bool,
     replaced: bool,
     moved: bool,
@@ -165,8 +166,67 @@ impl PagedProjection {
         self.tracked = next;
         Ok(())
     }
+
+    /// Track identities already observed at this exact revision without
+    /// inventing indexed metadata for a partial tree projection.
+    pub fn replace_identity_interests(
+        &mut self,
+        revision: Revision,
+        interests: Vec<Entry>,
+    ) -> io::Result<()> {
+        if revision != self.revision || interests.len() > MAX_TRACKED {
+            return Err(invalid("stale or oversized projection interests"));
+        }
+        let mut next = self.tracked.clone();
+        let requested: BTreeSet<_> = interests.iter().map(|entry| entry.id).collect();
+        next.retain(|id, item| {
+            self.page_ids.contains(id)
+                || requested.contains(id)
+                || item.disappeared
+                || item.replaced
+                || item.moved
+                || item.unresolved
+        });
+        for entry in interests {
+            if !entry.path.starts_with(&self.root)
+                || entry
+                    .path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(invalid("interest is outside projection root"));
+            }
+            if let Some(old) = next.get(&entry.id) {
+                if old.current_identity.as_ref() != Some(&entry) {
+                    return Err(invalid("interest differs from applied evidence"));
+                }
+            } else {
+                next.insert(
+                    entry.id,
+                    Tracked {
+                        identity: entry.clone(),
+                        current: None,
+                        current_identity: Some(entry),
+                        disappeared: false,
+                        replaced: false,
+                        moved: false,
+                        unresolved: false,
+                    },
+                );
+            }
+        }
+        if next.len() > MAX_TRACKED {
+            return Err(invalid("too many projection interests"));
+        }
+        self.tracked = next;
+        Ok(())
+    }
     pub fn entry(&self, id: EntryId) -> Option<&IndexedEntry> {
         self.tracked.get(&id)?.current.as_ref()
+    }
+    /// Identity-only interests retain the exact Entry without indexed data.
+    pub fn identity_entry(&self, id: EntryId) -> Option<&Entry> {
+        self.tracked.get(&id)?.current_identity.as_ref()
     }
     /// Only expose an identity for actions while it still matches the original.
     pub fn verified_entry(&self, id: EntryId) -> Option<&IndexedEntry> {
@@ -274,6 +334,7 @@ fn insert_initial(
         item.entry.id,
         Tracked {
             identity: item.entry.clone(),
+            current_identity: Some(item.entry.clone()),
             current: Some(item),
             disappeared: false,
             replaced: false,
@@ -375,6 +436,7 @@ impl ProjectionTransaction<'_> {
         match delta {
             EntryDelta::Remove(_) => {
                 tracked.current = None;
+                tracked.current_identity = None;
                 tracked.disappeared = true;
                 self.dirty = true;
             }
@@ -390,6 +452,7 @@ impl ProjectionTransaction<'_> {
                     self.dirty = true;
                 }
                 tracked.current = Some((**entry).clone());
+                tracked.current_identity = Some(entry.entry.clone());
             }
         }
         Ok(())

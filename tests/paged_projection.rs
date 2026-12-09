@@ -505,3 +505,26 @@ fn unrelated_root_updates_do_not_consume_current_root_interest() {
             .any(|change| change.id == target.entry.id && change.disappeared)
     );
 }
+
+#[test]
+fn identity_only_interests_never_invent_indexed_metadata() {
+    let (_temp, root, mut projection) = setup();
+    let external = indexed(&root, 299, Some(1));
+    projection
+        .replace_identity_interests(Revision(1), vec![external.entry.clone()])
+        .unwrap();
+    assert!(projection.tracks(external.entry.id));
+    assert!(projection.entry(external.entry.id).is_none());
+    commit(
+        &mut projection,
+        2,
+        &root,
+        &[EntryDelta::Remove(external.entry.id)],
+    );
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == external.entry.id && change.disappeared)
+    );
+}
