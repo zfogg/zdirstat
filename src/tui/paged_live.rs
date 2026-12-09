@@ -1,10 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    io,
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, sync::Arc, thread, time::Duration};
 
 use tokio::{runtime::Builder, sync::watch, time};
 
@@ -159,8 +153,9 @@ pub(super) async fn tree_search(
         },
         limit: request.limit,
     };
-    let mut seen = HashSet::new();
-    loop {
+    // Bound cursor replay as well as retained rows, including a malformed
+    // server that cycles through more than one cursor.
+    for _ in 0..4096 {
         if cancelled() {
             return Err("tree search cancelled".into());
         }
@@ -195,10 +190,11 @@ pub(super) async fn tree_search(
         }
         match page.next {
             None => return Err("tree search cursor is no longer reachable".into()),
-            Some(next) if seen.insert(next.clone()) => query.cursor = Some(next),
+            Some(next) if query.cursor.as_ref() != Some(&next) => query.cursor = Some(next),
             Some(_) => return Err("tree search repeated its cursor".into()),
         }
     }
+    Err("tree search exceeded its page limit".into())
 }
 
 /// One directory page and its ancestry, read at the same global watermark.
