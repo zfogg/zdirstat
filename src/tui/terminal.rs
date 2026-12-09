@@ -59,6 +59,11 @@ use crate::{
 const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 
+type PageSeek = (
+    Arc<paged_live::PagedSnapshot>,
+    Job<Result<paged_live::SeekResult, String>>,
+);
+
 #[cfg(test)]
 mod tests;
 
@@ -73,10 +78,7 @@ struct Workspace {
     pending_page: Option<crate::api::DirectoryRequest>,
     page_history: super::PagedHistory,
     page_transition: Option<PageTransition>,
-    page_seek: Option<(
-        Arc<paged_live::PagedSnapshot>,
-        Job<Result<paged_live::SeekResult, String>>,
-    )>,
+    page_seek: Option<PageSeek>,
     search: Option<SearchPane>,
     search_open: bool,
     starts_in_search: bool,
