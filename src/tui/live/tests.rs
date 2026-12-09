@@ -486,6 +486,9 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     .unwrap();
     let fallback = paged_live::fetch(&client, last_request).await.unwrap();
     assert_eq!(fallback.page.children.len(), 256);
+    assert!(fallback.request.after.is_some());
+    assert!(fallback.effective_request.after.is_none());
+    assert!(fallback.effective_request.before.is_none());
     assert!(fallback.page.watermark.0 > updated.page.watermark.0);
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {

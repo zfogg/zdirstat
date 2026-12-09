@@ -212,6 +212,7 @@ pub(super) struct PagedSnapshot {
     pub snapshot: Snapshot,
     pub page: DirectoryPage,
     pub request: DirectoryRequest,
+    pub effective_request: DirectoryRequest,
 }
 
 #[derive(Clone, Default)]
@@ -540,6 +541,8 @@ async fn fetch_page(
     // A commit can land between the directory read and its ancestry read.
     // Retry with a fresh watermark without mixing data from the two reads.
     for _ in 0..3 {
+        let mut effective = request.clone();
+        effective.watermark = None;
         let mut page = match client.directory(&request).await {
             Err(error) if error.watermark_changed() => {
                 request.watermark = None;
@@ -574,6 +577,8 @@ async fn fetch_page(
                     result => result?,
                 };
             }
+            effective = previous;
+            effective.watermark = None;
         }
         let query = QueryRequest {
             root: request.root.clone(),
@@ -594,6 +599,7 @@ async fn fetch_page(
             snapshot,
             page,
             request: requested,
+            effective_request: effective,
         });
     }
     Err("indexed directory changed repeatedly while loading its page".into())

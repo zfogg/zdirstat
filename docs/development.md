@@ -31,8 +31,9 @@ tmux 3.2a smoke run also opened the map, showed keyboard help, and exited. ConPT
 the Windows console API. Font rendering in the Windows Terminal application and the wider terminal matrix are tracked
 in the [terminal probe](https://github.com/zfogg/zdirstat/pull/36). That probe verified restoration, resize, keyboard-only
 navigation, and paste through macOS and Pi 5 SSH, including Pi 5 inside tmux. It found that Crossterm can deliver OSC
-reply bytes as keyboard events. The production map uses a single input reader, explicit themes, no background query,
-and a 1:2 fallback when the terminal omits usable pixel dimensions.
+reply bytes as keyboard events. The production map uses a single input reader and a 1:2 fallback when the terminal
+omits usable pixel dimensions. See [terminal appearance](terminal-appearance.md) for the automatic probe, input
+ownership and explicit fallback.
 
 On the disposable tree, ext4 and NTFS totals matched their respective fixtures with sparse allocation and hard-link
 attribution. Unix tests exercise denied listing and search access. Windows tests install and remove a deny ACL on a

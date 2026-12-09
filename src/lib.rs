@@ -1,4 +1,5 @@
 pub mod api;
+pub mod appearance;
 pub mod archive;
 pub mod candidates;
 pub mod cleanup;
