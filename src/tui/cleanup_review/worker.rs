@@ -130,7 +130,9 @@ impl MixedReviewWorker {
                 };
                 runtime.block_on(async move {
                     match stage(config, &send, &mut cancelled).await {
-                        Ok(Some(config)) => run(config, requests, send, cancelled).await,
+                        Ok(Some((config, marks))) => {
+                            run(config, Some(marks), requests, send, cancelled).await
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             let _ = send.send(MixedWorkerReply::Failed {
@@ -168,7 +170,7 @@ impl MixedReviewWorker {
                         return;
                     }
                 };
-                runtime.block_on(run(config, requests, send, cancelled));
+                runtime.block_on(run(config, None, requests, send, cancelled));
             })?;
         Ok(Self {
             jobs,
@@ -207,6 +209,7 @@ struct Cursor {
 
 async fn run(
     mut config: MixedWorkerConfig,
+    reason_store: Option<IndexedMarks>,
     requests: mpsc::Receiver<IndexedReviewEvent>,
     replies: mpsc::Sender<MixedWorkerReply>,
     mut cancelled: watch::Receiver<bool>,
@@ -340,6 +343,7 @@ async fn run(
                     plan.as_ref(),
                     results.as_ref(),
                     &config.reason,
+                    reason_store.as_ref(),
                     revision,
                     id,
                     request_id,
@@ -506,6 +510,7 @@ fn make_page(
     plan: Option<&MixedIndexedReview>,
     results: Option<&MixedIndexedResults>,
     reason: &dyn Fn(&InventoryEntry) -> String,
+    reason_store: Option<&IndexedMarks>,
     revision: Revision,
     review_id: u64,
     request_id: u64,
@@ -545,7 +550,15 @@ fn make_page(
                 evidence.targets_page(boundary, LIMIT)?
             };
             for item in items {
-                let text = reason(&item);
+                let reasons = reason_store
+                    .map(|store| store.reasons(&item.indexed.entry.path))
+                    .transpose()?
+                    .unwrap_or_default();
+                let text = if reasons.is_empty() {
+                    reason(&item)
+                } else {
+                    reasons.join("; ")
+                };
                 rows.push(IndexedReviewRow::target(item, text)?);
             }
             evidence.target_count()?
@@ -560,11 +573,16 @@ fn make_page(
             } else {
                 evidence.target_members_page(owner, boundary, LIMIT)?
             };
-            rows.extend(
-                items
-                    .into_iter()
-                    .map(|item| IndexedReviewRow::member(item, None)),
-            );
+            for item in items {
+                let reasons = reason_store
+                    .map(|store| store.reasons(&item.indexed.entry.path))
+                    .transpose()?
+                    .unwrap_or_default();
+                rows.push(IndexedReviewRow::member(
+                    item,
+                    (!reasons.is_empty()).then(|| reasons.join("; ")),
+                ));
+            }
             evidence.target_member_count(owner)?
         }
         IndexedPageKind::Results => {
@@ -675,7 +693,7 @@ async fn stage(
     config: UnstagedMixedWorkerConfig,
     replies: &mpsc::Sender<MixedWorkerReply>,
     cancelled: &mut watch::Receiver<bool>,
-) -> Result<Option<MixedWorkerConfig>, String> {
+) -> Result<Option<(MixedWorkerConfig, IndexedMarks)>, String> {
     let UnstagedMixedWorkerConfig {
         directory,
         client,
@@ -792,21 +810,24 @@ async fn stage(
     }
     .await;
     match staged {
-        Ok(summary) if !*cancelled.borrow() => Ok(Some(MixedWorkerConfig {
-            directory,
-            client,
-            session,
-            summary,
-            local_root,
-            docker: frozen,
-            engine,
-            refresh,
-            reason,
-            #[cfg(test)]
-            test_remove,
-            #[cfg(test)]
-            test_probe,
-        })),
+        Ok(summary) if !*cancelled.borrow() => Ok(Some((
+            MixedWorkerConfig {
+                directory,
+                client,
+                session,
+                summary,
+                local_root,
+                docker: frozen,
+                engine,
+                refresh,
+                reason,
+                #[cfg(test)]
+                test_remove,
+                #[cfg(test)]
+                test_probe,
+            },
+            marks,
+        ))),
         result => {
             if let Err(error) = result
                 && error != "cancelled"
@@ -1405,14 +1426,17 @@ mod tests {
         let revision = read.watermark();
         let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
         marks
-            .append(
+            .append_with_reasons(
                 &root,
                 revision,
-                &[SelectionMark {
-                    path: entry.path,
-                    object: entry.object,
-                    kind: entry.kind,
-                    created: entry.created_at,
+                &[crate::cleanup::IndexedMarkWithReasons {
+                    mark: SelectionMark {
+                        path: entry.path,
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    },
+                    reasons: vec!["Old cache candidate".into(), "Selected type".into()],
                 }],
             )
             .unwrap();
@@ -1466,6 +1490,17 @@ mod tests {
             _ => panic!("expected filesystem page"),
         };
         widget.set_page(page).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 160, 20);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        widget.draw(
+            area,
+            &mut buffer,
+            ratatui::style::Style::default(),
+            crate::map::Glyphs::Utf8,
+        );
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("Old cache candidate"));
+        assert!(rendered.contains("Selected type"));
         let mut input = Input::new(false);
         worker
             .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
@@ -1508,5 +1543,122 @@ mod tests {
             MixedWorkerReply::Closed { error: None }
         ));
         server.abort();
+    }
+
+    #[test]
+    fn overlapping_marks_keep_reasons_on_target_and_member_pages() {
+        use crate::{cleanup::IndexedMarkWithReasons, index::selection::SelectionStage};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("file");
+        fs::write(&file, b"fixture").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let folder_entry = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let file_entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        let revision = read.watermark();
+        let to_mark = |entry: &crate::snapshot::Entry| SelectionMark {
+            path: entry.path.clone(),
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+        };
+        let mut union = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        union
+            .append_with_reasons(
+                &root,
+                revision,
+                &[
+                    IndexedMarkWithReasons {
+                        mark: to_mark(&folder_entry),
+                        reasons: vec!["Folder candidate".into()],
+                    },
+                    IndexedMarkWithReasons {
+                        mark: to_mark(&file_entry),
+                        reasons: vec!["Child candidate".into()],
+                    },
+                ],
+            )
+            .unwrap();
+        let mut stage =
+            SelectionStage::new(temp.path(), root.clone(), root_entry.object, revision).unwrap();
+        stage.append(0, &union.page(0, 2).unwrap()).unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let review = IndexedReview::new(evidence, revision, None).unwrap();
+        let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        docker.freeze(0).unwrap();
+        let plan = MixedIndexedReview::new(review, docker).unwrap();
+        let mut widget = IndexedCleanupReview::from_mixed_plan(&plan, Bytes::Unknown).unwrap();
+        let id = widget.review_id();
+        let (targets, _) = make_page(
+            Some(&plan),
+            None,
+            &|_| "generic".into(),
+            Some(&union),
+            revision,
+            id,
+            0,
+            IndexedPageKind::Targets,
+            IndexedPageDirection::First,
+            None,
+        )
+        .unwrap();
+        assert_eq!(targets.total, 1);
+        widget.set_page(targets).unwrap();
+        let render = |widget: &IndexedCleanupReview| {
+            let area = ratatui::layout::Rect::new(0, 0, 180, 20);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            widget.draw(
+                area,
+                &mut buffer,
+                ratatui::style::Style::default(),
+                crate::map::Glyphs::Utf8,
+            );
+            buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(render(&widget).contains("Folder candidate"));
+        let mut input = Input::new(false);
+        let request = widget.event(&mut input, &key(KeyCode::Char('i')));
+        let (request_id, kind, direction) = match request {
+            IndexedReviewEvent::Page {
+                request_id,
+                kind,
+                direction,
+                ..
+            } => (request_id, kind, direction),
+            _ => panic!("expected member page request"),
+        };
+        let (members, _) = make_page(
+            Some(&plan),
+            None,
+            &|_| "generic".into(),
+            Some(&union),
+            revision,
+            id,
+            request_id,
+            kind,
+            direction,
+            None,
+        )
+        .unwrap();
+        widget.set_page(members).unwrap();
+        assert!(render(&widget).contains("Child candidate"));
     }
 }

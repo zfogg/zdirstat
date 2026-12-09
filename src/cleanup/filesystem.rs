@@ -79,6 +79,10 @@ impl FilesystemMark {
         &self.path
     }
 
+    pub fn reasons(&self) -> &[String] {
+        &self.reasons
+    }
+
     pub(crate) fn indexed_evidence(
         &self,
         root: &Entry,

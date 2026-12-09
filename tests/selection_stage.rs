@@ -485,6 +485,25 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         assert!(union.append_type_members(temp.path(), &page).is_err());
         assert_eq!(union.len(), before);
         union.append_type_members(&root, &page).unwrap();
+        union
+            .append_type_members_with_reason(&root, &page, "Selected type")
+            .unwrap();
+        let per_member: Vec<_> = page
+            .entries
+            .iter()
+            .map(|_| vec!["Typed member".to_owned()])
+            .collect();
+        union
+            .append_type_members_with_reasons(&root, &page, &per_member)
+            .unwrap();
+        if let Some(member) = page.entries.first() {
+            assert!(
+                union
+                    .reasons(&member.indexed.entry.path)
+                    .unwrap()
+                    .contains(&"Selected type".to_owned())
+            );
+        }
         if !page.entries.is_empty() {
             let before = union.len();
             let mut wrong_path = page.clone();
@@ -493,6 +512,11 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
             let mut wrong_id = page.clone();
             wrong_id.entries[0].indexed.entry.id = zdirstat::snapshot::EntryId(u64::MAX);
             assert!(union.append_type_members(&root, &wrong_id).is_err());
+            assert!(
+                union
+                    .append_type_members_with_reasons(&root, &wrong_id, &per_member)
+                    .is_err()
+            );
             assert_eq!(union.len(), before);
             union.append_type_members(&root, &page).unwrap();
             if !identity_tested {
