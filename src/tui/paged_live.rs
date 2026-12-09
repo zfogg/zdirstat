@@ -4,8 +4,8 @@ use tokio::{runtime::Builder, sync::watch, time};
 
 use crate::{
     api::{
-        Client, DirectoryPage, DirectoryRequest, DirectorySort, Query, QueryRequest,
-        ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
+        Client, DirectoryPage, DirectoryRequest, DirectorySort, Progress, Query, QueryRequest,
+        RefreshReply, ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
         SortedDirectoryRequest, StreamEvent,
     },
     index::{IndexedEntry, Revision},
@@ -212,6 +212,17 @@ pub(super) struct PagedView {
     pub connected: bool,
     pub refreshing: bool,
     pub problem: Option<String>,
+    pub refresh_problem: Option<String>,
+    pub progress: Option<Progress>,
+}
+
+fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
+    view.refreshing = !admitted
+        || observed.0 < replay_to.0
+        || view
+            .frame
+            .as_ref()
+            .is_none_or(|frame| frame.page.watermark != observed);
 }
 
 pub(super) struct PagedFeed {
@@ -286,6 +297,7 @@ pub(super) async fn follow(
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
     let mut canonical_alias = None::<(PathBuf, PathBuf)>;
+    let mut admitted_root = None::<PathBuf>;
     loop {
         let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
@@ -334,6 +346,7 @@ pub(super) async fn follow(
             }
         };
         let revision = frame.page.watermark;
+        let refresh_root = frame.snapshot.root().path.clone();
         view.frame = Some(frame);
         view.observed = Some(revision);
         view.connected = false;
@@ -352,10 +365,29 @@ pub(super) async fn follow(
             }
         };
         let mut observed = revision;
+        let mut replay_to = revision;
+        let refresh = async {
+            loop {
+                match client.refresh(&refresh_root).await? {
+                    RefreshReply::Busy => time::sleep(Duration::from_millis(500)).await,
+                    _ => return Ok::<(), crate::api::Error>(()),
+                }
+            }
+        };
+        tokio::pin!(refresh);
+        let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
         let mut dirty = false;
         let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
         loop {
             let event = tokio::select! {
+                result = &mut refresh, if !admitted => {
+                    admitted = true;
+                    if result.is_ok() { admitted_root = Some(refresh_root.clone()); }
+                    view.refresh_problem = result.err().map(|error| error.to_string());
+                    update_catchup(&mut view, observed, replay_to, admitted);
+                    updates.send_replace(view.clone());
+                    continue;
+                }
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     if let Some(task) = loading.take() { task.abort(); }
@@ -363,6 +395,9 @@ pub(super) async fn follow(
                 }
                 _ = time::sleep_until(next_load), if dirty && loading.is_none() => {
                     let mut request = requests.borrow().clone();
+                    if let Some((alias, resolved)) = &canonical_alias && request.root == *alias {
+                        request.root = resolved.clone();
+                    }
                     request.watermark = None;
                     let client = client.clone();
                     loading = Some(tokio::spawn(async move { fetch(&client, request).await }));
@@ -382,7 +417,7 @@ pub(super) async fn follow(
                             let displayed = frame.page.watermark;
                             view.frame = Some(Arc::new(frame));
                             dirty = displayed.0 < observed.0;
-                            view.refreshing = displayed != observed;
+                            update_catchup(&mut view, observed, replay_to, admitted);
                             view.problem = None;
                             next_load = time::Instant::now() + interval;
                         }
@@ -405,11 +440,17 @@ pub(super) async fn follow(
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
                     view.connected = true;
-                    view.refreshing = watermark.0 > observed.0;
+                    replay_to = watermark;
+                    update_catchup(&mut view, observed, replay_to, admitted);
                     view.problem = None;
                     updates.send_replace(view.clone());
                 }
-                Ok(StreamEvent::Progress { .. }) => {}
+                Ok(StreamEvent::Progress { roots }) => {
+                    view.progress = roots
+                        .into_iter()
+                        .find(|progress| progress.root == refresh_root);
+                    updates.send_replace(view.clone());
+                }
                 Ok(StreamEvent::Commit { commit }) => {
                     observed = commit.revision;
                     view.observed = Some(observed);
@@ -417,14 +458,15 @@ pub(super) async fn follow(
                         .frame
                         .as_ref()
                         .is_none_or(|frame| frame.page.watermark.0 < observed.0);
-                    view.refreshing = view
-                        .frame
-                        .as_ref()
-                        .is_none_or(|frame| frame.page.watermark != observed);
+                    update_catchup(&mut view, observed, replay_to, admitted);
                     updates.send_replace(view.clone());
                 }
-                Ok(StreamEvent::Resnapshot { .. }) => break,
+                Ok(StreamEvent::Resnapshot { .. }) => {
+                    admitted_root = None;
+                    break;
+                }
                 Err(error) => {
+                    admitted_root = None;
                     view.connected = false;
                     view.problem = Some(error.to_string());
                     updates.send_replace(view.clone());

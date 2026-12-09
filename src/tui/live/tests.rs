@@ -96,6 +96,21 @@ fn renderer() -> TerminalMapSource {
 async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     use crate::api::DirectoryRequest;
     use crate::tui::paged_live;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountedFresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountedFresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Fresh
+        }
+    }
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -115,7 +130,15 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
         .unwrap()
         .entry
         .id;
-    let api = Api::new(db.clone(), Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        db.clone(),
+        Arc::new(CountedFresh {
+            root: root.clone(),
+            requests: Arc::clone(&refreshes),
+        }),
+    )
+    .unwrap();
     let bound = ListenerConfig {
         port: 0,
         ..ListenerConfig::default()
@@ -161,7 +184,6 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
-    drop(alias_feed);
     let mut request = DirectoryRequest {
         root: root.clone(),
         directory: Some(nested),
@@ -361,6 +383,20 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            let state = alias_feed.view.borrow_and_update().clone();
+            if state.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == updated.page.watermark && frame.snapshot.root().path == root
+            }) {
+                break;
+            }
+            alias_feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(alias_feed);
     paged_app.revision = Some(updated.page.watermark);
     paged_app.prepare_types();
     assert_eq!(
@@ -474,6 +510,7 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     })
     .await
     .unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 2);
     drop(feed);
     server.abort();
 }

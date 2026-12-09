@@ -800,6 +800,8 @@ fn event_loop<R: FrameSource>(
             live_state.connected = next.connected;
             live_state.catching_up = next.refreshing;
             live_state.problem = next.problem.clone();
+            live_state.refresh_problem = next.refresh_problem.clone();
+            live_state.progress = next.progress.clone();
             workspace.paged_view = next;
             metrics::invalidate(&mut dirty, pane);
         }
