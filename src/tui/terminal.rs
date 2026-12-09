@@ -1701,6 +1701,7 @@ fn event_loop_inner<R: FrameSource>(
                     map.snapshot.entry(map.state.browse_root()).cloned(),
                 )
             {
+                map.mark_indexed_page();
                 map.input.set_pages_available(true);
                 if map.remote_types
                     && map.types.as_ref().is_none_or(|panel| {
