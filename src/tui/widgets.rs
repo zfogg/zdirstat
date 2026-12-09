@@ -86,6 +86,7 @@ pub struct MapApp<'a, R> {
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
+    remote_types: bool,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -185,6 +186,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             types: None,
             revision: None,
             types_dirty: true,
+            remote_types: false,
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -392,6 +394,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn prepare_types(&mut self) {
+        // A page is not a whole-scope index. Remote summaries are supplied by
+        // the host only after the pinned request and scope have been checked.
+        if self.remote_types {
+            return;
+        }
         let root = self.state.browse_root();
         if !self.types_dirty
             && let Some(types) = &mut self.types
@@ -412,6 +419,34 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.types = Some(TypePanel::new(index, metric));
         }
         self.types_dirty = false;
+    }
+
+    pub(super) fn install_remote_types(&mut self, index: FileTypeIndex) -> bool {
+        let scope = index.scope();
+        let root = self.state.browse_root();
+        let Some(browse) = self.snapshot.entry(root) else {
+            return false;
+        };
+        let source = self.snapshot.root();
+        if !index.is_remote()
+            || scope.revision != self.revision
+            || scope.root != root
+            || scope.source != source.path
+            || scope.source_object != source.object
+            || scope.browse_path != browse.path
+            || scope.browse_object != browse.object
+        {
+            return false;
+        }
+        let metric = effective_metric(browse, self.options.metric);
+        if let Some(panel) = &mut self.types {
+            panel.replace_index(index, metric);
+        } else {
+            self.types = Some(TypePanel::new(index, metric));
+        }
+        self.remote_types = true;
+        self.types_dirty = false;
+        true
     }
 
     pub(super) fn shared_snapshot(&self) -> Arc<Snapshot> {

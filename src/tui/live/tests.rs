@@ -144,6 +144,38 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(first.snapshot.root().path, root);
     assert_eq!(first.snapshot.children(nested).count(), 256);
     let source = first.snapshot.root();
+    let type_index = crate::file_type::FileTypeIndex::fetch_remote(
+        &client,
+        source,
+        source,
+        first.page.watermark,
+    )
+    .await
+    .unwrap();
+    let mut paged_app = MapApp::shared(
+        Arc::new(first.snapshot.clone()),
+        Options::default(),
+        renderer(),
+    );
+    paged_app.revision = Some(first.page.watermark);
+    assert!(paged_app.install_remote_types(type_index));
+    paged_app.prepare_types();
+    assert!(paged_app.types.as_ref().unwrap().index().is_remote());
+    assert_eq!(
+        paged_app
+            .types
+            .as_ref()
+            .unwrap()
+            .index()
+            .rows(
+                crate::snapshot::ByteMetric::Apparent,
+                crate::file_type::TypeSort::default()
+            )
+            .iter()
+            .map(|row| row.files)
+            .sum::<usize>(),
+        257
+    );
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);
@@ -236,6 +268,12 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    paged_app.revision = Some(updated.page.watermark);
+    paged_app.prepare_types();
+    assert_eq!(
+        paged_app.types.as_ref().unwrap().index().scope().revision,
+        Some(first.page.watermark)
+    );
     assert!(
         paged_live::selection_summary(&client, source, first.page.watermark, &[mark])
             .await
