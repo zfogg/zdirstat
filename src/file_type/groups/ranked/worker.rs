@@ -10,8 +10,9 @@ use tokio::sync::watch;
 use crate::cleanup::IndexedMarks;
 
 use super::{
-    Client, Entry, RankedTypeMarks, RankedTypeSession, RankedTypeWindow, RemoteTypeError, Revision,
-    TypeKey, TypeRankSpec, TypeScope, TypeSessionLease, api::TypeMember, build,
+    CapturedIndexedMarks, Client, Entry, IndexedCaptureRequest, RankedTypeMarks, RankedTypeSession,
+    RankedTypeWindow, RemoteTypeError, Revision, TypeKey, TypeRankSpec, TypeScope,
+    TypeSessionLease, api::TypeMember, build, capture::capture,
 };
 
 /// The complete identity and query for one ranked window.
@@ -41,6 +42,7 @@ pub enum RankedTypeOutcome {
     Window(Result<RankedTypeWindow, RemoteTypeError>),
     Review(Result<ResolvedRankedReview, RemoteTypeError>),
     IndexedReview(Result<ResolvedIndexedRankedReview, RemoteTypeError>),
+    IndexedCapture(Result<Box<CapturedIndexedMarks>, RemoteTypeError>),
     Closed(Result<(), RemoteTypeError>),
 }
 
@@ -49,6 +51,7 @@ enum Work {
     Window(Arc<RankedTypeRequest>, Option<TypeKey>),
     Review(Arc<RankedTypeMarks>),
     IndexedReview(Arc<IndexedReviewRequest>),
+    IndexedCapture(Arc<Mutex<Option<IndexedCaptureRequest>>>),
     Close,
 }
 
@@ -124,6 +127,22 @@ impl RankedTypeWorker {
         })))
     }
 
+    pub fn request_indexed_capture(&mut self, request: IndexedCaptureRequest) -> u64 {
+        self.submit(Work::IndexedCapture(Arc::new(Mutex::new(Some(request)))))
+    }
+
+    /// Cancel only this capture, leaving the current Types session available.
+    pub fn cancel_indexed_capture(&mut self, generation: u64) -> bool {
+        let command = self.commands.borrow();
+        let current = matches!(&*command, Command::Job(active, Work::IndexedCapture(_)) if *active == generation);
+        drop(command);
+        if current {
+            self.generation = self.generation.wrapping_add(1);
+            self.commands.send_replace(Command::Idle);
+        }
+        current
+    }
+
     pub fn close(&mut self) -> u64 {
         self.submit(Work::Close)
     }
@@ -136,11 +155,11 @@ impl RankedTypeWorker {
 
     /// Poll one complete result for the most recent request without blocking.
     pub fn try_result(&self) -> Option<RankedTypeEvent> {
-        self.result
-            .try_lock()
-            .ok()?
-            .take()
-            .filter(|event| event.generation == self.generation)
+        let mut result = self.result.try_lock().ok()?;
+        if result.as_ref()?.generation != self.generation {
+            return None;
+        }
+        result.take()
     }
 
     fn submit(&mut self, work: Work) -> u64 {
@@ -163,6 +182,11 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
     let mut session = None;
     loop {
         let command = updates.borrow_and_update().clone();
+        let retired = result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(retired);
         let (generation, work) = match command {
             Command::Stop => break,
             Command::Idle => {
@@ -194,6 +218,18 @@ async fn run(client: Client, mut updates: watch::Receiver<Command>, result: Resu
             )
             .await
             .map(RankedTypeOutcome::IndexedReview),
+            Work::IndexedCapture(request) => current_only(&mut updates, async {
+                let request = request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .ok_or(RemoteTypeError::Inconsistent)?;
+                capture(&client, session.as_ref(), request)
+                    .await
+                    .map(Box::new)
+            })
+            .await
+            .map(RankedTypeOutcome::IndexedCapture),
             Work::Close => Some(RankedTypeOutcome::Closed(
                 close(&client, &mut session).await,
             )),

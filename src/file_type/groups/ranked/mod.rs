@@ -1,4 +1,6 @@
+mod capture;
 mod worker;
+pub use capture::{CapturedIndexedMarks, IndexedCaptureRequest, IndexedCaptureScope};
 pub use worker::{
     RankedTypeEvent, RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker,
     ResolvedIndexedRankedReview, ResolvedRankedReview,

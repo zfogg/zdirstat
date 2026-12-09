@@ -9,8 +9,9 @@ use std::{
 mod ranked;
 mod remote;
 pub use ranked::{
-    RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession,
-    RankedTypeWindow, RankedTypeWorker, ResolvedIndexedRankedReview, ResolvedRankedReview,
+    CapturedIndexedMarks, IndexedCaptureRequest, IndexedCaptureScope, RankedTypeEvent,
+    RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest, RankedTypeSession, RankedTypeWindow,
+    RankedTypeWorker, ResolvedIndexedRankedReview, ResolvedRankedReview,
 };
 pub use remote::{RemoteTypeError, RemoteTypeReview};
 
