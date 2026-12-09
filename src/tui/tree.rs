@@ -16,7 +16,8 @@ use crate::{
 use super::panels::{CleanupMode, MarkTarget, PaneIntent};
 
 pub use actions::{from_action, represented_by};
-pub use draw::TreeWidget;
+pub(crate) use draw::append_timestamp;
+pub use draw::{TreeWidget, entry_details};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeSort {

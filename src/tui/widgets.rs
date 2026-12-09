@@ -19,7 +19,7 @@ use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
     input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
-    tree::TreeWidget,
+    tree::{TreeWidget, append_timestamp, entry_details},
     tree_host::TreeHost,
 };
 use crate::{
@@ -387,7 +387,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             }
         }
         self.update_details();
-        let (path, info) = self.details();
+        let frame_reference = SystemTime::now();
+        let tree_focused = self.panels.focus() == Pane::Tree && self.list.is_none();
+        let (path, info) = self.details(frame_reference);
         let root = self.snapshot.root();
         let root_path = self.label(self.snapshot.display_path(root).as_os_str());
         if area.height == 1 {
@@ -417,7 +419,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             let current = self.snapshot.entry(self.state.root()).unwrap();
             let coverage = current.coverage.as_str();
             let times = self.snapshot.times();
-            let reference = times.format_reference_utc();
+            let reference = if tree_focused {
+                crate::util::format::format_local_timestamp(
+                    Some(times.reference_at),
+                    frame_reference,
+                )
+                .map_or_else(|| "unavailable".into(), |stamp| stamp.date_time)
+            } else {
+                times.format_reference_utc()
+            };
             let switched = if fallback { " (fallback)" } else { "" };
             let metric_label = if is_archive {
                 ARCHIVE_METRIC_LABEL
@@ -459,11 +469,34 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             if Line::from(path.as_str()).width() + 2 > usize::from(area.width) {
                 details.push(path);
             }
-            details.push(format!("Directory coverage {}", current.coverage.as_str()));
             let times = self.snapshot.times();
-            details.push(format!("Age reference {}", times.format_reference_utc()));
-            details.push(format!("Scan finished {}", time(Some(times.finished_at))));
-            details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
+            if tree_focused {
+                details.extend([
+                    "Directory coverage:".into(),
+                    current.coverage.as_str().into(),
+                ]);
+                append_timestamp(
+                    &mut details,
+                    "Age reference:",
+                    Some(times.reference_at),
+                    frame_reference,
+                );
+                append_timestamp(
+                    &mut details,
+                    "Scan finished:",
+                    Some(times.finished_at),
+                    frame_reference,
+                );
+                details.extend([
+                    "Scan-wide issues:".into(),
+                    self.snapshot.issues().len().to_string(),
+                ]);
+            } else {
+                details.push(format!("Directory coverage {}", current.coverage.as_str()));
+                details.push(format!("Age reference {}", times.format_reference_utc()));
+                details.push(format!("Scan finished {}", time(Some(times.finished_at))));
+                details.push(format!("Scan-wide issues {}", self.snapshot.issues().len()));
+            }
             let paragraph = Paragraph::new(details.join("\n"))
                 .style(colors.panel)
                 .wrap(Wrap { trim: false });
@@ -517,11 +550,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         row.entry.id,
                     ));
                 }
-                widget.render(regions.tree, buf);
+                widget.render_at(regions.tree, buf, frame_reference);
             }
             if !regions.details.is_empty() {
                 buf.set_style(regions.details, colors.panel);
-                let open = self.state.selection().filter(|id| self.can_open(*id));
+                let open = self
+                    .state
+                    .selection()
+                    .filter(|id| !tree_focused && self.can_open(*id));
                 let (details, height) = if let Some(id) = open {
                     let button = row(regions.details, 0);
                     text(buf, button, "[ Open ]", colors.focus);
@@ -851,23 +887,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    fn details(&self) -> (String, Vec<String>) {
+    fn details(&self, frame_reference: SystemTime) -> (String, Vec<String>) {
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
-            && let Some(state) = self.tree.states.get(&self.state.root())
         {
             let path = self.label(self.snapshot.display_path(entry).as_os_str());
-            let widget = TreeWidget {
-                state,
-                snapshot: &self.snapshot,
-                glyphs: self.options.glyphs,
-                focused: true,
-                base: Style::default(),
-                focus: Style::default(),
-                marked: &|_| false,
-                highlighted: &|_| false,
-            };
-            return (path, widget.details().into_iter().skip(1).collect());
+            let (summary, fields) = entry_details(entry, frame_reference);
+            return (
+                path,
+                summary
+                    .into_iter()
+                    .chain([String::new()])
+                    .chain(fields)
+                    .collect(),
+            );
         }
         let listed = self.listed_entry();
         let selection = listed.map(TileId::Entry).or(self.state.selection());
@@ -970,32 +1003,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.label(self.snapshot.display_path(entry).as_os_str()),
             info,
         )
-    }
-}
-
-#[cfg(test)]
-mod region_tests {
-    use super::*;
-
-    #[test]
-    fn wide_tree_preserves_map_and_right_details_under_the_upper_row() {
-        let mut panels = Panels::default();
-        let area = Rect::new(0, 0, 120, 40);
-        let hidden = Regions::new(area, panels);
-        panels.toggle(Pane::Tree);
-        let tree_only = Regions::new(area, panels);
-        assert_eq!(tree_only.tree.width, area.width);
-        assert_eq!(tree_only.map.width, hidden.map.width);
-        assert_eq!(tree_only.tree.bottom(), tree_only.map.top());
-        assert!(hidden.map.height > tree_only.map.height);
-        assert!(tree_only.details.left() > tree_only.map.right());
-        assert_eq!(tree_only.details.top(), tree_only.map.top());
-        assert_eq!(tree_only.details.right(), area.right());
-        panels.toggle(Pane::Types);
-        let both = Regions::new(area, panels);
-        assert!(both.tree.width < area.width);
-        assert_eq!(both.map, tree_only.map);
-        assert_eq!(both.details, tree_only.details);
     }
 }
 
@@ -1331,5 +1338,31 @@ pub(super) fn path_header(buf: &mut Buffer, area: Rect, prefix: &str, path: &str
             .right_aligned()
             .style(style)
             .render(Rect::new(area.right() - width, area.y, width, 1), buf);
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn wide_tree_preserves_map_and_right_details_under_the_upper_row() {
+        let mut panels = Panels::default();
+        let area = Rect::new(0, 0, 120, 40);
+        let hidden = Regions::new(area, panels);
+        panels.toggle(Pane::Tree);
+        let tree_only = Regions::new(area, panels);
+        assert_eq!(tree_only.tree.width, area.width);
+        assert_eq!(tree_only.map.width, hidden.map.width);
+        assert_eq!(tree_only.tree.bottom(), tree_only.map.top());
+        assert!(hidden.map.height > tree_only.map.height);
+        assert!(tree_only.details.left() > tree_only.map.right());
+        assert_eq!(tree_only.details.top(), tree_only.map.top());
+        assert_eq!(tree_only.details.right(), area.right());
+        panels.toggle(Pane::Types);
+        let both = Regions::new(area, panels);
+        assert!(both.tree.width < area.width);
+        assert_eq!(both.map, tree_only.map);
+        assert_eq!(both.details, tree_only.details);
     }
 }
