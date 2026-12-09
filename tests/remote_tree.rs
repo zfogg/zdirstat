@@ -770,3 +770,121 @@ fn search_page_failure_keeps_rows_and_retries_the_same_generation() {
     tree.retry_search();
     assert_eq!(tree.pending_search(), Some(&next));
 }
+
+#[test]
+fn page_up_continues_across_a_previous_window_boundary() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::TreeMotion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::RECENT).unwrap();
+    let children: Vec<_> = (0..300)
+        .map(|i| {
+            let mut entry = template.clone();
+            entry.id = EntryId(5000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("child-{i:03}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(10), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &first,
+        &root,
+        children[..256].to_vec(),
+        Some(children[255].id),
+    );
+    tree.action(TreeAction::Move(TreeMotion::Last), 4);
+    let last = tree.pending_requests().pop().unwrap();
+    tree.accept_page(
+        &last,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root.clone(),
+            children: children[44..].to_vec(),
+            previous: Some(children[44].id),
+            next: None,
+            total: 300,
+        },
+    )
+    .unwrap();
+    tree.action(TreeAction::Reveal(children[45].id), 4);
+    tree.action(TreeAction::Move(TreeMotion::PageUp), 4);
+    assert_eq!(tree.cursor(), children[44].id);
+    let previous = tree.pending_requests().pop().unwrap();
+    assert_eq!(previous.before, Some(children[44].id));
+    tree.accept_page(
+        &previous,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root,
+            children: children[..44].to_vec(),
+            previous: None,
+            next: Some(children[43].id),
+            total: 300,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[41].id);
+}
+
+#[test]
+fn search_page_down_continues_after_loading_the_next_result_window() {
+    use zdirstat::snapshot::EntryId;
+    use zdirstat::tui::tree::{TreeMotion, TreeQuery, remote::SearchPosition};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let template = snapshot.entry(fixture::RECENT).unwrap();
+    let children: Vec<_> = (0..260)
+        .map(|i| {
+            let mut entry = template.clone();
+            entry.id = EntryId(6000 + i);
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("child-{i:03}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    tree.action(TreeAction::SetSort(TreeSort::Name), 3);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "child".into(),
+            pattern: false,
+        }),
+        3,
+    );
+    let first = tree.pending_search().unwrap().clone();
+    tree.accept_search(
+        &first,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: None,
+            next: Some("cursor".into()),
+            chains: children[..256]
+                .iter()
+                .map(|child| vec![root.clone(), child.clone()])
+                .collect(),
+        },
+    )
+    .unwrap();
+    tree.action(TreeAction::Reveal(children[254].id), 3);
+    tree.action(TreeAction::Move(TreeMotion::PageDown), 3);
+    let next = tree.pending_search().unwrap().clone();
+    assert_eq!(next.position, SearchPosition::After("cursor".into()));
+    tree.accept_search(
+        &next,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: Some("cursor".into()),
+            next: None,
+            chains: children[256..]
+                .iter()
+                .map(|child| vec![root.clone(), child.clone()])
+                .collect(),
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[257].id);
+}
