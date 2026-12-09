@@ -1,5 +1,6 @@
 use std::{
     io::{self, IsTerminal},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,9 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 
-use super::{FrameError, FrameSource, MapApp, Options, Outcome, config::ConfigView};
+use super::{
+    FrameError, FrameSource, MapApp, Options, Outcome, config::ConfigView, widgets::MapSnapshot,
+};
 use crate::{
     config::{Config, Scope},
     palette::TerminalPalette,
@@ -38,10 +41,18 @@ pub fn run_with_vim(
     renderer: impl FrameSource,
     vim: bool,
 ) -> Result<(), FrameError> {
-    run_app(snapshot, options, renderer, vim, None)
+    run_app(
+        MapSnapshot::Borrowed(snapshot),
+        options,
+        renderer,
+        vim,
+        None,
+        false,
+    )
 }
 
-/// Open the local map and enable the Config route with the launch settings.
+/// Open a snapshot and enable the Config route with the launch settings.
+/// Use this route for snapshots supplied by an index or remote service.
 pub fn run_configured(
     snapshot: &Snapshot,
     options: Options,
@@ -52,25 +63,49 @@ pub fn run_configured(
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     run_app(
-        snapshot,
+        MapSnapshot::Borrowed(snapshot),
         options,
         renderer,
         vim,
         Some((config, scope, palette)),
+        false,
+    )
+}
+
+/// Open the configured TUI with cleanup available for a locally scanned tree.
+pub fn run_local_configured(
+    snapshot: Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let local_scan = snapshot.archive().is_none();
+    run_app(
+        MapSnapshot::Shared(Arc::new(snapshot)),
+        options,
+        renderer,
+        vim,
+        Some((config, scope, palette)),
+        local_scan,
     )
 }
 
 fn run_app(
-    snapshot: &Snapshot,
+    snapshot: MapSnapshot<'_>,
     options: Options,
     renderer: impl FrameSource,
     vim: bool,
     configuration: Option<(Config, Scope, TerminalPalette)>,
+    local_scan: bool,
 ) -> Result<(), FrameError> {
     with_terminal("the disk map", options.mouse, |terminal| {
-        let mut app = MapApp::new(snapshot, options, renderer);
+        let mut app = MapApp::new_snapshot(snapshot, options, renderer);
         app.set_vim(vim);
         app.set_config_available(configuration.is_some());
+        app.tree.native = local_scan;
         event_loop(terminal, app, configuration, vim)
     })
 }
@@ -105,6 +140,7 @@ fn event_loop(
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     loop {
+        dirty |= app.poll_tree_cleanup();
         let now = Instant::now();
         if dirty && now >= next_draw {
             terminal.try_draw(|frame| {
@@ -123,7 +159,16 @@ fn event_loop(
             dirty = false;
             next_draw = now + FRAME_INTERVAL;
         }
-        if dirty && !event::poll(next_draw.saturating_duration_since(Instant::now()))? {
+        let timeout = if dirty {
+            Some(next_draw.saturating_duration_since(Instant::now()))
+        } else if app.tree.cleanup_pending() {
+            Some(FRAME_INTERVAL)
+        } else {
+            None
+        };
+        if let Some(timeout) = timeout
+            && !event::poll(timeout)?
+        {
             continue;
         }
         let event = event::read()?;

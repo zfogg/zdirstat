@@ -30,6 +30,8 @@ Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and na
 
 The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. **d** shows both byte metrics, coverage, and the directory's own modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
+**Delete** or Vim **D** opens a cleanup preview for the marked paths with Trash selected. The preview lists the exact targets, coverage, estimates, and reviewed descendants. **Esc** cancels, and **Enter** opens confirmation. Select **p** to review permanent deletion and confirm with `DELETE PERMANENTLY`. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
+
 ## Development fixture
 
 The fixture runs the Ratatui 0.30.2 and Crossterm 0.29.0 session over the shared test snapshot with the production treemap adapter. Run it inside an interactive terminal.

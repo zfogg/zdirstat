@@ -296,7 +296,10 @@ impl TreeState {
         let remap = |id| {
             let old = previous.entry(id)?;
             let new = entries.get(&old.path)?;
-            (old.object.is_some() && old.object == new.object && old.kind == new.kind)
+            (old.object.is_some()
+                && old.object == new.object
+                && old.kind == new.kind
+                && old.created_at == new.created_at)
                 .then_some(new.id)
         };
         let Some(root) = remap(self.root) else {

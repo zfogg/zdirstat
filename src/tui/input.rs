@@ -24,6 +24,9 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    CleanupProgress,
+    CleanupApplying,
+    CleanupResults,
     Entries,
     Details,
     Search,
@@ -61,6 +64,8 @@ pub enum Action {
     ClearQuery,
     ToggleMark,
     ReviewCleanup,
+    ChooseTrash,
+    ChoosePermanent,
     ToggleAge,
     Details,
     Parent,
@@ -233,6 +238,11 @@ const TREE: &[Binding] = &[
     binding!(CollapseTree, "Collapse directory recursively", "_" => [key(Char('_'))]),
     ENTRIES,
 ];
+const CLEANUP_PREVIEW: &[Binding] = &[
+    binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
+    binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
+];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -308,6 +318,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         CleanupReview => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
+            (Group::Map, CLEANUP_PREVIEW),
         ],
         Entries => &[
             (Group::Global, QUIT),
@@ -319,6 +330,11 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
+            (Group::Navigation, SCROLL),
+        ],
+        CleanupProgress | CleanupApplying => &[],
+        CleanupResults => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
         ],
         Help => &[
@@ -357,10 +373,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         ],
         Editor(_) => &[(Group::Editor, EDITOR)],
     };
-    let global = if context == Editor(Mode::Insert) {
-        &[TOGGLE_HELP, LEAVE_INSERT][..]
-    } else {
-        GLOBAL
+    let global = match context {
+        Editor(Mode::Insert) => &[TOGGLE_HELP, LEAVE_INSERT][..],
+        CleanupApplying => &[TOGGLE_HELP][..],
+        _ => GLOBAL,
     };
     std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())

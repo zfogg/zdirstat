@@ -1,4 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 use crossterm::event::Event;
 use ratatui::{
@@ -9,31 +13,145 @@ use ratatui::{
 };
 
 use crate::{
+    cleanup::{
+        CleanupPlan, CleanupResults, CleanupSelection, CleanupTarget, ConfirmedCleanup,
+        FilesystemMark,
+    },
+    docker::DockerEngine,
     map::{TileId, effective_metric, escape_label},
-    snapshot::EntryId,
+    scan::NativeSnapshotProvider,
+    snapshot::{ByteMetric, EntryId, Snapshot},
 };
 
 use super::{
     FrameSource, MapApp, Outcome,
+    cleanup_job::CleanupJob,
+    cleanup_review::{CleanupReview, ReviewEvent},
     input::{Action, Context, LineEditor},
-    panels::{CleanupMode, MarkTarget, Pane, PaneIntent},
+    panels::{MarkTarget, Pane, PaneIntent},
     tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action},
+    widgets::MapSnapshot,
 };
 
 #[derive(Default)]
 pub(super) struct TreeHost {
     pub states: HashMap<EntryId, TreeState>,
-    pub marks: BTreeSet<EntryId>,
+    pub marked_ids: BTreeSet<EntryId>,
+    marks: CleanupSelection,
+    pub native: bool,
     pub editor: Option<LineEditor>,
-    review: Option<Review>,
+    pub review: Option<CleanupReview>,
+    pending: Option<PendingCleanup>,
     revealed: Option<(EntryId, TileId)>,
     message: Option<&'static str>,
 }
 
-struct Review {
-    mode: CleanupMode,
-    targets: Vec<EntryId>,
-    scroll: u16,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Plan,
+    Execute,
+}
+
+struct PendingCleanup {
+    activity: Activity,
+    job: CleanupJob<CleanupUpdate>,
+    cancelled: bool,
+}
+
+enum CleanupUpdate {
+    Plan(CleanupPlan),
+    Finished(CleanupResults, Option<Arc<Snapshot>>),
+}
+
+impl TreeHost {
+    pub(super) fn cleanup_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn track_cleanup(
+        &mut self,
+        activity: Activity,
+        task: impl FnOnce() -> CleanupUpdate + Send + 'static,
+    ) {
+        match CleanupJob::start(task) {
+            Ok(job) => {
+                self.pending = Some(PendingCleanup {
+                    activity,
+                    job,
+                    cancelled: false,
+                })
+            }
+            Err(_) => {
+                self.review = None;
+                self.message = Some("Could not start cleanup worker");
+            }
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        snapshot: &Snapshot,
+        root: EntryId,
+        requested_metric: ByteMetric,
+        page: usize,
+    ) -> &mut TreeState {
+        let metric = effective_metric(snapshot.entry(root).unwrap(), requested_metric);
+        let tree = self
+            .states
+            .entry(root)
+            .or_insert_with(|| TreeState::new(snapshot, root, metric));
+        tree.set_metric(snapshot, metric);
+        tree.fit_viewport(page);
+        tree
+    }
+
+    pub(super) fn reconcile(&mut self, previous: &Snapshot, next: &Snapshot) {
+        let old_scan_root = previous.root().id;
+        self.states = std::mem::take(&mut self.states)
+            .into_iter()
+            .filter_map(|(old_root, mut tree)| {
+                tree.reconcile(previous, next);
+                (old_root == old_scan_root || tree.root() != next.root().id)
+                    .then_some((tree.root(), tree))
+            })
+            .collect();
+        self.marked_ids = self
+            .marks
+            .filesystem()
+            .iter()
+            .filter_map(|mark| mark.resolve(next).map(|entry| entry.id))
+            .collect();
+        self.revealed = None;
+    }
+
+    fn toggle_mark(&mut self, snapshot: &Snapshot, id: EntryId) {
+        let Some(entry) = snapshot.entry(id) else {
+            return;
+        };
+        if self
+            .marks
+            .filesystem()
+            .iter()
+            .any(|mark| mark.path() == entry.path)
+        {
+            self.marks
+                .unflag(&CleanupTarget::Filesystem(entry.path.clone()));
+            if !self.marked_ids.remove(&id) {
+                self.message = Some("Cleared unresolved mark");
+            }
+        } else if let Some(mark) =
+            FilesystemMark::from_snapshot(snapshot, id, vec!["Marked in filesystem tree".into()])
+        {
+            self.marks.flag_filesystem(mark);
+            self.marked_ids.insert(id);
+        } else {
+            self.message = Some(if snapshot.archive().is_some() {
+                "Archive members are read-only"
+            } else {
+                "The scan root cannot be removed"
+            });
+        }
+    }
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
@@ -44,8 +162,18 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn tree_context(&self) -> Option<Context> {
-        if self.tree.review.is_some() {
-            Some(Context::CleanupReview)
+        if let Some(pending) = self
+            .tree
+            .pending
+            .as_ref()
+            .filter(|pending| !pending.cancelled)
+        {
+            Some(match pending.activity {
+                Activity::Plan => Context::CleanupProgress,
+                Activity::Execute => Context::CleanupApplying,
+            })
+        } else if let Some(review) = &self.tree.review {
+            Some(review.context())
         } else if let Some(editor) = &self.tree.editor {
             Some(Context::Editor(editor.mode()))
         } else if self.panels.focus() == Pane::Tree {
@@ -56,16 +184,8 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn prepare_tree(&mut self, page: usize) -> &mut TreeState {
-        let root = self.state.root();
-        let metric = effective_metric(self.snapshot.entry(root).unwrap(), self.options.metric);
-        let tree = self
-            .tree
-            .states
-            .entry(root)
-            .or_insert_with(|| TreeState::new(self.snapshot, root, metric));
-        tree.set_metric(self.snapshot, metric);
-        tree.fit_viewport(page);
-        tree
+        self.tree
+            .prepare(&self.snapshot, self.state.root(), self.options.metric, page)
     }
 
     pub(super) fn reveal_map_selection(&mut self, page: usize) {
@@ -83,9 +203,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         if members.is_empty() {
             return;
         }
-        let snapshot = self.snapshot;
-        self.prepare_tree(page)
-            .reveal_entries(snapshot, members, page);
+        self.tree
+            .prepare(&self.snapshot, root, self.options.metric, page)
+            .reveal_entries(&self.snapshot, members, page);
         self.tree.revealed = Some((root, selection));
     }
 
@@ -111,42 +231,60 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     pub(super) fn apply_tree(&mut self, action: TreeAction, page: usize) -> Outcome {
-        let snapshot = self.snapshot;
-        match self.prepare_tree(page).action(snapshot, action, page) {
+        self.tree.message = None;
+        let snapshot = &self.snapshot;
+        let state = self
+            .tree
+            .prepare(snapshot, self.state.root(), self.options.metric, page);
+        match state.action(snapshot, action, page) {
             Ok(Some(PaneIntent::ToggleMark(MarkTarget::Entry(id)))) => {
-                if !self.tree.marks.remove(&id) {
-                    if snapshot.archive().is_some() {
-                        self.tree.message = Some("Archive members are read-only");
-                    } else if id == snapshot.root().id {
-                        self.tree.message = Some("The scan root cannot be removed");
-                    } else {
-                        self.tree.marks.insert(id);
-                    }
-                }
+                self.tree.toggle_mark(snapshot, id);
             }
             Ok(Some(PaneIntent::ReviewCleanup(mode))) => {
-                self.tree.review = Some(Review {
-                    mode,
-                    targets: self.tree.marks.iter().copied().collect(),
-                    scroll: 0,
+                if self.tree.cleanup_pending() {
+                    self.tree.message = Some("Previous cleanup preview is finishing");
+                    return Outcome::Redraw;
+                }
+                let local_snapshot = self.local_cleanup_snapshot();
+                let marks = self.tree.marks.clone();
+                self.tree.track_cleanup(Activity::Plan, move || {
+                    CleanupUpdate::Plan(marks.plan(local_snapshot.as_deref(), mode))
                 });
                 self.reset_input();
             }
-            Err(_) => {
-                self.tree.message = Some("Invalid search. Check escapes and query length.");
-            }
+            Err(_) => self.tree.message = Some("Invalid search. Check escapes and query length."),
             _ => {}
         }
         Outcome::Redraw
     }
 
     pub(super) fn tree_modal_event(&mut self, event: &Event, area: Rect) -> Option<Outcome> {
+        if let Some(pending) = self
+            .tree
+            .pending
+            .as_mut()
+            .filter(|pending| !pending.cancelled)
+        {
+            let outcome = match event {
+                Event::Resize(_, _) => Outcome::Redraw,
+                Event::Key(key)
+                    if pending.activity == Activity::Plan
+                        && self.input.resolve(*key, Context::CleanupProgress)
+                            == Some(Action::Escape) =>
+                {
+                    pending.cancelled = true;
+                    self.reset_input();
+                    Outcome::Redraw
+                }
+                _ => Outcome::Wait,
+            };
+            return Some(outcome);
+        }
         if let Some(editor) = &mut self.tree.editor {
             let outcome = match event {
                 Event::Key(key) => match self.input.resolve(*key, Context::Editor(editor.mode())) {
                     Some(Action::Activate) => {
                         let text = editor.text();
-                        // Explicit glob syntax follows the shared query matcher.
                         let (pattern, text) = text
                             .strip_prefix("glob:")
                             .map_or((false, text), |text| (true, text));
@@ -186,32 +324,85 @@ impl<R: FrameSource> MapApp<'_, R> {
             return Some(outcome);
         }
         let review = self.tree.review.as_mut()?;
-        let outcome = match event {
-            Event::Key(key) => {
-                let page = super::widgets::body_height(area).saturating_sub(3).max(1);
-                match self.input.resolve(*key, Context::CleanupReview) {
-                    Some(Action::Escape) => {
-                        self.tree.review = None;
-                        self.reset_input();
-                    }
-                    Some(Action::Move(super::Direction::Up)) => {
-                        review.scroll = review.scroll.saturating_sub(1)
-                    }
-                    Some(Action::Move(super::Direction::Down)) => {
-                        review.scroll = review.scroll.saturating_add(1)
-                    }
-                    Some(Action::PageUp) => review.scroll = review.scroll.saturating_sub(page),
-                    Some(Action::PageDown) => review.scroll = review.scroll.saturating_add(page),
-                    Some(Action::First) => review.scroll = 0,
-                    Some(Action::Last) => review.scroll = u16::MAX,
-                    _ => return Some(Outcome::Wait),
-                }
+        Some(match review.event(&mut self.input, event) {
+            ReviewEvent::Wait => Outcome::Wait,
+            ReviewEvent::Redraw => Outcome::Redraw,
+            ReviewEvent::Close => {
+                self.tree.review = None;
+                self.reset_input();
                 Outcome::Redraw
             }
-            Event::Resize(_, _) => Outcome::Redraw,
-            _ => Outcome::Wait,
+            ReviewEvent::Confirmed(plan) => {
+                self.start_tree_cleanup(plan);
+                Outcome::Redraw
+            }
+        })
+    }
+
+    fn local_cleanup_snapshot(&self) -> Option<Arc<Snapshot>> {
+        match &self.snapshot {
+            MapSnapshot::Shared(snapshot) if self.tree.native => Some(Arc::clone(snapshot)),
+            _ => None,
+        }
+    }
+
+    fn start_tree_cleanup(&mut self, confirmed: ConfirmedCleanup) {
+        let Some(previous) = self.local_cleanup_snapshot() else {
+            return;
         };
-        Some(outcome)
+        self.tree.track_cleanup(Activity::Execute, move || {
+            let mut refreshed = None;
+            let results = confirmed.execute(&DockerEngine::default(), |root| {
+                let snapshot = NativeSnapshotProvider
+                    .scan(root, Some(&previous), |_| ControlFlow::Continue(()))
+                    .map_err(|error| error.to_string())?;
+                refreshed = Some(Arc::new(snapshot));
+                Ok(())
+            });
+            CleanupUpdate::Finished(results, refreshed)
+        });
+    }
+
+    /// Apply a finished cleanup task. Returns true when the host should redraw.
+    pub fn poll_tree_cleanup(&mut self) -> bool {
+        let Some(pending) = &self.tree.pending else {
+            return false;
+        };
+        let update = pending.job.poll();
+        if pending.cancelled && !matches!(update, Ok(None)) {
+            self.tree.pending = None;
+            return false;
+        }
+        let update = match update {
+            Ok(Some(update)) => update,
+            Ok(None) => return false,
+            Err(_) => {
+                self.tree.pending = None;
+                self.tree.review = None;
+                self.tree.message = Some("Cleanup worker stopped before reporting an outcome");
+                self.reset_input();
+                return true;
+            }
+        };
+        self.tree.pending = None;
+        match update {
+            CleanupUpdate::Plan(plan) => self.tree.review = Some(CleanupReview::new(plan)),
+            CleanupUpdate::Finished(results, refreshed) => {
+                for path in results.items.iter().flat_map(|item| &item.changed_paths) {
+                    self.tree
+                        .marks
+                        .unflag(&CleanupTarget::Filesystem(path.clone()));
+                }
+                if let Some(snapshot) = refreshed {
+                    self.replace_snapshot(snapshot);
+                }
+                if let Some(review) = &mut self.tree.review {
+                    review.finish(results);
+                }
+            }
+        }
+        self.reset_input();
+        true
     }
 
     pub(super) fn draw_tree_modal(
@@ -224,7 +415,22 @@ impl<R: FrameSource> MapApp<'_, R> {
         if area.is_empty() {
             return;
         }
-        if let Some(editor) = &self.tree.editor {
+        if let Some(pending) = self
+            .tree
+            .pending
+            .as_ref()
+            .filter(|pending| !pending.cancelled)
+        {
+            let label = match pending.activity {
+                Activity::Plan => "Building cleanup preview | Esc Cancel",
+                Activity::Execute => "Applying reviewed cleanup and rescanning...",
+            };
+            Clear.render(area, buf);
+            Paragraph::new(label)
+                .style(style)
+                .wrap(Wrap { trim: false })
+                .render(area, buf);
+        } else if let Some(editor) = &self.tree.editor {
             let before = escape_label(
                 editor.text()[..editor.caret()].as_ref(),
                 self.options.glyphs,
@@ -245,37 +451,259 @@ impl<R: FrameSource> MapApp<'_, R> {
                 .wrap(Wrap { trim: false })
                 .render(area, buf);
         } else if let Some(review) = &mut self.tree.review {
-            let label = match review.mode {
-                CleanupMode::Trash => "Trash",
-                CleanupMode::Permanent => "Permanent removal",
-            };
-            let mut lines = vec![format!(
-                "{label} | {} marked paths | Esc Cancel",
-                review.targets.len()
-            )];
-            lines.extend(
-                review
-                    .targets
-                    .iter()
-                    .filter_map(|id| self.snapshot.entry(*id))
-                    .map(|entry| escape_label(entry.path.as_os_str(), self.options.glyphs)),
-            );
-            let paragraph = Paragraph::new(lines.join("\n"))
-                .style(style)
-                .wrap(Wrap { trim: false });
-            review.scroll = review.scroll.min(
-                u16::try_from(
-                    paragraph
-                        .line_count(area.width)
-                        .saturating_sub(usize::from(area.height)),
-                )
-                .unwrap_or(u16::MAX),
-            );
-            Clear.render(area, buf);
-            paragraph.scroll((review.scroll, 0)).render(area, buf);
+            review.draw(area, buf, style, self.options.glyphs);
         } else if let Some(message) = self.tree.message {
             let line = Rect::new(area.x, area.y, area.width, 1);
             Paragraph::new(message).style(focus).render(line, buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::{
+        cleanup::CleanupMode,
+        map::TileId,
+        palette::{ColorDepth, TerminalPalette, Theme as PaletteTheme},
+        snapshot::LocalSnapshotProvider,
+        tui::{Options, TerminalMapSource, tree::Expansion},
+    };
+
+    use super::*;
+
+    const AREA: Rect = Rect::new(0, 0, 80, 24);
+
+    fn event(app: &mut MapApp<'_, TerminalMapSource>, code: KeyCode) {
+        app.event(
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            AREA,
+            2.0,
+        )
+        .unwrap();
+    }
+
+    fn wait_for_update(app: &mut MapApp<'_, TerminalMapSource>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.poll_tree_cleanup() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cleanup task did not report"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn find(snapshot: &Snapshot, relative: &str) -> EntryId {
+        let path = snapshot.root().path.join(relative);
+        snapshot
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .id
+    }
+
+    fn targets(review: &CleanupReview) -> BTreeSet<PathBuf> {
+        review
+            .plan()
+            .unwrap()
+            .rows()
+            .iter()
+            .map(|row| {
+                let CleanupTarget::Filesystem(path) = &row.target else {
+                    panic!("unexpected Docker target")
+                };
+                path.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_host_preserves_marks_across_browse_and_refresh_and_executes_only_confirmed_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("scan");
+        fs::create_dir(&root).unwrap();
+        let names = ["a", "c", "e", "g", "i"];
+        for folder in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("pick.txt"), folder).unwrap();
+        }
+        let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+        // Use the scanner's native spelling, including the Windows verbatim prefix.
+        let root = snapshot.root().path.clone();
+        let snapshot = Arc::new(snapshot);
+        let mut app = MapApp::shared(
+            Arc::clone(&snapshot),
+            Options::default(),
+            TerminalMapSource::new(TerminalPalette {
+                theme: PaletteTheme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+        );
+        app.tree.native = true;
+        event(&mut app, KeyCode::F(2));
+        for name in names {
+            let id = find(&snapshot, &format!("{name}/pick.txt"));
+            app.apply_tree(TreeAction::Reveal(id), 5);
+            event(&mut app, KeyCode::Char(' '));
+        }
+        let group = find(&snapshot, "a");
+        app.apply_tree(TreeAction::Reveal(group), 5);
+        event(&mut app, KeyCode::Char(' '));
+        app.apply_tree(TreeAction::SetExpanded(Expansion::CollapseRecursively), 5);
+        assert_eq!(app.tree.marked_ids.len(), 6);
+
+        event(&mut app, KeyCode::Tab);
+        app.state.select(TileId::Entry(group));
+        event(&mut app, KeyCode::Enter);
+        assert_eq!(app.state.root(), group);
+        event(&mut app, KeyCode::Tab);
+        assert_eq!(app.prepare_tree(5).cursor(), Some(group));
+        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Backspace);
+        assert_eq!(app.state.root(), snapshot.root().id);
+        event(&mut app, KeyCode::Tab);
+        assert_eq!(app.prepare_tree(5).cursor(), Some(group));
+
+        let replaced = root.join("i/pick.txt");
+        let old_object = snapshot
+            .entry(find(&snapshot, "i/pick.txt"))
+            .unwrap()
+            .object;
+        fs::rename(&replaced, temp.path().join("old-file")).unwrap();
+        fs::write(&replaced, "replacement").unwrap();
+        let next = NativeSnapshotProvider.open(&root).unwrap();
+        let replacement_id = find(&next, "i/pick.txt");
+        assert_ne!(next.entry(replacement_id).unwrap().object, old_object);
+        app.replace_snapshot(Arc::new(next));
+        assert_eq!(app.tree.marked_ids.len(), 5);
+        assert!(!app.tree.marked_ids.contains(&replacement_id));
+
+        event(&mut app, KeyCode::Delete);
+        wait_for_update(&mut app);
+        let expected: BTreeSet<_> = [
+            Path::new("a"),
+            Path::new("c/pick.txt"),
+            Path::new("e/pick.txt"),
+            Path::new("g/pick.txt"),
+            Path::new("i/pick.txt"),
+        ]
+        .map(|name| root.join(name))
+        .into();
+        let review = app.tree.review.as_ref().unwrap();
+        assert_eq!(review.plan().unwrap().mode(), CleanupMode::Trash);
+        assert_eq!(targets(review), expected);
+        let rows = review.plan().unwrap().rows();
+        assert!(rows.iter().any(
+            |row| row.target == CleanupTarget::Filesystem(replaced.clone())
+                && row.blocked.is_some()
+        ));
+        assert!(rows.iter().any(
+            |row| row.target == CleanupTarget::Filesystem(root.join("a"))
+                && row.members == [root.join("a/pick.txt")]
+        ));
+
+        event(&mut app, KeyCode::Esc);
+        assert!(!app.tree.cleanup_pending());
+        assert!(root.join("a/pick.txt").is_file());
+        assert!(root.join("c/pick.txt").is_file());
+
+        event(&mut app, KeyCode::Delete);
+        wait_for_update(&mut app);
+        event(&mut app, KeyCode::Char('p'));
+        assert_eq!(targets(app.tree.review.as_ref().unwrap()), expected);
+        event(&mut app, KeyCode::Enter);
+        app.event(Event::Paste("TRASH".into()), AREA, 2.0).unwrap();
+        event(&mut app, KeyCode::Enter);
+        assert!(!app.tree.cleanup_pending());
+        assert!(root.join("a/pick.txt").is_file());
+        event(&mut app, KeyCode::Esc);
+        event(&mut app, KeyCode::Enter);
+        app.event(Event::Paste("DELETE PERMANENTLY".into()), AREA, 2.0)
+            .unwrap();
+        event(&mut app, KeyCode::Enter);
+        wait_for_update(&mut app);
+        assert!(!root.join("a").exists());
+        assert!(!root.join("c/pick.txt").exists());
+        assert!(!root.join("e/pick.txt").exists());
+        assert!(!root.join("g/pick.txt").exists());
+        assert_eq!(fs::read(&replaced).unwrap(), b"replacement");
+        assert!(root.join("h/pick.txt").is_file());
+        assert!(
+            !app.snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("a"))
+        );
+        assert_eq!(app.tree.marks.filesystem().len(), 1);
+        assert_eq!(app.tree.marks.filesystem()[0].path(), replaced);
+    }
+
+    #[test]
+    fn delayed_cleanup_keeps_resize_and_help_alive_and_captures_map_input() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("large");
+        fs::create_dir(&nested).unwrap();
+        for index in 0..1024 {
+            fs::write(nested.join(format!("path-{index:04}")), "").unwrap();
+        }
+        let snapshot = Arc::new(NativeSnapshotProvider.open(root.path()).unwrap());
+        let mut app = MapApp::shared(
+            Arc::clone(&snapshot),
+            Options::default(),
+            TerminalMapSource::new(TerminalPalette {
+                theme: PaletteTheme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+        );
+        app.tree.native = true;
+        let dir = find(&snapshot, "large");
+        app.tree.toggle_mark(&snapshot, dir);
+        let selection = app.tree.marks.clone();
+        let (release, delay) = std::sync::mpsc::channel();
+        app.tree.track_cleanup(Activity::Plan, move || {
+            delay.recv().unwrap();
+            CleanupUpdate::Plan(selection.plan(Some(&snapshot), CleanupMode::Trash))
+        });
+        assert!(!app.poll_tree_cleanup());
+        let viewport = app.state().viewport();
+        event(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.state().viewport(), viewport);
+        let narrow = Rect::new(0, 0, 40, 12);
+        let outcome = app
+            .event(Event::Resize(narrow.width, narrow.height), narrow, 2.0)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Redraw);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, 2.0).unwrap())
+            .unwrap();
+        let symbols = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(symbols.contains("Building cleanup preview"));
+        event(&mut app, KeyCode::Char('?'));
+        assert!(app.help.is_open());
+        event(&mut app, KeyCode::Esc);
+        assert!(!app.help.is_open());
+        assert!(app.tree.cleanup_pending());
+        release.send(()).unwrap();
+        wait_for_update(&mut app);
+        let review = app.tree.review.as_ref().unwrap();
+        assert_eq!(review.plan().unwrap().rows()[0].members.len(), 1024);
+        assert_eq!(app.state().viewport(), viewport);
+        event(&mut app, KeyCode::Esc);
+        assert!(app.tree.review.is_none());
+        assert_eq!(fs::read_dir(nested).unwrap().count(), 1024);
     }
 }

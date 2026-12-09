@@ -568,14 +568,28 @@ fn main() -> ExitCode {
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_configured(
-                    &snapshot,
-                    map_options,
-                    TerminalMapSource::new(output_palette),
-                    config.map_or_else(|| config_cli::startup(options), Ok)?,
-                    config_cli::scope(options),
-                    output_palette,
-                )
+                let renderer = TerminalMapSource::new(output_palette);
+                let config = config.map_or_else(|| config_cli::startup(options), Ok)?;
+                let scope = config_cli::scope(options);
+                if options.get_flag("indexed") {
+                    tui::run_configured(
+                        &snapshot,
+                        map_options,
+                        renderer,
+                        config,
+                        scope,
+                        output_palette,
+                    )
+                } else {
+                    tui::run_local_configured(
+                        snapshot,
+                        map_options,
+                        renderer,
+                        config,
+                        scope,
+                        output_palette,
+                    )
+                }
             }
         };
         let result = rendered();

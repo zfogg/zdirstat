@@ -317,7 +317,12 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
             },
         );
         key(&mut app, KeyCode::F(2));
-        assert!(screen(&mut app, &mut terminal).contains("Trash | 1 marked paths"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !app.poll_tree_cleanup() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(screen(&mut app, &mut terminal).contains("Trash | 1 targets"));
         key(&mut app, KeyCode::Esc);
         assert!(screen(&mut app, &mut terminal).contains("> Tree"));
         key(&mut app, KeyCode::Tab);

@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use ratatui::layout::Rect;
 
 use super::Direction;
+pub use crate::cleanup::CleanupMode;
 use crate::snapshot::EntryId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,13 +20,6 @@ pub enum Pane {
 pub enum MarkTarget<K = Infallible> {
     Entry(EntryId),
     FileType(K),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CleanupMode {
-    #[default]
-    Trash,
-    Permanent,
 }
 
 /// Apply against the source, browse root and revision that produced the intent.

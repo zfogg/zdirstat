@@ -33,6 +33,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         if let Some(editor) = &mut self.tree.editor {
             editor.set_vim(enabled);
         }
+        if let Some(review) = &mut self.tree.review {
+            review.set_vim(enabled);
+        }
     }
 
     pub fn set_config_available(&mut self, available: bool) {
@@ -392,10 +395,14 @@ impl<R: FrameSource> MapApp<'_, R> {
                 if !self.state.go_to_ancestor(&self.snapshot, id) {
                     return Outcome::Wait;
                 }
+                self.panels.set_focus(Pane::Map);
                 self.overlay = None;
                 self.close_list();
             }
-            Hit::Open(id) => return self.open(id),
+            Hit::Open(id) => {
+                self.panels.set_focus(Pane::Map);
+                return self.open(id);
+            }
             Hit::Row(id) => {
                 let Some(list) = &mut self.list else {
                     return Outcome::Wait;

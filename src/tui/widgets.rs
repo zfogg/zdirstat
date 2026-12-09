@@ -109,11 +109,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
     }
 
-    pub(super) fn shared(snapshot: Arc<Snapshot>, options: Options, renderer: R) -> Self {
+    pub fn shared(snapshot: Arc<Snapshot>, options: Options, renderer: R) -> Self {
         Self::new_snapshot(MapSnapshot::Shared(snapshot), options, renderer)
     }
 
-    fn new_snapshot(snapshot: MapSnapshot<'a>, options: Options, renderer: R) -> Self {
+    pub(super) fn new_snapshot(snapshot: MapSnapshot<'a>, options: Options, renderer: R) -> Self {
         Self {
             state: MapState::new(&snapshot),
             snapshot,
@@ -134,7 +134,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    pub(super) fn replace_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+    pub fn replace_snapshot(&mut self, snapshot: Arc<Snapshot>) {
         if matches!(&self.snapshot, MapSnapshot::Shared(current) if Arc::ptr_eq(current, &snapshot))
         {
             return;
@@ -142,6 +142,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let listed = self.listed_entry();
         let old_root = self.state.root();
         self.state.reconcile(&self.snapshot, &snapshot);
+        self.tree.reconcile(&self.snapshot, &snapshot);
         self.snapshot = MapSnapshot::Shared(snapshot);
         self.cached = None;
         self.detail_cache = None;
@@ -174,7 +175,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    pub(super) fn switch_root(
+    pub fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,
         history: Option<(MapState, Arc<Snapshot>)>,
@@ -193,6 +194,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.groups.clear();
         self.list = None;
         self.overlay = None;
+        self.tree = TreeHost::default();
         self.reconcile_group = true;
         self.reset_input();
         match old_snapshot {
@@ -207,7 +209,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         &self.state
     }
 
-    pub(super) fn active_entry(&self) -> Option<&Entry> {
+    pub fn active_entry(&self) -> Option<&Entry> {
         self.listed_entry()
             .or_else(|| match self.state.selection() {
                 Some(TileId::Entry(id)) => Some(id),
@@ -216,7 +218,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .and_then(|id| self.snapshot.entry(id))
     }
 
-    pub(super) fn jump(&mut self, id: EntryId) {
+    pub fn jump(&mut self, id: EntryId) {
         self.state.jump(&self.snapshot, id);
         self.list = None;
         self.reset_input();
@@ -486,11 +488,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
-                let marked = |id| self.tree.marks.contains(&id);
+                let marked = |id| self.tree.marked_ids.contains(&id);
                 let highlighted = |_| false;
                 let widget = TreeWidget {
                     state: tree,
-                    snapshot: self.snapshot,
+                    snapshot: &self.snapshot,
                     glyphs: self.options.glyphs,
                     focused,
                     base: colors.panel,
@@ -499,7 +501,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     highlighted: &highlighted,
                 };
                 for (index, row) in tree
-                    .rows(self.snapshot, TreeWidget::row_capacity(regions.tree))
+                    .rows(&self.snapshot, TreeWidget::row_capacity(regions.tree))
                     .enumerate()
                 {
                     painted.tree_rows.push((
@@ -604,7 +606,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     .iter()
                     .find(|tile| {
                         visible.rect(tile.id).is_some()
-                            && super::tree::represented_by(self.snapshot, entry, tile)
+                            && super::tree::represented_by(&self.snapshot, entry, tile)
                     })
                     .map(|tile| tile.id)
             })
@@ -785,6 +787,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn update_details(&mut self) {
+        if self.tree_cursor().is_some() && self.list.is_none() {
+            self.detail_cache = None;
+            return;
+        }
         let id = self
             .listed_entry()
             .or_else(|| self.tree_cursor())
@@ -836,7 +842,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             let path = self.label(self.snapshot.display_path(entry).as_os_str());
             let widget = TreeWidget {
                 state,
-                snapshot: self.snapshot,
+                snapshot: &self.snapshot,
                 glyphs: self.options.glyphs,
                 focused: true,
                 base: Style::default(),
