@@ -168,7 +168,6 @@ struct LoopObservation {
     review_attempts: usize,
     page_loading: bool,
     search_open: bool,
-    selection_idle: bool,
     search_ready: bool,
     review_closed: bool,
     review_results_ready: bool,
@@ -3095,20 +3094,6 @@ where
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
                 search_open: workspace.search_open,
-                selection_idle: workspace.selection_jobs_running.load(Ordering::Acquire) == 0
-                    && workspace.selection_job.is_none()
-                    && !workspace.flags_changed
-                    && (workspace.selection.filesystem().is_empty()
-                        || app.as_ref().is_some_and(|map| {
-                            let matches = |key: &SelectionKey| {
-                                key.generation == workspace.selection_generation
-                                    && Some(key.revision) == map.revision
-                                    && key.root == map.snapshot.root().path
-                                    && key.root_object == map.snapshot.root().object
-                            };
-                            workspace.selection_current.as_ref().is_some_and(matches)
-                                || workspace.selection_failed.as_ref().is_some_and(matches)
-                        })),
                 search_ready: workspace.search_open
                     && workspace
                         .search
