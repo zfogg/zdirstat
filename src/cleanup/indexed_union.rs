@@ -170,9 +170,19 @@ impl PreflightedIndexedUnion {
 
     fn execute_with(
         self,
+        refresh: impl FnMut(&std::path::Path) -> Result<(), String>,
+        remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<IndexedUnionResults> {
+        self.execute_with_hooks(refresh, remove, cancelled, |_, _| {})
+    }
+
+    fn execute_with_hooks(
+        self,
         mut refresh: impl FnMut(&std::path::Path) -> Result<(), String>,
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
         cancelled: &impl Fn() -> bool,
+        mut before_remove: impl FnMut(usize, &std::path::Path),
     ) -> io::Result<IndexedUnionResults> {
         // Prepare all private result stores before any external mutation.
         for scope in &self.scopes {
@@ -188,7 +198,7 @@ impl PreflightedIndexedUnion {
         let mut results = Vec::with_capacity(self.scopes.len());
         let mut attempted = false;
         let mut stopped = false;
-        for scope in self.scopes {
+        for (index, scope) in self.scopes.into_iter().enumerate() {
             let root = scope
                 .evidence()
                 .root
@@ -207,7 +217,7 @@ impl PreflightedIndexedUnion {
                 Ok(scope.execute_prepared(
                     |_| Ok(()),
                     |_| {},
-                    |_| {},
+                    |path| before_remove(index, path),
                     &|| !attempted && cancelled(),
                     true,
                 ))
@@ -397,7 +407,7 @@ mod tests {
         let server = tokio::spawn(bound.serve(std::future::pending()));
         let mut scope_sets = Vec::new();
         let mut sessions = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut scopes = Vec::new();
             for (root, (root_entry, entry)) in roots.iter().zip(entries.iter().cloned()) {
                 let session = client
@@ -440,6 +450,7 @@ mod tests {
         }
         let scopes = scope_sets.remove(0);
         let other_scopes = scope_sets.remove(0);
+        let cancel_scopes = scope_sets.remove(0);
         let mut other_docker = IndexedDockerMarks::new(temp.path()).unwrap();
         other_docker.freeze(0).unwrap();
         let other = IndexedReviewUnion::new(other_scopes, other_docker)
@@ -455,6 +466,48 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(roots.iter().all(|root| root.join("file").exists()));
+        let mut cancel_docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        cancel_docker.freeze(0).unwrap();
+        let cancelled_plan = IndexedReviewUnion::new(cancel_scopes, cancel_docker)
+            .unwrap()
+            .with_mode(CleanupMode::Permanent)
+            .confirm_cancellable("DELETE PERMANENTLY", &|| false)
+            .ok()
+            .unwrap();
+        let (_cancel_send, mut cancel_signal) = tokio::sync::watch::channel(false);
+        let prepared = cancelled_plan
+            .preflight_cancellable(&|| false, &mut cancel_signal)
+            .await
+            .unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let interrupted = prepared
+            .execute_with_hooks(
+                |_| panic!("no mutation needs refresh"),
+                |_| panic!("no Docker marks"),
+                &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+                |scope, _| {
+                    if scope == 0 {
+                        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            &interrupted.scopes[1],
+            IndexedUnionScopeResult::Untouched(_)
+        ));
+        match &interrupted.scopes[0] {
+            IndexedUnionScopeResult::Complete { result, .. } => {
+                assert!(result.execution_error.is_some());
+                let owner = result.items_page(None, 1).unwrap()[0].target.owner;
+                assert_eq!(
+                    result.names_page(owner, None, 1).unwrap()[0].state,
+                    super::super::IndexedNameState::Untouched
+                );
+            }
+            _ => panic!("expected interrupted scope results"),
+        }
         assert!(roots.iter().all(|root| root.join("file").exists()));
         let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
         docker
@@ -495,8 +548,9 @@ mod tests {
         assert_eq!(preflighted.docker.len(), 1);
         assert!(roots.iter().all(|root| root.join("file").exists()));
         let mut refreshed = Vec::new();
+        let cancel_after_first = std::sync::atomic::AtomicBool::new(false);
         let results = preflighted
-            .execute_with(
+            .execute_with_hooks(
                 |root| {
                     refreshed.push(root.to_owned());
                     Ok(())
@@ -505,9 +559,15 @@ mod tests {
                     assert!(roots.iter().all(|root| !root.join("file").exists()));
                     CleanupOutcome::Removed
                 },
-                &|| false,
+                &|| cancel_after_first.load(std::sync::atomic::Ordering::SeqCst),
+                |scope, _| {
+                    if scope == 1 {
+                        cancel_after_first.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
             )
             .unwrap();
+        assert!(cancel_after_first.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(results.scopes.len(), 2);
         assert!(matches!(
             results.docker_page(0, 1).unwrap()[0].state,
@@ -516,8 +576,10 @@ mod tests {
         assert!(results.scopes.iter().all(|scope| matches!(scope, IndexedUnionScopeResult::Complete { result, .. } if result.execution_error.is_none())));
         assert_eq!(refreshed, roots);
         assert!(roots.iter().all(|root| !root.join("file").exists()));
-        for session in sessions {
-            client.selection_close(&session).await.unwrap();
+        for (index, session) in sessions.into_iter().enumerate() {
+            if index != 3 {
+                client.selection_close(&session).await.unwrap();
+            }
         }
         server.abort();
     }
