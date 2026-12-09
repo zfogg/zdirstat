@@ -317,16 +317,6 @@ impl ConfirmedMixedReview {
         .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn execute_with(
-        self,
-        refresh: impl FnMut(&Path) -> Result<(), String>,
-        remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
-    ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
-        self.execute_with_cancellable(refresh, remove, &|| false, std::future::pending())
-            .await
-    }
-
     pub(crate) async fn execute_with_cancellable(
         self,
         refresh: impl FnMut(&Path) -> Result<(), String>,
@@ -342,13 +332,7 @@ impl ConfirmedMixedReview {
             .await?;
         let mut docker_error = None;
         if filesystem.execution_error.is_none() {
-            let result = apply_docker_cancellable(
-                &docker,
-                mode,
-                remove,
-                cancelled,
-                filesystem.mutation_attempted,
-            );
+            let result = apply_docker_cancellable(&docker, mode, remove, cancelled, false);
             docker_error = result.err().map(|error| error.to_string());
         }
         Ok(MixedIndexedResults {
@@ -587,6 +571,15 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_plan_confirms_once_and_reports_both_sources() {
+        exercise_mixed_plan(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_filesystem_keeps_docker_untouched() {
+        exercise_mixed_plan(true).await;
+    }
+
+    async fn exercise_mixed_plan(cancel_after_filesystem: bool) {
         use crate::{
             api::{
                 Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
@@ -822,29 +815,45 @@ mod tests {
             Ok(plan) => plan,
             Err(_) => panic!("confirmation rejected"),
         };
-        let mut refreshed = 0;
-        let mut removed = 0;
+        let refreshed = std::sync::atomic::AtomicUsize::new(0);
+        let removed = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         let results = confirmed
-            .execute_with(
+            .execute_with_cancellable(
                 |_| {
-                    refreshed += 1;
+                    refreshed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if cancel_after_filesystem {
+                        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     Ok(())
                 },
                 |_| {
-                    removed += 1;
+                    removed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     CleanupOutcome::Removed
                 },
+                &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+                std::future::pending(),
             )
             .await
             .unwrap();
         assert!(!file.exists());
-        assert_eq!((refreshed, removed), (1, 1));
+        assert_eq!(refreshed.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(results.filesystem.execution_error.is_none());
-        assert!(results.docker_error.is_none());
-        assert_eq!(
-            results.docker_page(0, 1).unwrap()[0].state,
-            MixedDockerState::Complete(CleanupOutcome::Removed)
-        );
+        if cancel_after_filesystem {
+            assert_eq!(removed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(results.docker_error.is_some());
+            assert_eq!(
+                results.docker_page(0, 1).unwrap()[0].state,
+                MixedDockerState::Untouched
+            );
+        } else {
+            assert_eq!(removed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(results.docker_error.is_none());
+            assert_eq!(
+                results.docker_page(0, 1).unwrap()[0].state,
+                MixedDockerState::Complete(CleanupOutcome::Removed)
+            );
+        }
         client.selection_close(&session).await.unwrap();
         server.abort();
     }
