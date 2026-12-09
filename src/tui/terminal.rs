@@ -90,7 +90,7 @@ struct Workspace {
     tree_search: Option<TreeSearchJob>,
     type_job: Option<(
         TypeLoadKey,
-        Job<Result<crate::file_type::FileTypeIndex, String>>,
+        Job<Result<crate::file_type::FileTypeIndex, TreeWorkError>>,
     )>,
     type_failed: Option<TypeLoadKey>,
     selection_generation: u64,
@@ -108,6 +108,19 @@ struct TypeLoadKey {
     revision: Revision,
 }
 
+impl TypeLoadKey {
+    fn matches<R: FrameSource>(&self, map: &MapApp<'_, R>) -> bool {
+        map.revision == Some(self.revision)
+            && map.snapshot.root().path == self.source
+            && map.snapshot.root().object == self.source_object
+            && map.state.browse_root() == self.browse
+            && map
+                .snapshot
+                .entry(self.browse)
+                .is_some_and(|entry| entry.object == self.browse_object)
+    }
+}
+
 struct EditRefresh {
     snapshot: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     message: String,
@@ -121,7 +134,7 @@ struct TreeSearchJob {
 
 struct SelectionJob {
     key: SelectionKey,
-    job: Job<Result<crate::index::selection::SelectionResult, String>>,
+    job: Job<Result<crate::index::selection::SelectionResult, TreeWorkError>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -953,12 +966,26 @@ fn event_loop<R: FrameSource>(
                     Ok(index) => {
                         let _ = map.install_remote_types(index);
                     }
-                    Err(error) => {
+                    Err(error) if key.matches(map) => {
                         workspace.type_failed = Some(key);
                         map.remote_types_ready = false;
-                        map.remote_types_message = Some(format!("File types unavailable: {error}"));
-                        workspace.file_message = Some(format!("File types unavailable: {error}"));
+                        match error {
+                            TreeWorkError::Changed => {
+                                if let Some(feed) = &workspace.paged {
+                                    feed.refresh();
+                                }
+                                map.remote_types_message =
+                                    Some("Index changed; refreshing file types…".into());
+                            }
+                            TreeWorkError::Other(error) => {
+                                map.remote_types_message =
+                                    Some(format!("File types unavailable: {error}"));
+                                workspace.file_message =
+                                    Some(format!("File types unavailable: {error}"));
+                            }
+                        }
                     }
+                    Err(_) => {}
                 }
                 dirty = true;
             }
@@ -1006,13 +1033,18 @@ fn event_loop<R: FrameSource>(
                             tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
                                 .build()
-                                .map_err(|error| error.to_string())
+                                .map_err(|error| TreeWorkError::Other(error.to_string()))
                                 .and_then(|runtime| {
                                     runtime
                                         .block_on(crate::file_type::FileTypeIndex::fetch_remote(
                                             &client, &source, &browse, revision,
                                         ))
-                                        .map_err(|error| error.to_string())
+                                        .map_err(|error| match error {
+                                            crate::file_type::RemoteTypeError::Changed => {
+                                                TreeWorkError::Changed
+                                            }
+                                            other => TreeWorkError::Other(other.to_string()),
+                                        })
                                 })
                         })?,
                     ));
@@ -1039,7 +1071,15 @@ fn event_loop<R: FrameSource>(
                             map.install_remote_selection(&summary);
                             workspace.selection_current = Some(key);
                         }
-                        Err(error) => {
+                        Err(TreeWorkError::Changed) => {
+                            workspace.selection_failed = Some(key);
+                            if let Some(feed) = &workspace.paged {
+                                feed.refresh();
+                            }
+                            workspace.file_message =
+                                Some("Index changed; refreshing selection…".into());
+                        }
+                        Err(TreeWorkError::Other(error)) => {
                             workspace.selection_failed = Some(key);
                             workspace.file_message =
                                 Some(format!("Selection summary unavailable: {error}"));
@@ -1068,13 +1108,13 @@ fn event_loop<R: FrameSource>(
                         tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| TreeWorkError::Other(error.to_string()))
                             .and_then(|runtime| {
                                 runtime
                                     .block_on(paged_live::selection_summary(
                                         &client, &root, revision, &marks,
                                     ))
-                                    .map_err(|error| error.to_string())
+                                    .map_err(tree_work_error)
                             })
                     })?;
                     workspace.selection_job = Some(SelectionJob { key, job });
