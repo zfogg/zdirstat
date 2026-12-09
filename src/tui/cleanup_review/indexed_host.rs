@@ -75,8 +75,6 @@ pub struct IndexedReviewHost {
     closed: bool,
     scope_invalid: bool,
     initial_mode: Option<CleanupMode>,
-    #[cfg(test)]
-    allow_verified_execution: bool,
 }
 
 impl IndexedReviewHost {
@@ -126,14 +124,7 @@ impl IndexedReviewHost {
             closed: false,
             scope_invalid: false,
             initial_mode: None,
-            #[cfg(test)]
-            allow_verified_execution: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allow_verified_execution_for_test(&mut self) {
-        self.allow_verified_execution = true;
     }
 
     #[cfg(test)]
@@ -236,14 +227,7 @@ impl IndexedReviewHost {
                 continue;
             }
             match reply {
-                MixedWorkerReply::Ready(mut review) if self.review.is_none() && !self.closing => {
-                    // Production remains read-only until separate clearance.
-                    #[cfg(not(test))]
-                    review.block("Mixed cleanup execution is not yet available".into());
-                    #[cfg(test)]
-                    if !self.allow_verified_execution {
-                        review.block("Mixed cleanup execution is not yet available".into());
-                    }
+                MixedWorkerReply::Ready(review) if self.review.is_none() && !self.closing => {
                     let request = review.initial_request();
                     self.review = Some(*review);
                     self.submit(request);
@@ -467,9 +451,10 @@ mod tests {
     }
 
     #[test]
-    fn ready_requests_first_page_and_keeps_mixed_execution_guarded() {
+    fn ready_requests_first_page_and_keeps_unverified_execution_blocked() {
         let (mut host, state) = setup();
-        let review = IndexedCleanupReview::host_fixture();
+        let mut review = IndexedCleanupReview::host_fixture();
+        review.block("Local cleanup provenance is unavailable".into());
         let id = review.review_id();
         state
             .borrow_mut()
@@ -491,7 +476,7 @@ mod tests {
             })
             .unwrap();
         let text = format!("{:?}", terminal.backend().buffer());
-        assert!(text.contains("Mixed cleanup"));
+        assert!(text.contains("Local cleanup provenance"));
         let mut input = Input::new(false);
         assert_eq!(
             host.event(&mut input, &key(KeyCode::Char('?'))),
