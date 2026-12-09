@@ -420,6 +420,133 @@ mod paged_host_races {
     }
 
     #[test]
+    fn history_gap_discards_saved_pages_before_ack_with_or_without_map() {
+        use crate::tui::paged_projection::IdentityChange;
+        for has_map in [false, true] {
+            let old = snapshot(true);
+            let initial = frame(&old, EntryId(1), 1);
+            let (feed, requests, _) = PagedFeed::fixture(request(EntryId(2)));
+            let mut workspace = Workspace {
+                paged: Some(feed),
+                paged_view: view(initial.clone()),
+                displayed_page: Some(initial.clone()),
+                ..Workspace::default()
+            };
+            let mut prior = app(old.clone());
+            prior.state.select(crate::map::TileId::Entry(EntryId(3)));
+            workspace.page_history.record(&prior.state, &old).unwrap();
+            assert!(
+                workspace
+                    .page_history
+                    .target(HistoryDirection::Back, Revision(1))
+                    .is_ok()
+            );
+            let mut map = has_map.then_some(prior);
+            let mut live = LiveView {
+                snapshot: Some(old.clone()),
+                revision: Some(Revision(1)),
+                ..LiveView::default()
+            };
+            let mut dirty = false;
+            let gap = PagedView {
+                frame: Some(initial),
+                observed: Some(Revision(1)),
+                transition_revision: Some(Revision(1)),
+                transition_epoch: 7,
+                identity_changes: vec![
+                    IdentityChange {
+                        id: EntryId(1),
+                        disappeared: false,
+                        replaced: false,
+                        moved: false,
+                        unresolved: true,
+                    },
+                    IdentityChange {
+                        id: EntryId(3),
+                        disappeared: false,
+                        replaced: false,
+                        moved: false,
+                        unresolved: true,
+                    },
+                ],
+                ..PagedView::default()
+            };
+            assert!(
+                accept_paged_view(&mut workspace, &mut map, &mut live, gap, "map", &mut dirty)
+                    .unwrap()
+            );
+            assert_eq!(
+                workspace.paged.as_ref().unwrap().acknowledged_identities(),
+                Some((Revision(1), 7))
+            );
+            assert_eq!(
+                workspace
+                    .page_history
+                    .target(HistoryDirection::Back, Revision(1)),
+                Err(crate::tui::HistoryError::Empty)
+            );
+            assert!(workspace.displayed_page.is_none());
+            assert!(workspace.page_loading);
+            assert!(live.snapshot.is_none());
+            assert!(live.revision.is_none());
+            let root_request = requests.borrow().clone();
+            assert_eq!(root_request.directory, None);
+            assert_eq!(root_request.after, None);
+            assert_eq!(root_request.before, None);
+            if let Some(map) = &map {
+                assert_eq!(map.state.root(), old.root().id);
+                assert_eq!(map.state.selection(), None);
+                assert_eq!(map.revision, None);
+            }
+            let replacement = Arc::new(
+                Snapshot::new(
+                    EntryId(9),
+                    [entry(9, None, "root", EntryKind::Directory)],
+                    SnapshotTimes {
+                        started_at: UNIX_EPOCH,
+                        finished_at: UNIX_EPOCH,
+                        reference_at: UNIX_EPOCH,
+                    },
+                    ByteAttribution::OncePerObject,
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            let mut fresh = Arc::try_unwrap(frame(&replacement, EntryId(9), 3))
+                .ok()
+                .unwrap();
+            fresh.request = root_request.clone();
+            fresh.effective_request = root_request;
+            let fresh = Arc::new(fresh);
+            assert!(
+                !accept_paged_view(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    view(fresh),
+                    "map",
+                    &mut dirty
+                )
+                .unwrap()
+            );
+            assert_eq!(live.revision, Some(Revision(3)));
+            assert_eq!(
+                workspace
+                    .page_history
+                    .target(HistoryDirection::Back, Revision(3)),
+                Err(crate::tui::HistoryError::Empty)
+            );
+            if let Some(map) = &map {
+                assert_eq!(map.state.root(), EntryId(9));
+                assert_ne!(
+                    map.state.selection(),
+                    Some(crate::map::TileId::Entry(EntryId(3)))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn indexed_capture_rejects_stale_generation_revision_and_scope() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();

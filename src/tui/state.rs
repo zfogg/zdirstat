@@ -130,6 +130,7 @@ pub enum HistoryError {
     Empty,
     StaleRevision,
     MissingEntry(EntryId),
+    UnresolvedEntry(EntryId),
     ReplacedEntry(EntryId),
     InvalidFallback,
 }
@@ -140,6 +141,7 @@ struct PageIdentity {
     path: std::path::PathBuf,
     kind: EntryKind,
     object: Option<ObjectId>,
+    created_at: Option<std::time::SystemTime>,
 }
 
 impl PageIdentity {
@@ -149,6 +151,7 @@ impl PageIdentity {
             path: entry.path.clone(),
             kind: entry.kind,
             object: entry.object,
+            created_at: entry.created_at,
         }
     }
 
@@ -156,9 +159,16 @@ impl PageIdentity {
         let entry = snapshot
             .entry(self.id)
             .ok_or(HistoryError::MissingEntry(self.id))?;
+        if self.object.is_none() || entry.object.is_none() {
+            return Err(HistoryError::UnresolvedEntry(self.id));
+        }
         if entry.path != self.path
             || entry.kind != self.kind
-            || (self.object.is_some() && entry.object != self.object)
+            || entry.object != self.object
+            || self
+                .created_at
+                .zip(entry.created_at)
+                .is_some_and(|(before, after)| before != after)
         {
             return Err(HistoryError::ReplacedEntry(self.id));
         }
@@ -1039,6 +1049,41 @@ mod paged_history_tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn retained_identity_requires_object_and_checks_available_birth_times() {
+        let file = entry(2, Some(1), "root/file", EntryKind::File);
+        let identity = PageIdentity::from_entry(&file);
+        assert!(identity.validate(&page([file.clone()])).is_ok());
+        let mut missing = file.clone();
+        missing.object = None;
+        assert_eq!(
+            identity.validate(&page([missing.clone()])),
+            Err(HistoryError::UnresolvedEntry(file.id))
+        );
+        assert_eq!(
+            PageIdentity::from_entry(&missing).validate(&page([file.clone()])),
+            Err(HistoryError::UnresolvedEntry(file.id))
+        );
+        let mut before = file.clone();
+        before.created_at = Some(UNIX_EPOCH + std::time::Duration::from_secs(5));
+        let mut after = before.clone();
+        after.created_at = Some(UNIX_EPOCH + std::time::Duration::from_secs(6));
+        assert_eq!(
+            PageIdentity::from_entry(&before).validate(&page([after])),
+            Err(HistoryError::ReplacedEntry(file.id))
+        );
+        assert!(
+            PageIdentity::from_entry(&before)
+                .validate(&page([file.clone()]))
+                .is_ok()
+        );
+        assert!(
+            PageIdentity::from_entry(&file)
+                .validate(&page([before]))
+                .is_ok()
+        );
     }
 
     #[test]

@@ -114,6 +114,7 @@ struct Workspace {
     selection_current: Option<SelectionKey>,
     selection_failed: Option<SelectionKey>,
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
+    gap_barrier: Option<(Revision, u64)>,
 }
 
 struct IndexedCapture {
@@ -1248,6 +1249,78 @@ fn accept_paged_view<R: FrameSource>(
     pane: &'static str,
     dirty: &mut bool,
 ) -> Result<bool, FrameError> {
+    if next.identity_changes.iter().any(|change| change.unresolved)
+        && let Some(revision) = next.transition_revision
+    {
+        let token = (revision, next.transition_epoch);
+        if workspace.gap_barrier != Some(token) {
+            // Nothing saved before an irrecoverable gap proves continuity.
+            workspace.page_history = super::PagedHistory::default();
+            workspace.maps.clear();
+            workspace.page_transition = None;
+            workspace.page_seek = None;
+            workspace.refresh_probe = None;
+            workspace.refresh_page = None;
+            workspace.refresh_blocked = None;
+            workspace.search_seek = None;
+            workspace.search = None;
+            workspace.search_open = false;
+            workspace.search_source = None;
+            workspace.search_revision = None;
+            workspace.tree_requests.clear();
+            workspace.tree_page = None;
+            if let Some(search) = workspace.tree_search.take() {
+                search.cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(capture) = workspace.indexed_capture.take()
+                && let Some(worker) = &mut workspace.type_worker
+            {
+                worker.cancel_indexed_capture(capture.generation);
+            }
+            workspace.type_worker = None;
+            if let Some(modal) = &mut workspace.indexed_review {
+                modal.host.invalidate_scope(&mut modal.input);
+            }
+            workspace.type_pending = None;
+            workspace.type_cursors = None;
+            workspace.type_failed = None;
+            workspace.type_retry = None;
+            workspace.remote_candidates = None;
+            workspace.candidates = None;
+            workspace.candidates_open = false;
+            workspace.displayed_page = None;
+            workspace.invalidated_page_ids.clear();
+            workspace.selection_current = None;
+            workspace.selection_failed = None;
+            workspace.selection_job = None;
+            workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+            workspace.flags_changed = true;
+            if let Some(map) = app.as_mut() {
+                map.state = super::MapState::new(&map.snapshot);
+                map.tree = Default::default();
+                map.remote_tree = None;
+                map.list = None;
+                map.overlay = None;
+                map.types = None;
+                map.remote_types_ready = false;
+                map.ranked_navigation = None;
+                map.revision = None;
+                map.reset_input();
+            }
+            live_state.snapshot = None;
+            live_state.revision = None;
+            workspace.pending_page = workspace.paged.as_ref().map(PagedFeed::reset_to_root);
+            workspace.page_loading = workspace.pending_page.is_some();
+            workspace.file_message = Some("Index history unavailable; reloading the root".into());
+            workspace.gap_barrier = Some(token);
+            *dirty = true;
+        }
+        if let Some(feed) = &workspace.paged {
+            feed.acknowledge_identities(revision, next.transition_epoch);
+        }
+        workspace.paged_view = next;
+        return Ok(true);
+    }
     if let Some(map) = app.as_mut()
         && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
         && workspace.invalidated_page_ids.contains(&selected)
@@ -1292,6 +1365,14 @@ fn accept_paged_view<R: FrameSource>(
             .is_none_or(|request| request == &frame.request)
     {
         let snapshot = Arc::new(frame.snapshot.clone());
+        if workspace.gap_barrier.is_some()
+            && let Some(map) = &mut *app
+        {
+            // A resnapshot is a new baseline, even if the former scan root's
+            // ID was reused or replaced while history was unavailable.
+            map.state = super::MapState::new(&snapshot);
+            map.replace_paged_snapshot(Arc::clone(&snapshot));
+        }
         let transition = workspace.page_transition.take();
         if transition.is_some() {
             workspace.refresh_page = None;
@@ -1466,6 +1547,7 @@ fn accept_paged_view<R: FrameSource>(
                 live_state.revision = Some(frame.page.watermark);
                 workspace.displayed_page = Some(Arc::clone(frame));
                 workspace.invalidated_page_ids.clear();
+                workspace.gap_barrier = None;
                 workspace.page_loading = false;
                 workspace.pending_page = None;
                 if workspace.file_message.as_deref() == Some("Loading indexed directory…") {

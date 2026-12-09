@@ -779,12 +779,28 @@ impl PagedFeed {
         self.request.send_replace(request);
     }
 
+    /// Drop unverified directory and page cursors after an irrecoverable gap.
+    pub fn reset_to_root(&self) -> DirectoryRequest {
+        let mut request = self.request.borrow().clone();
+        request.directory = None;
+        request.after = None;
+        request.before = None;
+        request.watermark = None;
+        self.request.send_replace(request.clone());
+        request
+    }
+
     pub fn refresh(&self) {
         self.request.send_modify(|_| {});
     }
 
     pub fn acknowledge_identities(&self, revision: Revision, epoch: u64) {
         self.identity_ack.send_replace(Some((revision, epoch)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn acknowledged_identities(&self) -> Option<(Revision, u64)> {
+        *self.identity_ack.borrow()
     }
 }
 
