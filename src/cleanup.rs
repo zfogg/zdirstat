@@ -1,6 +1,7 @@
 //! Shared selection, review and execution for native files and Docker.
 
 mod filesystem;
+mod instrumentation;
 
 use std::{
     collections::BTreeMap,
@@ -82,11 +83,11 @@ impl CleanupSelection {
     /// Supply a snapshot scanned on this host. An indexed or remote snapshot
     /// without local provenance can supply marks, but must pass `None` here.
     pub fn plan(&self, local_snapshot: Option<&Snapshot>, mode: CleanupMode) -> CleanupPlan {
-        self.build_plan(local_snapshot, mode, true)
+        instrumentation::plan(mode, || self.build_plan(local_snapshot, mode, true))
     }
 
     pub fn preview_indexed(&self, snapshot: &Snapshot, mode: CleanupMode) -> CleanupPlan {
-        self.build_plan(Some(snapshot), mode, false)
+        instrumentation::plan(mode, || self.build_plan(Some(snapshot), mode, false))
     }
 
     fn build_plan(
@@ -188,7 +189,10 @@ impl CleanupPlan {
     }
 
     pub fn confirm(self, input: &str) -> Result<ConfirmedCleanup, Self> {
-        if input == self.mode.confirmation() && self.rows.iter().any(|row| row.blocked.is_none()) {
+        let accepted =
+            input == self.mode.confirmation() && self.rows.iter().any(|row| row.blocked.is_none());
+        instrumentation::confirmation(self.mode, accepted, input.is_empty());
+        if accepted {
             Ok(ConfirmedCleanup(self))
         } else {
             Err(self)
@@ -238,7 +242,9 @@ impl ConfirmedCleanup {
         docker: &DockerEngine,
         refresh: impl FnMut(&Path) -> Result<(), String>,
     ) -> CleanupResults {
-        self.execute_with(docker, refresh, filesystem::CheckedTarget::execute)
+        instrumentation::execute(self.0.mode, || {
+            self.execute_with(docker, refresh, filesystem::CheckedTarget::execute)
+        })
     }
 
     fn execute_with(
@@ -278,11 +284,13 @@ impl ConfirmedCleanup {
         let refresh = affected
             .into_iter()
             .map(|(root, valid)| CleanupRefresh {
-                error: if valid {
-                    refresh(&root).err()
-                } else {
-                    Some("scan root identity changed during cleanup".into())
-                },
+                error: instrumentation::refresh(self.0.mode, valid, || {
+                    if valid {
+                        refresh(&root).err()
+                    } else {
+                        Some("scan root identity changed during cleanup".into())
+                    }
+                }),
                 root,
             })
             .collect();

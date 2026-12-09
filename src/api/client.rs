@@ -1,4 +1,9 @@
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
@@ -9,6 +14,7 @@ use hyper::{
     http::uri::Authority,
 };
 use hyper_util::rt::TokioIo;
+use opentelemetry::trace::FutureExt;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -32,8 +38,8 @@ use super::{
 };
 use crate::{
     index::Revision,
-    operation_metrics::Count,
-    telemetry::{self, Context, KeyValue, SpanKind},
+    operation_metrics::{Count, Distribution},
+    telemetry::{self, Context, KeyValue, Outcome, SpanKind},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -201,6 +207,34 @@ impl Client {
     }
 
     async fn reconcile_mutation(&self, root: &Path, relative: Option<&Path>) -> Result<(), Error> {
+        if !telemetry::enabled() {
+            return self.request_reconciliation(root, relative).await;
+        }
+        static COUNT: Count = Count::new("zdirstat.reconcile.count", "{request}");
+        static DURATION: Distribution = Distribution::seconds("zdirstat.reconcile.duration");
+        let start = Instant::now();
+        let operation = telemetry::operation("refresh.reconcile");
+        let result = self
+            .request_reconciliation(root, relative)
+            .with_context(operation.context().clone())
+            .await;
+        let (label, outcome) = match &result {
+            Ok(()) => ("committed", Outcome::Success),
+            Err(Error::ReconcileStillRunning) => ("in_progress", Outcome::Deferred),
+            Err(_) => ("failed", Outcome::Error),
+        };
+        let attributes = [KeyValue::new("refresh.outcome", label)];
+        COUNT.add(1, &attributes);
+        DURATION.record(start.elapsed().as_secs_f64(), &attributes);
+        operation.finish(outcome);
+        result
+    }
+
+    async fn request_reconciliation(
+        &self,
+        root: &Path,
+        relative: Option<&Path>,
+    ) -> Result<(), Error> {
         let status = self.status().await?;
         let Some(root) = status
             .roots

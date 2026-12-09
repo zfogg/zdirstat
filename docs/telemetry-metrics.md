@@ -100,8 +100,6 @@ Use `zdirstat::telemetry::operation` for one operation and `operation_with_attri
 
 The live feed uses `tui.live.follow`, `tui.live.snapshot`, `tui.live.subscribe` and `tui.live.recover` spans. The recovery span correlates a `tui.live.disconnected` log on each disconnect transition. The cleanup review uses `tui.review.plan` and `tui.review.execute` worker spans with a correlated `tui.review.completed` event. Paths, queries, endpoint strings, and credentials stay out of these signals.
 
-Cleanup execution, the live TUI and the tree panel can add their operation names and instruments when their code lands. Use actual outcomes from plan review, confirmations, execution, revalidation and refresh for cleanup. Record revision gaps, reconnects and time spent stale for live TUI. Measure expansion, filtering, counts and map jumps for the tree panel.
-
 ## File types
 
 The shared operation counter and duration histogram measure `file_types.build` during [cohort aggregation](../src/file_type/groups.rs), and `file_types.filter`, `file_types.mark` and `file_types.review` in the [file-types pane](../src/tui/types.rs). Filtering records applied query changes and clears. Marks or reviews without an eligible selection complete as deferred. Successful review resolution logs a correlated `file_types.review.resolved` event with the count of frozen entry IDs. The common cleanup planner owns confirmation and execution.
@@ -115,3 +113,18 @@ All file-type instruments use `file_types.source` with values `local`, `committe
 | `zdirstat.file_types.groups.visible` | Gauge     | `{group}` | [File-types pane](../src/tui/types.rs), latest matching row count for each source and scope, including offscreen rows |
 | `zdirstat.file_types.groups.marked`  | Gauge     | `{group}` | [File-types pane](../src/tui/types.rs), latest marked cohort count for each source and scope, including filtered rows |
 | `zdirstat.file_types.review.targets` | Histogram | `{entry}` | [File-types pane](../src/tui/types.rs), distinct entry IDs resolved before the shared planner checks native targets   |
+
+## Cleanup and explicit reconciliation
+
+| Instrument                                                                                          | Type               | Unit                       | Dimensions and callsite                                                                                                                       |
+| --------------------------------------------------------------------------------------------------- | ------------------ | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zdirstat.cleanup.plan.count`, `zdirstat.cleanup.plan.duration`                                     | Counter, histogram | `{plan}`, `s`              | `cleanup.mode` trash/permanent and `cleanup.outcome` empty/blocked/reviewable/partial, [plan construction](../src/cleanup/instrumentation.rs) |
+| `zdirstat.cleanup.plan.targets`, `zdirstat.cleanup.plan.members`, `zdirstat.cleanup.plan.allocated` | Histograms         | `{target}`, `{path}`, `By` | Plan target and grouped-member counts, and the filesystem estimate with `estimate.coverage` known/partial                                     |
+| `zdirstat.cleanup.confirmation.count`                                                               | Counter            | `{decision}`               | Cleanup mode and accepted/cancelled/rejected                                                                                                  |
+| `zdirstat.cleanup.execute.duration`, `zdirstat.cleanup.changed_paths`                               | Histograms         | `s`, `{path}`              | Cleanup mode and success/partial/failed, including successfully changed paths on partially failed plans                                       |
+| `zdirstat.cleanup.execute.active`                                                                   | Up/down counter    | `{plan}`                   | Active executions                                                                                                                             |
+| `zdirstat.cleanup.target.count`                                                                     | Counter            | `{target}`                 | Cleanup mode, `cleanup.target.kind` filesystem/docker, and trashed/removed/gone/changed/blocked/failed                                        |
+| `zdirstat.cleanup.refresh.count`, `zdirstat.cleanup.refresh.duration`                               | Counter, histogram | `{root}`, `s`              | Cleanup mode and callback_accepted/failed/scope_changed. Acceptance can include queued indexed work.                                          |
+| `zdirstat.reconcile.count`, `zdirstat.reconcile.duration`                                           | Counter, histogram | `{request}`, `s`           | `refresh.outcome` committed/in_progress/failed, [explicit reconciliation client](../src/api/client.rs)                                        |
+
+Shared operations are `cleanup.plan`, `cleanup.confirmation`, `cleanup.execute`, `cleanup.refresh`, and `refresh.reconcile`. Their correlated logs carry only fixed event names and bounded categories. Native paths, Docker identities, error text and confirmation text stay out of the exported signals.
