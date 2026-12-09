@@ -9,10 +9,46 @@ use crate::{
             InventoryEntry, InventoryPage, SelectionMember, SelectionPage, SelectionResult,
         },
     },
-    snapshot::{Coverage, Entry, EntryId, EntryKind},
+    snapshot::{Coverage, Entry, EntryId, EntryKind, ObjectId},
 };
-use rusqlite::{Connection, params};
-use std::{io, path::Path};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use super::CleanupMode;
+
+/// Root evidence captured by the host for a source it knows was scanned on
+/// this machine. A loopback address alone does not establish local provenance.
+pub struct NativeCleanupRoot {
+    path: PathBuf,
+    resolved: PathBuf,
+    object: ObjectId,
+    created: Option<std::time::SystemTime>,
+}
+
+impl NativeCleanupRoot {
+    /// Call only for a source whose native origin is tracked by the host.
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() || super::filesystem::is_reparse(path)? {
+            return Err(error("local cleanup root is not a native directory"));
+        }
+        let (observed, issues) = crate::scan::observe_file(path)?;
+        if observed.kind != EntryKind::Directory || !issues.is_empty() {
+            return Err(error("local cleanup root could not be verified"));
+        }
+        let object = observed
+            .object
+            .ok_or_else(|| error("local cleanup root identity is unavailable"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            resolved: fs::canonicalize(path)?,
+            object,
+            created: observed.created_at,
+        })
+    }
+}
 
 const PAGE_LIMIT: usize = 512;
 
@@ -22,6 +58,152 @@ pub enum IndexedEvidenceError {
     Api(#[from] crate::api::Error),
     #[error(transparent)]
     Store(#[from] io::Error),
+}
+
+/// A frozen review. A host supplies root evidence only for a source whose
+/// native provenance it tracks independently from the indexed connection.
+pub struct IndexedReview {
+    evidence: IndexedEvidence,
+    mode: CleanupMode,
+    local_root: Option<Entry>,
+    resolved_root: Option<PathBuf>,
+}
+
+impl IndexedReview {
+    pub fn new(
+        evidence: IndexedEvidence,
+        current: Revision,
+        local: Option<&NativeCleanupRoot>,
+    ) -> io::Result<Self> {
+        evidence.require_revision(current)?;
+        let local_root = local.and_then(|local| {
+            let indexed = evidence.root.as_ref()?;
+            (local.path == indexed.path
+                && Some(local.object) == indexed.object
+                && local.created == indexed.created_at
+                && indexed.kind == EntryKind::Directory
+                && !indexed.stale)
+                .then(|| indexed.clone())
+        });
+        let resolved_root = local_root
+            .as_ref()
+            .and_then(|_| local.map(|root| root.resolved.clone()));
+        Ok(Self {
+            evidence,
+            mode: CleanupMode::Trash,
+            local_root,
+            resolved_root,
+        })
+    }
+
+    pub fn evidence(&self) -> &IndexedEvidence {
+        &self.evidence
+    }
+    pub fn into_evidence(self) -> IndexedEvidence {
+        self.evidence
+    }
+    pub fn mode(&self) -> CleanupMode {
+        self.mode
+    }
+    pub fn with_mode(mut self, mode: CleanupMode) -> Self {
+        self.mode = mode;
+        self
+    }
+    pub fn blocked_reason(&self) -> Option<&'static str> {
+        if self.local_root.is_none() {
+            Some("filesystem execution requires a locally scanned root")
+        } else if self.evidence.source.is_none() {
+            Some("filesystem execution requires an active indexed session")
+        } else {
+            None
+        }
+    }
+
+    /// Revalidate the frozen manifest without materializing the selected union.
+    pub fn revalidate(&self, current: Revision) -> io::Result<()> {
+        self.evidence.require_revision(current)?;
+        let root = self
+            .local_root
+            .as_ref()
+            .ok_or_else(|| error("filesystem execution requires a locally scanned root"))?;
+        let resolved = self
+            .resolved_root
+            .as_ref()
+            .ok_or_else(|| error("local root was not resolved"))?;
+        super::filesystem::verify_review_root(root, resolved)
+            .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+        let mut offset = 0;
+        loop {
+            let marks = self.evidence.marks_page(offset, PAGE_LIMIT as u32)?;
+            if marks.is_empty() {
+                break;
+            }
+            for mark in &marks {
+                for ancestor in mark.ancestry.iter().skip(1) {
+                    super::filesystem::verify_review_member(root, &ancestor.entry, false)
+                        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+                }
+            }
+            offset += marks.len() as u64;
+        }
+        let mut after = None;
+        loop {
+            let members = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
+            if members.is_empty() {
+                break;
+            }
+            for member in &members {
+                let entry = &member.indexed.entry;
+                super::filesystem::verify_review_member(root, entry, true)
+                    .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+                if entry.kind == EntryKind::Directory {
+                    for child in fs::read_dir(&entry.path)? {
+                        let child = child?.path();
+                        let exists: bool = self.evidence.connection.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM members WHERE path = ?1 AND owner = ?2)",
+                            params![crate::index::native_path_key(&child), key(member.owner).as_slice()],
+                            |row| row.get(0),
+                        ).map_err(database)?;
+                        if !exists {
+                            return Err(error("directory contains an unreviewed member"));
+                        }
+                    }
+                }
+            }
+            after = members.last().map(|member| member.indexed.entry.id);
+        }
+        super::filesystem::verify_review_root(root, resolved)
+            .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+        Ok(())
+    }
+
+    /// A blank response preserves the review and leaves the default action as No.
+    pub fn confirm(self, response: &str) -> Result<ConfirmedIndexedReview, Box<Self>> {
+        let accepted = self.blocked_reason().is_none()
+            && response == self.mode.confirmation()
+            && self.revalidate(self.evidence.watermark()).is_ok();
+        super::instrumentation::confirmation(self.mode, accepted, response.is_empty());
+        if accepted {
+            Ok(ConfirmedIndexedReview(self))
+        } else {
+            Err(Box::new(self))
+        }
+    }
+}
+
+/// Confirmation is tied to the frozen plan and the selected cleanup mode.
+pub struct ConfirmedIndexedReview(IndexedReview);
+
+impl ConfirmedIndexedReview {
+    pub fn mode(&self) -> CleanupMode {
+        self.0.mode
+    }
+    pub fn evidence(&self) -> &IndexedEvidence {
+        &self.0.evidence
+    }
+    pub fn revalidate(&self, current: Revision) -> io::Result<()> {
+        self.0.revalidate(current)
+    }
 }
 
 fn error(message: &'static str) -> io::Error {
@@ -42,14 +224,15 @@ fn key(id: EntryId) -> [u8; 8] {
 
 /// Builds a private, disk-backed review inventory using sequential bounded pages.
 pub struct IndexedEvidence {
-    connection: Connection,
+    pub(super) connection: Connection,
     _file: tempfile::TempPath,
     watermark: Revision,
     summary: SelectionResult,
     marks: u64,
     expected_marks: u64,
     inventory_cursor: Option<EntryId>,
-    root: Option<Entry>,
+    pub(super) root: Option<Entry>,
+    source: Option<(Client, SelectionSession)>,
     marks_complete: bool,
     inventory_complete: bool,
 }
@@ -94,6 +277,7 @@ impl IndexedEvidence {
                 None => break,
             }
         }
+        evidence.source = Some((client.clone(), session.clone()));
         Ok(evidence)
     }
 
@@ -118,8 +302,11 @@ impl IndexedEvidence {
         let connection = Connection::open(&file).map_err(database)?;
         connection.execute_batch(
             "CREATE TABLE marks (position INTEGER PRIMARY KEY, id BLOB UNIQUE NOT NULL, data BLOB NOT NULL);
-             CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, data BLOB NOT NULL);
-             CREATE INDEX members_owner ON members(owner, id);",
+             CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, path BLOB UNIQUE NOT NULL, depth INTEGER NOT NULL, data BLOB NOT NULL);
+             CREATE INDEX members_owner ON members(owner, id);
+             CREATE INDEX members_depth ON members(owner, depth DESC, id);
+             CREATE TABLE results (id BLOB PRIMARY KEY, data BLOB NOT NULL, outcome BLOB);
+             CREATE TABLE result_names (owner BLOB NOT NULL, id BLOB NOT NULL, data BLOB NOT NULL, state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, id));",
         ).map_err(database)?;
         Ok(Self {
             connection,
@@ -130,6 +317,7 @@ impl IndexedEvidence {
             expected_marks: result.marks,
             inventory_cursor: None,
             root: None,
+            source: None,
             marks_complete: false,
             inventory_complete: false,
         })
@@ -287,10 +475,12 @@ impl IndexedEvidence {
             }
             transaction
                 .execute(
-                    "INSERT INTO members(id,owner,data) VALUES (?1,?2,?3)",
+                    "INSERT INTO members(id,owner,path,depth,data) VALUES (?1,?2,?3,?4,?5)",
                     params![
                         key(item.indexed.entry.id).as_slice(),
                         key(item.owner).as_slice(),
+                        crate::index::native_path_key(&entry.path),
+                        entry.path.components().count() as i64,
                         encode(item)?
                     ],
                 )
@@ -448,5 +638,665 @@ impl IndexedEvidence {
             return Err(error("review evidence is incomplete or stale"));
         }
         Ok(())
+    }
+}
+
+/// One per-target outcome. A missing outcome means execution stopped before it.
+pub struct IndexedCleanupItem {
+    pub target: InventoryEntry,
+    pub outcome: Option<super::CleanupOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedNameState {
+    Untouched,
+    Changed,
+    Uncertain,
+}
+
+pub struct IndexedCleanupName {
+    pub member: InventoryEntry,
+    pub state: IndexedNameState,
+}
+
+/// Results remain in the private review database and are read in bounded pages.
+pub struct IndexedCleanupResults {
+    evidence: IndexedEvidence,
+    pub refresh_error: Option<String>,
+    pub execution_error: Option<String>,
+}
+
+pub(super) struct IndexedTelemetryTotals {
+    pub counts: [u64; 6],
+    pub pending: u64,
+    pub changed: u64,
+}
+
+impl IndexedCleanupResults {
+    pub(super) fn telemetry_totals(&self) -> io::Result<IndexedTelemetryTotals> {
+        let mut totals = IndexedTelemetryTotals {
+            counts: [0; 6],
+            pending: 0,
+            changed: 0,
+        };
+        let mut statement = self
+            .evidence
+            .connection
+            .prepare("SELECT outcome FROM results")
+            .map_err(database)?;
+        let mut rows = statement.query([]).map_err(database)?;
+        while let Some(row) = rows.next().map_err(database)? {
+            let data: Option<Vec<u8>> = row.get(0).map_err(database)?;
+            let Some(data) = data else {
+                totals.pending += 1;
+                continue;
+            };
+            let outcome: super::CleanupOutcome = decode(&data)?;
+            let index = match outcome {
+                super::CleanupOutcome::Trashed => 0,
+                super::CleanupOutcome::Removed => 1,
+                super::CleanupOutcome::Gone => 2,
+                super::CleanupOutcome::Changed(_) => 3,
+                super::CleanupOutcome::Blocked(_) => 4,
+                super::CleanupOutcome::Failed(_) => 5,
+            };
+            totals.counts[index] += 1;
+        }
+        let changed: i64 = self
+            .evidence
+            .connection
+            .query_row(
+                "SELECT count(*) FROM result_names WHERE state = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        totals.changed = u64::try_from(changed).map_err(io::Error::other)?;
+        Ok(totals)
+    }
+    pub fn items_page(
+        &self,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<IndexedCleanupItem>> {
+        if limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("invalid result page"));
+        }
+        let mut statement = self.evidence.connection.prepare(
+            "SELECT data, outcome FROM results WHERE (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+        ).map_err(database)?;
+        let after = after.map(key);
+        let rows = statement
+            .query_map(
+                params![after.as_ref().map(|value| value.as_slice()), limit],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .map_err(database)?;
+        rows.map(|row| {
+            let (target, outcome) = row.map_err(database)?;
+            Ok(IndexedCleanupItem {
+                target: decode(&target)?,
+                outcome: outcome.map(|value| decode(&value)).transpose()?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn names_page(
+        &self,
+        owner: EntryId,
+        after: Option<EntryId>,
+        limit: u32,
+    ) -> io::Result<Vec<IndexedCleanupName>> {
+        if limit == 0 || limit as usize > PAGE_LIMIT {
+            return Err(error("invalid result page"));
+        }
+        let mut statement = self.evidence.connection.prepare(
+            "SELECT data, state FROM result_names WHERE owner = ?1 AND (?2 IS NULL OR id > ?2) ORDER BY id LIMIT ?3",
+        ).map_err(database)?;
+        let after = after.map(key);
+        let rows = statement
+            .query_map(
+                params![
+                    key(owner).as_slice(),
+                    after.as_ref().map(|value| value.as_slice()),
+                    limit
+                ],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(database)?;
+        rows.map(|row| {
+            let (member, state) = row.map_err(database)?;
+            let state = match state {
+                0 => IndexedNameState::Untouched,
+                1 => IndexedNameState::Changed,
+                2 => IndexedNameState::Uncertain,
+                _ => return Err(error("invalid result state")),
+            };
+            Ok(IndexedCleanupName {
+                member: decode(&member)?,
+                state,
+            })
+        })
+        .collect()
+    }
+}
+
+fn selected_ancestors(evidence: &IndexedEvidence, owner: EntryId) -> io::Result<Vec<Entry>> {
+    let bytes: Vec<u8> = evidence
+        .connection
+        .query_row(
+            "SELECT data FROM marks WHERE id = ?1",
+            [key(owner).as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(database)?;
+    let mark: SelectionMember = decode(&bytes)?;
+    Ok(mark
+        .ancestry
+        .into_iter()
+        .skip(1)
+        .rev()
+        .map(|row| row.entry)
+        .collect())
+}
+
+fn verify_owner(
+    evidence: &IndexedEvidence,
+    root: &Entry,
+    resolved: &Path,
+    owner: EntryId,
+) -> io::Result<()> {
+    super::filesystem::verify_review_root(root, resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    for ancestor in selected_ancestors(evidence, owner)? {
+        super::filesystem::verify_review_member(root, &ancestor, false)
+            .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    }
+    let mut after = None;
+    loop {
+        let members = evidence.target_members_page(owner, after, PAGE_LIMIT as u32)?;
+        if members.is_empty() {
+            break;
+        }
+        for member in &members {
+            let entry = &member.indexed.entry;
+            super::filesystem::verify_review_member(root, entry, true)
+                .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+            if entry.kind == EntryKind::Directory {
+                for child in fs::read_dir(&entry.path)? {
+                    let path = child?.path();
+                    let exists: bool = evidence
+                        .connection
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM members WHERE path = ?1 AND owner = ?2)",
+                            params![crate::index::native_path_key(&path), key(owner).as_slice()],
+                            |row| row.get(0),
+                        )
+                        .map_err(database)?;
+                    if !exists {
+                        return Err(error("directory contains an unreviewed member"));
+                    }
+                }
+            }
+        }
+        after = members.last().map(|member| member.indexed.entry.id);
+    }
+    super::filesystem::verify_review_root(root, resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))
+}
+
+fn member_parents(
+    evidence: &IndexedEvidence,
+    owner: EntryId,
+    target: &Entry,
+    entry: &Entry,
+    outside: &[Entry],
+) -> io::Result<Vec<Entry>> {
+    let mut parents = Vec::new();
+    if entry.id != target.id {
+        let mut path = entry
+            .path
+            .parent()
+            .ok_or_else(|| error("reviewed member has no parent"))?;
+        loop {
+            let bytes: Vec<u8> = evidence
+                .connection
+                .query_row(
+                    "SELECT data FROM members WHERE path = ?1 AND owner = ?2",
+                    params![crate::index::native_path_key(path), key(owner).as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(database)?;
+            let parent: InventoryEntry = decode(&bytes)?;
+            if parent.indexed.entry.kind != EntryKind::Directory {
+                return Err(error("reviewed parent is not a directory"));
+            }
+            parents.push(parent.indexed.entry);
+            if path == target.path {
+                break;
+            }
+            path = path
+                .parent()
+                .ok_or_else(|| error("reviewed member is outside its target"))?;
+        }
+        parents.reverse();
+    }
+    let mut result = outside.to_vec();
+    result.extend(parents);
+    Ok(result)
+}
+
+impl ConfirmedIndexedReview {
+    /// Recheck the original staged session before execution. The caller closes
+    /// the session after execution or cancellation.
+    pub async fn execute(
+        self,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+    ) -> Result<IndexedCleanupResults, IndexedEvidenceError> {
+        let (client, session) = self
+            .0
+            .evidence
+            .source
+            .as_ref()
+            .ok_or_else(|| error("indexed session is unavailable"))?;
+        let page = client
+            .selection_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset: 0,
+                limit: 1,
+            })
+            .await?;
+        if !page.identities_resolved || page.members.is_empty() {
+            return Err(error("indexed selection is unresolved").into());
+        }
+        let mode = self.0.mode;
+        Ok(super::instrumentation::indexed_execute(mode, || {
+            self.execute_with(page.watermark, refresh, |_| {}, |_| {})
+        })?)
+    }
+
+    fn execute_with(
+        self,
+        current: Revision,
+        mut refresh: impl FnMut(&Path) -> Result<(), String>,
+        mut before_target: impl FnMut(&Path),
+        mut before_remove: impl FnMut(&Path),
+    ) -> io::Result<IndexedCleanupResults> {
+        self.0.revalidate(current)?;
+        let review = self.0;
+        let root = review
+            .local_root
+            .as_ref()
+            .ok_or_else(|| error("local root is unavailable"))?
+            .clone();
+        let resolved = review
+            .resolved_root
+            .as_ref()
+            .ok_or_else(|| error("local root is unavailable"))?
+            .clone();
+        let evidence = review.evidence;
+        evidence
+            .connection
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+             INSERT INTO results(id,data) SELECT id,data FROM members WHERE id = owner;
+             INSERT INTO result_names(owner,id,data) SELECT owner,id,data FROM members;
+             COMMIT;",
+            )
+            .map_err(database)?;
+        let mut attempted = false;
+        let execution = (|| -> io::Result<()> {
+            let mut after = None;
+            loop {
+                let targets = evidence.targets_page(after, 64)?;
+                if targets.is_empty() {
+                    break;
+                }
+                for target in &targets {
+                    let owner = target.owner;
+                    let entry = &target.indexed.entry;
+                    let outside = selected_ancestors(&evidence, owner)?;
+                    before_target(&entry.path);
+                    if let Err(error) = verify_owner(&evidence, &root, &resolved, owner) {
+                        let outcome = super::CleanupOutcome::Changed(error.to_string());
+                        evidence
+                            .connection
+                            .execute(
+                                "UPDATE results SET outcome = ?2 WHERE id = ?1",
+                                params![key(owner).as_slice(), encode(&outcome)?],
+                            )
+                            .map_err(database)?;
+                        continue;
+                    }
+                    let outcome = if review.mode == CleanupMode::Trash {
+                        evidence
+                            .connection
+                            .execute(
+                                "UPDATE result_names SET state = 2 WHERE owner = ?1",
+                                [key(owner).as_slice()],
+                            )
+                            .map_err(database)?;
+                        attempted = true;
+                        match super::filesystem::trash_review_target(
+                            &root, &resolved, entry, &outside,
+                        ) {
+                            Ok(()) => {
+                                evidence
+                                    .connection
+                                    .execute(
+                                        "UPDATE result_names SET state = 1 WHERE owner = ?1",
+                                        [key(owner).as_slice()],
+                                    )
+                                    .map_err(database)?;
+                                super::CleanupOutcome::Trashed
+                            }
+                            Err(outcome) => outcome,
+                        }
+                    } else {
+                        let mut cursor: Option<(i64, Vec<u8>)> = None;
+                        let mut outcome = super::CleanupOutcome::Removed;
+                        loop {
+                            let row = evidence.connection.query_row(
+                                "SELECT depth, id, data FROM members WHERE owner = ?1 AND (?2 IS NULL OR depth < ?2 OR (depth = ?2 AND id < ?3)) ORDER BY depth DESC, id DESC LIMIT 1",
+                                params![key(owner).as_slice(), cursor.as_ref().map(|value| value.0), cursor.as_ref().map(|value| value.1.as_slice())],
+                                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?)),
+                            ).optional().map_err(database)?;
+                            let Some((depth, id, data)) = row else {
+                                break;
+                            };
+                            let member: InventoryEntry = decode(&data)?;
+                            let parents = member_parents(
+                                &evidence,
+                                owner,
+                                entry,
+                                &member.indexed.entry,
+                                &outside,
+                            )?;
+                            evidence.connection.execute(
+                                "UPDATE result_names SET state = 2 WHERE owner = ?1 AND id = ?2",
+                                params![key(owner).as_slice(), &id],
+                            ).map_err(database)?;
+                            attempted = true;
+                            before_remove(&member.indexed.entry.path);
+                            match super::filesystem::remove_review_member(
+                                &root,
+                                &resolved,
+                                &member.indexed.entry,
+                                &parents,
+                            ) {
+                                Ok(()) => {
+                                    evidence.connection.execute(
+                                        "UPDATE result_names SET state = 1 WHERE owner = ?1 AND id = ?2",
+                                        params![key(owner).as_slice(), &id],
+                                    ).map_err(database)?;
+                                }
+                                Err(failure) => {
+                                    outcome = failure;
+                                    break;
+                                }
+                            }
+                            cursor = Some((depth, id));
+                        }
+                        outcome
+                    };
+                    evidence
+                        .connection
+                        .execute(
+                            "UPDATE results SET outcome = ?2 WHERE id = ?1",
+                            params![key(owner).as_slice(), encode(&outcome)?],
+                        )
+                        .map_err(database)?;
+                }
+                after = targets.last().map(|target| target.owner);
+            }
+            Ok(())
+        })();
+        let refresh_error = if attempted {
+            let verified = super::filesystem::verify_review_root(&root, &resolved);
+            super::instrumentation::refresh(review.mode, verified.is_ok(), || match verified {
+                Ok(()) => refresh(&root.path).err(),
+                Err(outcome) => Some(format!("{outcome:?}")),
+            })
+        } else {
+            None
+        };
+        Ok(IndexedCleanupResults {
+            evidence,
+            refresh_error,
+            execution_error: execution.err().map(|error| error.to_string()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use crate::index::{
+        Index,
+        selection::{SelectionMark, SelectionStage},
+    };
+    use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn partial_removal_retains_results_and_refreshes_after_new_descendant() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("first"), b"first").unwrap();
+        fs::write(folder.join("second"), b"second").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let selected = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: selected.path.clone(),
+                    object: selected.object,
+                    kind: selected.kind,
+                    created: selected.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        let page = stage.inventory(&read, None, 512).unwrap();
+        evidence.append_inventory(None, &page).unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+            .unwrap()
+            .with_mode(CleanupMode::Permanent);
+        review.revalidate(summary.watermark).unwrap();
+        let confirmed = ConfirmedIndexedReview(review);
+        let mut refreshed = 0;
+        let results = confirmed
+            .execute_with(
+                summary.watermark,
+                |_| {
+                    refreshed += 1;
+                    Ok(())
+                },
+                |_| {},
+                |path| {
+                    if path == folder {
+                        fs::write(folder.join("new-child"), b"new").unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(refreshed, 1);
+        assert!(results.execution_error.is_none());
+        let items = results.items_page(None, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            items[0].outcome,
+            Some(super::super::CleanupOutcome::Failed(_))
+        ));
+        let names = results.names_page(items[0].target.owner, None, 10).unwrap();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.state == IndexedNameState::Changed)
+                .count(),
+            2
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.state == IndexedNameState::Uncertain)
+                .count(),
+            1
+        );
+        assert!(!folder.join("first").exists());
+        assert!(!folder.join("second").exists());
+        assert!(folder.join("new-child").exists());
+    }
+
+    #[test]
+    fn replacement_after_confirmation_is_refused_before_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"original").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let selected = read.by_path(&root, &file).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: selected.path.clone(),
+                    object: selected.object,
+                    kind: selected.kind,
+                    created: selected.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+        review.revalidate(summary.watermark).unwrap();
+        let confirmed = ConfirmedIndexedReview(review);
+        let mut refreshed = false;
+        let results = confirmed
+            .execute_with(
+                summary.watermark,
+                |_| {
+                    refreshed = true;
+                    Ok(())
+                },
+                |_| {
+                    fs::rename(&file, root.join("old-file")).unwrap();
+                    fs::write(&file, b"replacement").unwrap();
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(!refreshed);
+        let items = results.items_page(None, 1).unwrap();
+        assert!(matches!(
+            items[0].outcome,
+            Some(super::super::CleanupOutcome::Changed(_))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), b"replacement");
+        assert_eq!(fs::read(root.join("old-file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn new_descendant_is_refused_before_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("old"), b"original").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let selected = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: selected.path,
+                    object: selected.object,
+                    kind: selected.kind,
+                    created: selected.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+        review.revalidate(summary.watermark).unwrap();
+        let confirmed = ConfirmedIndexedReview(review);
+        let results = confirmed
+            .execute_with(
+                summary.watermark,
+                |_| Ok(()),
+                |_| {
+                    fs::write(folder.join("new"), b"unreviewed").unwrap();
+                },
+                |_| {},
+            )
+            .unwrap();
+        let items = results.items_page(None, 1).unwrap();
+        assert!(matches!(
+            items[0].outcome,
+            Some(super::super::CleanupOutcome::Changed(_))
+        ));
+        assert_eq!(fs::read(folder.join("old")).unwrap(), b"original");
+        assert_eq!(fs::read(folder.join("new")).unwrap(), b"unreviewed");
     }
 }

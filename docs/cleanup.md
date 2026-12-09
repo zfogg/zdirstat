@@ -14,6 +14,14 @@ Preview is the default. With `--execute`, the CLI displays and flushes the plan 
 
 Each affected local root is rescanned. For a root also served by the index, add `--refresh-index` to run a full reconciliation through the configured API. Reconciliation runs after any earlier scan of the root and confirms completion after committing and publishing. If the scan takes longer than the API wait limit, the CLI reports that reconciliation is still running. A live view can follow the root's progress and apply ordered commits, then verify the affected paths in the updated snapshot. A completed progress phase alone is insufficient because an earlier scan may also have finished. The executor uses local scan evidence for filesystem targets. Indexed filesystem paths with unverified host provenance can be reviewed as blocked marks by the TUI host.
 
+## Bounded indexed review
+
+The indexed review adapter keeps staged marks, the complete selected union, and per-name outcomes in a private temporary SQLite database. Hosts page targets and members rather than materializing a whole selected directory. The selection session must remain open through confirmation and execution so the executor can check its pinned revision again. Close the session after execution or cancellation.
+
+Only a host that tracks a source as native may capture `NativeCleanupRoot` and supply it to `IndexedReview`. Indexed or remote sources without that proof remain blocked, including loopback connections whose origin is unknown. Capturing the root checks its current native identity without scanning its descendants. An empty response keeps the default No choice. The matching mode phrase authorizes only a complete local review, and execution rechecks the staged session, root, parent identities, names, and directory contents.
+
+`IndexedCleanupResults` pages target outcomes and name states. `Changed` records a confirmed source removal. `Uncertain` records a name for which an operation was attempted but its completion could not be recorded, so a caller can refresh and inspect it. A result without an outcome was not reached. A refresh is requested after an attempted mutation, including a partial failure. Indexed byte totals are observed usage and do not claim a reclaim estimate.
+
 ## Docker
 
 ```sh

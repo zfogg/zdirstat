@@ -236,7 +236,7 @@ fn inventory_rejects_unsupported_member_kind() {
 
 #[test]
 fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
-    use zdirstat::cleanup::IndexedEvidence;
+    use zdirstat::cleanup::{CleanupMode, IndexedEvidence, IndexedReview};
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("review-root");
@@ -344,4 +344,269 @@ fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
     assert!(names.contains(&folder));
     assert!(names.contains(&folder.join("a")));
     assert!(names.contains(&folder.join("b")));
+    let remote = IndexedReview::new(evidence, result.watermark, None).unwrap();
+    assert!(remote.blocked_reason().is_some());
+    let remote = match remote.confirm("TRASH") {
+        Ok(_) => panic!("an indexed-only review must not authorize cleanup"),
+        Err(review) => review,
+    };
+    let evidence = remote.into_evidence();
+    let local = zdirstat::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(evidence, result.watermark, Some(&local)).unwrap();
+    assert_eq!(review.mode(), CleanupMode::Trash);
+    review.revalidate(result.watermark).unwrap();
+    assert!(review.revalidate(Revision(result.watermark.0 + 1)).is_err());
+    let review = match review.confirm("") {
+        Ok(_) => panic!("empty confirmation must not authorize cleanup"),
+        Err(review) => review,
+    };
+    let review = review.with_mode(CleanupMode::Permanent);
+    let review = match review.confirm("TRASH") {
+        Ok(_) => panic!("confirmation must match the selected mode"),
+        Err(review) => review,
+    };
+    let review = match review.confirm("DELETE PERMANENTLY") {
+        Ok(_) => panic!("an active indexed session must be required"),
+        Err(review) => review,
+    };
+    fs::write(folder.join("new-child"), b"unreviewed").unwrap();
+    assert!(review.revalidate(result.watermark).is_err());
+    assert!(folder.join("a").exists());
+}
+
+#[tokio::test]
+async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
+    use std::{path::PathBuf, sync::Arc};
+    use zdirstat::{
+        api::{
+            Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
+        },
+        cleanup::{CleanupMode, CleanupOutcome, IndexedEvidence, IndexedNameState, IndexedReview},
+    };
+
+    struct FixtureRefresh(PathBuf);
+    impl Refresh for FixtureRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &std::path::Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("cleanup-root");
+    let folder = root.join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a"), b"disposable").unwrap();
+    fs::hard_link(folder.join("a"), folder.join("b")).unwrap();
+    let index = Index::open(temp.path().join("cleanup-index")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let mark = |path: &std::path::Path| {
+        let entry = read.by_path(&root, path).unwrap().unwrap().entry;
+        SelectionMark {
+            path: entry.path,
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+        }
+    };
+    let marks = vec![mark(&folder), mark(&folder.join("a"))];
+    drop(read);
+    let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: session.session.clone(),
+            offset: 0,
+            marks,
+        })
+        .await
+        .unwrap();
+    let summary = client.selection_finish(&session).await.unwrap();
+    let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+        .await
+        .unwrap();
+    let local = zdirstat::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+        .unwrap()
+        .with_mode(CleanupMode::Permanent);
+    let review = match review.confirm("") {
+        Ok(_) => panic!("empty confirmation must not authorize cleanup"),
+        Err(review) => review,
+    };
+    let confirmed = match review.confirm("DELETE PERMANENTLY") {
+        Ok(confirmed) => confirmed,
+        Err(_) => panic!("local reviewed plan was blocked"),
+    };
+    let mut refreshed = Vec::new();
+    let results = confirmed
+        .execute(|path| {
+            refreshed.push(path.to_owned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(refreshed, vec![root]);
+    assert!(results.refresh_error.is_none());
+    assert!(results.execution_error.is_none());
+    let items = results.items_page(None, 1).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].outcome, Some(CleanupOutcome::Removed));
+    let owner = items[0].target.owner;
+    let mut after = None;
+    let mut names = Vec::new();
+    loop {
+        let page = results.names_page(owner, after, 1).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert_eq!(page[0].state, IndexedNameState::Changed);
+        after = Some(page[0].member.indexed.entry.id);
+        names.push(page[0].member.indexed.entry.path.clone());
+    }
+    assert_eq!(names.len(), 3);
+    assert!(!folder.exists());
+    assert!(client.selection_close(&session).await.unwrap());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "extensive"]
+async fn indexed_cleanup_moves_a_disposable_file_to_native_trash() {
+    use std::{path::PathBuf, sync::Arc};
+    use zdirstat::{
+        api::{
+            Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
+        },
+        cleanup::{
+            CleanupOutcome, IndexedEvidence, IndexedNameState, IndexedReview, NativeCleanupRoot,
+        },
+    };
+    struct FixtureRefresh(PathBuf);
+    impl Refresh for FixtureRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &std::path::Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("zdirstat-indexed-trash-")
+        .tempdir()
+        .unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let name = temp.path().file_name().unwrap().to_owned();
+    let file = root.join(&name);
+    fs::write(&file, b"disposable trash fixture").unwrap();
+    let index_dir = tempfile::tempdir().unwrap();
+    let index = Index::open(index_dir.path().join("index")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+    drop(read);
+    let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: session.session.clone(),
+            offset: 0,
+            marks: vec![SelectionMark {
+                path: file.clone(),
+                object: entry.object,
+                kind: entry.kind,
+                created: entry.created_at,
+            }],
+        })
+        .await
+        .unwrap();
+    let summary = client.selection_finish(&session).await.unwrap();
+    let evidence = IndexedEvidence::from_session(index_dir.path(), &client, &session, &summary)
+        .await
+        .unwrap();
+    let local = NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+    let confirmed = match review.confirm("TRASH") {
+        Ok(value) => value,
+        Err(_) => panic!("local Trash review was blocked"),
+    };
+    let mut refreshed = false;
+    let results = confirmed
+        .execute(|_| {
+            refreshed = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(refreshed);
+    assert!(results.execution_error.is_none());
+    let items = results.items_page(None, 1).unwrap();
+    assert_eq!(items[0].outcome, Some(CleanupOutcome::Trashed));
+    assert_eq!(
+        results.names_page(items[0].target.owner, None, 1).unwrap()[0].state,
+        IndexedNameState::Changed
+    );
+    assert!(!file.exists());
+    #[cfg(windows)]
+    {
+        let items: Vec<_> = trash::os_limited::list()
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                item.name == name
+                    && dunce::simplified(&item.original_parent) == dunce::simplified(&root)
+            })
+            .collect();
+        assert_eq!(items.len(), 1);
+        trash::os_limited::restore_all(items).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"disposable trash fixture");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let trashed = std::env::home_dir().unwrap().join(".Trash").join(&name);
+        assert_eq!(fs::read(&trashed).unwrap(), b"disposable trash fixture");
+        fs::rename(trashed, &file).unwrap();
+    }
+    assert!(client.selection_close(&session).await.unwrap());
+    server.abort();
 }

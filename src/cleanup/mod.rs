@@ -15,7 +15,10 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
-pub use indexed_evidence::{IndexedEvidence, IndexedEvidenceError};
+pub use indexed_evidence::{
+    ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
+    IndexedEvidence, IndexedEvidenceError, IndexedNameState, IndexedReview, NativeCleanupRoot,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CleanupMode {
@@ -212,7 +215,7 @@ impl CleanupPlan {
 #[derive(Debug)]
 pub struct ConfirmedCleanup(CleanupPlan);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CleanupOutcome {
     Trashed,
     Removed,
