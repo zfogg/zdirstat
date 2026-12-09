@@ -288,6 +288,23 @@ impl TypeMarks {
         }))
     }
 
+    /// Reject missing and duplicate ledger entries, including an old
+    /// quarantined mark and a new mark with the same visible path/key.
+    #[allow(dead_code, reason = "Wired when the replay coordinator is activated")]
+    pub(super) fn matches_live<'a>(
+        &self,
+        live: impl IntoIterator<Item = (&'a std::path::Path, &'a std::path::Path, &'a TypeKey)>,
+    ) -> bool {
+        let mut seen = BTreeSet::new();
+        for (source, browse, key) in live {
+            let key = (source.to_owned(), browse.to_owned(), key.clone());
+            if !self.marks.contains_key(&key) || !seen.insert(key) {
+                return false;
+            }
+        }
+        seen.len() == self.marks.len()
+    }
+
     /// Build proof inputs off the terminal thread. An unresolved mark never
     /// becomes eligible merely because another mark has newer evidence.
     #[allow(dead_code, reason = "Wired when the replay coordinator is activated")]
@@ -373,6 +390,20 @@ impl TypeMarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ledger_rejects_missing_and_duplicate_visible_marks() {
+        let mut marks = TypeMarks::default();
+        let key = TypeKey::NoExtension;
+        let selected = BTreeSet::from([key.clone()]);
+        let root = std::path::Path::new("/root");
+        marks
+            .update(root, root, &BTreeSet::new(), &selected, None, EntryId(1))
+            .unwrap();
+        assert!(marks.matches_live([(root, root, &key)]));
+        assert!(!marks.matches_live(std::iter::empty()));
+        assert!(!marks.matches_live([(root, root, &key), (root, root, &key)]));
+    }
+
     #[test]
     fn duplicate_same_path_mark_cannot_replace_existing_evidence() {
         let mut marks = TypeMarks::default();

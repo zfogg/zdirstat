@@ -140,6 +140,15 @@ impl TypeRecovery {
         panel.unresolved_marks = self.unresolved_count();
     }
 
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.unresolved.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
+    }
+
     pub(super) fn unresolved_count(&self) -> usize {
         self.unresolved.values().map(BTreeSet::len).sum()
     }
@@ -254,6 +263,15 @@ impl TypePanel {
 
     pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.marks.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
     }
 
     pub(super) fn has_noncurrent_mark(&self) -> bool {

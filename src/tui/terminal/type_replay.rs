@@ -100,20 +100,63 @@ impl TypeReplay {
                 .evidence
                 .apply_replayed(&item.feed, &item.receipt, self.target)
             {
-                Ok(()) if view.connected && !view.refreshing && view.problem.is_none() => {
-                    item.ready = true
-                }
-                Ok(()) => return Err(io::Error::other("type proof feed is disconnected")),
+                Ok(()) => item.ready = true,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
         }
         if self.feeds.iter().all(|item| item.ready) {
+            // Each receipt checks the current feed snapshot itself. Recheck all
+            // feeds after the last one catches up, not an earlier cloned view.
+            for item in &self.feeds {
+                self.evidence
+                    .apply_replayed(&item.feed, &item.receipt, self.target)?;
+            }
             Ok(Some(self.evidence.verified(self.target)?))
         } else {
             Ok(None)
         }
     }
+}
+
+/// Capture pinned memberships without abandoning an in-flight ranked session.
+/// Cancellation is signalled and the future is awaited so session close errors
+/// are not lost.
+pub(super) async fn capture_scopes(
+    client: &Client,
+    scopes: Vec<VerifiedTypeScope>,
+    directory: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<Vec<crate::cleanup::IndexedScopeMarks>, String> {
+    let mut captured = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("type capture cancelled".into());
+        }
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let operation = scope.capture(client, directory.to_owned(), receiver);
+        tokio::pin!(operation);
+        let result = loop {
+            tokio::select! {
+                result = &mut operation => break result,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        stop.send_replace(true);
+                        let closed = operation.await;
+                        return Err(match closed {
+                            Err(error) => format!("type capture cancelled: {error}"),
+                            Ok(_) => "type capture cancelled".into(),
+                        });
+                    }
+                }
+            }
+        }?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("type capture cancelled".into());
+        }
+        captured.push(result);
+    }
+    Ok(captured)
 }
 
 #[cfg(test)]
@@ -315,14 +358,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(scopes.len(), 2);
-        for scope in scopes {
-            let (_cancel, receiver) = tokio::sync::watch::channel(false);
-            let captured = scope
-                .capture(&client, temp.path().to_owned(), receiver)
-                .await
-                .unwrap();
-            assert_eq!(captured.marks.len(), 1);
-        }
+        let captured = capture_scopes(&client, scopes, temp.path(), &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured.iter().all(|scope| scope.marks.len() == 1));
         // A replacement with the same path/key cannot overwrite the old
         // mark's evidence, even if the new scope is visible at a newer index.
         let old_revisions = marks.revisions();
@@ -331,6 +371,7 @@ mod tests {
         fs::write(root.join("docs/new.txt"), b"replacement").unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let replacement = db.commit(&[scan]).unwrap().unwrap();
+        let replacement_revision = replacement.revision;
         api.publish(&[replacement]).unwrap();
         let replacement_browse = db
             .read()
@@ -354,6 +395,28 @@ mod tests {
                 .is_err()
         );
         assert_eq!(marks.revisions(), old_revisions);
+        let mut invalidated = TypeReplay::start(
+            &client,
+            marks.prepare().unwrap(),
+            replacement_revision,
+            Duration::from_millis(16),
+            Duration::from_secs(10),
+            &cancelled,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                match invalidated.poll() {
+                    Err(_) => break,
+                    Ok(Some(_)) => panic!("replaced scope was accepted"),
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("replacement must be detected");
+        assert_eq!(marks.revisions(), old_revisions);
+        drop(invalidated);
         drop(replacement_feed);
         drop(proof);
         drop(first_feed);

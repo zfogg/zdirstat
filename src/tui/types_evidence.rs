@@ -360,7 +360,10 @@ impl TypeScopeEvidence {
             self.quarantine_baseline(&source, from);
             return Err(io::Error::other("type replay continuity is unresolved"));
         }
-        if view.observed != Some(target)
+        if !view.connected
+            || view.refreshing
+            || view.problem.is_some()
+            || view.observed != Some(target)
             || !feed.interest_ready(&view)
             || !view.frame.as_ref().is_some_and(|frame| {
                 frame.page.watermark == target
@@ -526,6 +529,7 @@ mod tests {
             earliest_file_birth: None,
         };
         crate::tui::paged_live::PagedView {
+            connected: true,
             observed: Some(revision),
             frame: Some(Arc::new(PagedSnapshot {
                 snapshot,
@@ -817,6 +821,21 @@ mod tests {
         let mut latest = replay_view(&identities, Revision(4), &request);
         latest.interest_ready = feed.interest_token();
         latest.interest_evidence = Some((Revision(4), identities.clone()));
+        updates.send_replace(latest.clone());
+        // A connected view observed by the caller is not proof if the feed
+        // disconnects before the receipt reads its own snapshot.
+        let stale_connected_view = feed.view.borrow().clone();
+        assert!(stale_connected_view.connected);
+        let mut disconnected = latest.clone();
+        disconnected.connected = false;
+        updates.send_replace(disconnected);
+        assert_eq!(
+            store
+                .apply_replayed(&feed, &receipt, Revision(4))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         updates.send_replace(latest.clone());
         store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
         assert_eq!(store.verified(Revision(4)).unwrap().len(), 1);
