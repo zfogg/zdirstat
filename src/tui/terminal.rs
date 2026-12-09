@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, IsTerminal},
     num::NonZeroU16,
     path::{Path, PathBuf},
@@ -29,9 +29,10 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
-    native_open,
+    native_open, paged_live,
     search::SearchPane,
     terminal_metrics as metrics,
+    tree::remote::{DirectoryFetch, DirectoryResult},
     volumes::VolumeView,
     widgets::RootHistory,
 };
@@ -76,6 +77,9 @@ struct Workspace {
     review: Option<Review>,
     search_source: Option<(Revision, Arc<Snapshot>)>,
     maps: HashMap<PathBuf, RootHistory>,
+    tree_requests: VecDeque<DirectoryFetch>,
+    tree_page: Option<Job<(DirectoryFetch, Result<DirectoryResult, String>)>>,
+    tree_page_failed: bool,
 }
 
 struct EditRefresh {
@@ -710,6 +714,46 @@ fn event_loop<R: FrameSource>(
             live_state = feed.view.borrow_and_update().clone();
             metrics::invalidate(&mut dirty, pane);
         }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && let Some(tree) = &mut map.remote_tree
+        {
+            if let Some(job) = &workspace.tree_page
+                && let Some((request, result)) = job.poll()?
+            {
+                workspace.tree_page = None;
+                match result {
+                    Ok(page) => {
+                        let _ = tree.accept_page(&request, page);
+                    }
+                    Err(error) => {
+                        tree.fail_request(&request);
+                        workspace.tree_page_failed = true;
+                        workspace.file_message = Some(format!("Tree page unavailable: {error}"));
+                    }
+                }
+                dirty = true;
+            }
+            if !workspace.tree_page_failed {
+                workspace.tree_requests.extend(tree.pending_requests());
+                if workspace.tree_page.is_none()
+                    && let Some(request) = workspace.tree_requests.pop_front()
+                    && let Some(client) = workspace.client.clone()
+                {
+                    workspace.tree_page = Some(Job::start(move || {
+                        let result = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| error.to_string())
+                            .and_then(|runtime| {
+                                runtime
+                                    .block_on(paged_live::tree_directory(&client, &request))
+                                    .map_err(|error| error.to_string())
+                            });
+                        (request, result)
+                    })?);
+                }
+            }
+        }
         if let Some(workspace) = &mut workspace {
             if let Some(job) = &workspace.desktop_open
                 && let Some(result) = job.poll()?
@@ -982,6 +1026,7 @@ fn event_loop<R: FrameSource>(
             || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
+                    || workspace.tree_page.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
                     || workspace.desktop_open.is_some()
