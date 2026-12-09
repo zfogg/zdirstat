@@ -172,6 +172,10 @@ fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
     )
     .unwrap();
     assert!((900_000..900_256).contains(&tree.cursor().0));
+    tree.action(TreeAction::SetQuery(Default::default()), 4);
+    assert!(tree.entry(tree.cursor()).is_some());
+    tree.action(TreeAction::SetExpanded(Expansion::CollapseRecursively), 4);
+    assert!(tree.entry(tree.cursor()).is_some());
 }
 
 #[test]
@@ -979,6 +983,13 @@ fn scoped_search_moves_between_bounded_windows_and_discards_old_hits() {
     .unwrap();
     assert_eq!(tree.cursor(), children[255].id);
     assert!(tree.entry(children[299].id).is_none());
+    tree.action(TreeAction::SetQuery(Default::default()), 5);
+    assert!(tree.entry(tree.cursor()).is_some());
+    tree.action(
+        TreeAction::SetExpanded(zdirstat::tui::tree::Expansion::CollapseRecursively),
+        5,
+    );
+    assert!(tree.entry(tree.cursor()).is_some());
 }
 
 #[test]

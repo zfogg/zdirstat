@@ -175,8 +175,8 @@ pub struct RemoteTree {
     search_select_match: bool,
     search_retry: Option<SearchFetch>,
     search_capacity: bool,
-    before_search: Option<(EntryId, BTreeSet<EntryId>)>,
     before_search_restoration: Option<(Vec<Identity>, Vec<Identity>)>,
+    before_search_revision: Option<Revision>,
     recursive: BTreeSet<PathBuf>,
     recursive_capacity: bool,
     saved_expanded: Vec<Identity>,
@@ -229,8 +229,8 @@ impl RemoteTree {
             search_select_match: true,
             search_retry: None,
             search_capacity: false,
-            before_search: None,
             before_search_restoration: None,
+            before_search_revision: None,
             recursive: BTreeSet::new(),
             recursive_capacity: false,
             saved_expanded: Vec::new(),
@@ -280,25 +280,8 @@ impl RemoteTree {
             return Err(FetchError::InvalidPage);
         }
         let same_root = Identity::of(&self.entries[&self.root]).matches(&root);
-        if same_root {
-            if let Some((selected, expanded)) = self.before_search.take() {
-                let mut ancestors = Vec::new();
-                let mut current = Some(selected);
-                while let Some(id) = current {
-                    let Some(entry) = self.entries.get(&id) else {
-                        break;
-                    };
-                    ancestors.push(Identity::of(entry));
-                    current = entry.parent.filter(|_| id != self.root);
-                }
-                let expanded = expanded
-                    .iter()
-                    .filter_map(|id| self.entries.get(id))
-                    .map(Identity::of)
-                    .collect();
-                self.before_search_restoration = Some((ancestors, expanded));
-            }
-        } else {
+        self.before_search_revision = None;
+        if !same_root {
             self.before_search_restoration = None;
         }
         let mut cursor = same_root.then_some(self.selected);
@@ -339,7 +322,6 @@ impl RemoteTree {
         self.search_origin = None;
         self.search_retry = None;
         self.search_capacity = false;
-        self.before_search = None;
         self.recursive.clear();
         self.recursive_capacity = false;
         self.search_ready = self.query.text.is_empty();
@@ -1544,7 +1526,23 @@ impl RemoteTree {
                     return None;
                 }
                 if !query.text.is_empty() && self.query.text.is_empty() {
-                    self.before_search = Some((self.selected, self.expanded.clone()));
+                    let mut ancestors = Vec::new();
+                    let mut current = Some(self.selected);
+                    while let Some(id) = current {
+                        let Some(entry) = self.entries.get(&id) else {
+                            break;
+                        };
+                        ancestors.push(Identity::of(entry));
+                        current = entry.parent.filter(|_| id != self.root);
+                    }
+                    let expanded = self
+                        .expanded
+                        .iter()
+                        .filter_map(|id| self.entries.get(id))
+                        .map(Identity::of)
+                        .collect();
+                    self.before_search_restoration = Some((ancestors, expanded));
+                    self.before_search_revision = Some(self.revision);
                 }
                 if query.text.is_empty() {
                     self.discard_search_entries();
@@ -1578,14 +1576,9 @@ impl RemoteTree {
                     limit: 256,
                 });
                 if self.search_ready
-                    && let Some((selected, expanded)) = self.before_search.take()
-                {
-                    self.selected = selected;
-                    self.expanded = expanded;
-                }
-                if self.search_ready
                     && let Some((cursor, expanded)) = self.before_search_restoration.take()
                 {
+                    let same_revision = self.before_search_revision.take() == Some(self.revision);
                     self.saved_cursor = cursor;
                     self.saved_expanded = expanded;
                     self.selected = self
@@ -1594,7 +1587,10 @@ impl RemoteTree {
                         .find_map(|identity| {
                             self.entries
                                 .values()
-                                .find(|entry| identity.matches(entry))
+                                .find(|entry| {
+                                    identity.matches(entry)
+                                        || (same_revision && *identity == Identity::of(entry))
+                                })
                                 .map(|entry| entry.id)
                         })
                         .unwrap_or(self.root);
@@ -1602,9 +1598,10 @@ impl RemoteTree {
                         .entries
                         .values()
                         .filter(|entry| {
-                            self.saved_expanded
-                                .iter()
-                                .any(|identity| identity.matches(entry))
+                            self.saved_expanded.iter().any(|identity| {
+                                identity.matches(entry)
+                                    || (same_revision && *identity == Identity::of(entry))
+                            })
                         })
                         .map(|entry| entry.id)
                         .collect();
