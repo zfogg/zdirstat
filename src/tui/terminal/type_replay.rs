@@ -84,6 +84,36 @@ impl TypeReplay {
             .collect()
     }
 
+    /// Arm under each feed's publication lock. Once any gate is invalidated,
+    /// later callback attachment immediately propagates that invalidation.
+    pub(super) fn arm_gates(
+        &self,
+    ) -> io::Result<Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>> {
+        let monitors = self.monitors()?;
+        let mut gates: Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>> =
+            Vec::with_capacity(self.feeds.len());
+        for (item, monitor) in self.feeds.iter().zip(monitors) {
+            let gate = std::sync::Arc::clone(&item.feed.proof_gate);
+            if !gate.arm(
+                &item.feed.view,
+                std::sync::Arc::new(move |view| monitor.valid_view(view)),
+            ) {
+                for armed in &gates {
+                    armed.invalidate();
+                }
+                return Err(io::Error::other("type proof changed while arming"));
+            }
+            gates.push(gate);
+        }
+        if gates.iter().any(|gate| !gate.valid()) {
+            for gate in &gates {
+                gate.invalidate();
+            }
+            return Err(io::Error::other("type proof changed while arming"));
+        }
+        Ok(gates)
+    }
+
     pub(super) fn poll(&mut self) -> io::Result<Option<Vec<VerifiedTypeScope>>> {
         if self.feeds.iter().any(|feed| !feed.ready) && Instant::now() >= self.deadline {
             return Err(io::Error::other("type proof timed out"));
@@ -140,11 +170,13 @@ pub(super) struct TypeProofWorker {
             (
                 Vec<crate::cleanup::IndexedScopeMarks>,
                 Vec<crate::tui::types_evidence::TypeReplayMonitor>,
+                Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>,
             ),
             String,
         >,
     >,
     monitors: Option<Vec<crate::tui::types_evidence::TypeReplayMonitor>>,
+    gates: Option<Vec<std::sync::Arc<crate::tui::paged_proof::PagedProofGate>>>,
 }
 
 impl TypeProofWorker {
@@ -182,6 +214,7 @@ impl TypeProofWorker {
                         }
                     };
                     let monitors = replay.monitors().map_err(|error| error.to_string())?;
+                    let gates = replay.arm_gates().map_err(|error| error.to_string())?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -193,7 +226,7 @@ impl TypeProofWorker {
                             tokio::select! {
                                 result = &mut capture => break result,
                                 () = tokio::time::sleep(Duration::from_millis(10)) => {
-                                    if stop.load(Ordering::Acquire) || !monitors.iter().all(|monitor| monitor.valid()) || replay.poll().is_err() {
+                                    if stop.load(Ordering::Acquire) || !monitors.iter().all(|monitor| monitor.valid()) || !gates.iter().all(|gate| gate.valid()) || replay.poll().is_err() {
                                         stop.store(true, Ordering::Release);
                                         let closed = capture.await;
                                         break Err(match closed {
@@ -207,14 +240,15 @@ impl TypeProofWorker {
                     })?;
                     if stop.load(Ordering::Acquire)
                         || !monitors.iter().all(|monitor| monitor.valid())
+                        || !gates.iter().all(|gate| gate.valid())
                     {
                         return Err("type proof changed before staging".into());
                     }
                     running.store(true, Ordering::Release);
-                    send.send(Ok((captured, monitors.clone())))
+                    send.send(Ok((captured, monitors.clone(), gates.clone())))
                         .map_err(|_| "type proof consumer closed".to_string())?;
                     while !stop.load(Ordering::Acquire) {
-                        if !monitors.iter().all(|monitor| monitor.valid()) || replay.poll().is_err()
+                        if !monitors.iter().all(|monitor| monitor.valid()) || !gates.iter().all(|gate| gate.valid()) || replay.poll().is_err()
                         {
                             return Err("type proof changed after staging".into());
                         }
@@ -233,13 +267,15 @@ impl TypeProofWorker {
             alive,
             reply,
             monitors: None,
+            gates: None,
         })
     }
 
     pub(super) fn poll(&mut self) -> io::Result<Option<Vec<crate::cleanup::IndexedScopeMarks>>> {
         match self.reply.try_recv() {
-            Ok(Ok((scopes, monitors))) => {
+            Ok(Ok((scopes, monitors, gates))) => {
                 self.monitors = Some(monitors);
+                self.gates = Some(gates);
                 if !self.valid() {
                     return Err(io::Error::other("type proof changed before handoff"));
                 }
@@ -253,8 +289,32 @@ impl TypeProofWorker {
         }
     }
 
+    /// Attach the same one-way cleanup invalidator to every feed. A gate that
+    /// became invalid before attachment invokes it immediately.
+    pub(super) fn attach_invalidator(
+        &self,
+        invalidate: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let Some(gates) = &self.gates else {
+            invalidate();
+            return false;
+        };
+        for gate in gates {
+            gate.attach(std::sync::Arc::clone(&invalidate));
+        }
+        let valid = self.valid();
+        if !valid {
+            invalidate();
+        }
+        valid
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+            && self
+                .gates
+                .as_ref()
+                .is_some_and(|gates| gates.iter().all(|gate| gate.valid()))
             && self
                 .monitors
                 .as_ref()
@@ -392,6 +452,120 @@ mod tests {
         };
         let (first_feed, first) = fetch(client.clone(), request.clone()).await;
         assert_eq!(first.page.watermark, initial);
+        // Verify same-page rebasing preserves every interested identity, and
+        // refuses a stale page, a transition, a changed request or token.
+        let chain = vec![
+            first.snapshot.root().clone(),
+            first.snapshot.entry(browse.id).unwrap().clone(),
+        ];
+        let mut original = crate::tui::paged_live::projection_reducer(&first).unwrap();
+        original
+            .replace_identity_interests(initial, chain.clone())
+            .unwrap();
+        assert!(first_feed.update_interest(
+            root.clone(),
+            initial,
+            first.request.clone(),
+            chain,
+            0,
+            false
+        ));
+        let (interest, fence) = first_feed.proof_interest().unwrap();
+        let view = crate::tui::paged_live::PagedView {
+            observed: Some(initial),
+            ..Default::default()
+        };
+        assert!(
+            crate::tui::paged_live::rebase_same_page(
+                &first, &original, &interest, &view, initial, &fence
+            )
+            .is_some()
+        );
+        let mut stale_page = first.page.clone();
+        stale_page.watermark = Revision(initial.0 + 1);
+        let stale = crate::tui::paged_live::PagedSnapshot {
+            snapshot: first.snapshot.clone(),
+            page: stale_page,
+            ancestors: first.ancestors.clone(),
+            request: first.request.clone(),
+            effective_request: first.effective_request.clone(),
+        };
+        assert!(
+            crate::tui::paged_live::rebase_same_page(
+                &stale, &original, &interest, &view, initial, &fence
+            )
+            .is_none()
+        );
+        let mut pending = view.clone();
+        pending.transition_revision = Some(initial);
+        assert!(
+            crate::tui::paged_live::rebase_same_page(
+                &first, &original, &interest, &pending, initial, &fence
+            )
+            .is_none()
+        );
+        let mut changed = interest.clone();
+        changed.page.limit -= 1;
+        assert!(
+            crate::tui::paged_live::rebase_same_page(
+                &first, &original, &changed, &view, initial, &fence
+            )
+            .is_none()
+        );
+        let (request_tx, request_rx) = tokio::sync::watch::channel(first.request.clone());
+        let (interest_tx, interest_rx) = tokio::sync::watch::channel(Some(interest.clone()));
+        assert!(
+            crate::tui::paged_live::page_reducer(
+                &first,
+                &original,
+                &interest,
+                &view,
+                initial,
+                &fence,
+                &request_rx,
+                &interest_rx
+            )
+            .unwrap()
+            .1
+        );
+        request_tx.send_modify(|_| {});
+        assert!(
+            !crate::tui::paged_live::page_reducer(
+                &first,
+                &original,
+                &interest,
+                &view,
+                initial,
+                &fence,
+                &request_rx,
+                &interest_rx
+            )
+            .unwrap()
+            .1
+        );
+        let (_fresh_tx, fresh_request) = tokio::sync::watch::channel(first.request.clone());
+        interest_tx.send_modify(|_| {});
+        assert!(
+            !crate::tui::paged_live::page_reducer(
+                &first,
+                &original,
+                &interest,
+                &view,
+                initial,
+                &fence,
+                &fresh_request,
+                &interest_rx
+            )
+            .unwrap()
+            .1
+        );
+        first_feed.invalidate_interest();
+        assert!(
+            crate::tui::paged_live::rebase_same_page(
+                &first, &original, &interest, &view, initial, &fence
+            )
+            .is_none()
+        );
         // Exercise the real retained-frame limit and verify rejection is
         // transactional; releasing one mark makes room for a retry.
         let mut bounded = super::super::type_marks::TypeMarks::default();
@@ -516,7 +690,17 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert!(captured.iter().all(|scope| scope.marks.len() == 1));
         let previous_epoch = proof.feeds[0].feed.view.borrow().connection_epoch;
-        proof.feeds[0].feed.refresh();
+        let mut different_page = proof.feeds[0]
+            .feed
+            .view
+            .borrow()
+            .frame
+            .as_ref()
+            .unwrap()
+            .request
+            .clone();
+        different_page.limit = different_page.limit.saturating_sub(1);
+        proof.feeds[0].feed.navigate(different_page);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 proof.feeds[0].feed.poll_stage();
@@ -528,7 +712,7 @@ mod tests {
             }
         })
         .await
-        .expect("same-token page refresh must reconnect");
+        .expect("same-token different-page navigation must reconnect");
         assert!(
             !monitors[0].valid(),
             "reconnect must invalidate the old proof even if the disconnected view was coalesced"
@@ -559,6 +743,16 @@ mod tests {
         assert_eq!(staged.len(), 2);
         assert!(lease.valid());
         assert!(admission.is_busy());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            lease.valid(),
+            "ordinary replay catch-up must leave a stable live lease"
+        );
+        let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&invalidations);
+        assert!(lease.attach_invalidator(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })));
         // A replacement with the same path/key cannot overwrite the old
         // mark's evidence, even if the new scope is visible at a newer index.
         let old_revisions = marks.revisions();
@@ -576,6 +770,10 @@ mod tests {
         })
         .await
         .expect("live lease must invalidate on replacement");
+        assert!(
+            invalidations.load(Ordering::SeqCst) > 0,
+            "feed must synchronously invalidate the attached cleanup hook"
+        );
         drop(lease);
         tokio::time::timeout(Duration::from_secs(10), async {
             while admission.is_busy() {

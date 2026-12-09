@@ -72,6 +72,7 @@ pub(super) struct TypeReplayFence {
     feed_fence: InterestFence,
     transition_epoch: u64,
     connection_epoch: u64,
+    proven: std::sync::Mutex<Option<(Revision, Vec<Entry>)>>,
 }
 
 /// A cheap, read-only view of a dedicated proof feed. The feed owner must
@@ -84,13 +85,17 @@ pub(super) struct TypeReplayMonitor {
     transition_epoch: u64,
     connection_epoch: u64,
     target: Revision,
+    postimages: Option<Vec<Entry>>,
 }
 
 impl TypeReplayMonitor {
     pub fn valid(&self) -> bool {
         let view = self.view.borrow();
-        self.view.has_changed().is_ok()
-            && self.fence.current(self.interest.token)
+        self.view.has_changed().is_ok() && self.valid_view(&view)
+    }
+
+    pub(super) fn valid_view(&self, view: &crate::tui::paged_live::PagedView) -> bool {
+        self.fence.current(self.interest.token)
             && view.connected
             && !view.refreshing
             && view.problem.is_none()
@@ -110,7 +115,9 @@ impl TypeReplayMonitor {
                 || view
                     .interest_evidence
                     .as_ref()
-                    .is_some_and(|(revision, _)| *revision == self.target))
+                    .is_some_and(|(revision, entries)| {
+                        *revision == self.target && self.postimages.as_ref() == Some(entries)
+                    }))
     }
 }
 
@@ -123,6 +130,14 @@ impl TypeReplayFence {
         if interest != self.interest || !fence.same_instance(&self.feed_fence) {
             return Err(io::Error::other("type proof feed changed"));
         }
+        let postimages = self
+            .proven
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(revision, _)| *revision == target)
+            .map(|(_, entries)| entries.clone())
+            .ok_or_else(|| io::Error::other("type proof has not been applied"))?;
         Ok(TypeReplayMonitor {
             view: feed.view.clone(),
             interest,
@@ -130,6 +145,7 @@ impl TypeReplayFence {
             transition_epoch: self.transition_epoch,
             connection_epoch: self.connection_epoch,
             target,
+            postimages: Some(postimages),
         })
     }
 }
@@ -394,6 +410,7 @@ impl TypeScopeEvidence {
             feed_fence,
             transition_epoch: view.transition_epoch,
             connection_epoch: view.connection_epoch,
+            proven: std::sync::Mutex::new(None),
         })
     }
 
@@ -455,7 +472,26 @@ impl TypeScopeEvidence {
                 })?
                 .1
         };
-        self.apply(&source, from, target, &[], postimages, true)
+        {
+            let proven = receipt
+                .proven
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if proven
+                .as_ref()
+                .is_some_and(|(revision, entries)| *revision != target || entries != postimages)
+            {
+                drop(proven);
+                self.quarantine_baseline(&source, from);
+                return Err(io::Error::other("type proof postimages changed"));
+            }
+        }
+        self.apply(&source, from, target, &[], postimages, true)?;
+        *receipt
+            .proven
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((target, postimages.clone()));
+        Ok(())
     }
 
     fn quarantine_baseline(&mut self, source: &Path, revision: Revision) {
@@ -901,6 +937,12 @@ mod tests {
         updates.send_replace(latest.clone());
         store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
         let monitor = receipt.monitor(&feed, Revision(4)).unwrap();
+        assert!(monitor.valid());
+        let mut changed_postimage = latest.clone();
+        changed_postimage.interest_evidence.as_mut().unwrap().1[0].stale = true;
+        updates.send_replace(changed_postimage);
+        assert!(!monitor.valid());
+        updates.send_replace(latest.clone());
         assert!(monitor.valid());
         let mut disconnected = latest.clone();
         disconnected.connected = false;
