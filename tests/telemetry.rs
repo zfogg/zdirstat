@@ -408,7 +408,7 @@ fn tree_exports_bounded_actions_viewport_search_and_marks() {
     assert!(logs.any(|log| {
         log.event_name == "tui.tree.query.finished"
             && spans.iter().any(|span| {
-                span.name == "zdirstat-tui.tui.tree.query"
+                span.name == "zdirstat.tui.tree.query"
                     && span.trace_id == log.trace_id
                     && span.span_id == log.span_id
                     && attribute(&span.attributes, "tree.action") == Some("search_literal")
