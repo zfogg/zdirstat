@@ -1864,6 +1864,7 @@ impl ConfirmedIndexedReview {
                     } else {
                         let mut cursor: Option<(i64, Vec<u8>)> = None;
                         let mut outcome = super::CleanupOutcome::Removed;
+                        let mut owner_changed = false;
                         loop {
                             let row = evidence.connection.query_row(
                                 "SELECT depth, id, data FROM members WHERE owner = ?1 AND (?2 IS NULL OR depth < ?2 OR (depth = ?2 AND id < ?3)) ORDER BY depth DESC, id DESC LIMIT 1",
@@ -1888,6 +1889,18 @@ impl ConfirmedIndexedReview {
                             before_remove(&member.indexed.entry.path);
                             if let Err(error) = check_cancelled(cancelled) {
                                 evidence.connection.execute("UPDATE result_names SET state = 0 WHERE owner = ?1 AND id = ?2", params![key(owner).as_slice(), &id]).map_err(database)?;
+                                if owner_changed {
+                                    let partial = super::CleanupOutcome::Failed(
+                                        "Interrupted after partial removal".into(),
+                                    );
+                                    evidence
+                                        .connection
+                                        .execute(
+                                            "UPDATE results SET outcome = ?2 WHERE id = ?1",
+                                            params![key(owner).as_slice(), encode(&partial)?],
+                                        )
+                                        .map_err(database)?;
+                                }
                                 return Err(error);
                             }
                             attempted = true;
@@ -1898,6 +1911,7 @@ impl ConfirmedIndexedReview {
                                 &parents,
                             ) {
                                 Ok(()) => {
+                                    owner_changed = true;
                                     evidence.connection.execute(
                                         "UPDATE result_names SET state = 1 WHERE owner = ?1 AND id = ?2",
                                         params![key(owner).as_slice(), &id],
@@ -2126,6 +2140,14 @@ mod execution_tests {
         assert!(results.execution_error.is_some());
         assert_eq!(refreshed, 1);
         assert!(folder.exists());
+        let items = results.items_page(None, 10).unwrap();
+        let row =
+            crate::tui::cleanup_review::IndexedReviewRow::result(items.into_iter().next().unwrap())
+                .unwrap();
+        assert!(
+            row.test_rendered_result()
+                .contains("Interrupted after partial removal")
+        );
         let names = results.names_page(entry.id, None, 10).unwrap();
         assert_eq!(names.len(), 3);
         assert_eq!(
