@@ -19,242 +19,6 @@ trait Worker {
     fn cancel(&self);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::{KeyCode, KeyEvent};
-    use ratatui::{Terminal, backend::TestBackend};
-    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-
-    #[derive(Default)]
-    struct State {
-        replies: VecDeque<MixedWorkerReply>,
-        requests: Vec<IndexedReviewEvent>,
-        cancelled: bool,
-    }
-    struct Fake(Rc<RefCell<State>>);
-    impl Worker for Fake {
-        fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
-            self.0.borrow_mut().requests.push(event);
-            Ok(())
-        }
-        fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
-            Ok(self.0.borrow_mut().replies.pop_front())
-        }
-        fn cancel(&self) {
-            self.0.borrow_mut().cancelled = true;
-        }
-    }
-    fn key(code: KeyCode) -> Event {
-        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
-    }
-    fn setup() -> (IndexedReviewHost, Rc<RefCell<State>>) {
-        let state = Rc::new(RefCell::new(State::default()));
-        (
-            IndexedReviewHost::with_worker(Box::new(Fake(state.clone()))),
-            state,
-        )
-    }
-
-    #[test]
-    fn ready_requests_first_page_and_keeps_mixed_execution_guarded() {
-        let (mut host, state) = setup();
-        let review = IndexedCleanupReview::host_fixture();
-        let id = review.review_id();
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Ready(Box::new(review)));
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert!(
-            matches!(state.borrow().requests.as_slice(), [IndexedReviewEvent::Page { review_id, request_id: 0, .. }] if *review_id == id)
-        );
-        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
-        terminal
-            .draw(|frame| {
-                host.draw(
-                    frame.area(),
-                    frame.buffer_mut(),
-                    Style::default(),
-                    Glyphs::Utf8,
-                )
-            })
-            .unwrap();
-        let text = format!("{:?}", terminal.backend().buffer());
-        assert!(text.contains("Mixed cleanup"));
-        let mut input = Input::new(false);
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Char('?'))),
-            IndexedReviewHostEvent::Help
-        );
-        assert_eq!(
-            host.event(&mut input, &Event::Resize(40, 10)),
-            IndexedReviewHostEvent::Redraw
-        );
-    }
-
-    #[test]
-    fn loading_cancel_waits_for_close_and_displays_close_failure() {
-        let (mut host, state) = setup();
-        let mut input = Input::new(false);
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Esc)),
-            IndexedReviewHostEvent::Redraw
-        );
-        assert!(state.borrow().cancelled);
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Closed {
-                error: Some("unknown session".into()),
-            });
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert!(host.error().unwrap().contains("unknown session"));
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Esc)),
-            IndexedReviewHostEvent::Closed
-        );
-    }
-
-    #[test]
-    fn staging_error_is_visible_and_not_mistaken_for_successful_close() {
-        let (mut host, state) = setup();
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Failed {
-                request: None,
-                error: "session start timed out; session ID unknown".into(),
-            });
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Closed { error: None });
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert!(host.error().unwrap().contains("session ID unknown"));
-        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
-        terminal
-            .draw(|frame| {
-                host.draw(
-                    frame.area(),
-                    frame.buffer_mut(),
-                    Style::default(),
-                    Glyphs::Ascii,
-                )
-            })
-            .unwrap();
-        assert!(format!("{:?}", terminal.backend().buffer()).contains("session start timed out"));
-    }
-
-    #[test]
-    fn page_and_mode_replies_are_routed_and_revision_changes_block_review() {
-        use crate::{cleanup::CleanupMode, snapshot::Bytes};
-        let (mut host, state) = setup();
-        let review = IndexedCleanupReview::host_fixture();
-        let id = review.review_id();
-        let page = review.host_fixture_page();
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Ready(Box::new(review)));
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Page(page));
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert!(host.error().is_none());
-        let mut input = Input::new(false);
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Char('p'))),
-            IndexedReviewHostEvent::Redraw
-        );
-        let request_id = match state.borrow().requests.last().unwrap() {
-            IndexedReviewEvent::Mode {
-                request_id,
-                mode: CleanupMode::Permanent,
-                ..
-            } => *request_id,
-            other => panic!("unexpected request: {other:?}"),
-        };
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Mode {
-                review_id: id,
-                request_id,
-                mode: CleanupMode::Permanent,
-                estimate: Bytes::Known(10),
-            });
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert!(host.error().is_none());
-        assert!(host.invalidate_revision(Revision(8), &mut input));
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Enter)),
-            IndexedReviewHostEvent::Redraw
-        );
-        assert!(
-            !state
-                .borrow()
-                .requests
-                .iter()
-                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
-        );
-    }
-
-    #[test]
-    fn initial_permanent_mode_waits_for_worker_acknowledgement() {
-        use crate::snapshot::Bytes;
-        let (mut host, state) = setup();
-        host.initial_mode = Some(CleanupMode::Permanent);
-        let review = IndexedCleanupReview::host_fixture();
-        let id = review.review_id();
-        let page = review.host_fixture_page();
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Ready(Box::new(review)));
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Page(page));
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        let request_id = match state.borrow().requests.last().unwrap() {
-            IndexedReviewEvent::Mode {
-                request_id,
-                mode: CleanupMode::Permanent,
-                ..
-            } => *request_id,
-            other => panic!("unexpected request: {other:?}"),
-        };
-        let mut input = Input::new(false);
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Enter)),
-            IndexedReviewHostEvent::Wait
-        );
-        state
-            .borrow_mut()
-            .replies
-            .push_back(MixedWorkerReply::Mode {
-                review_id: id,
-                request_id,
-                mode: CleanupMode::Permanent,
-                estimate: Bytes::Unknown,
-            });
-        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
-        assert_eq!(
-            host.event(&mut input, &key(KeyCode::Enter)),
-            IndexedReviewHostEvent::Redraw
-        );
-        assert!(
-            !state
-                .borrow()
-                .requests
-                .iter()
-                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
-        );
-    }
-}
-
 impl Worker for MixedReviewWorker {
     fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
         self.submit(event)
@@ -546,5 +310,241 @@ impl IndexedReviewHost {
             .style(style)
             .render(area, buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[derive(Default)]
+    struct State {
+        replies: VecDeque<MixedWorkerReply>,
+        requests: Vec<IndexedReviewEvent>,
+        cancelled: bool,
+    }
+    struct Fake(Rc<RefCell<State>>);
+    impl Worker for Fake {
+        fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
+            self.0.borrow_mut().requests.push(event);
+            Ok(())
+        }
+        fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
+            Ok(self.0.borrow_mut().replies.pop_front())
+        }
+        fn cancel(&self) {
+            self.0.borrow_mut().cancelled = true;
+        }
+    }
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+    fn setup() -> (IndexedReviewHost, Rc<RefCell<State>>) {
+        let state = Rc::new(RefCell::new(State::default()));
+        (
+            IndexedReviewHost::with_worker(Box::new(Fake(state.clone()))),
+            state,
+        )
+    }
+
+    #[test]
+    fn ready_requests_first_page_and_keeps_mixed_execution_guarded() {
+        let (mut host, state) = setup();
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(
+            matches!(state.borrow().requests.as_slice(), [IndexedReviewEvent::Page { review_id, request_id: 0, .. }] if *review_id == id)
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|frame| {
+                host.draw(
+                    frame.area(),
+                    frame.buffer_mut(),
+                    Style::default(),
+                    Glyphs::Utf8,
+                )
+            })
+            .unwrap();
+        let text = format!("{:?}", terminal.backend().buffer());
+        assert!(text.contains("Mixed cleanup"));
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Char('?'))),
+            IndexedReviewHostEvent::Help
+        );
+        assert_eq!(
+            host.event(&mut input, &Event::Resize(40, 10)),
+            IndexedReviewHostEvent::Redraw
+        );
+    }
+
+    #[test]
+    fn loading_cancel_waits_for_close_and_displays_close_failure() {
+        let (mut host, state) = setup();
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Esc)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(state.borrow().cancelled);
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed {
+                error: Some("unknown session".into()),
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().unwrap().contains("unknown session"));
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Esc)),
+            IndexedReviewHostEvent::Closed
+        );
+    }
+
+    #[test]
+    fn staging_error_is_visible_and_not_mistaken_for_successful_close() {
+        let (mut host, state) = setup();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Failed {
+                request: None,
+                error: "session start timed out; session ID unknown".into(),
+            });
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed { error: None });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().unwrap().contains("session ID unknown"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                host.draw(
+                    frame.area(),
+                    frame.buffer_mut(),
+                    Style::default(),
+                    Glyphs::Ascii,
+                )
+            })
+            .unwrap();
+        assert!(format!("{:?}", terminal.backend().buffer()).contains("session start timed out"));
+    }
+
+    #[test]
+    fn page_and_mode_replies_are_routed_and_revision_changes_block_review() {
+        use crate::{cleanup::CleanupMode, snapshot::Bytes};
+        let (mut host, state) = setup();
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        let page = review.host_fixture_page();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Page(page));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().is_none());
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Char('p'))),
+            IndexedReviewHostEvent::Redraw
+        );
+        let request_id = match state.borrow().requests.last().unwrap() {
+            IndexedReviewEvent::Mode {
+                request_id,
+                mode: CleanupMode::Permanent,
+                ..
+            } => *request_id,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Mode {
+                review_id: id,
+                request_id,
+                mode: CleanupMode::Permanent,
+                estimate: Bytes::Known(10),
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().is_none());
+        assert!(host.invalidate_revision(Revision(8), &mut input));
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(
+            !state
+                .borrow()
+                .requests
+                .iter()
+                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
+        );
+    }
+
+    #[test]
+    fn initial_permanent_mode_waits_for_worker_acknowledgement() {
+        use crate::snapshot::Bytes;
+        let (mut host, state) = setup();
+        host.initial_mode = Some(CleanupMode::Permanent);
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        let page = review.host_fixture_page();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Page(page));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        let request_id = match state.borrow().requests.last().unwrap() {
+            IndexedReviewEvent::Mode {
+                request_id,
+                mode: CleanupMode::Permanent,
+                ..
+            } => *request_id,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Wait
+        );
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Mode {
+                review_id: id,
+                request_id,
+                mode: CleanupMode::Permanent,
+                estimate: Bytes::Unknown,
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(
+            !state
+                .borrow()
+                .requests
+                .iter()
+                .any(|event| matches!(event, IndexedReviewEvent::Confirm { .. }))
+        );
     }
 }

@@ -107,10 +107,27 @@ struct Workspace {
     type_cursors: Option<(Option<crate::api::TypeKey>, Option<crate::api::TypeKey>)>,
     type_failed: Option<TypeLoadKey>,
     type_retry: Option<TypeLoadKey>,
+    indexed_capture: Option<IndexedCapture>,
+    indexed_review: Option<IndexedModal>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
     selection_current: Option<SelectionKey>,
     selection_failed: Option<SelectionKey>,
+}
+
+struct IndexedCapture {
+    generation: u64,
+    scope: crate::file_type::IndexedCaptureScope,
+    docker: Vec<crate::docker::DockerObject>,
+    mode: Option<CleanupMode>,
+    input: Input,
+    help: ShortcutHelp,
+}
+
+struct IndexedModal {
+    host: super::cleanup_review::IndexedReviewHost,
+    input: Input,
+    help: ShortcutHelp,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -379,7 +396,11 @@ impl Workspace {
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
         if self.paged.is_some() {
-            self.file_message = Some("Indexed review requires complete selection evidence".into());
+            if let Some(map) = app {
+                self.start_indexed_capture(map, vim, mode)?;
+            } else {
+                self.file_message = Some("Indexed review requires an active map".into());
+            }
             return Ok(());
         }
         let mut selection = if mode.is_some() {
@@ -441,6 +462,101 @@ impl Workspace {
             vim,
             mode,
         )?);
+        Ok(())
+    }
+
+    fn start_indexed_capture<R: FrameSource>(
+        &mut self,
+        map: &mut MapApp<'_, R>,
+        vim: bool,
+        mode: Option<CleanupMode>,
+    ) -> Result<(), FrameError> {
+        let Some((client, revision, browse)) =
+            self.client
+                .clone()
+                .zip(map.revision)
+                .and_then(|(client, revision)| {
+                    map.snapshot
+                        .entry(map.state.browse_root())
+                        .cloned()
+                        .map(|browse| (client, revision, browse))
+                })
+        else {
+            self.file_message = Some("Indexed review is unavailable while loading".into());
+            return Ok(());
+        };
+        let source = map.snapshot.root().clone();
+        let scope = match crate::file_type::IndexedCaptureScope::new(&source, &browse, revision) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.file_message = Some(format!("Indexed review unavailable: {error}"));
+                return Ok(());
+            }
+        };
+        let has_types = map
+            .types
+            .as_ref()
+            .is_some_and(|panel| panel.marked_keys().next().is_some());
+        let types = if has_types {
+            if !map.remote_types_ready {
+                self.file_message = Some("Wait for file types to refresh before review".into());
+                return Ok(());
+            }
+            match map
+                .types
+                .as_ref()
+                .expect("marked panel")
+                .freeze_ranked_marks()
+            {
+                Ok(marks) => marks,
+                Err(error) => {
+                    self.file_message = Some(format!("Indexed review unavailable: {error}"));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let mut filesystem = self.selection.filesystem().to_vec();
+        if mode.is_some()
+            && filesystem.is_empty()
+            && types.is_none()
+            && let Some(entry) = map.active_entry()
+            && let Some(mark) =
+                FilesystemMark::from_indexed(&source, entry, vec!["Focused path".into()])
+        {
+            filesystem.push(mark);
+        }
+        let docker = if mode.is_some() {
+            Vec::new()
+        } else {
+            self.selection.docker().to_vec()
+        };
+        if filesystem.is_empty() && types.is_none() && docker.is_empty() {
+            self.file_message = Some("No eligible selection to review".into());
+            return Ok(());
+        }
+        let worker = match &mut self.type_worker {
+            Some(worker) => worker,
+            slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+        };
+        let generation = worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
+            directory: std::env::temp_dir(),
+            scope: scope.clone(),
+            filesystem,
+            types,
+        });
+        self.type_pending = None;
+        self.indexed_capture = Some(IndexedCapture {
+            generation,
+            scope,
+            docker,
+            mode,
+            input: Input::new(vim),
+            help: ShortcutHelp::default(),
+        });
+        self.file_message = None;
+        map.reset_input();
         Ok(())
     }
 }
@@ -1689,7 +1805,74 @@ fn event_loop_inner<R: FrameSource>(
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && workspace.indexed_capture.is_some()
+            && let Some(event) = workspace
+                .type_worker
+                .as_ref()
+                .and_then(|worker| worker.try_result())
+        {
+            let pending = workspace.indexed_capture.take().expect("capture pending");
+            if event.generation == pending.generation {
+                match event.outcome {
+                    crate::file_type::RankedTypeOutcome::IndexedCapture(Ok(captured))
+                        if map.revision.is_some_and(|revision| {
+                            map.snapshot
+                                .entry(map.state.browse_root())
+                                .is_some_and(|browse| {
+                                    captured
+                                        .scope
+                                        .matches(map.snapshot.root(), browse, revision)
+                                        && pending.scope.matches(
+                                            map.snapshot.root(),
+                                            browse,
+                                            revision,
+                                        )
+                                })
+                        }) =>
+                    {
+                        let client = workspace.client.clone().expect("capture client");
+                        let expected_docker = pending.docker.len() as u64;
+                        let config = super::cleanup_review::UnstagedMixedWorkerConfig {
+                            directory: std::env::temp_dir(),
+                            client,
+                            marks: captured.marks,
+                            root_identity: captured.scope.source().object,
+                            local_root: None,
+                            docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
+                            expected_docker,
+                            engine: crate::docker::DockerEngine::default(),
+                            refresh: Box::new(|_| Err("Indexed cleanup is preview-only".into())),
+                            reason: Box::new(|_| "Marked selection".into()),
+                            #[cfg(test)]
+                            test_remove: None,
+                            #[cfg(test)]
+                            test_probe: None,
+                        };
+                        let worker =
+                            super::cleanup_review::MixedReviewWorker::start_from_marks(config)?;
+                        workspace.indexed_review = Some(IndexedModal {
+                            host: super::cleanup_review::IndexedReviewHost::with_initial_mode(
+                                worker,
+                                pending.mode,
+                            ),
+                            input: pending.input,
+                            help: pending.help,
+                        });
+                    }
+                    crate::file_type::RankedTypeOutcome::IndexedCapture(Err(error)) => {
+                        workspace.file_message =
+                            Some(format!("Indexed review unavailable: {error}"));
+                    }
+                    _ => workspace.file_message = Some("Index changed before review; retry".into()),
+                }
+            } else {
+                workspace.indexed_capture = Some(pending);
+            }
+            dirty = true;
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && map.remote_tree.is_some()
+            && workspace.indexed_capture.is_none()
         {
             if !map.remote_types {
                 map.enable_remote_types();
@@ -1971,6 +2154,19 @@ fn event_loop_inner<R: FrameSource>(
                 workspace.desktop_open = None;
                 dirty = true;
             }
+            if let Some(modal) = &mut workspace.indexed_review {
+                if let Some(revision) = app.as_ref().and_then(|map| map.revision) {
+                    dirty |= modal.host.invalidate_revision(revision, &mut modal.input);
+                }
+                match modal.host.poll() {
+                    super::cleanup_review::IndexedReviewHostEvent::Closed => {
+                        workspace.indexed_review = None;
+                        dirty = true;
+                    }
+                    super::cleanup_review::IndexedReviewHostEvent::Redraw => dirty = true,
+                    _ => {}
+                }
+            }
             if let Some(job) = &workspace.edit_refresh
                 && let Some(updated) = job.poll()?
             {
@@ -2021,6 +2217,8 @@ fn event_loop_inner<R: FrameSource>(
             dirty |= search.poll()?;
             if workspace.search_open
                 && workspace.review.is_none()
+                && workspace.indexed_capture.is_none()
+                && workspace.indexed_review.is_none()
                 && let Some((revision, selected, snapshot)) = search.take_flag()
             {
                 toggle_path(
@@ -2035,6 +2233,8 @@ fn event_loop_inner<R: FrameSource>(
             }
             if workspace.search_open
                 && workspace.review.is_none()
+                && workspace.indexed_capture.is_none()
+                && workspace.indexed_review.is_none()
                 && !config_open
                 && let Some((root, revision, selected, snapshot)) = search.take_jump()
             {
@@ -2271,7 +2471,17 @@ fn event_loop_inner<R: FrameSource>(
                             frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
                         }
                     }
-                    if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
+                    if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        modal.host.draw(body, frame.buffer_mut(), style, options.glyphs);
+                        modal.help.draw(body, frame.buffer_mut(), style, &modal.input, modal.host.context());
+                        Ok(())
+                    } else if let Some(capture) = workspace.as_mut().and_then(|workspace| workspace.indexed_capture.as_mut()) {
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        frame.render_widget(Paragraph::new("Preparing indexed review…  Esc Cancel").style(style), body);
+                        capture.help.draw(body, frame.buffer_mut(), style, &capture.input, Context::CleanupProgress);
+                        Ok(())
+                    } else if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
                         if review.keyboard() && let Some(app) = &mut app {
                             app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
                         }
@@ -2410,6 +2620,48 @@ fn event_loop_inner<R: FrameSource>(
                 .and_then(|workspace| workspace.search.as_mut())
             {
                 search.set_vim(vim);
+            }
+            continue;
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some(capture) = &mut workspace.indexed_capture
+        {
+            if capture
+                .help
+                .event(&mut capture.input, &event, Context::CleanupProgress)
+                .is_some()
+            {
+                dirty = true;
+            } else if let Event::Key(key) = event
+                && capture.input.resolve(key, Context::CleanupProgress) == Some(Action::Escape)
+            {
+                if let Some(worker) = &mut workspace.type_worker {
+                    worker.cancel_indexed_capture(capture.generation);
+                }
+                workspace.indexed_capture = None;
+                dirty = true;
+            }
+            continue;
+        }
+        if let Some(workspace) = &mut workspace
+            && let Some(modal) = &mut workspace.indexed_review
+        {
+            if modal
+                .help
+                .event(&mut modal.input, &event, modal.host.context())
+                .is_some()
+            {
+                dirty = true;
+            } else {
+                match modal.host.event(&mut modal.input, &event) {
+                    super::cleanup_review::IndexedReviewHostEvent::Closed => {
+                        workspace.indexed_review = None;
+                        dirty = true;
+                    }
+                    super::cleanup_review::IndexedReviewHostEvent::Redraw
+                    | super::cleanup_review::IndexedReviewHostEvent::Help => dirty = true,
+                    _ => {}
+                }
             }
             continue;
         }
