@@ -357,9 +357,13 @@ impl RemoteTree {
         if self.invalid_entry(self.root) {
             return Err(FetchError::InvalidPage);
         }
-        let same_root = Identity::of(&self.entries[&self.root]).matches(&root);
-        self.before_search_revision = None;
-        self.saved_revision = None;
+        let root_identity = Identity::of(&self.entries[&self.root]);
+        let same_revision = revision == self.revision && root_identity == Identity::of(&root);
+        let same_root = same_revision || root_identity.matches(&root);
+        if !same_revision {
+            self.before_search_revision = None;
+        }
+        self.saved_revision = same_revision.then_some(revision);
         if !same_root {
             self.before_search_restoration = None;
         }
