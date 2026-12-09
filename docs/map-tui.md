@@ -2,6 +2,8 @@
 
 Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **e** lists entries, including paths with no measurable area. **F4** opens Config when launch settings are available.
 
+Details show a compact byte and coverage summary, followed by individual fields. Sizes use IEC units. Timestamps show local calendar time to the second and a relative age. **d** exposes fields that do not fit in the smaller pane.
+
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |
@@ -44,7 +46,7 @@ Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and na
 
 Tree navigation preserves the active browse root. Use **Shift+Enter** on a directory in the tree or map to set a new browse root. The Root header, tree, file types, and relative selection follow that root as you move around the map. At the promoted root, **Backspace** or **Ctrl+[** restores the prior root and viewport. Modified Enter requires a terminal that reports the modifiers.
 
-The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. Directories have a folder icon or `[D]` in ASCII mode. The timestamp columns show whole seconds in UTC. **d** shows both byte metrics, coverage, and the entry's full native modification and creation timestamps at any width. **Tab** toggles a path mark independently of the cursor. Reverse video and `*` indicate a marked row. The cursor retains its own `>` marker.
+The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. Directories have a folder icon or `[D]` in ASCII mode. The timestamp columns show local time and relative age when they fit. **d** shows both byte metrics, coverage, and the entry's modification and creation timestamps at any width. **Tab** toggles a path mark independently of the cursor. Reverse video and `*` indicate a marked row. The cursor retains its own `>` marker.
 
 The map and tree share path marks. The map marks individual entries with **Tab** and displays them with `*`. Open a map group with **Enter** to access its members. **Delete** or Vim **D** opens a Trash review. **Ctrl+Delete** opens a permanent deletion review. Review uses marked paths when present and the focused path otherwise. Both choices default to **No**. The preview lists exact targets, coverage, estimates, and reviewed descendants. Choose **Yes** and press **Enter** to execute, or press **Esc** to cancel. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
 

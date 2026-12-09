@@ -277,15 +277,24 @@ fn tui_toggle_and_details_use_the_production_map() {
         assert!(!original.iter().any(|row| row.contains("Mtime by bytes")));
         assert!(original.last().unwrap().contains("a Age"));
         app.event(press(KeyCode::Char('d')), area, 2.0).unwrap();
-        let details = read(&mut app, &mut terminal).join("\n");
+        let mut details = read(&mut app, &mut terminal);
+        for code in [KeyCode::PageDown, KeyCode::End] {
+            app.event(press(code), area, 2.0).unwrap();
+            details.extend(read(&mut app, &mut terminal));
+        }
+        let details = details
+            .iter()
+            .map(|row| row.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n");
         for expected in [
             "Mtime by bytes (allocated)",
-            "<24h 1 B",
-            ">30d 40 B",
-            "Unknown mtime 8 B",
-            "Overhead / non-file 10 B",
-            "Total 83 B (partial)",
-            "Files with incomplete sizes 1",
+            "<24h:\n1 B",
+            ">30d:\n40 B",
+            "Unknown mtime:\n8 B",
+            "Overhead / non-file:\n10 B",
+            "Total:\n83 B partial",
+            "Files with incomplete sizes:\n1",
         ] {
             assert!(
                 details.contains(expected),
@@ -349,7 +358,7 @@ fn birth_details_distinguish_directory_metadata_and_use_fallback_bytes() {
             depth: ColorDepth::Monochrome,
         }),
     );
-    let area = Rect::new(0, 0, 100, 36);
+    let area = Rect::new(0, 0, 100, 60);
     let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     for code in [
         KeyCode::Char('e'),
@@ -367,20 +376,34 @@ fn birth_details_distinguish_directory_metadata_and_use_fallback_bytes() {
         .backend()
         .buffer()
         .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+        .chunks(usize::from(area.width))
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let date = |value| {
+        chrono::DateTime::<chrono::Local>::from(value)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    let entry = snapshot.entry(DOCS).unwrap();
+    let timestamp = |label, value| format!("{label}:\n{}", date(value));
     for expected in [
-        "Apparent bytes (fallback)",
-        "Mtime by bytes (apparent)",
-        ">30d 1048576 B",
-        "Earliest known descendant creation",
-        "1797408000 UTC epoch s (partial)",
-        "Modified -0.125000000 UTC epoch s",
-        "Directory birth time 1794816000 UTC epoch s",
+        "Apparent bytes (fallback)".to_owned(),
+        "Mtime by bytes (apparent)".into(),
+        ">30d:\n1.0 MiB".into(),
+        "Earliest known descendant creation:".into(),
+        "Age coverage:\npartial".into(),
+        timestamp("Modified", entry.modified_at.unwrap()),
+        timestamp("Created", entry.created_at.unwrap()),
     ] {
         assert!(
-            screen.contains(expected),
+            screen.contains(&expected),
             "{expected} missing from {screen}"
         );
     }

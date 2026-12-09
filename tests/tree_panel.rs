@@ -28,19 +28,30 @@ use zdirstat::{
 mod fixture;
 
 #[test]
-fn tree_time_columns_leave_a_gutter_and_details_keep_subseconds() {
+fn tree_uses_iec_sizes_and_local_dates_against_one_reference() {
     let base = fixture::snapshot(Path::new("seed"));
+    let reference = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let modified = reference - Duration::from_secs(5 * 3600);
+    let created = reference + Duration::from_secs(2 * 3600);
+    let observed = reference - Duration::from_secs(60);
+    let mut times = base.times();
+    times.reference_at = reference;
     let snapshot = Snapshot::new(
         base.root().id,
         base.entries().map(|entry| {
             let mut entry = entry.clone();
             if entry.id == fixture::RECENT {
-                entry.modified_at = Some(UNIX_EPOCH + Duration::new(0, 123_456_700));
-                entry.created_at = Some(UNIX_EPOCH + Duration::new(1, 456_789_100));
+                entry.modified_at = Some(modified);
+                entry.created_at = Some(created);
+                entry.observed_at = Some(observed);
+                entry.subtree_bytes = ByteSizes {
+                    allocated: Bytes::Known(1024),
+                    apparent: Bytes::Partial(439_143_629),
+                };
             }
             entry
         }),
-        base.times(),
+        times,
         base.attribution(),
         Vec::new(),
     )
@@ -58,31 +69,64 @@ fn tree_time_columns_leave_a_gutter_and_details_keep_subseconds() {
         highlighted: &|_| false,
     };
     let details = widget.details();
-    assert!(
-        details
+    let local_date = |instant| {
+        chrono::DateTime::<chrono::Local>::from(instant)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    let date_modified = local_date(modified);
+    let date_created = local_date(created);
+    assert_eq!(
+        &details[1..7],
+        [
+            "Alloc: 1.0 KiB",
+            "Apparent: 418.8 MiB partial",
+            "",
+            "Modified:",
+            &date_modified,
+            "5 hours ago",
+        ]
+    );
+    assert_eq!(
+        &details[7..13],
+        [
+            "Created:",
+            &date_created,
+            "in 2 hours",
+            "Observed:",
+            &local_date(observed),
+            "1 minute ago",
+        ]
+    );
+    for width in [120, 80, 40] {
+        let area = Rect::new(0, 0, width, 10);
+        let mut buf = Buffer::empty(area);
+        widget.render_at(area, &mut buf, reference);
+        let lines: Vec<_> = buf
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        let file = lines
             .iter()
-            .any(|line| line == "Modified 1970-01-01T00:00:00.1234567Z"),
-        "{details:?}"
-    );
-    assert!(
-        details
-            .iter()
-            .any(|line| line == "Created 1970-01-01T00:00:01.4567891Z"),
-        "{details:?}"
-    );
-    let area = Rect::new(0, 0, 80, 10);
-    let mut buf = Buffer::empty(area);
-    widget.render(area, &mut buf);
-    let formatted = buf.content().chunks(usize::from(area.width)).any(|row| {
-        row.iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
-            .contains("1970-01-01 00:00:00  1970-01-01 00:00:01")
-    });
-    assert!(
-        formatted,
-        "the rendered timestamps must have a separating gutter"
-    );
+            .find(|line| line.starts_with('>') && line.contains("current"))
+            .unwrap();
+        assert!(file.contains("1.0 KiB"));
+        assert!(!file.contains("1024 B"));
+        if width == 120 {
+            assert!(
+                file.contains(&format!("{date_modified} (5 hours ago)  ")),
+                "{file}"
+            );
+            assert!(
+                file.contains(&format!("{date_created} (in 2 hours)")),
+                "{file}"
+            );
+        } else {
+            assert!(lines[0].contains("d Dates"), "{:?}", lines[0]);
+            assert!(!file.contains(&date_modified) && !file.contains(&date_created));
+        }
+    }
 }
 
 fn apply(tree: &mut TreeState, snapshot: &Snapshot, action: TreeAction) -> Option<PaneIntent> {

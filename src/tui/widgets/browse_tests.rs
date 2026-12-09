@@ -1,6 +1,11 @@
 use super::*;
 
-use std::{fs, ops::ControlFlow, path::Path};
+use std::{
+    fs,
+    ops::ControlFlow,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -311,5 +316,90 @@ fn tree_physical_page_and_parent_keys_follow_the_visible_rows_in_both_modes() {
         assert_eq!(app.tree_cursor(), short.last().copied());
         key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         assert_eq!(app.tree_cursor(), short.first().copied());
+    }
+}
+
+#[test]
+fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let path = root.join("report.txt");
+    fs::write(&path, vec![b'a'; 2048]).unwrap();
+    let source = NativeSnapshotProvider
+        .scan(&root, None, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let file = id(&source, &path);
+    let reference = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let modified = reference - Duration::from_secs(5 * 3600);
+    let created = reference + Duration::from_secs(2 * 3600);
+    let snapshot = Snapshot::new(
+        source.root().id,
+        source.entries().cloned().map(|mut entry| {
+            if entry.id == file {
+                entry.modified_at = Some(modified);
+                entry.created_at = Some(created);
+                entry.observed_at = None;
+            }
+            entry
+        }),
+        crate::snapshot::SnapshotTimes {
+            reference_at: reference,
+            ..source.times()
+        },
+        source.attribution(),
+        source.issues().to_vec(),
+    )
+    .unwrap();
+    let mut app = MapApp::new(
+        &snapshot,
+        Options::default(),
+        TerminalMapSource::new(TerminalPalette {
+            theme: PaletteTheme::Dark,
+            depth: ColorDepth::Monochrome,
+        }),
+    );
+    app.select(TileId::Entry(file));
+    let dates = [modified, created].map(|t| {
+        chrono::DateTime::<chrono::Local>::from(t)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    });
+    for (area, inspect) in [(WIDE, false), (Rect::new(0, 0, 40, 24), true)] {
+        if inspect {
+            key_in(&mut app, area, KeyCode::Char('d'), KeyModifiers::NONE);
+        }
+        let regions = Regions::new(area, app.panels);
+        let column = if inspect { 0 } else { regions.details.x };
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| app.draw_at(frame, area, 2.0, reference).unwrap())
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (regions.details.y.min(regions.body.y)..area.bottom() - 1)
+            .map(|y| {
+                (column..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(rows[0], "App: 2.0 KiB");
+        assert!(rows[1].starts_with("Alloc: "));
+        assert_eq!(
+            &rows[3..13],
+            [
+                "Coverage: complete",
+                "",
+                "Modified:",
+                dates[0].as_str(),
+                "5 hours ago",
+                "Created:",
+                dates[1].as_str(),
+                "in 2 hours",
+                "Observed:",
+                "unavailable",
+            ],
+        );
     }
 }

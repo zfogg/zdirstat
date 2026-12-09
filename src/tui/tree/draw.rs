@@ -7,11 +7,12 @@ use ratatui::{
     text::Line,
     widgets::Widget,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     map::{Glyphs, escape_label},
-    query::time,
-    snapshot::{ByteMetric, Bytes, EntryId, EntryKind, Snapshot},
+    snapshot::{ByteMetric, Entry, EntryId, EntryKind, Snapshot},
+    util::format::{ByteUnits, format_byte_measure, format_local_timestamp},
 };
 
 use super::{TreeRow, TreeState};
@@ -37,18 +38,17 @@ impl TreeWidget<'_> {
         let Some(entry) = self.state.cursor().and_then(|id| self.snapshot.entry(id)) else {
             return Vec::new();
         };
-        let sizes = entry.subtree_bytes;
-        vec![
-            escape_label(self.snapshot.display_path(entry).as_os_str(), self.glyphs),
-            format!("Apparent {}", size(sizes.apparent)),
-            format!("Allocated {}", size(sizes.allocated)),
-            format!("Modified {}", time(entry.modified_at)),
-            format!("Created {}", time(entry.created_at)),
-            format!("Coverage {}", entry.coverage.as_str()),
-        ]
+        let (summary, fields) = entry_details(entry, self.snapshot.times().reference_at);
+        let path = escape_label(self.snapshot.display_path(entry).as_os_str(), self.glyphs);
+        [path]
+            .into_iter()
+            .chain(summary)
+            .chain([String::new()])
+            .chain(fields)
+            .collect()
     }
 
-    fn draw_row(&self, row: TreeRow<'_>, area: Rect, buf: &mut Buffer) {
+    fn draw_row(&self, row: TreeRow<'_>, area: Rect, buf: &mut Buffer, reference: SystemTime) {
         let id = row.entry.id;
         let selected = self.state.cursor() == Some(id);
         let cursor = if selected { '>' } else { ' ' };
@@ -92,18 +92,20 @@ impl TreeWidget<'_> {
         write(
             buf,
             size_col,
-            &size(row.entry.subtree_bytes.get(self.state.metric())),
+            &format_byte_measure(
+                row.entry.subtree_bytes.get(self.state.metric()),
+                ByteUnits::Iec,
+            ),
             style,
         );
-        write(buf, modified, &column_time(row.entry.modified_at), style);
-        write(buf, created, &column_time(row.entry.created_at), style);
+        write_time(buf, modified, row.entry.modified_at, reference, style);
+        write_time(buf, created, row.entry.created_at, reference, style);
         // Wide glyphs reset their continuation cells during text rendering.
         buf.set_style(area, style);
     }
-}
 
-impl Widget for TreeWidget<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+    /// Use the frame's reference for all relative ages, including the host details.
+    pub fn render_at(&self, area: Rect, buf: &mut Buffer, reference: SystemTime) {
         if area.is_empty() {
             return;
         }
@@ -119,8 +121,14 @@ impl Widget for TreeWidget<'_> {
         } else {
             format!(" | {} matches", self.state.match_count())
         };
+        let (_, _, modified, _) = columns(area);
+        let fallback = if modified.is_empty() {
+            " | d Dates"
+        } else {
+            ""
+        };
         let title = format!(
-            "{indicator}Tree | {metric} | {}{search}",
+            "{indicator}Tree | {metric} | {}{search}{fallback}",
             self.state.sort().label()
         );
         write(
@@ -137,8 +145,8 @@ impl Widget for TreeWidget<'_> {
         for (rect, label) in [
             (name, "Name"),
             (size, "Size"),
-            (modified, "Modified (UTC)"),
-            (created, "Created (UTC)"),
+            (modified, "Modified"),
+            (created, "Created"),
         ] {
             write(buf, rect, label, self.base);
         }
@@ -148,14 +156,71 @@ impl Widget for TreeWidget<'_> {
             .enumerate()
         {
             let y = area.y + 2 + offset as u16;
-            self.draw_row(row, Rect::new(area.x, y, area.width, 1), buf);
+            self.draw_row(row, Rect::new(area.x, y, area.width, 1), buf, reference);
         }
     }
 }
 
+impl Widget for TreeWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_at(area, buf, self.snapshot.times().reference_at);
+    }
+}
+
+/// Tree selection summary and expanded metadata for the map host's details pane.
+pub fn entry_details(entry: &Entry, reference: SystemTime) -> (Vec<String>, Vec<String>) {
+    let sizes = entry.subtree_bytes;
+    let summary = vec![
+        format!(
+            "Alloc: {}",
+            format_byte_measure(sizes.allocated, ByteUnits::Iec)
+        ),
+        format!(
+            "Apparent: {}",
+            format_byte_measure(sizes.apparent, ByteUnits::Iec)
+        ),
+    ];
+    let mut fields = Vec::new();
+    for (key, timestamp) in [
+        ("Modified:", entry.modified_at),
+        ("Created:", entry.created_at),
+        ("Observed:", entry.observed_at),
+    ] {
+        append_timestamp(&mut fields, key, timestamp, reference);
+    }
+    fields.extend(["Coverage:".into(), entry.coverage.as_str().into()]);
+    (summary, fields)
+}
+
+pub(crate) fn append_timestamp(
+    fields: &mut Vec<String>,
+    key: &str,
+    timestamp: Option<SystemTime>,
+    reference: SystemTime,
+) {
+    fields.push(key.into());
+    if let Some(stamp) = format_local_timestamp(timestamp, reference) {
+        fields.push(stamp.date_time);
+        fields.push(stamp.relative_age);
+    } else {
+        fields.push("unavailable".into());
+    }
+}
+
 fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
-    let size: u16 = if area.width >= 36 { 24 } else { 0 };
-    let time: u16 = if area.width >= 78 { 21 } else { 0 };
+    const SIZE_SLOT: u16 = 18;
+    const TIME_SLOT: u16 = 39;
+    const MIN_NAME: u16 = 18;
+    let size = if area.width >= MIN_NAME + SIZE_SLOT {
+        SIZE_SLOT
+    } else {
+        0
+    };
+    let time = if area.width >= MIN_NAME + SIZE_SLOT + 2 * TIME_SLOT {
+        TIME_SLOT
+    } else {
+        0
+    };
     let name = area.width - size - 2 * time;
     let at = |offset, width| Rect::new(area.x + offset, area.y, width, area.height);
     (
@@ -166,22 +231,22 @@ fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
     )
 }
 
-fn column_time(value: Option<SystemTime>) -> String {
-    let Some(value) = value else {
-        return "unknown".into();
-    };
-    let stamp = time(Some(value));
-    stamp
-        .split_once('T')
-        .and_then(|(day, clock)| clock.get(..8).map(|clock| format!("{day} {clock}")))
-        .unwrap_or_else(|| "out of range".into())
-}
-
-fn size(value: Bytes) -> String {
-    match value {
-        Bytes::Known(bytes) => format!("{bytes} B"),
-        Bytes::Partial(bytes) => format!("{bytes}+ B"),
-        Bytes::Unknown => "unknown".into(),
+fn write_time(
+    buf: &mut Buffer,
+    area: Rect,
+    value: Option<SystemTime>,
+    reference: SystemTime,
+    style: Style,
+) {
+    if !area.is_empty() {
+        let time = format_local_timestamp(value, reference)
+            .map_or_else(|| "unavailable".into(), |stamp| stamp.to_string());
+        let label = if time.width() <= usize::from(area.width) {
+            &time
+        } else {
+            "d Details"
+        };
+        write(buf, area, label, style);
     }
 }
 
