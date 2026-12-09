@@ -152,6 +152,11 @@ struct Workspace {
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    #[cfg(test)]
+    before_multi_handoff: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 #[cfg(test)]
@@ -401,6 +406,48 @@ fn multi_feed_ready(
         && view.transition_revision.is_none()
         && view.identity_changes.is_empty()
         && feed.interest_ready(view)
+}
+
+fn multi_handoff_ready<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R>) -> bool {
+    let Some(capture) = &workspace.multi_capture else {
+        return false;
+    };
+    let Some(browse) = map.snapshot.entry(map.state.browse_root()) else {
+        return false;
+    };
+    let fence = &capture.fence;
+    !workspace.flags_changed
+        && workspace.gap_barrier.is_none()
+        && !workspace.page_loading
+        && workspace.source_jump.is_none()
+        && !workspace.interest_blocked
+        && workspace.selection_generation == fence.generation
+        && map
+            .types
+            .as_ref()
+            .map(super::types::TypePanel::mark_generation)
+            == fence.types_generation
+        && map.type_recovery.unresolved_count() == 0
+        && !map
+            .types
+            .as_ref()
+            .is_some_and(super::types::TypePanel::has_noncurrent_mark)
+        && map.revision == Some(fence.revision)
+        && map.snapshot.root().path == fence.source
+        && map.snapshot.root().object == fence.source_object
+        && browse.id == fence.browse
+        && browse.object == fence.browse_object
+        && capture
+            .scope
+            .matches(map.snapshot.root(), browse, fence.revision)
+        && workspace
+            .paged
+            .as_ref()
+            .zip(workspace.displayed_page.as_ref())
+            .is_some_and(|(feed, displayed)| {
+                let latest = feed.view.borrow();
+                multi_feed_ready(feed, &latest, fence.revision, displayed)
+            })
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3763,42 +3810,54 @@ where
                 capture.proven_scopes.is_some()
                     && (capture.types_generation.is_none() || capture.types_scope.is_some())
             }) {
-                let mut pending = workspace
-                    .multi_capture
-                    .take()
-                    .expect("multi capture pending");
-                let mut scopes = pending.proven_scopes.take().expect("source proofs ready");
-                if let Some(types) = pending.types_scope.take() {
-                    scopes.push(types);
+                #[cfg(test)]
+                if let Some((entered, release)) = workspace.before_multi_handoff.take() {
+                    let _ = entered.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(10));
                 }
-                let client = workspace.client.clone().expect("capture client");
-                let expected_docker = pending.docker.len() as u64;
-                let worker = super::cleanup_review::MixedReviewWorker::start_from_scopes(
-                    super::cleanup_review::UnstagedUnionWorkerConfig {
-                        directory: std::env::temp_dir(),
-                        client: client.clone(),
-                        scopes,
-                        local: false,
-                        docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
-                        expected_docker,
-                        engine: crate::docker::DockerEngine::default(),
-                        refresh: super::cleanup_review::indexed_refresh_callback(client),
-                        #[cfg(test)]
-                        test_remove: None,
-                        #[cfg(test)]
-                        test_sessions: None,
-                        #[cfg(test)]
-                        test_stage_probe: None,
-                    },
-                )?;
-                workspace.indexed_review = Some(IndexedModal {
-                    host: super::cleanup_review::IndexedReviewHost::new(worker),
-                    scope: pending.scope,
-                    multi_fence: Some(pending.fence),
-                    input: pending.input,
-                    help: pending.help,
-                });
-                dirty = true;
+                if !multi_handoff_ready(workspace, map) {
+                    workspace.multi_capture = None;
+                    workspace.file_message =
+                        Some("Index or selection changed before multi-source review".into());
+                    dirty = true;
+                } else {
+                    let mut pending = workspace
+                        .multi_capture
+                        .take()
+                        .expect("multi capture pending");
+                    let mut scopes = pending.proven_scopes.take().expect("source proofs ready");
+                    if let Some(types) = pending.types_scope.take() {
+                        scopes.push(types);
+                    }
+                    let client = workspace.client.clone().expect("capture client");
+                    let expected_docker = pending.docker.len() as u64;
+                    let worker = super::cleanup_review::MixedReviewWorker::start_from_scopes(
+                        super::cleanup_review::UnstagedUnionWorkerConfig {
+                            directory: std::env::temp_dir(),
+                            client: client.clone(),
+                            scopes,
+                            local: false,
+                            docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
+                            expected_docker,
+                            engine: crate::docker::DockerEngine::default(),
+                            refresh: super::cleanup_review::indexed_refresh_callback(client),
+                            #[cfg(test)]
+                            test_remove: None,
+                            #[cfg(test)]
+                            test_sessions: None,
+                            #[cfg(test)]
+                            test_stage_probe: None,
+                        },
+                    )?;
+                    workspace.indexed_review = Some(IndexedModal {
+                        host: super::cleanup_review::IndexedReviewHost::new(worker),
+                        scope: pending.scope,
+                        multi_fence: Some(pending.fence),
+                        input: pending.input,
+                        help: pending.help,
+                    });
+                    dirty = true;
+                }
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
