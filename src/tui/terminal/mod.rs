@@ -1358,6 +1358,99 @@ fn event_loop<R: FrameSource>(
     result.and(finished.map_err(Into::into))
 }
 
+fn begin_untrusted_reset<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    token: (Revision, u64),
+    dirty: &mut bool,
+) {
+    if workspace.gap_barrier != Some(token) {
+        // Nothing saved before an irrecoverable gap proves continuity.
+        workspace.page_history = super::PagedHistory::default();
+        workspace.maps.clear();
+        workspace.page_transition = None;
+        workspace.page_seek = None;
+        workspace.refresh_probe = None;
+        workspace.refresh_page = None;
+        workspace.refresh_blocked = None;
+        workspace.search_seek = None;
+        if let Some(search) = &mut workspace.search {
+            search.suspend_index();
+        }
+        workspace.search_source = None;
+        workspace.search_revision = None;
+        workspace.tree_requests.clear();
+        workspace.tree_page = None;
+        if let Some(search) = workspace.tree_search.take() {
+            search.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(capture) = workspace.indexed_capture.take()
+            && let Some(worker) = &mut workspace.type_worker
+        {
+            worker.cancel_indexed_capture(capture.generation);
+        }
+        workspace.type_worker = None;
+        if let Some(modal) = &mut workspace.indexed_review {
+            modal.host.invalidate_scope(&mut modal.input);
+        }
+        workspace.type_pending = None;
+        workspace.type_cursors = None;
+        workspace.type_failed = None;
+        workspace.type_retry = None;
+        workspace.remote_candidates = None;
+        workspace.candidates = None;
+        workspace.candidates_open = false;
+        workspace.displayed_page = None;
+        workspace.invalidated_page_ids.clear();
+        workspace.selection_current = None;
+        workspace.selection_failed = None;
+        workspace.selection_job = None;
+        workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+        workspace.flags_changed = true;
+        if let Some(map) = app.as_mut() {
+            map.state = super::MapState::new(&map.snapshot);
+            let editor = map.tree.editor.take();
+            let mut review = map.tree.review.take();
+            if let Some(review) = &mut review {
+                review.invalidate_scope();
+            }
+            map.tree = Default::default();
+            map.tree.editor = editor;
+            map.tree.review = review;
+            map.remote_tree = None;
+            if let Some(list) = &mut map.list {
+                list.entries.clear();
+                list.focus = 0;
+            }
+            map.invalidate_types_history();
+            map.revision = None;
+            map.reset_input();
+        }
+        live_state.snapshot = None;
+        live_state.revision = None;
+        workspace.pending_page = workspace.paged.as_ref().map(PagedFeed::reset_to_root);
+        workspace.page_loading = workspace.pending_page.is_some();
+        workspace.file_message = Some("Index history unavailable; reloading the root".into());
+        workspace.gap_barrier = Some(token);
+        *dirty = true;
+    }
+}
+
+fn install_snapshot_limit_fallback<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    paged: PagedFeed,
+    dirty: &mut bool,
+) {
+    drop(workspace.feed.take());
+    workspace.paged = Some(paged);
+    let token = (live_state.revision.unwrap_or(Revision(0)), u64::MAX);
+    begin_untrusted_reset(workspace, app, live_state, token, dirty);
+    live_state.snapshot_limit = false;
+}
+
 fn accept_paged_view<R: FrameSource>(
     workspace: &mut Workspace,
     app: &mut Option<MapApp<'_, R>>,
@@ -1370,76 +1463,7 @@ fn accept_paged_view<R: FrameSource>(
         && let Some(revision) = next.transition_revision
     {
         let token = (revision, next.transition_epoch);
-        if workspace.gap_barrier != Some(token) {
-            // Nothing saved before an irrecoverable gap proves continuity.
-            workspace.page_history = super::PagedHistory::default();
-            workspace.maps.clear();
-            workspace.page_transition = None;
-            workspace.page_seek = None;
-            workspace.refresh_probe = None;
-            workspace.refresh_page = None;
-            workspace.refresh_blocked = None;
-            workspace.search_seek = None;
-            if let Some(search) = &mut workspace.search {
-                search.suspend_index();
-            }
-            workspace.search_source = None;
-            workspace.search_revision = None;
-            workspace.tree_requests.clear();
-            workspace.tree_page = None;
-            if let Some(search) = workspace.tree_search.take() {
-                search.cancel.store(true, Ordering::Relaxed);
-            }
-            if let Some(capture) = workspace.indexed_capture.take()
-                && let Some(worker) = &mut workspace.type_worker
-            {
-                worker.cancel_indexed_capture(capture.generation);
-            }
-            workspace.type_worker = None;
-            if let Some(modal) = &mut workspace.indexed_review {
-                modal.host.invalidate_scope(&mut modal.input);
-            }
-            workspace.type_pending = None;
-            workspace.type_cursors = None;
-            workspace.type_failed = None;
-            workspace.type_retry = None;
-            workspace.remote_candidates = None;
-            workspace.candidates = None;
-            workspace.candidates_open = false;
-            workspace.displayed_page = None;
-            workspace.invalidated_page_ids.clear();
-            workspace.selection_current = None;
-            workspace.selection_failed = None;
-            workspace.selection_job = None;
-            workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
-            workspace.flags_changed = true;
-            if let Some(map) = app.as_mut() {
-                map.state = super::MapState::new(&map.snapshot);
-                let editor = map.tree.editor.take();
-                let mut review = map.tree.review.take();
-                if let Some(review) = &mut review {
-                    review.invalidate_scope();
-                }
-                map.tree = Default::default();
-                map.tree.editor = editor;
-                map.tree.review = review;
-                map.remote_tree = None;
-                if let Some(list) = &mut map.list {
-                    list.entries.clear();
-                    list.focus = 0;
-                }
-                map.invalidate_types_history();
-                map.revision = None;
-                map.reset_input();
-            }
-            live_state.snapshot = None;
-            live_state.revision = None;
-            workspace.pending_page = workspace.paged.as_ref().map(PagedFeed::reset_to_root);
-            workspace.page_loading = workspace.pending_page.is_some();
-            workspace.file_message = Some("Index history unavailable; reloading the root".into());
-            workspace.gap_barrier = Some(token);
-            *dirty = true;
-        }
+        begin_untrusted_reset(workspace, app, live_state, token, dirty);
         if let Some(feed) = &workspace.paged {
             feed.acknowledge_identities(revision, next.transition_epoch);
         }
@@ -2046,12 +2070,13 @@ fn event_loop_inner<R: FrameSource>(
             };
             let paged =
                 PagedFeed::start_with_canonical(client, request.clone(), Some(root), interval)?;
-            drop(workspace.feed.take());
-            workspace.paged = Some(paged);
-            workspace.pending_page = Some(request);
-            workspace.page_loading = true;
-            workspace.file_message = Some("Loading indexed directory…".into());
-            live_state.snapshot_limit = false;
+            install_snapshot_limit_fallback(
+                workspace,
+                &mut app,
+                &mut live_state,
+                paged,
+                &mut dirty,
+            );
             metrics::invalidate(&mut dirty, pane);
         }
         if let Some(workspace) = &mut workspace

@@ -420,6 +420,96 @@ mod paged_host_races {
     }
 
     #[test]
+    fn snapshot_limit_fallback_quarantines_old_identity_before_page_arrives() {
+        let old = snapshot(true);
+        let initial = frame(&old, EntryId(1), 1);
+        let (feed, requests, _) = PagedFeed::fixture(request(EntryId(2)));
+        let mut workspace = Workspace {
+            paged_view: view(initial.clone()),
+            displayed_page: Some(initial),
+            ..Workspace::default()
+        };
+        let mut prior = app(old.clone());
+        prior.state.select(crate::map::TileId::Entry(EntryId(3)));
+        workspace.page_history.record(&prior.state, &old).unwrap();
+        prior
+            .event(
+                key(KeyCode::Char('?'), KeyModifiers::NONE),
+                Rect::new(0, 0, 80, 24),
+                2.0,
+            )
+            .unwrap();
+        let mut map = Some(prior);
+        let mut live = LiveView {
+            snapshot: Some(old),
+            revision: Some(Revision(1)),
+            snapshot_limit: true,
+            ..LiveView::default()
+        };
+        let mut dirty = false;
+        install_snapshot_limit_fallback(&mut workspace, &mut map, &mut live, feed, &mut dirty);
+        assert!(dirty);
+        assert!(workspace.gap_barrier.is_some());
+        assert!(workspace.displayed_page.is_none());
+        assert!(workspace.page_loading);
+        assert!(live.snapshot.is_none());
+        assert!(!live.snapshot_limit);
+        assert!(map.as_ref().unwrap().help.is_open());
+        assert_eq!(
+            workspace
+                .page_history
+                .target(HistoryDirection::Back, Revision(1)),
+            Err(crate::tui::HistoryError::Empty)
+        );
+        assert_eq!(requests.borrow().directory, None);
+        assert_eq!(
+            workspace.paged.as_ref().unwrap().acknowledged_identities(),
+            None
+        );
+        let mut recreated = entry(3, Some(1), "root/file", EntryKind::File);
+        recreated.object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        let replacement = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                [entry(1, None, "root", EntryKind::Directory), recreated],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let mut fresh = Arc::try_unwrap(frame(&replacement, EntryId(1), 3))
+            .ok()
+            .unwrap();
+        fresh.request = requests.borrow().clone();
+        fresh.effective_request = fresh.request.clone();
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(Arc::new(fresh)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert_eq!(live.revision, Some(Revision(3)));
+        assert_ne!(
+            map.as_ref().unwrap().state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(3)))
+        );
+        assert!(map.as_ref().unwrap().help.is_open());
+    }
+
+    #[test]
     fn history_gap_discards_saved_pages_before_ack_with_or_without_map() {
         use crate::tui::paged_projection::IdentityChange;
         for has_map in [false, true] {
