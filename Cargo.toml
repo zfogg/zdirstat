@@ -19,6 +19,7 @@ anstyle = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 bincode = "1.3.3"
 bollard = { version = "0.19.4", default-features = false, features = ["buildkit", "chrono"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap_builder = { version = "4.6", default-features = false, features = [
   "color",
   "error-context",
