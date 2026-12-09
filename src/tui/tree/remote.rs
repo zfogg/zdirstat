@@ -129,7 +129,7 @@ pub struct RemoteTree {
     first_row: usize,
     viewport_height: usize,
     end_pending: bool,
-    page_pending: Option<(bool, usize)>,
+    page_pending: Option<(bool, usize, EntryId, bool)>,
     continuing_page: bool,
     metric: ByteMetric,
     sort: TreeSort,
@@ -212,6 +212,16 @@ impl RemoteTree {
     }
     pub fn metric(&self) -> ByteMetric {
         self.metric
+    }
+
+    pub fn set_metric(&mut self, metric: ByteMetric) {
+        if self.metric != metric {
+            self.metric = metric;
+            if self.sort == TreeSort::Size && self.query.text.is_empty() {
+                let root = self.entries[&self.root].clone();
+                let _ = self.reset_revision(root, self.revision);
+            }
+        }
     }
 
     /// Reset only after the host has obtained the root at the new revision.
@@ -481,6 +491,13 @@ impl RemoteTree {
             })
             || page.children.len() as u64 > page.total
             || state.total.is_some_and(|total| total != page.total)
+            || (page.total > page.children.len() as u64
+                && page.previous.is_none()
+                && page.next.is_none())
+            || (page.total == page.children.len() as u64
+                && (page.previous.is_some() || page.next.is_some()))
+            || (request.after.is_some() && page.previous.is_none())
+            || (request.before.is_some() && page.next.is_none())
             || (page.children.is_empty() && (page.next.is_some() || page.previous.is_some()))
         {
             return Err(FetchError::InvalidPage);
@@ -589,22 +606,26 @@ impl RemoteTree {
         if self.end_pending {
             self.action(TreeAction::Move(TreeMotion::Last), self.viewport_height);
         }
-        if let Some((backwards, remaining)) = self.page_pending.take()
-            && remaining > 1
+        if let Some((backwards, remaining, parent, consumed)) = self.page_pending
+            && parent == request.directory
         {
-            let viewport = self.viewport_height;
-            self.continuing_page = true;
-            self.action(
-                TreeAction::Move(if backwards {
-                    TreeMotion::PageUp
-                } else {
-                    TreeMotion::PageDown
-                }),
-                remaining - 1,
-            );
-            self.continuing_page = false;
-            self.viewport_height = viewport;
-            self.fit_viewport(viewport);
+            self.page_pending = None;
+            let remaining = remaining.saturating_sub(usize::from(consumed));
+            if remaining > 0 {
+                let viewport = self.viewport_height;
+                self.continuing_page = true;
+                self.action(
+                    TreeAction::Move(if backwards {
+                        TreeMotion::PageUp
+                    } else {
+                        TreeMotion::PageDown
+                    }),
+                    remaining,
+                );
+                self.continuing_page = false;
+                self.viewport_height = viewport;
+                self.fit_viewport(viewport);
+            }
         }
         Ok(())
     }
@@ -790,18 +811,24 @@ impl RemoteTree {
                                 }
                             }
                             RemoteRow::Gap { parent, before, .. } => {
-                                boundary = Some((parent, before));
+                                boundary = Some((parent, before, true));
                                 break;
                             }
-                            RemoteRow::Loading { .. } => break,
+                            RemoteRow::Loading { parent, .. } => {
+                                boundary = Some((parent, backwards, false));
+                                break;
+                            }
                         }
                     }
-                    if let Some((parent, before)) = boundary {
+                    if let Some((parent, before, consumed)) = boundary {
                         if let Some(&target) = targets.last() {
                             self.selected = target;
                         }
-                        self.page_pending = Some((backwards, height.max(1) - targets.len()));
-                        self.request_gap(parent, before, false);
+                        self.page_pending =
+                            Some((backwards, height.max(1) - targets.len(), parent, consumed));
+                        if consumed {
+                            self.request_gap(parent, before, false);
+                        }
                         self.fit_viewport(height);
                         return (self.selected != prior)
                             .then_some(PaneIntent::RevealEntry(self.selected));
@@ -893,12 +920,16 @@ impl RemoteTree {
                             Some(matches[next])
                         }
                     }
-                    TreeMotion::Parent => self.entries.get(&prior).and_then(|entry| entry.parent),
+                    TreeMotion::Parent if prior != self.root => {
+                        self.entries.get(&prior).and_then(|entry| entry.parent)
+                    }
                     TreeMotion::Left if self.expanded.contains(&prior) => {
                         self.expanded.remove(&prior);
                         None
                     }
-                    TreeMotion::Left => self.entries.get(&prior).and_then(|entry| entry.parent),
+                    TreeMotion::Left if prior != self.root => {
+                        self.entries.get(&prior).and_then(|entry| entry.parent)
+                    }
                     TreeMotion::Right if !self.expanded.contains(&prior) => {
                         if self.entries[&prior].kind == EntryKind::Directory {
                             self.expanded.insert(prior);
