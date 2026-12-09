@@ -1607,13 +1607,14 @@ mod tests {
     }
 
     async fn next_phase(worker: &MixedReviewWorker, phase: &str) -> MixedWorkerReply {
-        next_with_progress(worker, phase, &|| 0).await
+        next_with_progress(worker, phase, &|| 0, &|| String::new()).await
     }
 
     async fn next_with_progress(
         worker: &MixedReviewWorker,
         phase: &str,
         progress: &impl Fn() -> usize,
+        diagnostic: &impl Fn() -> String,
     ) -> MixedWorkerReply {
         let mut observed = progress();
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1628,7 +1629,8 @@ mod tests {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "worker reply timed out at {phase}; progress {observed}"
+                "worker reply timed out at {phase}; progress {observed}; {}",
+                diagnostic()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -2890,6 +2892,10 @@ mod tests {
         union.append(&root, revision, &[selection_mark]).unwrap();
         let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let removed_callback = removed.clone();
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks_callback = checks.clone();
+        let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_callback = refreshes.clone();
         let staged = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
             directory: temp.path().to_owned(),
             client: client.clone(),
@@ -2899,13 +2905,18 @@ mod tests {
             docker: MixedDockerInput::Owned(marks),
             expected_docker: 130,
             engine: DockerEngine::default(),
-            refresh: Box::new(|_| Ok(())),
+            refresh: Box::new(move |_| {
+                refresh_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
             reason: Box::new(|_| "selected".into()),
             test_remove: Some(Box::new(move |_| {
                 removed_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::cleanup::CleanupOutcome::Removed
             })),
-            test_probe: None,
+            test_probe: Some(Arc::new(move || {
+                checks_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })),
         })
         .unwrap();
         let mut widget = match next_phase(&staged, concat!(file!(), ":", line!())).await {
@@ -2938,12 +2949,13 @@ mod tests {
         widget.event(&mut input, &key(KeyCode::Char('y')));
         widget.event(&mut input, &key(KeyCode::Enter));
         widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+        let checks_before_confirm = checks.load(std::sync::atomic::Ordering::SeqCst);
         staged
             .submit(widget.event(&mut input, &key(KeyCode::Enter)))
             .unwrap();
         let request = match next_with_progress(&staged, "mixed execution", &|| {
             removed.load(std::sync::atomic::Ordering::SeqCst)
-        })
+        }, &|| format!("evidence checks since confirm: {}; filesystem target exists: {}; refresh calls: {}", checks.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(checks_before_confirm), file.exists(), refreshes.load(std::sync::atomic::Ordering::SeqCst)))
         .await
         {
             MixedWorkerReply::Results {
