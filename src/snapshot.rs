@@ -21,6 +21,7 @@ pub struct EntryId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ObjectId {
     pub volume: u64,
+    #[serde(with = "crate::api::codec::object_id")]
     pub file: u128,
 }
 
@@ -93,11 +94,14 @@ impl Coverage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotTimes {
+    #[serde(with = "crate::api::codec::time")]
     pub started_at: SystemTime,
+    #[serde(with = "crate::api::codec::time")]
     pub finished_at: SystemTime,
     /// Fixed reference for age calculations across all consumers.
+    #[serde(with = "crate::api::codec::time")]
     pub reference_at: SystemTime,
 }
 
@@ -115,10 +119,11 @@ impl SnapshotTimes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub id: EntryId,
     pub parent: Option<EntryId>,
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
     pub kind: EntryKind,
     pub object: Option<ObjectId>,
@@ -128,18 +133,23 @@ pub struct Entry {
     /// For a leaf this is the amount attributed to the path.
     pub subtree_bytes: ByteSizes,
     pub descendants: Counts,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub observed_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub modified_at: Option<SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
     pub created_at: Option<SystemTime>,
     pub coverage: Coverage,
     /// Retained from an earlier observation after a failed or skipped refresh.
     pub stale: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanIssue {
     /// Can refer to a path that could not be added to the snapshot.
+    #[serde(with = "crate::api::codec::path")]
     pub path: PathBuf,
+    #[serde(with = "crate::api::codec::issue_kind")]
     pub kind: std::io::ErrorKind,
     pub message: String,
 }
@@ -299,6 +309,10 @@ impl Snapshot {
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .map(|id| &self.entries[id])
+    }
+
+    pub(crate) fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
+        self.entries.into_values()
     }
 
     pub fn times(&self) -> SnapshotTimes {

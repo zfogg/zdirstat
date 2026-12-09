@@ -1,0 +1,214 @@
+//! Versioned local API and shared foreground/managed listener. See docs/api.md.
+
+mod client;
+pub(crate) mod codec;
+mod foreground;
+mod listener;
+mod server;
+
+pub use client::{Client, Error, Subscription};
+pub use foreground::Foreground;
+pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
+pub use server::{Api, PublishError};
+
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    index::{Commit, CompletedScan, CompletedSubtreeScan, IndexedEntry, Revision},
+    snapshot::{
+        ByteAttribution, Entry, EntryId, InvalidSnapshot, ScanIssue, Snapshot, SnapshotTimes,
+    },
+};
+
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8118";
+pub const DEFAULT_PORT: u16 = 8118;
+pub const MAX_QUERY_PAGE: u32 = 512;
+const PATH_FORMAT_HEADER: &str = "x-zdirstat-path-format";
+
+#[derive(Debug, Default)]
+pub struct ClientOverrides {
+    pub endpoint: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub ca_file: Option<PathBuf>,
+}
+
+/// The managed runtime supplies configured roots and a nonblocking refresh admission call.
+pub trait Refresh: Send + Sync + 'static {
+    fn roots(&self) -> Vec<PathBuf>;
+    fn request(&self, root: &Path) -> RefreshReply;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshReply {
+    Queued,
+    AlreadyPending,
+    Fresh,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshPhase {
+    Queued,
+    Scanning,
+    Committing,
+    Complete,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub phase: RefreshPhase,
+    pub observed: u64,
+    pub issues: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootStatus {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub revision: Revision,
+    #[serde(with = "codec::optional_time")]
+    pub reference_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub pid: u32,
+    pub watermark: Revision,
+    pub roots: Vec<RootStatus>,
+    pub progress: Vec<Progress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotResponse {
+    pub watermark: Revision,
+    pub snapshot: Option<SnapshotData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotData {
+    pub root: EntryId,
+    pub entries: Vec<Entry>,
+    pub times: SnapshotTimes,
+    pub issues: Vec<ScanIssue>,
+    pub completed_scan: Option<CompletedScan>,
+    pub subtree_scans: Vec<CompletedSubtreeScan>,
+}
+
+impl SnapshotData {
+    pub fn into_snapshot(self) -> Result<Snapshot, InvalidSnapshot> {
+        Snapshot::new(
+            self.root,
+            self.entries,
+            self.times,
+            ByteAttribution::OncePerObject,
+            self.issues,
+        )
+    }
+}
+
+impl SnapshotData {
+    pub(super) fn from_snapshot(
+        snapshot: Snapshot,
+        completed_scan: Option<CompletedScan>,
+        subtree_scans: Vec<CompletedSubtreeScan>,
+    ) -> Self {
+        let root = snapshot.root().id;
+        let times = snapshot.times();
+        let issues = snapshot.issues().to_vec();
+        Self {
+            root,
+            entries: snapshot.into_entries().collect(),
+            times,
+            issues,
+            completed_scan,
+            subtree_scans,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub watermark: Option<Revision>,
+    pub query: Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Query {
+    Entry {
+        id: EntryId,
+    },
+    ByPath {
+        #[serde(with = "codec::path")]
+        path: PathBuf,
+    },
+    Ancestry {
+        id: EntryId,
+    },
+    Page {
+        after: Option<EntryId>,
+        limit: u32,
+        filter: PageFilter,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PageFilter {
+    All,
+    NoExtension,
+    Extension {
+        /// Native suffix without the leading dot.
+        #[serde(with = "codec::path")]
+        suffix: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryResult {
+    pub watermark: Revision,
+    pub entries: Vec<IndexedEntry>,
+    pub next: Option<EntryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    Ready { watermark: Revision },
+    Commit { commit: Commit },
+    Progress { roots: Vec<Progress> },
+    Resnapshot { watermark: Revision, reason: Gap },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StreamAck {
+    ack: Revision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    Ahead,
+    Missing,
+    ReplayLimit,
+    OversizedCommit,
+}
