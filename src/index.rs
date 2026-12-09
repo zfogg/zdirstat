@@ -4,6 +4,10 @@ mod storage;
 mod writer;
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
 
+pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {
+    storage::NativePath::new(path).0
+}
+
 use std::{
     fmt, io,
     num::NonZeroUsize,

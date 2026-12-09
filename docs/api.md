@@ -78,6 +78,7 @@ counts are unsigned 64-bit JSON integers.
 | `GET /v1/status`         | Instance PID, global watermark, configured and indexed roots with per-root revision and reference time, and current provisional progress. A configured root awaiting its first scan has revision zero.                                                                                           |
 | `POST /v1/snapshot`      | `{"root":"<native path>"}` returns the root's map snapshot and global watermark from one SQLite read. A configured root with no committed data returns a null snapshot. An unknown root returns 404. The snapshot includes whole-root and branch scan reports for clients applying later deltas. |
 | `POST /v1/query`         | `QueryRequest` contains a root, optional global watermark and a tagged query. Its result contains the pinned watermark, matching `IndexedEntry` values and an optional next entry ID.                                                                                                            |
+| `POST /v1/search`        | `SearchRequest` contains a ranked query, page limit, optional cursor and optional catch-up flag. The result contains the revision, age reference, ranked hits and optional next cursor.                                                                                                          |
 | `POST /v1/refresh`       | Request a configured root using the snapshot request shape. Returns `queued` or `already_pending` (202), `fresh` (200), or `busy` (429). An out-of-scope root returns 403. Follow status or the stream for progress.                                                                             |
 | `GET /v1/stream?after=N` | WebSocket upgrade and global journal subscription after revision N.                                                                                                                                                                                                                              |
 
@@ -88,6 +89,17 @@ the root. Pages range from 1 to 512 entries in ascending ID order. The filter is
 Pass the prior page's `next` as the exclusive `after` and its watermark as the next request's
 expected watermark. A changed watermark returns 409 with `watermark_changed`. Restart the
 query across all affected roots. [The index read contract](index.md) describes data and scope.
+
+`/v1/search` runs the same matching, sorting, candidate filtering and paging as the
+read-only local index adapter. The request fields are `query`, `limit` (1 to 1000),
+`cursor` (null on the first page), and optional `catch_up` (defaults to false).
+The query contains `view` (`search`, `locate`, or `list`), `text` and optional
+`scope` using the native path string encoding, `metric` (`allocated` or `apparent`),
+and `filters`. The returned `next` binds the query to its committed revision.
+Restart from the first page on `409 watermark_changed`. With `catch_up` on a first
+page, the server queues eligible configured roots after reading. A configured scope
+awaiting its first scan returns `503 first_scan`. Dropping the request cancels the
+ranked read at the next cancellation check. [Query semantics and CLI options](indexed-search.md)
 
 ## WebSocket v1
 

@@ -993,7 +993,7 @@ fn text(buf: &mut Buffer, area: Rect, value: impl Into<Line<'static>>, style: St
     value.into().style(style).render(area, buf);
 }
 
-fn path_header(buf: &mut Buffer, area: Rect, prefix: &'static str, path: &str, style: Style) {
+pub(super) fn path_header(buf: &mut Buffer, area: Rect, prefix: &str, path: &str, style: Style) {
     if area.is_empty() {
         return;
     }

@@ -85,21 +85,25 @@ pub(super) fn indexed_args() -> [Arg; 5] {
         Arg::new("indexed")
             .long("indexed")
             .action(ArgAction::SetTrue)
-            .conflicts_with("volumes")
+            .conflicts_with_all(["volumes", "candidates", "index-file"])
             .help("Open a committed map from the API and request catch-up"),
         Arg::new("endpoint")
             .long("endpoint")
             .value_name("URL")
-            .requires("indexed")
+            .requires("indexed-selection")
+            .conflicts_with("index-file")
             .help("Indexed API origin [default: http://127.0.0.1:8118]"),
         path_arg("api-token-file")
-            .requires("indexed")
+            .requires("indexed-selection")
+            .conflicts_with("index-file")
             .help("Bearer token for the indexed API"),
         path_arg("api-ca-file")
-            .requires("indexed")
+            .requires("indexed-selection")
+            .conflicts_with("index-file")
             .help("Trusted PEM CA certificates for the indexed API"),
         path_arg("api-config")
-            .requires("indexed")
+            .requires("indexed-selection")
+            .conflicts_with("index-file")
             .help("Explicit TOML file for API connection settings"),
     ]
 }
@@ -256,14 +260,7 @@ pub(super) fn open(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<(Snapshot, Option<CatchUp>), FrameError> {
-    let client = config.api_client(
-        ClientOverrides {
-            endpoint: args.get_one::<String>("endpoint").cloned(),
-            token_file: args.get_one::<PathBuf>("api-token-file").cloned(),
-            ca_file: args.get_one::<PathBuf>("api-ca-file").cloned(),
-        },
-        args.get_one::<PathBuf>("api-config").map(PathBuf::as_path),
-    )?;
+    let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let mut root = std::path::absolute(&path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
@@ -357,6 +354,17 @@ impl CatchUp {
             _ => {}
         }
     }
+}
+
+pub(super) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
+    config.api_client(
+        ClientOverrides {
+            endpoint: args.get_one::<String>("endpoint").cloned(),
+            token_file: args.get_one::<PathBuf>("api-token-file").cloned(),
+            ca_file: args.get_one::<PathBuf>("api-ca-file").cloned(),
+        },
+        args.get_one::<PathBuf>("api-config").map(PathBuf::as_path),
+    )
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {

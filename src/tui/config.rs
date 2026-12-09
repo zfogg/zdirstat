@@ -553,19 +553,19 @@ impl ConfigView {
 }
 
 #[cfg(windows)]
-fn read_clipboard() -> Result<String, String> {
+pub(super) fn read_clipboard() -> Result<String, String> {
     clipboard_win::get_clipboard_string().map_err(|error| format!("{error:?}"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_clipboard() -> Result<String, String> {
+pub(super) fn read_clipboard() -> Result<String, String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_text())
         .map_err(|error| error.to_string())
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn read_clipboard() -> Result<String, String> {
+pub(super) fn read_clipboard() -> Result<String, String> {
     Err("desktop clipboard unavailable".into())
 }
 

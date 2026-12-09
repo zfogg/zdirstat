@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap_builder::{
-    Arg, ArgAction, ArgMatches, Command,
+    Arg, ArgAction, ArgGroup, ArgMatches, Command,
     builder::{PathBufValueParser, PossibleValuesParser},
     error::ContextValue,
 };
@@ -28,6 +28,7 @@ mod candidate_cli;
 mod config_cli;
 mod daemon_cli;
 mod local_input;
+mod query_cli;
 
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
@@ -44,6 +45,7 @@ fn command() -> Command {
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
         .subcommand_precedence_over_arg(true)
+        .args(query_cli::args())
         .args([
             Arg::new("path")
                 .value_name("PATH")
@@ -116,7 +118,8 @@ fn command() -> Command {
         ])
         .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
+        .group(ArgGroup::new("indexed-selection").args(["indexed", "view"]).multiple(true))
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -483,6 +486,19 @@ fn main() -> ExitCode {
         Some("ascii") => Glyphs::Ascii,
         _ => Glyphs::Utf8,
     };
+    let map_options = tui::Options {
+        metric,
+        age_source,
+        glyphs,
+        mouse: !options.get_flag("no-mouse"),
+        ..tui::Options::default()
+    };
+    if options.contains_id("view") {
+        return finish(
+            query_cli::run(options, map_options, output_palette),
+            appearance,
+        );
+    }
     if options.get_flag("volumes") {
         let paths: Vec<_> = options
             .get_many::<PathBuf>("disk-image")
@@ -549,13 +565,7 @@ fn main() -> ExitCode {
             } else {
                 tui::run_configured(
                     &snapshot,
-                    tui::Options {
-                        metric,
-                        age_source,
-                        glyphs,
-                        mouse: !options.get_flag("no-mouse"),
-                        ..tui::Options::default()
-                    },
+                    map_options,
                     TerminalMapSource::new(output_palette),
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),

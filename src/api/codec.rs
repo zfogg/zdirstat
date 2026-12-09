@@ -38,6 +38,44 @@ pub(crate) mod path {
     }
 }
 
+pub(crate) mod optional_path {
+    use serde::{Serialize, Serializer};
+
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Native(#[serde(with = "super::path")] PathBuf);
+    #[derive(Serialize)]
+    struct NativeRef<'a>(#[serde(with = "super::path")] &'a Path);
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_deref().map(NativeRef).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PathBuf>, D::Error> {
+        Option::<Native>::deserialize(deserializer).map(|value| value.map(|path| path.0))
+    }
+}
+
+pub(crate) mod query_text {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    pub fn serialize<S: Serializer>(value: &OsString, serializer: S) -> Result<S::Ok, S::Error> {
+        path::serialize(Path::new(value), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<OsString, D::Error> {
+        path::deserialize(deserializer).map(PathBuf::into_os_string)
+    }
+}
+
 pub(crate) mod time {
     use super::*;
 

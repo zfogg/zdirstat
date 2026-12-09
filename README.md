@@ -45,6 +45,11 @@ Docker images, containers, and volumes should have enough context to tell whethe
 
 ## Open it while the disk is busy
 
+Run `zdirstat --view search --query TEXT` to search a committed index, `--view locate`
+for whole names or paths, or `--view list` for a filtered report. Add `--tui` to open a
+hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
+database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
+
 Install the managed service or run `zdirstat server --root ~/src` in a terminal. Use `zdirstat --indexed PATH` or `zdirstat --tui --indexed PATH` to open the committed map and request a catch-up refresh. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
 
 The daemon processes watcher changes in batches. The API streams committed revisions over WebSocket and supports replay after reconnect. Database writes and stream publication each have a ceiling of 60 batches per second. Live application of incoming revisions to the open TUI is tracked in [#14](https://github.com/zfogg/zdirstat/issues/14).
