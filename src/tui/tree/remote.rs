@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::index::Revision;
 use crate::snapshot::{ByteMetric, Entry, EntryId, EntryKind, ObjectId};
+use crate::tui::paged_projection::{IdentityChange, MAX_TRACKED};
 use crate::tui::panels::{MarkTarget, PaneIntent};
 
 use super::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, measured};
@@ -172,6 +173,7 @@ pub struct RemoteTree {
     recursive: BTreeSet<PathBuf>,
     saved_expanded: Vec<Identity>,
     saved_cursor: Vec<Identity>,
+    invalidated: BTreeMap<EntryId, Option<PathBuf>>,
 }
 
 impl RemoteTree {
@@ -224,6 +226,7 @@ impl RemoteTree {
             recursive: BTreeSet::new(),
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
+            invalidated: BTreeMap::new(),
         })
     }
 
@@ -235,6 +238,76 @@ impl RemoteTree {
     }
     pub fn focused_entry(&self) -> &Entry {
         &self.entries[&self.selected]
+    }
+    /// Cached cursor ancestry to include in the reducer's bounded interests.
+    pub fn cursor_interests(&self) -> Result<Vec<Entry>, FetchError> {
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut next = Some(self.selected);
+        while let Some(id) = next {
+            if !seen.insert(id) || entries.len() >= MAX_TRACKED {
+                return Err(FetchError::InvalidPage);
+            }
+            let entry = self.entries.get(&id).ok_or(FetchError::InvalidPage)?;
+            entries.push(entry.clone());
+            next = if id == self.root { None } else { entry.parent };
+        }
+        if entries.last().is_none_or(|entry| entry.id != self.root) {
+            return Err(FetchError::InvalidPage);
+        }
+        Ok(entries)
+    }
+
+    fn invalid_entry(&self, id: EntryId) -> bool {
+        self.invalidated.contains_key(&id)
+            || self.entries.get(&id).is_some_and(|entry| {
+                self.invalidated.values().any(|path| {
+                    path.as_ref()
+                        .is_some_and(|path| entry.path.starts_with(path))
+                })
+            })
+    }
+
+    /// Keep stale rows visible but prevent their selection until a newer
+    /// revision is installed. Returns false if the browse root is invalid or
+    /// the bounded invalidation set is full; the host must then block actions.
+    pub fn invalidate_identities(&mut self, changes: &[IdentityChange]) -> bool {
+        for change in changes
+            .iter()
+            .filter(|change| change.disappeared || change.replaced)
+        {
+            if !self.invalidated.contains_key(&change.id) && self.invalidated.len() == MAX_TRACKED {
+                return false;
+            }
+            self.invalidated.insert(
+                change.id,
+                self.entries.get(&change.id).map(|entry| entry.path.clone()),
+            );
+        }
+        if !self.invalidated.is_empty() {
+            // Saved identities do not include IDs; an evicted stale item may
+            // otherwise be restored after the barrier is cleared.
+            self.saved_cursor.clear();
+            self.before_search_restoration = None;
+        }
+        if self.invalid_entry(self.root) {
+            return false;
+        }
+        while self.invalid_entry(self.selected) {
+            self.selected = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent)
+                .unwrap_or(self.root);
+        }
+        if self
+            .before_search
+            .as_ref()
+            .is_some_and(|(id, _)| self.invalid_entry(*id))
+        {
+            self.before_search = None;
+        }
+        true
     }
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id)
@@ -266,6 +339,9 @@ impl RemoteTree {
             return Err(FetchError::Stale);
         }
         if root.path != self.root_path || root.kind != EntryKind::Directory {
+            return Err(FetchError::InvalidPage);
+        }
+        if self.invalid_entry(self.root) {
             return Err(FetchError::InvalidPage);
         }
         let same_root = Identity::of(&self.entries[&self.root]).matches(&root);
@@ -308,6 +384,9 @@ impl RemoteTree {
         } else {
             Vec::new()
         };
+        if revision > self.revision {
+            self.invalidated.clear();
+        }
         self.generation = self.generation.wrapping_add(1);
         self.revision = revision;
         self.root = root.id;
@@ -492,6 +571,7 @@ impl RemoteTree {
         } else {
             self.selected = self.root;
         }
+        self.restore_valid_cursor();
         self.complete_navigation(self.root);
         Ok(())
     }
@@ -755,6 +835,7 @@ impl RemoteTree {
                     Some(WindowDirection::After(next));
             }
         }
+        self.restore_valid_cursor();
         self.complete_navigation(request.directory);
         Ok(())
     }
@@ -971,7 +1052,36 @@ impl RemoteTree {
         });
     }
 
+    fn restore_valid_cursor(&mut self) {
+        let mut seen = BTreeSet::new();
+        while self.invalid_entry(self.selected) && seen.insert(self.selected) {
+            self.selected = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent)
+                .unwrap_or(self.root);
+        }
+    }
+
     pub fn action(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
+        if self.invalid_entry(self.root) {
+            return None;
+        }
+        let prior = self.selected;
+        let intent = self.action_inner(action, height);
+        if self.invalid_entry(self.selected) {
+            self.selected = if self.entries.contains_key(&prior) && !self.invalid_entry(prior) {
+                prior
+            } else {
+                self.root
+            };
+            self.fit_viewport(height);
+            return None;
+        }
+        intent
+    }
+
+    fn action_inner(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
         let prior = self.selected;
         self.viewport_height = height.max(1);
         if !self.continuing_page {
