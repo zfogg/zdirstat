@@ -170,6 +170,25 @@ struct IndexedModal {
     help: ShortcutHelp,
 }
 
+fn poll_indexed_modal<R: FrameSource>(
+    modal: &mut IndexedModal,
+    map: Option<&MapApp<'_, R>>,
+) -> (bool, bool) {
+    let matches = map.is_some_and(|map| {
+        map.revision.is_some_and(|revision| {
+            map.snapshot
+                .entry(map.state.browse_root())
+                .is_some_and(|browse| modal.scope.matches(map.snapshot.root(), browse, revision))
+        })
+    });
+    let invalidated = !matches && modal.host.invalidate_scope(&mut modal.input);
+    match modal.host.poll() {
+        super::cleanup_review::IndexedReviewHostEvent::Closed => (true, true),
+        super::cleanup_review::IndexedReviewHostEvent::Redraw => (true, false),
+        _ => (invalidated, false),
+    }
+}
+
 fn indexed_capture_targets(
     selection: &CleanupSelection,
     mode: Option<CleanupMode>,
@@ -2233,25 +2252,10 @@ fn event_loop_inner<R: FrameSource>(
                 dirty = true;
             }
             if let Some(modal) = &mut workspace.indexed_review {
-                let matches = app.as_ref().is_some_and(|map| {
-                    map.revision.is_some_and(|revision| {
-                        map.snapshot
-                            .entry(map.state.browse_root())
-                            .is_some_and(|browse| {
-                                modal.scope.matches(map.snapshot.root(), browse, revision)
-                            })
-                    })
-                });
-                if !matches {
-                    dirty |= modal.host.invalidate_scope(&mut modal.input);
-                }
-                match modal.host.poll() {
-                    super::cleanup_review::IndexedReviewHostEvent::Closed => {
-                        workspace.indexed_review = None;
-                        dirty = true;
-                    }
-                    super::cleanup_review::IndexedReviewHostEvent::Redraw => dirty = true,
-                    _ => {}
+                let (changed, closed) = poll_indexed_modal(modal, app.as_ref());
+                dirty |= changed;
+                if closed {
+                    workspace.indexed_review = None;
                 }
             }
             if let Some(job) = &workspace.edit_refresh

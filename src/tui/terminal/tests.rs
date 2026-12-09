@@ -327,6 +327,60 @@ mod paged_host_races {
     }
 
     #[test]
+    fn terminal_checks_scope_before_accepting_delayed_review_ready() {
+        use std::sync::atomic::Ordering;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        for changed in [false, true] {
+            let mut map = app(source.clone());
+            let scope = crate::file_type::IndexedCaptureScope::new(
+                source.root(),
+                source.root(),
+                Revision(1),
+            )
+            .unwrap();
+            let (host, replies, requests, cancelled) =
+                super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture();
+            let mut modal = IndexedModal {
+                host,
+                scope,
+                input: Input::new(false),
+                help: ShortcutHelp::default(),
+            };
+            replies
+                .send(
+                    super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture_ready(
+                    ),
+                )
+                .unwrap();
+            if changed {
+                map.revision = Some(Revision(2));
+            }
+            let (dirty, closed) = poll_indexed_modal(&mut modal, Some(&map));
+            assert!(dirty);
+            assert!(!closed);
+            assert_eq!(cancelled.load(Ordering::SeqCst), changed);
+            if changed {
+                assert!(
+                    requests.try_recv().is_err(),
+                    "stale Ready must not request a page"
+                );
+                assert!(modal.host.error().unwrap().contains("Index changed"));
+            } else {
+                assert!(matches!(
+                    requests.try_recv().unwrap(),
+                    super::super::super::cleanup_review::IndexedReviewEvent::Page { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn explicit_navigation_refetches_a_frame_received_during_refresh_probe() {
         let old = snapshot(true);
         let next = snapshot(false);

@@ -31,6 +31,31 @@ impl Worker for MixedReviewWorker {
     }
 }
 
+#[cfg(test)]
+struct TerminalTestWorker {
+    requests: std::sync::mpsc::Sender<IndexedReviewEvent>,
+    replies: std::sync::mpsc::Receiver<MixedWorkerReply>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl Worker for TerminalTestWorker {
+    fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
+        self.requests.send(event).map_err(io::Error::other)
+    }
+    fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Signals for the outer terminal loop. Help remains owned by that loop so its
 /// existing modal can retain focus and restore it after dismissal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +78,33 @@ pub struct IndexedReviewHost {
 }
 
 impl IndexedReviewHost {
+    #[cfg(test)]
+    pub(crate) fn terminal_fixture() -> (
+        Self,
+        std::sync::mpsc::Sender<MixedWorkerReply>,
+        std::sync::mpsc::Receiver<IndexedReviewEvent>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (send_reply, replies) = std::sync::mpsc::channel();
+        let (requests, receive_request) = std::sync::mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = TerminalTestWorker {
+            requests,
+            replies,
+            cancelled: cancelled.clone(),
+        };
+        (
+            Self::with_worker(Box::new(worker)),
+            send_reply,
+            receive_request,
+            cancelled,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_fixture_ready() -> MixedWorkerReply {
+        MixedWorkerReply::Ready(Box::new(IndexedCleanupReview::host_fixture()))
+    }
     pub fn new(worker: MixedReviewWorker) -> Self {
         Self::with_worker(Box::new(worker))
     }
