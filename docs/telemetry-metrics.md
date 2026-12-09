@@ -11,7 +11,7 @@ Domain duration histograms include boundaries from 10 Âµs to 60 s, with detail
 | `zdirstat.operation.count`    | Counter   | Unitless | `operation.name`, `operation.outcome`, plus the operation dimensions below |
 | `zdirstat.operation.duration` | Histogram | `s`      | Same dimensions as the operation counter                                   |
 
-Completion outcomes are `success`, `error`, `cancelled` and `deferred`. Application span names prefix the operation with the service name. Operations that fail emit a structured log under the same span with a bounded outcome. A scan that returns an incomplete snapshot can complete successfully and increment `zdirstat.scan.partial` separately.
+Completion outcomes are `success`, `error`, `cancelled` and `deferred`. Application span names use the shared zdirstat namespace, while service names distinguish process modes. Operations that fail emit a structured log under the same span with a bounded outcome. A scan that returns an incomplete snapshot can complete successfully and increment `zdirstat.scan.partial` separately.
 
 | Operation names                                                            | Additional dimensions                         | Emitting callsites                                                                                                        |
 | -------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |

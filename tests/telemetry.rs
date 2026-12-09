@@ -211,7 +211,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         {
             assert_service(&batch.resource);
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cli.command" {
+                if span.name == "zdirstat.cli.command" {
                     let outcome = attribute(&span.attributes, "operation.outcome")
                         .unwrap()
                         .to_owned();
@@ -341,7 +341,7 @@ fn tree_exports_bounded_actions_viewport_search_and_marks() {
     assert!(logs.any(|log| {
         log.event_name == "tui.tree.query.finished"
             && spans.iter().any(|span| {
-                span.name == "zdirstat-tui.tui.tree.query"
+                span.name == "zdirstat.tui.tree.query"
                     && span.trace_id == log.trace_id
                     && span.span_id == log.span_id
                     && attribute(&span.attributes, "tree.action") == Some("search_literal")
@@ -715,19 +715,21 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
             && span.parent_span_id.is_empty()
     }));
     assert!(spans.iter().any(|span| {
-        attribute(&span.attributes, "http.route") == Some("/v1/snapshot")
+        span.name == "zdirstat.http.server.POST /v1/snapshot"
+            && attribute(&span.attributes, "http.route") == Some("/v1/snapshot")
             && span.trace_id == hex::decode(trace_id).unwrap()
             && span.parent_span_id == hex::decode(parent_id).unwrap()
     }));
     assert!(spans.iter().any(|span| {
-        attribute(&span.attributes, "db.system.name") == Some("sqlite")
+        span.name.starts_with("zdirstat.")
+            && attribute(&span.attributes, "db.system.name") == Some("sqlite")
             && span
                 .attributes
                 .iter()
                 .all(|field| field.key != "db.query.text")
     }));
     assert!(spans.iter().any(|span| {
-        span.name == "zdirstat-server.scan"
+        span.name == "zdirstat.scan"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
 }
@@ -834,11 +836,11 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
             .resource_spans
         {
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cleanup.confirmation"
+                if span.name == "zdirstat.cleanup.confirmation"
                     && attribute(&span.attributes, "cleanup.outcome") == Some("rejected")
                 {
                     rejected = Some((span.trace_id, span.span_id));
-                } else if span.name == "zdirstat-cli.cleanup.execute" {
+                } else if span.name == "zdirstat.cleanup.execute" {
                     assert_eq!(
                         attribute(&span.attributes, "cleanup.outcome"),
                         Some("success")

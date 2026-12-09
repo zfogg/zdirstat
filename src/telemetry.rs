@@ -95,6 +95,7 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
         return None;
     }
     let mut config = ApplicationConfig::new(mode.service());
+    config.span_namespace = Some("zdirstat".into());
     config.resources = vec![
         KeyValue::new("service.name", mode.service()),
         KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
@@ -152,14 +153,14 @@ fn state() -> Option<&'static State> {
 }
 
 pub(crate) fn axum_tracer() -> Option<gotel::tracers::axum::Tracer> {
-    gotel::tracers::axum::Tracer::new(process::application()?).ok()
+    gotel::tracers::axum::Tracer::for_application(process::application()?).ok()
 }
 
 pub(crate) fn sqlite<C: Borrow<rusqlite::Connection>>(
     connection: C,
 ) -> Option<gotel::tracers::rusqlite::Connection<C>> {
     use gotel::tracers::{SqlPolicy, rusqlite::Connection};
-    Connection::new(connection, process::application()?, "zdirstat", "index")
+    Connection::for_application(connection, process::application()?, "index")
         .ok()
         .map(|tracer| {
             tracer.with_policy(SqlPolicy {

@@ -13,7 +13,7 @@ fn traced<T, E>(
 ) -> Result<T, E> {
     if let Some(app) = process::application() {
         if TRACER.get().is_none()
-            && let Ok(tracer) = app.database("zdirstat", Dialect::Sqlite, "index")
+            && let Ok(tracer) = app.application_database(Dialect::Sqlite, "index")
         {
             let _ = TRACER.set(tracer);
         }
