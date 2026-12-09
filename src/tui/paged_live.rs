@@ -62,7 +62,7 @@ struct IssueFragment {
 }
 
 fn valid_fragment_length(length: u64) -> bool {
-    (64 * 1024 + 1..=32 * 1024 * 1024).contains(&length)
+    (64 * 1024 + 1..32 * 1024 * 1024).contains(&length)
 }
 
 impl IssueFragment {
@@ -123,7 +123,8 @@ mod semantic_fragment_tests {
     fn fragment_length_matches_writer_and_protocol_boundaries() {
         assert!(!valid_fragment_length(64 * 1024));
         assert!(valid_fragment_length(64 * 1024 + 1));
-        assert!(valid_fragment_length(32 * 1024 * 1024));
+        assert!(valid_fragment_length(32 * 1024 * 1024 - 1));
+        assert!(!valid_fragment_length(32 * 1024 * 1024));
         assert!(!valid_fragment_length(32 * 1024 * 1024 + 1));
     }
 }
