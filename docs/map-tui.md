@@ -30,6 +30,8 @@ Press **/** to open search for the indexed root. Press **Enter** on a result to 
 
 **Space** flags paths from the map, tree, search, and candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem reviews are previews. Open a local scan of the same directory to execute local filesystem cleanup. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed. Docker removal uses the selected Docker context and the permanent confirmation phrase.
 
+The map's Selection section counts explicit path marks across directories and shows their combined bytes in the map's current metric. Marked directories contribute their subtree totals. Nested marks add no extra bytes, and hard links use the same attributed bytes as the treemap. A partial total has a `+` suffix in the narrow layout. Marks with no usable size evidence report unavailable.
+
 ## Filesystem tree
 
 Press **F2** to show or hide the tree above the map. **Tab** and **Shift+Tab** switch focus between visible panes. In Vim mode, **Ctrl+W** followed by **h/j/k/l** moves focus in that direction. Each browse root keeps its tree cursor, expansion, sort, search, and scroll position.

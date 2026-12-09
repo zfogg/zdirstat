@@ -10,6 +10,7 @@ mod map_input;
 pub mod panels;
 mod renderer;
 mod search;
+mod selection;
 mod state;
 mod terminal;
 pub mod tree;

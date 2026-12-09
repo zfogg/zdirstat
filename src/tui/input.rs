@@ -24,6 +24,8 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    CleanupProgress,
+    CleanupApplying,
     CleanupResults,
     Entries,
     Details,
@@ -339,6 +341,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Global, REVIEW_MODES),
         ],
+        CleanupProgress | CleanupApplying => &[],
         CleanupResults => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
@@ -403,10 +406,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         ],
         Editor(_) => &[(Group::Editor, EDITOR)],
     };
-    let global = if context == Editor(Mode::Insert) {
-        &[TOGGLE_HELP, LEAVE_INSERT][..]
-    } else {
-        GLOBAL
+    let global = match context {
+        Editor(Mode::Insert) => &[TOGGLE_HELP, LEAVE_INSERT][..],
+        CleanupApplying => &[TOGGLE_HELP][..],
+        _ => GLOBAL,
     };
     std::iter::once((Group::Global, global))
         .chain(groups.iter().copied())

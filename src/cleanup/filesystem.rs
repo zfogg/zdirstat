@@ -51,6 +51,10 @@ impl FilesystemMark {
         &self.path
     }
 
+    pub(crate) fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
     /// Find the same entry in a later revision without rebinding a stale mark.
     pub fn resolve<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a Entry> {
         if !self.in_scope(snapshot) {

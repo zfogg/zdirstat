@@ -64,6 +64,10 @@ enum CleanupUpdate {
 }
 
 impl TreeHost {
+    pub(super) fn selection(&self) -> &CleanupSelection {
+        &self.marks
+    }
+
     pub(super) fn cleanup_pending(&self) -> bool {
         self.pending.is_some()
     }

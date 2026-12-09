@@ -19,11 +19,13 @@ use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
     input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
+    selection::SelectionSummary,
     tree::TreeWidget,
     tree_host::TreeHost,
     types::{TypePaint, TypePanel},
 };
 use crate::{
+    cleanup::CleanupSelection,
     file_type::{FileTypeIndex, SuffixRules},
     index::Revision,
     map::{
@@ -59,6 +61,7 @@ pub struct MapApp<'a, R> {
     types_dirty: bool,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
+    selection_summary: Option<SelectionSummary>,
 }
 
 pub(super) enum MapSnapshot<'a> {
@@ -145,6 +148,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             types_dirty: true,
             flags: HashSet::new(),
             flags_dirty: true,
+            selection_summary: None,
         }
     }
 
@@ -233,6 +237,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 _ => None,
             })
             .and_then(|id| self.snapshot.entry(id))
+    }
+
+    pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
+        self.flags = super::cleanup::flagged_ids(selection, &self.snapshot);
+        self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
+        self.flags_dirty = false;
     }
 
     pub(super) fn prepare_types(&mut self) {
@@ -440,6 +450,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         self.update_details();
         let (path, info) = self.details();
+        let summary = if self.input.workspace_available() {
+            self.selection_summary
+        } else {
+            let selection = self.tree.selection();
+            let resolved: HashSet<_> = self.tree.marked_ids.iter().copied().collect();
+            SelectionSummary::new(&self.snapshot, selection, &resolved)
+        };
         let selected = if self
             .active_entry()
             .is_some_and(|entry| self.flags.contains(&entry.id))
@@ -605,9 +622,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     (regions.details, regions.details.height)
                 };
                 let body = Rect::new(details.x, details.y, details.width, height);
+                let height = if let Some(summary) = summary {
+                    Self::draw_selection(
+                        buf,
+                        body,
+                        regions.body,
+                        summary,
+                        self.area_metric(),
+                        colors,
+                    )
+                } else {
+                    body.height
+                };
                 Paragraph::new(info.join("\n"))
                     .style(colors.panel)
-                    .render(body, buf);
+                    .render(Rect { height, ..body }, buf);
+            } else if let Some(summary) = summary
+                && area.height >= 5
+            {
+                // Leave the map cells and pointer regions intact when narrow
+                // upper panels consume the space available for map details.
+                text(
+                    buf,
+                    row(area, 3),
+                    summary.compact(self.area_metric()),
+                    colors.panel,
+                );
             }
         }
         let accent = match self.options.theme {
@@ -645,6 +685,54 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .draw(help_area, buf, colors.panel, &self.input, context);
         self.painted = painted;
         Ok(())
+    }
+
+    fn draw_selection(
+        buf: &mut Buffer,
+        details: Rect,
+        body: Rect,
+        summary: SelectionSummary,
+        metric: ByteMetric,
+        colors: Colors,
+    ) -> u16 {
+        if details.height == 0 {
+            return 0;
+        }
+        if details.x > body.x && details.height >= 5 {
+            let unresolved = summary.unresolved();
+            let offset = details.height - 3 - u16::from(unresolved.is_some());
+            text(
+                buf,
+                row(details, offset),
+                "Selection",
+                colors.panel.add_modifier(Modifier::BOLD),
+            );
+            text(
+                buf,
+                row(details, offset + 1),
+                summary.counts(),
+                colors.panel,
+            );
+            text(
+                buf,
+                row(details, offset + 2),
+                summary.size(metric, false),
+                colors.panel,
+            );
+            if let Some(unresolved) = unresolved {
+                text(buf, row(details, offset + 3), unresolved, colors.panel);
+            }
+            offset
+        } else {
+            let offset = details.height - 1;
+            text(
+                buf,
+                row(details, offset),
+                summary.compact(metric),
+                colors.panel,
+            );
+            offset
+        }
     }
 
     fn draw_breadcrumbs(

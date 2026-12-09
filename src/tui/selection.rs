@@ -1,0 +1,279 @@
+use std::collections::HashSet;
+
+use crate::{
+    accounting::{incomplete, sum},
+    cleanup::CleanupSelection,
+    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct SelectionSummary {
+    files: usize,
+    directories: usize,
+    other: usize,
+    unresolved: usize,
+    sizes: ByteSizes,
+}
+
+impl SelectionSummary {
+    pub fn new(
+        snapshot: &Snapshot,
+        selection: &CleanupSelection,
+        resolved: &HashSet<EntryId>,
+    ) -> Option<Self> {
+        let marks = selection.filesystem();
+        if marks.is_empty() {
+            return None;
+        }
+        let files = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::File)
+            .count();
+        let directories = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::Directory)
+            .count();
+        let unresolved = marks.len().saturating_sub(resolved.len());
+        // Snapshot subtree totals already account for hard links. Summing only
+        // the outermost marked paths gives the same accounting over their union.
+        let sizes = resolved
+            .iter()
+            .filter_map(|id| snapshot.entry(*id))
+            .filter(|entry| {
+                !std::iter::successors(entry.parent, |id| snapshot.entry(*id)?.parent)
+                    .any(|id| resolved.contains(&id))
+            })
+            .map(|entry| {
+                if entry.stale || entry.coverage != Coverage::Complete {
+                    incomplete(entry.subtree_bytes)
+                } else {
+                    entry.subtree_bytes
+                }
+            })
+            .reduce(|left, right| ByteSizes {
+                apparent: sum(left.apparent, right.apparent),
+                allocated: sum(left.allocated, right.allocated),
+            })
+            .unwrap_or(ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            });
+        let sizes = if unresolved == 0 {
+            sizes
+        } else {
+            incomplete(sizes)
+        };
+        Some(Self {
+            files,
+            directories,
+            other: marks.len() - files - directories,
+            unresolved,
+            sizes,
+        })
+    }
+
+    pub fn counts(self) -> String {
+        let others = if self.other > 0 {
+            format!(" | {} other", self.other)
+        } else {
+            String::new()
+        };
+        format!("{} files | {} dirs{others}", self.files, self.directories)
+    }
+
+    pub fn size(self, metric: ByteMetric, compact: bool) -> String {
+        let (short, long) = match metric {
+            ByteMetric::Apparent => ("App", "Apparent"),
+            ByteMetric::Allocated => ("Alloc", "Allocated"),
+        };
+        let metric_label = if compact { short } else { long };
+        match self.sizes.get(metric) {
+            Bytes::Known(bytes) => format!("{metric_label} {bytes} B"),
+            Bytes::Partial(bytes) if compact => format!("{metric_label} {bytes} B+"),
+            Bytes::Partial(bytes) => format!("{metric_label} {bytes} B (partial)"),
+            Bytes::Unknown => format!("{metric_label} unavailable"),
+        }
+    }
+
+    pub fn unresolved(self) -> Option<String> {
+        (self.unresolved > 0).then(|| format!("{} unresolved", self.unresolved))
+    }
+
+    pub fn compact(self, metric: ByteMetric) -> String {
+        let other = if self.other > 0 {
+            format!(" {} other", self.other)
+        } else {
+            String::new()
+        };
+        format!(
+            "Selection {}f {}d{other} | {}",
+            self.files,
+            self.directories,
+            self.size(metric, true)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::{fs, ops::ControlFlow, sync::Arc};
+
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+    use crate::{
+        map::TileId,
+        palette::{ColorDepth, TerminalPalette, Theme},
+        scan::NativeSnapshotProvider,
+        snapshot::ByteAttribution,
+        tui::{
+            MapApp, Options, Outcome, TerminalMapSource,
+            cleanup::toggle_path,
+            input::{Action, Context},
+        },
+    };
+
+    fn render(app: &mut MapApp<'_, TerminalMapSource>, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, 2.0).unwrap())
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn mark(app: &mut MapApp<'_, TerminalMapSource>, selection: &mut CleanupSelection) {
+        let key = if app.input.key_label(Context::Map, Action::ToggleMark) == "Tab" {
+            KeyCode::Tab
+        } else {
+            KeyCode::Char(' ')
+        };
+        let outcome = app
+            .event(
+                Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                Rect::new(0, 0, 120, 40),
+                2.0,
+            )
+            .unwrap();
+        assert_eq!(outcome, Outcome::Flag);
+        let entry = app.active_entry().unwrap();
+        toggle_path(selection, &app.snapshot, entry.id, vec![]);
+        app.sync_selection(selection);
+    }
+
+    #[test]
+    fn marks_show_the_union_in_wide_and_narrow_details_across_navigation_and_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let folder_path = root.join("a-marked");
+        let other_path = root.join("z-elsewhere");
+        fs::create_dir(&folder_path).unwrap();
+        fs::create_dir(&other_path).unwrap();
+        let child_path = folder_path.join("file");
+        fs::write(&child_path, b"12345").unwrap();
+        let alias_path = other_path.join("alias");
+        fs::hard_link(&child_path, &alias_path).unwrap();
+        let scanner = NativeSnapshotProvider;
+        let snapshot = Arc::new(
+            scanner
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let at =
+            |path: &std::path::Path| snapshot.entries().find(|entry| entry.path == path).unwrap();
+        let (folder, child, alias) = (at(&folder_path), at(&child_path), at(&alias_path));
+        assert_eq!(alias.subtree_bytes.apparent, Bytes::Known(0));
+        let Bytes::Known(folder_size) = folder.subtree_bytes.apparent else {
+            panic!("marked subtree has usable sizes")
+        };
+        let options = Options {
+            metric: ByteMetric::Apparent,
+            ..Options::default()
+        };
+        let renderer = TerminalMapSource::new(TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::Monochrome,
+        });
+        let mut app = MapApp::shared(snapshot.clone(), options, renderer);
+        app.input.set_workspace_available(true, true);
+        let mut selection = CleanupSelection::default();
+        app.select(TileId::Entry(folder.id));
+        mark(&mut app, &mut selection);
+        for id in [child.id, alias.id] {
+            app.jump(id);
+            mark(&mut app, &mut selection);
+        }
+        assert_eq!(app.state().root(), at(&other_path).id);
+        let wide = render(&mut app, 120, 40);
+        assert!(
+            wide.contains("Selection") && wide.contains("2 files | 1 dirs"),
+            "{wide}"
+        );
+        assert!(
+            wide.contains(&format!("Apparent {folder_size} B")),
+            "{wide}"
+        );
+        let narrow = render(&mut app, 40, 12);
+        assert!(narrow.contains("Selection 2f 1d | App"), "{narrow}");
+
+        fs::write(&child_path, b"12345678").unwrap();
+        let refreshed = scanner
+            .scan(&root, Some(&snapshot), |_| ControlFlow::Continue(()))
+            .unwrap();
+        app.replace_snapshot(Arc::new(refreshed));
+        app.sync_selection(&selection);
+        let wide = render(&mut app, 120, 40);
+        assert!(
+            wide.contains(&format!("Apparent {} B", folder_size + 3)),
+            "{wide}"
+        );
+        for id in [alias.id, child.id] {
+            app.jump(id);
+            mark(&mut app, &mut selection);
+        }
+        app.jump(snapshot.root().id);
+        app.select(TileId::Entry(folder.id));
+        mark(&mut app, &mut selection);
+        assert!(selection.filesystem().is_empty());
+        assert!(!render(&mut app, 120, 40).contains("Selection"));
+
+        let mut marked = CleanupSelection::default();
+        toggle_path(&mut marked, &snapshot, child.id, vec![]);
+        let mut entries: Vec<_> = snapshot.entries().cloned().collect();
+        let unmeasured = entries
+            .iter_mut()
+            .find(|entry| entry.id == child.id)
+            .unwrap();
+        unmeasured.subtree_bytes.apparent = Bytes::Unknown;
+        let partial = Snapshot::new(
+            snapshot.root().id,
+            entries,
+            snapshot.times(),
+            ByteAttribution::OncePerObject,
+            vec![],
+        )
+        .unwrap();
+        let resolved = HashSet::from([child.id]);
+        let summary = SelectionSummary::new(&partial, &marked, &resolved).unwrap();
+        assert_eq!(
+            summary.size(ByteMetric::Apparent, false),
+            "Apparent unavailable"
+        );
+        let mut mixed = marked;
+        toggle_path(&mut mixed, &snapshot, alias.id, vec![]);
+        let summary = SelectionSummary::new(&snapshot, &mixed, &resolved).unwrap();
+        assert_eq!(
+            summary.size(ByteMetric::Apparent, false),
+            "Apparent 5 B (partial)"
+        );
+        assert_eq!(summary.unresolved().as_deref(), Some("1 unresolved"));
+    }
+}

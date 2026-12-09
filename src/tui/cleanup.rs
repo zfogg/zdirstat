@@ -639,13 +639,21 @@ impl Review {
         matches!(self.state, ReviewState::Executing(_))
     }
 
+    fn context(&self) -> Context {
+        match &self.state {
+            ReviewState::Planning(_) => Context::CleanupProgress,
+            ReviewState::Executing(_) => Context::CleanupApplying,
+            ReviewState::Ready => self
+                .view
+                .as_ref()
+                .map_or(Context::CleanupReview, |view| view.context()),
+        }
+    }
+
     pub fn event(&mut self, event: &Event) -> io::Result<Outcome> {
         use super::cleanup_review::ReviewEvent;
 
-        let context = self
-            .view
-            .as_ref()
-            .map_or(Context::CleanupReview, |view| view.context());
+        let context = self.context();
         if let Some(outcome) = self.help.event(&mut self.input, event, context) {
             return Ok(outcome);
         }
@@ -720,10 +728,7 @@ impl Review {
             return;
         }
         let panel = palette.ratatui(StyleRole::Panel);
-        let context = self
-            .view
-            .as_ref()
-            .map_or(Context::CleanupReview, |view| view.context());
+        let context = self.context();
         let review_area = if let Some(revision) = self.revision {
             frame.render_widget(
                 Paragraph::new(format!("Reviewed index revision {}", revision.0)).style(panel),

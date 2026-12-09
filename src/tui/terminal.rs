@@ -19,7 +19,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, MapState, Options, Outcome, TerminalMapSource,
-    cleanup::{Candidates, Review, flagged_ids, toggle_path},
+    cleanup::{Candidates, Review, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
     input::{Action, Context, Input, ShortcutHelp},
@@ -546,8 +546,7 @@ fn event_loop<R: FrameSource>(
                 if let Some(map) = &mut app
                     && (workspace.flags_changed || map.flags_dirty)
                 {
-                    map.flags = flagged_ids(&workspace.selection, &map.snapshot);
-                    map.flags_dirty = false;
+                    map.sync_selection(&workspace.selection);
                 }
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
