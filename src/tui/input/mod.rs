@@ -289,6 +289,7 @@ const CLEANUP_PREVIEW: &[Binding] = &[
     binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
 ];
 const INDEXED_REVIEW: &[Binding] = &[
+    binding!(FocusNext, "Switch filesystem / Docker", "Tab" => [key(Tab)]),
     binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
     binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
     binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
@@ -296,6 +297,7 @@ const INDEXED_REVIEW: &[Binding] = &[
     binding!(Parent, "Return to targets", "Backspace" => [key(KeyCode::Backspace)]),
 ];
 const INDEXED_RESULTS: &[Binding] = &[
+    binding!(FocusNext, "Switch filesystem / Docker", "Tab" => [key(Tab)]),
     binding!(Details, "Inspect selected names", "i / Enter" => [key(Char('i')), key(Enter)]),
     binding!(Parent, "Return to results", "Backspace" => [key(KeyCode::Backspace)]),
 ];

@@ -1,6 +1,7 @@
 //! Shared selection, review and execution for native files and Docker.
 
 mod filesystem;
+mod indexed_docker;
 mod indexed_evidence;
 mod instrumentation;
 
@@ -15,6 +16,10 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
+pub use indexed_docker::{
+    ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
+    MixedDockerState, MixedIndexedResults, MixedIndexedReview,
+};
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
     IndexedEvidence, IndexedEvidenceError, IndexedMarks, IndexedNameState, IndexedReview,

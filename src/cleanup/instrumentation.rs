@@ -31,6 +31,28 @@ fn mode_label(mode: CleanupMode) -> KeyValue {
     )
 }
 
+pub(super) fn indexed_docker_target(mode: CleanupMode, outcome: &CleanupOutcome) {
+    if !telemetry::enabled() {
+        return;
+    }
+    let label = match outcome {
+        CleanupOutcome::Trashed => "trashed",
+        CleanupOutcome::Removed => "removed",
+        CleanupOutcome::Gone => "gone",
+        CleanupOutcome::Changed(_) => "changed",
+        CleanupOutcome::Blocked(_) => "blocked",
+        CleanupOutcome::Failed(_) => "failed",
+    };
+    TARGET_COUNT.add(
+        1,
+        &[
+            mode_label(mode),
+            KeyValue::new("cleanup.target.kind", "docker"),
+            KeyValue::new("cleanup.outcome", label),
+        ],
+    );
+}
+
 pub(super) fn plan(mode: CleanupMode, run: impl FnOnce() -> CleanupPlan) -> CleanupPlan {
     if !telemetry::enabled() {
         return run();
