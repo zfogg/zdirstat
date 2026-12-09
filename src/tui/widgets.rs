@@ -92,6 +92,7 @@ pub struct MapApp<'a, R> {
     pub(super) remote_types: bool,
     pub(super) remote_types_ready: bool,
     pub(super) remote_types_message: Option<String>,
+    pub(super) ranked_navigation: Option<super::types::RankedTypeNavigation>,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -202,6 +203,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             remote_types: false,
             remote_types_ready: false,
             remote_types_message: None,
+            ranked_navigation: None,
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -478,7 +480,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.indexed_page = true;
     }
 
-    pub(super) fn install_remote_types(&mut self, index: FileTypeIndex) -> bool {
+    pub(super) fn install_remote_types_for_navigation(
+        &mut self,
+        index: FileTypeIndex,
+        navigation: Option<&super::types::RankedTypeNavigation>,
+    ) -> bool {
         let scope = index.scope();
         let root = self.state.browse_root();
         let Some(browse) = self.snapshot.entry(root) else {
@@ -497,7 +503,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         let metric = effective_metric(browse, self.options.metric);
         if let Some(panel) = &mut self.types {
-            panel.replace_index(index, metric);
+            if let Some(navigation) = navigation.filter(|_| index.is_ranked()) {
+                panel.replace_ranked_index(index, metric, navigation);
+            } else {
+                panel.replace_index(index, metric);
+            }
         } else {
             self.types = Some(TypePanel::new(index, metric));
         }

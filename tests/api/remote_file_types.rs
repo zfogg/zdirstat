@@ -4,7 +4,10 @@ use zdirstat::{
     api::{TypeMembers, TypeMembersRequest, TypeSummaryRequest},
     file_type::{FileTypeIndex, RemoteTypeError, SuffixRules, TypeSort},
     snapshot::{ByteMetric, Coverage},
-    tui::{input::Action, types::TypePanel},
+    tui::{
+        input::Action,
+        types::{RankedTypeNavigation, RankedTypePage, TypeIntent, TypePanel},
+    },
 };
 
 use super::*;
@@ -404,6 +407,54 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
 
     let expected = TypeKey::Extension("type0000".into());
     let mut panel = TypePanel::new(first.index, ByteMetric::Apparent);
+    let visible = Rect::new(0, 0, 40, 10);
+    let oversized = Rect::new(0, 0, 40, 140);
+    let navigation =
+        |page, preferred| TypeIntent::RankedWindow(RankedTypeNavigation { page, preferred });
+    assert_eq!(
+        panel.action(Action::PageUp, false, visible),
+        navigation(RankedTypePage::Previous, None)
+    );
+    assert_eq!(
+        panel.action(Action::PageDown, false, oversized),
+        navigation(RankedTypePage::Next, None)
+    );
+    assert_eq!(
+        panel.action(Action::First, false, visible),
+        navigation(RankedTypePage::First, None)
+    );
+    assert_eq!(
+        panel.action(Action::Last, false, visible),
+        navigation(RankedTypePage::Last, None)
+    );
+    assert!(matches!(
+        panel.action(Action::PageDown, false, visible),
+        TypeIntent::HighlightType(_)
+    ));
+    let selected = panel.selected().cloned();
+    assert_eq!(
+        panel.action(Action::SortPane, false, visible),
+        navigation(RankedTypePage::First, selected.clone())
+    );
+    panel.replace_ranked_index(
+        previous.index,
+        ByteMetric::Apparent,
+        &RankedTypeNavigation {
+            page: RankedTypePage::First,
+            preferred: selected.clone(),
+        },
+    );
+    assert_eq!(panel.selected(), selected.as_ref());
+    panel.action(Action::Filter, false, visible);
+    assert!(panel.paste(".type0000"));
+    assert_eq!(
+        panel.action(Action::Activate, false, visible),
+        navigation(RankedTypePage::First, selected.clone())
+    );
+    assert_eq!(
+        panel.action(Action::ClearQuery, false, visible),
+        navigation(RankedTypePage::First, selected)
+    );
     mark(&mut panel, ".type0000");
     let last = session
         .rank(
@@ -491,14 +542,77 @@ async fn ranked_types_page_exhaustive_scope_and_keep_off_window_marks() {
         review.members[0].indexed.entry.path,
         root.join("file.type0000")
     );
+    let preferred = TypeKey::Extension("type1100".into());
+    assert_eq!(keys(&window.index).last(), Some(&preferred));
+    fs::remove_file(root.join("file.type0000")).unwrap();
+    let (new_source, newer) = scan();
+    let request = |search: &str| RankedTypeRequest {
+        source: new_source.clone(),
+        browse: new_source.clone(),
+        watermark: newer,
+        spec: TypeRankSpec {
+            search: search.into(),
+            limit: 256,
+            ..base.clone()
+        },
+    };
+    let generation = worker.request_window_preserving_focus(request(""), preferred.clone());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    let RankedTypeOutcome::Window(Ok(window)) = event.outcome else {
+        panic!("expected the window containing the preserved selection");
+    };
+    assert_eq!(window.index.scope().revision, Some(newer));
+    assert_eq!(keys(&window.index), std::slice::from_ref(&preferred));
+    assert_eq!(
+        window.previous.as_ref(),
+        Some(&zdirstat::api::TypeKey::Extension("type1100".into()))
+    );
+    assert!(window.next.is_none());
+
+    worker.request_window_preserving_focus(request(""), expected.clone());
+    let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome else {
+        panic!("expected the first window after the selected cohort disappeared");
+    };
+    assert_eq!(keys(&window.index).len(), 256);
+    assert_eq!(
+        keys(&window.index).first(),
+        Some(&TypeKey::Extension("pdf".into()))
+    );
+    assert!(window.previous.is_none() && window.next.is_some());
+
+    for (search, preferred, expected) in [
+        (
+            "APPLICATION/PDF",
+            preferred,
+            vec![TypeKey::Extension("pdf".into())],
+        ),
+        (
+            "type0001",
+            TypeKey::Extension("type0001".into()),
+            vec![TypeKey::Extension("type0001".into())],
+        ),
+        (
+            "no matching cohort",
+            TypeKey::Extension("type0001".into()),
+            Vec::new(),
+        ),
+    ] {
+        worker.request_window_preserving_focus(request(search), preferred);
+        let RankedTypeOutcome::Window(Ok(window)) = ranked_worker_result(&worker).await.outcome
+        else {
+            panic!("expected a complete window for the current search");
+        };
+        assert_eq!(keys(&window.index), expected);
+        assert!(window.previous.is_none() && window.next.is_none());
+    }
+
     let closed_generation = worker.close();
     let event = ranked_worker_result(&worker).await;
     assert_eq!(event.generation, closed_generation);
     assert!(matches!(event.outcome, RankedTypeOutcome::Closed(Ok(()))));
     drop(worker);
 
-    fs::remove_file(root.join("file.type0000")).unwrap();
-    let (new_source, newer) = scan();
     assert!(matches!(
         session.rank(&client, base.clone()).await,
         Err(RemoteTypeError::Changed)
@@ -608,6 +722,156 @@ async fn ranked_worker_result(
 }
 
 #[tokio::test]
+async fn ranked_worker_reopens_the_same_revision_after_a_session_expires() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::{
+        api::{AgeBuckets, TypeClosed, TypeRankStart, TypeRankToken, TypeSession},
+        file_type::{RankedTypeOutcome, RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{
+            BuiltTypes, RankedTypes, TypeBuildPage, TypeRankPage, TypeRankSort, TypeRankSpec,
+        },
+        snapshot::Bytes,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("empty");
+    fs::create_dir(&root).unwrap();
+    let index = Index::open(temp.path().join("expiry.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap().unwrap();
+    let read = index.read().unwrap();
+    let watermark = read.watermark();
+    let directory = read.by_path(&root, &root).unwrap().unwrap();
+    let source = directory.entry.clone();
+    let age = |metric| AgeBuckets {
+        metric,
+        total: Bytes::Known(0),
+        coverage: Coverage::Complete,
+        recent: 0,
+        middle: 0,
+        old: 0,
+        unknown_mtime: 0,
+        other: 0,
+        files_with_incomplete_sizes: 0,
+        unattributed: 0,
+    };
+    let page = TypeBuildPage {
+        watermark,
+        next: None,
+        complete: true,
+        summary: Some(BuiltTypes {
+            watermark,
+            directory,
+            reference_at: std::time::SystemTime::UNIX_EPOCH,
+            files: 0,
+            apparent_age: age(ByteMetric::Apparent),
+            allocated_age: age(ByteMetric::Allocated),
+        }),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post({
+                let starts = starts.clone();
+                move || {
+                    let id = starts.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        Json(TypeSession {
+                            session: id.to_string(),
+                            watermark,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post(move || {
+                let page = page.clone();
+                async move { Json(page) }
+            }),
+        )
+        .route(
+            "/v1/type-session/rank-start",
+            post(move |Json(request): Json<TypeRankStart>| async move {
+                if request.session == "0" {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "code": "missing_type_session", "message": "expired"
+                        })),
+                    )
+                        .into_response();
+                }
+                assert_eq!(request.session, "1");
+                Json(TypeRankToken {
+                    watermark,
+                    token: 1,
+                })
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/type-session/rank",
+            post(move || async move {
+                Json(TypeRankPage {
+                    watermark,
+                    next_offset: None,
+                    result: Some(RankedTypes {
+                        cohorts: Vec::new(),
+                        previous: None,
+                        next: None,
+                    }),
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post(move || async move {
+                Json(TypeClosed {
+                    watermark,
+                    closed: true,
+                })
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    let mut worker = RankedTypeWorker::start(client).unwrap();
+    let request = || RankedTypeRequest {
+        source: source.clone(),
+        browse: source.clone(),
+        watermark,
+        spec: TypeRankSpec {
+            metric: ByteMetric::Apparent,
+            sort: TypeRankSort::Type,
+            search: String::new(),
+            after: None,
+            before: None,
+            last: false,
+            limit: 256,
+        },
+    };
+    worker.request_window(request());
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Window(Err(RemoteTypeError::SessionUnavailable))
+    ));
+    let generation = worker.request_window(request());
+    let event = ranked_worker_result(&worker).await;
+    assert_eq!(event.generation, generation);
+    assert!(matches!(event.outcome, RankedTypeOutcome::Window(Ok(_))));
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    worker.close();
+    assert!(matches!(
+        ranked_worker_result(&worker).await.outcome,
+        RankedTypeOutcome::Closed(Ok(()))
+    ));
+    server.abort();
+}
+
+#[tokio::test]
 async fn ranked_worker_supersedes_build_and_closes_before_runtime_drop() {
     use tokio::sync::Notify;
     use zdirstat::{
@@ -698,5 +962,106 @@ async fn ranked_worker_supersedes_build_and_closes_before_runtime_drop() {
         .await
         .unwrap();
     tokio::time::timeout(WAIT, closed.notified()).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn ranked_worker_shutdown_does_not_block_on_a_stalled_close() {
+    use tokio::sync::Notify;
+    use zdirstat::{
+        api::{TypeBuildRequest, TypeClosed, TypeSession, TypeSessionRef},
+        file_type::{RankedTypeRequest, RankedTypeWorker},
+        index::type_stage::{TypeBuildPage, TypeRankSort, TypeRankSpec},
+        scan::NativeSnapshotProvider,
+        snapshot::LocalSnapshotProvider,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = NativeSnapshotProvider
+        .open(temp.path())
+        .unwrap()
+        .root()
+        .clone();
+    let watermark = Revision(7);
+    let entered = Arc::new(Notify::new());
+    let closing = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/v1/type-session/start",
+            post(move || async move {
+                Json(TypeSession {
+                    session: "stalled-close".into(),
+                    watermark,
+                })
+            }),
+        )
+        .route(
+            "/v1/type-session/build",
+            post({
+                let entered = entered.clone();
+                move |Json(request): Json<TypeBuildRequest>| async move {
+                    assert_eq!(request.session, "stalled-close");
+                    entered.notify_one();
+                    std::future::pending::<Json<TypeBuildPage>>().await
+                }
+            }),
+        )
+        .route(
+            "/v1/type-session/close",
+            post({
+                let closing = closing.clone();
+                move |Json(request): Json<TypeSessionRef>| async move {
+                    assert_eq!(request.session, "stalled-close");
+                    closing.notify_one();
+                    std::future::pending::<Json<TypeClosed>>().await
+                }
+            }),
+        );
+    let (client, server) = fixture_routes(router).await;
+    for handoff in [false, true] {
+        let mut worker = RankedTypeWorker::start(client.clone()).unwrap();
+        worker.request_window(RankedTypeRequest {
+            source: source.clone(),
+            browse: source.clone(),
+            watermark,
+            spec: TypeRankSpec {
+                metric: ByteMetric::Apparent,
+                sort: TypeRankSort::Size,
+                search: String::new(),
+                after: None,
+                before: None,
+                last: false,
+                limit: 128,
+            },
+        });
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .unwrap();
+
+        if handoff {
+            let stopping = tokio::task::spawn_blocking(move || worker.shutdown());
+            let join = tokio::time::timeout(Duration::from_millis(750), stopping)
+                .await
+                .expect("shutdown handoff must not wait for the network")
+                .unwrap();
+            tokio::time::timeout(WAIT, closing.notified())
+                .await
+                .unwrap();
+            let completion = tokio::task::spawn_blocking(move || join.join().unwrap());
+            tokio::time::timeout(Duration::from_secs(4), completion)
+                .await
+                .expect("the worker runtime must exit despite a stalled close")
+                .unwrap();
+        } else {
+            let dropping = tokio::task::spawn_blocking(move || drop(worker));
+            tokio::time::timeout(Duration::from_millis(750), dropping)
+                .await
+                .expect("dropping a pane worker must not block its caller")
+                .unwrap();
+            tokio::time::timeout(WAIT, closing.notified())
+                .await
+                .unwrap();
+        }
+    }
     server.abort();
 }
