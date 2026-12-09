@@ -206,6 +206,22 @@ impl Drop for TreeSearchJob {
 }
 
 impl Workspace {
+    fn file_target<R: FrameSource>(&self, map: &MapApp<'_, R>) -> Option<FileTarget> {
+        let entry = map.active_entry()?;
+        if map.panels.focus() == super::panels::Pane::Tree
+            && let Some(tree) = &map.remote_tree
+        {
+            if Some(tree.revision()) != map.revision {
+                return None;
+            }
+            FileTarget::from_indexed(map.snapshot.root(), entry, |id| {
+                tree.entry(id).or_else(|| map.snapshot.entry(id))
+            })
+        } else {
+            FileTarget::from_snapshot(&map.snapshot, entry.id)
+        }
+    }
+
     fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
         self.local
             || self.local_file_root.as_deref().is_some_and(|root| {
@@ -228,10 +244,7 @@ impl Workspace {
             );
             return Ok(());
         }
-        let Some(target) = map
-            .active_entry()
-            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
-        else {
+        let Some(target) = self.file_target(map) else {
             self.file_message = Some("Choose a local regular file to edit".into());
             return Ok(());
         };
@@ -290,10 +303,7 @@ impl Workspace {
             );
             return Ok(());
         }
-        let Some(target) = map
-            .active_entry()
-            .and_then(|entry| FileTarget::from_snapshot(&map.snapshot, entry.id))
-        else {
+        let Some(target) = self.file_target(map) else {
             self.file_message = Some("Select a verified local file or directory to open".into());
             return Ok(());
         };

@@ -19,8 +19,20 @@ impl FileTarget {
     pub(super) fn from_snapshot(snapshot: &Snapshot, id: EntryId) -> Option<Self> {
         let entry = snapshot.entry(id)?;
         let root = snapshot.root();
-        if snapshot.archive().is_some()
-            || !matches!(entry.kind, EntryKind::File | EntryKind::Directory)
+        if snapshot.archive().is_some() {
+            return None;
+        }
+        Self::from_indexed(root, entry, |id| snapshot.entry(id))
+    }
+
+    /// Build from one pinned index generation; native identity checks still
+    /// run before any editor or desktop handoff.
+    pub(super) fn from_indexed<'a>(
+        root: &'a Entry,
+        entry: &'a Entry,
+        lookup: impl Fn(EntryId) -> Option<&'a Entry>,
+    ) -> Option<Self> {
+        if !matches!(entry.kind, EntryKind::File | EntryKind::Directory)
             || entry.stale
             || !entry.path.is_absolute()
         {
@@ -43,7 +55,7 @@ impl FileTarget {
         let mut ancestors = Vec::new();
         let mut parent = entry.parent;
         for path in entry.path.ancestors().skip(1) {
-            let directory = snapshot.entry(parent?)?;
+            let directory = lookup(parent?)?;
             if directory.path != path || directory.kind != EntryKind::Directory || directory.stale {
                 return None;
             }
@@ -132,11 +144,20 @@ mod tests {
         let id = entry_for_path(&before, &path).unwrap();
         let target = FileTarget::from_snapshot(&before, id).unwrap();
         target.check_for_edit().unwrap();
+        let indexed = FileTarget::from_indexed(before.root(), before.entry(id).unwrap(), |id| {
+            before.entry(id)
+        })
+        .unwrap();
+        indexed.check_for_edit().unwrap();
+        assert!(
+            FileTarget::from_indexed(before.root(), before.entry(id).unwrap(), |_| None).is_none()
+        );
 
         let mut replacement = tempfile::NamedTempFile::new_in(&root).unwrap();
         replacement.write_all(b"updated").unwrap();
         replacement.persist(&path).unwrap();
         assert!(target.check_for_edit().is_err());
+        assert!(indexed.check_for_edit().is_err());
         let after = target.rescan(&before).unwrap();
         let selected = after.entry(entry_for_path(&after, &path).unwrap()).unwrap();
         assert_eq!(selected.observed_bytes.apparent, Bytes::Known(7));
