@@ -2181,17 +2181,71 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_root_keys_restore_a_verified_marked_source() {
+        indexed_root_review_case(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_revision_transition_before_union_handoff_blocks_review() {
+        indexed_root_review_case(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_before_union_handoff_blocks_review() {
+        indexed_root_review_case(2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_root_trusted_cleanup_refreshes_both_roots() {
+        indexed_root_review_case(3).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_root_missing_authority_blocks_cleanup() {
+        indexed_root_review_case(4).await;
+    }
+
+    async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
             index::Index,
         };
-        struct Fresh(Vec<PathBuf>);
+        struct Fresh {
+            roots: Vec<PathBuf>,
+            index: Index,
+            api: std::sync::Mutex<Option<Api>>,
+            refreshed: std::sync::Mutex<Vec<PathBuf>>,
+        }
         impl Refresh for Fresh {
             fn roots(&self) -> Vec<PathBuf> {
-                self.0.clone()
+                self.roots.clone()
             }
             fn request(&self, _: &Path) -> RefreshReply {
                 RefreshReply::Fresh
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                let result = (|| {
+                    let scan = self
+                        .index
+                        .scan(root, |_| ControlFlow::Continue(()))
+                        .map_err(|error| error.to_string())?;
+                    if let Some(commit) = self
+                        .index
+                        .commit(&[scan])
+                        .map_err(|error| error.to_string())?
+                    {
+                        self.api
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .publish(&[commit])
+                            .map_err(|error| error.to_string())?;
+                    }
+                    self.refreshed.lock().unwrap().push(root.to_path_buf());
+                    Ok(())
+                })();
+                let _ = completion.send(result);
+                true
             }
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2209,7 +2263,14 @@ mod paged_host_races {
             let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
             db.commit(&[scan]).unwrap();
         }
-        let api = Api::new(db.clone(), Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let refresh = Arc::new(Fresh {
+            roots: vec![a.clone(), b.clone()],
+            index: db.clone(),
+            api: std::sync::Mutex::new(None),
+            refreshed: std::sync::Mutex::new(Vec::new()),
+        });
+        let api = Api::new(db.clone(), refresh.clone()).unwrap();
+        *refresh.api.lock().unwrap() = Some(api.clone());
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
@@ -2241,6 +2302,9 @@ mod paged_host_races {
             watermark: None,
         };
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
+        let (handoff_release, release_wait) = mpsc::channel();
+        let handoff = (injection == 1 || injection == 2).then_some((handoff_entered, release_wait));
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
@@ -2249,6 +2313,19 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let roots = vec![a.clone(), b.clone()];
+        let mut selection = CleanupSelection::default();
+        if injection < 3 {
+            selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
+                "sha256:multi-root-fixture",
+            ));
+        }
+        let mut trusted = Vec::new();
+        if injection >= 3 {
+            trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
+            if injection == 3 {
+                trusted.push(crate::cleanup::NativeCleanupRoot::capture(&b).unwrap());
+            }
+        }
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_running = running.clone();
         let ui = std::thread::spawn(move || {
@@ -2257,7 +2334,10 @@ mod paged_host_races {
                 paged: Some(feed),
                 source_roots: roots,
                 source_roots_requested: true,
+                selection,
+                trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
+                before_multi_handoff: handoff,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -2287,7 +2367,7 @@ mod paged_host_races {
                         panic!("waiting for source event: {error}; last {last:?}")
                     });
                 if predicate(&state) {
-                    break;
+                    break state;
                 }
                 last = Some(state);
             }
@@ -2315,8 +2395,187 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.review_open);
+        if injection >= 3 {
+            wait(&|state| {
+                state
+                    .review_state
+                    .is_some_and(|view| view.0 && view.2 == (injection == 4))
+            });
+        }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
+        events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.types_ready);
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.types_marked == 1);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
+            .unwrap();
+        for character in "other".chars() {
+            events
+                .send(key(KeyCode::Char(character), KeyModifiers::NONE))
+                .unwrap();
+        }
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.search_ready);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        if injection == 1 || injection == 2 {
+            let updates = handoff_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("multi-source handoff was not reached");
+            updates.send_modify(|view| {
+                if injection == 2 {
+                    view.connected = false;
+                    view.problem = Some("fixture disconnect".into());
+                } else {
+                    view.transition_revision = view.observed;
+                    view.identity_changes
+                        .push(crate::tui::paged_projection::IdentityChange {
+                            id: EntryId(1),
+                            disappeared: false,
+                            replaced: false,
+                            moved: false,
+                            unresolved: true,
+                        });
+                }
+            });
+            let held_view = updates.borrow();
+            handoff_release.send(()).unwrap();
+            wait(&|state| {
+                state.multi_handoff_blocked
+                    && state.multi_union_starts == 0
+                    && !state.capture_open
+                    && !state.review_open
+            });
+            drop(held_view);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if injection >= 3 {
+            wait(&|state| {
+                state.review_targets == Some(2)
+                    && state.review_docker == Some(0)
+                    && state
+                        .review_state
+                        .is_some_and(|state| state.0 && state.2 == (injection == 4))
+            });
+            if injection == 3 {
+                events
+                    .send(key(KeyCode::Char('p'), KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| {
+                    state
+                        .review_state
+                        .is_some_and(|s| s.0 && s.1 == CleanupMode::Permanent)
+                });
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.3));
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| !s.3));
+                assert!(marked.exists() && b.join("other").exists());
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.3));
+                events
+                    .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+                    .unwrap();
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_state.is_some_and(|s| s.4));
+                events
+                    .send(Event::Paste("DELETE PERMANENTLY".into()))
+                    .unwrap();
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                wait(&|state| state.review_results_ready);
+                assert!(!marked.exists() && !b.join("other").exists());
+                let read = db.read().unwrap();
+                assert!(read.by_path(&a, &marked).unwrap().is_none());
+                assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+                drop(read);
+                let refreshed = refresh.refreshed.lock().unwrap();
+                assert!(refreshed.contains(&a) && refreshed.contains(&b));
+            } else {
+                events
+                    .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                assert!(marked.exists() && b.join("other").exists());
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            let closed = wait(&|state| !state.review_open || state.review_closed);
+            if closed.review_open {
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                wait(&|state| !state.review_open);
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.search_open);
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        wait(&|state| {
+            state.review_targets == Some(2)
+                && state.multi_union_starts == 1
+                && state.review_docker == Some(1)
+                && state.review_state.is_some_and(|state| state.0)
+                && state.review_reasons.iter().any(|reason| {
+                    reason.contains("Marked file type") && reason.contains("Selected path")
+                })
+        });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.review_open);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('['), KeyModifiers::NONE))
             .unwrap();
@@ -2380,6 +2639,7 @@ mod paged_host_races {
         })
         .await
         .expect("selection workers did not stop");
+        refresh.api.lock().unwrap().take();
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
@@ -2743,10 +3003,10 @@ mod paged_host_races {
             index::Index,
             tui::{MapState, PagedHistory},
         };
-        struct Fresh(PathBuf);
+        struct Fresh(PathBuf, PathBuf);
         impl Refresh for Fresh {
             fn roots(&self) -> Vec<PathBuf> {
-                vec![self.0.clone()]
+                vec![self.0.clone(), self.1.clone()]
             }
             fn request(&self, _: &Path) -> RefreshReply {
                 RefreshReply::Fresh
@@ -2756,12 +3016,24 @@ mod paged_host_races {
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
+        let other_root = temp.path().join("other-root");
+        fs::create_dir(&other_root).unwrap();
+        let other_root = fs::canonicalize(other_root).unwrap();
+        let other_marked = other_root.join("marked");
+        fs::write(&other_marked, b"other").unwrap();
         let selected = root.join("selected");
         fs::write(&selected, b"old").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
-        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        db.commit(&[scan]).unwrap();
-        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let scans: Vec<_> = [&root, &other_root]
+            .into_iter()
+            .map(|root| db.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        db.commit(&scans).unwrap();
+        let api = Api::new(
+            db.clone(),
+            Arc::new(Fresh(root.clone(), other_root.clone())),
+        )
+        .unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
@@ -2807,6 +3079,43 @@ mod paged_host_races {
             .unwrap()
             .id;
         let expected = first.snapshot.entry(id).unwrap().clone();
+        let second_request = DirectoryRequest {
+            root: other_root.clone(),
+            watermark: Some(first.page.watermark),
+            ..request.clone()
+        };
+        let second = Arc::new(paged_live::fetch(&client, second_request).await.unwrap());
+        let second_entry = second
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == other_marked)
+            .unwrap()
+            .clone();
+        let second_mark = FilesystemMark::from_indexed(
+            second.snapshot.root(),
+            &second_entry,
+            vec!["second root".into()],
+        )
+        .unwrap();
+        let mut second_state = MapState::new(&second.snapshot);
+        second_state.select(crate::map::TileId::Entry(second_entry.id));
+        let second_saved = SavedSource::capture(
+            second.clone(),
+            second_state,
+            PagedHistory::default(),
+            second.page.watermark,
+            vec![second_entry.clone()],
+            0,
+            false,
+        );
+        let mark = FilesystemMark::from_indexed(
+            first.snapshot.root(),
+            &expected,
+            vec!["fixture reason".into()],
+        )
+        .unwrap();
+        let evidence =
+            HashMap::from([(selected.clone(), (first.page.watermark, expected.clone()))]);
         let prepared = paged_live::prepare_source_jump(
             &client,
             first.snapshot.root(),
@@ -2854,7 +3163,8 @@ mod paged_host_races {
             .await
             .is_err()
         );
-        let mut feed = PagedFeed::start(client, request, Duration::from_millis(16)).unwrap();
+        let mut feed =
+            PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
         let token = saved.offer(&feed).unwrap();
         let mut views = feed.view.clone();
         let mut saw_change = false;
@@ -2892,7 +3202,209 @@ mod paged_host_races {
             assert!(!saw_change);
             assert!(ready);
         }
+        let view = views.borrow().clone();
+        let empty = HashSet::new();
+        let result = saved.verify_marks_at(
+            &feed,
+            &view,
+            target,
+            std::slice::from_ref(&mark),
+            &evidence,
+            &empty,
+        );
+        if replace {
+            assert!(result.is_err());
+        } else {
+            let verified = result.unwrap();
+            assert_eq!(verified.root.path, root);
+            assert_eq!(verified.revision, target);
+            assert_eq!(verified.marks.len(), 1);
+            assert_eq!(verified.marks[0].mark.path, selected);
+            assert_eq!(verified.marks[0].reasons, ["fixture reason"]);
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        Revision(target.0 + 1),
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &empty
+                    )
+                    .is_err()
+            );
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        target,
+                        std::slice::from_ref(&mark),
+                        &HashMap::new(),
+                        &empty
+                    )
+                    .is_err()
+            );
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        target,
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &HashSet::from([selected.clone()])
+                    )
+                    .is_err()
+            );
+        }
         drop(feed);
+        if !replace {
+            let make_inputs = || {
+                let mut inputs = super::source_proofs::ProofInputs::default();
+                inputs
+                    .add(
+                        &saved,
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &HashSet::new(),
+                    )
+                    .unwrap();
+                inputs
+            };
+            let mut inputs = make_inputs();
+            inputs
+                .add(
+                    &second_saved,
+                    std::slice::from_ref(&second_mark),
+                    &HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
+                    &HashSet::new(),
+                )
+                .unwrap();
+            let fence = super::source_proofs::ProofFence {
+                generation: 1,
+                types_generation: None,
+                revision: target,
+                source: root.clone(),
+                source_object: first.snapshot.root().object,
+                browse: first.snapshot.root().id,
+                browse_object: first.snapshot.root().object,
+            };
+            let admission = super::source_proofs::ProofAdmission::default();
+            let coordinator = super::source_proofs::ProofWorker::start(
+                client.clone(),
+                inputs,
+                fence.clone(),
+                &admission,
+                temp.path().to_path_buf(),
+                Duration::from_millis(16),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            let scopes = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(scopes) = coordinator.poll(&fence, target, target).unwrap() {
+                        break scopes.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("mark proof did not finish");
+            assert_eq!(scopes.len(), 2);
+            assert_eq!(scopes[0].marks.watermark(), target);
+            assert_eq!(scopes[0].marks.page(0, 128).unwrap()[0].path, selected);
+            assert_eq!(scopes[1].marks.watermark(), target);
+            assert_eq!(scopes[1].marks.page(0, 128).unwrap()[0].path, other_marked);
+            drop(coordinator);
+
+            // Hold a real provider connection open: rejecting a changed fence
+            // and dropping the host handle must not wait for the provider.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (accepted, accept_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let provider = std::thread::spawn(move || {
+                let (_stream, _) = listener.accept().unwrap();
+                accepted.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            });
+            let delayed_client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            let (delayed_admission, worker_started, teardown_entered, teardown_release) =
+                super::source_proofs::ProofAdmission::with_teardown_gate();
+            let delayed = super::source_proofs::ProofWorker::start(
+                delayed_client.clone(),
+                make_inputs(),
+                fence.clone(),
+                &delayed_admission,
+                temp.path().to_path_buf(),
+                Duration::from_millis(16),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            accept_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("delayed provider was not contacted");
+            worker_started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("proof worker did not start");
+            assert!(
+                super::source_proofs::ProofWorker::start(
+                    delayed_client.clone(),
+                    make_inputs(),
+                    fence.clone(),
+                    &delayed_admission,
+                    temp.path().to_path_buf(),
+                    Duration::from_millis(16),
+                    Duration::from_secs(10)
+                )
+                .is_err()
+            );
+            let mut changed = fence.clone();
+            changed.generation += 1;
+            let started = Instant::now();
+            assert!(delayed.poll(&changed, target, target).is_err());
+            drop(delayed);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            teardown_entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("child teardown did not start");
+            for _ in 0..20 {
+                assert!(
+                    super::source_proofs::ProofWorker::start(
+                        delayed_client.clone(),
+                        make_inputs(),
+                        fence.clone(),
+                        &delayed_admission,
+                        temp.path().to_path_buf(),
+                        Duration::from_millis(16),
+                        Duration::from_secs(10)
+                    )
+                    .is_err()
+                );
+            }
+            teardown_release.send(()).unwrap();
+            release.send(()).unwrap();
+            provider.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while delayed_admission.is_busy() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("cancelled proof worker did not exit");
+            let retry = super::source_proofs::ProofWorker::start(
+                client,
+                make_inputs(),
+                fence,
+                &delayed_admission.without_teardown_gate(),
+                temp.path().to_path_buf(),
+                Duration::from_millis(16),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            drop(retry);
+        }
         server.abort();
     }
 
@@ -2939,9 +3451,23 @@ mod paged_host_races {
         let token = saved.offer(&feed).unwrap();
         let mut pending = view(page.clone());
         pending.observed = Some(Revision(7));
+        pending.connected = true;
         assert!(!saved.observe(&feed, &pending));
         pending.interest_ready = Some(token);
         assert!(saved.observe(&feed, &pending));
+        assert!(multi_feed_ready(&feed, &pending, Revision(7), &page));
+        let (other_page, _) = make(root.clone(), 7);
+        let mut other_page = Arc::try_unwrap(other_page).ok().unwrap();
+        other_page.request.after = Some(EntryId(99));
+        let mut wrong_page = pending.clone();
+        wrong_page.frame = Some(Arc::new(other_page));
+        assert!(!multi_feed_ready(&feed, &wrong_page, Revision(7), &page));
+        let mut transition = pending.clone();
+        transition.transition_revision = Some(Revision(7));
+        assert!(
+            !multi_feed_ready(&feed, &transition, Revision(7), &page),
+            "same-revision pending transitions must block multi-source handoff"
+        );
         pending.identity_changes.push(IdentityChange {
             id: EntryId(1),
             disappeared: true,
@@ -2949,6 +3475,10 @@ mod paged_host_races {
             moved: false,
             unresolved: false,
         });
+        assert!(
+            !multi_feed_ready(&feed, &pending, Revision(7), &page),
+            "unresolved identity evidence must block multi-source handoff"
+        );
         assert!(!saved.observe(&feed, &pending));
         pending.identity_changes.clear();
         assert!(
@@ -3343,7 +3873,7 @@ mod paged_host_races {
                     .target(HistoryDirection::Back, Revision(3)),
                 Err(crate::tui::HistoryError::Empty)
             );
-            if let Some(map) = &map {
+            if let Some(map) = &mut map {
                 assert_eq!(map.state.root(), EntryId(9));
                 assert_ne!(
                     map.state.selection(),
@@ -3351,6 +3881,23 @@ mod paged_host_races {
                 );
                 assert!(map.types.is_none());
                 assert_eq!(map.type_recovery.unresolved_count(), 1);
+                if let Some(mark) = FilesystemMark::from_snapshot(&old, EntryId(3), vec![]) {
+                    workspace.selection.flag_filesystem(mark);
+                }
+                workspace.flags_changed = false;
+                workspace.gap_barrier = None;
+                workspace.page_loading = false;
+                workspace.interest_blocked = false;
+                workspace.quarantine_all_marks = false;
+                workspace.quarantined_marks.clear();
+                workspace.start_multi_capture(map, false).unwrap();
+                assert!(workspace.multi_capture.is_none());
+                assert!(
+                    workspace
+                        .file_message
+                        .as_deref()
+                        .is_some_and(|message| message.contains("Unresolved file-type marks"))
+                );
             }
         }
     }
@@ -3859,6 +4406,7 @@ mod paged_host_races {
             let mut modal = IndexedModal {
                 host,
                 scope,
+                multi_fence: None,
                 input: Input::new(false),
                 help: ShortcutHelp::default(),
             };
@@ -3888,6 +4436,102 @@ mod paged_host_races {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn multi_review_rechecks_latest_stream_before_accepting_ready() {
+        multi_review_stream_invalidation(false);
+    }
+
+    #[test]
+    fn disconnect_while_multi_review_open_invalidates_worker() {
+        multi_review_stream_invalidation(true);
+    }
+
+    fn multi_review_stream_invalidation(disconnect: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let mut page = Arc::try_unwrap(frame(&source, source.root().id, 1))
+            .ok()
+            .unwrap();
+        page.request.root = root.clone();
+        page.effective_request = page.request.clone();
+        let page = Arc::new(page);
+        let (feed, _, updates) = PagedFeed::fixture(page.request.clone());
+        let mut saved = saved_sources::SavedSource::capture(
+            page.clone(),
+            crate::tui::MapState::new(&source),
+            crate::tui::PagedHistory::default(),
+            Revision(1),
+            Vec::new(),
+            0,
+            false,
+        );
+        let token = saved.offer(&feed).unwrap();
+        let mut current = view(page.clone());
+        current.observed = Some(Revision(1));
+        current.interest_ready = Some(token);
+        current.connected = true;
+        updates.send_replace(current.clone());
+        let map = app(source.clone());
+        let scope =
+            crate::file_type::IndexedCaptureScope::new(source.root(), source.root(), Revision(1))
+                .unwrap();
+        let fence = source_proofs::ProofFence {
+            generation: 0,
+            types_generation: None,
+            revision: Revision(1),
+            source: root,
+            source_object: source.root().object,
+            browse: source.root().id,
+            browse_object: source.root().object,
+        };
+        let (host, replies, requests, cancelled) =
+            super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture();
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(page),
+            indexed_review: Some(IndexedModal {
+                host,
+                scope,
+                multi_fence: Some(fence),
+                input: Input::new(false),
+                help: ShortcutHelp::default(),
+            }),
+            ..Workspace::default()
+        };
+        assert!(!invalidate_unready_multi_modal(&mut workspace, Some(&map)));
+        replies
+            .send(super::super::super::cleanup_review::IndexedReviewHost::terminal_fixture_ready())
+            .unwrap();
+        if disconnect {
+            let modal = workspace.indexed_review.as_mut().unwrap();
+            poll_indexed_modal(modal, Some(&map));
+            assert!(requests.try_recv().is_ok());
+        }
+        // A same-watermark transition arrives after the previous host check,
+        // before the worker's Ready reply is accepted.
+        if disconnect {
+            current.connected = false;
+            current.problem = Some("fixture disconnect".into());
+        } else {
+            current.transition_revision = Some(Revision(1));
+        }
+        updates.send_replace(current);
+        assert!(invalidate_unready_multi_modal(&mut workspace, Some(&map)));
+        assert!(cancelled.load(Ordering::Acquire));
+        let modal = workspace.indexed_review.as_mut().unwrap();
+        poll_indexed_modal(modal, Some(&map));
+        assert!(
+            requests.try_recv().is_err(),
+            "unverified union must not request a review page"
+        );
+        assert!(modal.host.error().is_some());
     }
 
     #[test]

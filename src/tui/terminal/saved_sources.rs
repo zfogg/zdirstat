@@ -2,12 +2,13 @@
 //! The indexed source-switch controls remain disabled until the host uses this.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crate::{
+    cleanup::{FilesystemMark, IndexedMarkWithReasons},
     index::Revision,
     snapshot::Entry,
     tui::{
@@ -30,6 +31,17 @@ pub(super) enum ReturnError {
     TokenExhausted,
 }
 
+/// Source and mark evidence proven at the same committed revision.
+#[allow(
+    dead_code,
+    reason = "Used by the upcoming multi-source review coordinator"
+)]
+pub(super) struct VerifiedMarkScope {
+    pub root: Entry,
+    pub revision: Revision,
+    pub marks: Vec<IndexedMarkWithReasons>,
+}
+
 pub(super) struct SavedSource {
     pub frame: Arc<PagedSnapshot>,
     pub state: MapState,
@@ -42,6 +54,24 @@ pub(super) struct SavedSource {
 }
 
 impl SavedSource {
+    /// A bounded proof-only copy leaves the user's retained navigation history
+    /// in place while background capture starts or is cancelled.
+    #[allow(
+        dead_code,
+        reason = "Used by the upcoming multi-source review coordinator"
+    )]
+    pub fn proof_copy(&self) -> Self {
+        Self {
+            frame: self.frame.clone(),
+            state: self.state.clone(),
+            history: PagedHistory::default(),
+            interests: self.interests.clone(),
+            unresolved_marks: self.unresolved_marks,
+            unresolved_quarantined: self.unresolved_quarantined,
+            offer: None,
+            invalidated: self.invalidated,
+        }
+    }
     /// All extra identities must be captured at the frame's watermark. Callers
     /// must quarantine any mark for which they do not have such evidence.
     pub fn capture(
@@ -128,6 +158,88 @@ impl SavedSource {
             .filter(|(at, _)| *at == revision)
             .map(|(_, entries)| entries.clone())
             .ok_or(ReturnError::Missing)
+    }
+
+    /// Freeze only mark-specific evidence after the saved baseline has replayed.
+    /// Callers must still fence the complete selection and all source scopes.
+    #[allow(
+        dead_code,
+        reason = "Used by the upcoming multi-source review coordinator"
+    )]
+    pub fn verify_marks_at(
+        &mut self,
+        feed: &PagedFeed,
+        view: &PagedView,
+        target: Revision,
+        marks: &[FilesystemMark],
+        evidence: &HashMap<PathBuf, (Revision, Entry)>,
+        quarantined: &HashSet<PathBuf>,
+    ) -> Result<VerifiedMarkScope, ReturnError> {
+        if marks.is_empty() || marks.len() > MAX_TRACKED || !self.observe(feed, view) {
+            return Err(ReturnError::UnresolvedMarks);
+        }
+        if view.observed != Some(target) {
+            return Err(ReturnError::Missing);
+        }
+        let frame = view.frame.as_ref().ok_or(ReturnError::Missing)?;
+        if frame.page.watermark != target {
+            return Err(ReturnError::Missing);
+        }
+        let original = self.frame.snapshot.root();
+        let root = frame.snapshot.root();
+        if root.path != original.path
+            || root.id != original.id
+            || root.object.is_none()
+            || root.object != original.object
+            || root.created_at != original.created_at
+            || root.stale
+        {
+            return Err(ReturnError::WrongSource);
+        }
+        let baseline = self
+            .interests
+            .as_ref()
+            .map_err(|error| ReturnError::Evidence(error.clone()))?;
+        let proven = self.proven_entries(view)?;
+        let baseline_by_id: BTreeMap<_, _> =
+            baseline.iter().map(|entry| (entry.id, entry)).collect();
+        let proven_by_id: BTreeMap<_, _> = proven.iter().map(|entry| (entry.id, entry)).collect();
+        if baseline_by_id.len() != baseline.len() || proven_by_id.len() != proven.len() {
+            return Err(ReturnError::UnresolvedMarks);
+        }
+        let mut result = Vec::with_capacity(marks.len());
+        let mut seen = HashSet::new();
+        for mark in marks {
+            if mark.source_root() != root.path
+                || quarantined.contains(mark.path())
+                || !seen.insert(mark.path())
+            {
+                return Err(ReturnError::UnresolvedMarks);
+            }
+            let (revision, original_entry) = evidence
+                .get(mark.path())
+                .ok_or(ReturnError::UnresolvedMarks)?;
+            if *revision != self.frame.page.watermark
+                || !mark.matches_in(&self.frame.snapshot, original_entry)
+                || baseline_by_id.get(&original_entry.id).copied() != Some(original_entry)
+                || !proven_by_id
+                    .get(&original_entry.id)
+                    .is_some_and(|entry| mark.matches_in(&frame.snapshot, entry) && !entry.stale)
+            {
+                return Err(ReturnError::UnresolvedMarks);
+            }
+            result.push(IndexedMarkWithReasons {
+                mark: mark
+                    .indexed_evidence(root)
+                    .ok_or(ReturnError::UnresolvedMarks)?,
+                reasons: mark.reasons().to_vec(),
+            });
+        }
+        Ok(VerifiedMarkScope {
+            root: root.clone(),
+            revision: target,
+            marks: result,
+        })
     }
 
     pub fn into_state(self) -> (MapState, PagedHistory) {

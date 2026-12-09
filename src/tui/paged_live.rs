@@ -1077,6 +1077,8 @@ pub(super) struct PagedFeed {
     stages: StageReceiver,
     stop: Option<watch::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    test_updates: watch::Sender<PagedView>,
 }
 
 #[cfg(test)]
@@ -1182,6 +1184,7 @@ impl PagedFeed {
                 stages,
                 stop: None,
                 worker: None,
+                test_updates: updates.clone(),
             },
             requests,
             updates,
@@ -1211,6 +1214,8 @@ impl PagedFeed {
         let worker_fence = fence.clone();
         let (stage_sender, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
+        #[cfg(test)]
+        let test_updates = updates.clone();
         let (stop, mut stopped) = watch::channel(());
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let parent = telemetry::Context::current();
@@ -1239,7 +1244,14 @@ impl PagedFeed {
             stages,
             stop: Some(stop),
             worker: Some(worker),
+            #[cfg(test)]
+            test_updates,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_updates(&self) -> watch::Sender<PagedView> {
+        self.test_updates.clone()
     }
 
     pub fn navigate(&self, request: DirectoryRequest) {
@@ -1337,6 +1349,12 @@ impl PagedFeed {
         self.interest.borrow().as_ref().is_some_and(|interest| {
             view.interest_ready == Some(interest.token) && self.fence.current(interest.token)
         })
+    }
+    pub(super) fn proof_interest(&self) -> Option<(InterestSnapshot, InterestFence)> {
+        let interest = self.interest.borrow().clone()?;
+        self.fence
+            .current(interest.token)
+            .then(|| (interest, self.fence.clone()))
     }
     pub fn invalidate_interest(&self) {
         if self.fence.advance().is_some() {

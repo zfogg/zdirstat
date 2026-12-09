@@ -130,6 +130,92 @@ pub struct CapturedIndexedMarks {
     pub marks: IndexedMarks,
 }
 
+/// Resolve previously proven native cohort keys through a new revision-pinned
+/// ranked session. The caller must prove scope continuity before calling.
+/// A started session is closed on success, failure, or cooperative cancellation;
+/// a close failure is returned even when capture itself also failed. The caller
+/// must signal cancellation and await this future rather than dropping it.
+#[allow(dead_code, reason = "Awaiting prior-scope Types integration")]
+pub(crate) async fn capture_proven_type_scope(
+    client: &Client,
+    directory: PathBuf,
+    source: &Entry,
+    browse: &Entry,
+    revision: Revision,
+    keys: std::collections::BTreeSet<super::TypeKey>,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
+) -> Result<crate::cleanup::IndexedScopeMarks, String> {
+    if keys.is_empty() || keys.len() > crate::tui::paged_projection::MAX_TRACKED {
+        return Err("invalid number of marked file types".into());
+    }
+    let scope =
+        IndexedCaptureScope::new(source, browse, revision).map_err(|error| error.to_string())?;
+    if *cancelled.borrow() {
+        return Err("file-type capture cancelled".into());
+    }
+    // Wait for the start response even after cancellation so that any returned
+    // session ID can be closed. A failed start may have unknown remote ownership.
+    let mut lease = super::TypeSessionLease::start(client, source, browse, revision)
+        .await
+        .map_err(|error| {
+            format!("file-type session start failed; ownership may be unknown: {error}")
+        })?;
+    let built = if *cancelled.borrow() {
+        Err("file-type capture cancelled".to_owned())
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err("file-type capture cancelled".to_owned()),
+            result = super::build(client, lease.request(), browse, revision) => result.map_err(|error| error.to_string()),
+        }
+    };
+    let summary = match built {
+        Ok(summary)
+            if summary.directory.entry.coverage == crate::snapshot::Coverage::Complete
+                && !summary.directory.entry.stale =>
+        {
+            summary
+        }
+        other => {
+            let error = other
+                .err()
+                .unwrap_or_else(|| "file-type scope is incomplete".into());
+            return match lease.close(client, revision).await {
+                Ok(()) => Err(error),
+                Err(close) => Err(format!("{error}; file-type session close failed: {close}")),
+            };
+        }
+    };
+    let session = RankedTypeSession::from_ready(lease, source, browse, revision, summary);
+    let marks = super::RankedTypeMarks {
+        scope: session.scope().clone(),
+        keys,
+    };
+    let result = if *cancelled.borrow() {
+        Err("file-type capture cancelled".to_owned())
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err("file-type capture cancelled".to_owned()),
+            result = capture(client, Some(&session), IndexedCaptureRequest {
+                directory, scope, filesystem: Vec::new(), types: Some(marks),
+            }) => result.map_err(|error| error.to_string()),
+        }
+    };
+    let closed = session.close(client).await;
+    match (result, closed) {
+        (Ok(captured), Ok(())) => Ok(crate::cleanup::IndexedScopeMarks {
+            root: captured.scope.source().clone(),
+            marks: captured.marks,
+        }),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(close)) => Err(format!("file-type session close failed: {close}")),
+        (Err(error), Err(close)) => {
+            Err(format!("{error}; file-type session close failed: {close}"))
+        }
+    }
+}
+
 pub(super) async fn capture(
     client: &Client,
     session: Option<&RankedTypeSession>,

@@ -157,6 +157,7 @@ pub struct TypePanel {
     editor: Option<LineEditor>,
     marks: HashMap<MarkScope, BTreeSet<TypeKey>>,
     unresolved_marks: usize,
+    mark_generation: u64,
 }
 
 impl TypePanel {
@@ -174,6 +175,7 @@ impl TypePanel {
             editor: None,
             marks: HashMap::new(),
             unresolved_marks: 0,
+            mark_generation: 0,
         };
         panel.rebuild_rows(None);
         panel
@@ -182,7 +184,11 @@ impl TypePanel {
     pub fn replace_index(&mut self, index: FileTypeIndex, metric: ByteMetric) {
         let selected = self.selected().cloned();
         let scope = index.scope();
+        let before = self.marks.values().map(BTreeSet::len).sum::<usize>();
         self.marks.retain(|old, _| old.matches_revision(scope));
+        if before != self.marks.values().map(BTreeSet::len).sum::<usize>() {
+            self.mark_generation = self.mark_generation.wrapping_add(1);
+        }
         self.metric = display_metric(&index, metric);
         self.index = index;
         self.rebuild_rows(selected.as_ref());
@@ -248,6 +254,19 @@ impl TypePanel {
 
     pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    pub(super) fn has_noncurrent_mark(&self) -> bool {
+        let current = self.mark_scope();
+        self.unresolved_marks > 0
+            || self
+                .marks
+                .iter()
+                .any(|(scope, marks)| *scope != current && !marks.is_empty())
+    }
+
+    pub(super) fn mark_generation(&self) -> u64 {
+        self.mark_generation
     }
 
     pub fn sort(&self) -> TypeSort {
@@ -425,6 +444,7 @@ impl TypePanel {
         if !marks.remove(&key) {
             marks.insert(key.clone());
         }
+        self.mark_generation = self.mark_generation.wrapping_add(1);
         self.record_group_state();
         if let Some(operation) = operation {
             operation.finish(Outcome::Success);
