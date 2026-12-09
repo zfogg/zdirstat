@@ -1,6 +1,6 @@
 # Read-only disk map
 
-Details appear beside the map in a wide pane and as a compact summary below it in a split pane. **d** opens scrollable details, including values that exceed the available space. **Tab** lists entries, including paths with no measurable area.
+Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **e** lists entries, including paths with no measurable area. **F4** opens Config when launch settings are available.
 
 To inspect several local roots in one terminal, run `zdirstat --tui --root PATH --root OTHER_PATH`. **[** and **]** switch roots and restore each root’s selection and viewport. The active path is relative to its owning root, shown as **.** when the root itself is selected. The owner is displayed separately when several roots are open.
 
@@ -11,19 +11,32 @@ To inspect several local roots in one terminal, run `zdirstat --tui --root PATH 
 | Pan                       | **Shift** + arrows                                  | Drag two or more cells before releasing |
 | Open a directory or group | **Enter**                                           | Select it, then click **Open**          |
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
-| Return to an ancestor     | **Backspace**                                       | Click a breadcrumb ancestor             |
-| Previous or next map page | **Ctrl+[** and **Ctrl+]**                           |                                         |
+| Return to an ancestor     | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
+| Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
+| Next map page             | **Ctrl+]**                                          |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
-| Quit                      | **q**, **Esc**, or **Ctrl+C**                       |                                         |
+| Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |
 
 Use **?** or **Esc** to close shortcut help and return to the same pane. Use arrows and Page Up/Page Down to scroll the shortcuts. The modal captures keyboard and mouse input while open.
 
+Some terminals send **Ctrl+[** as **Esc**. In the focused map, **Esc** returns to the parent until you reach the scan root.
+
 Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **gg/G** for the first or last item in lists, and **Ctrl+B/Ctrl+F** to page up or down. The flag defaults to off and accepts an explicit `=true` or `=false`. `--vim-keys` is an alias.
 
-The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and Tab lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
+The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and **e** lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
 
 Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand, with at least 33 ms between frame starts. It processes input in order and waits for input while idle.
+
+## Filesystem tree
+
+Press **F2** to show or hide the tree above the map and details. At wide sizes the details stay to the right of the map, and File Types can share the upper row. Use **Shift+Tab** to cycle through the visible panes. In Vim mode, **Ctrl+W** followed by **h/j/k/l** moves focus in that direction. Each browse root keeps its tree cursor, expansion, sort, search, and scroll position.
+
+Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and navigate the hierarchy, **Backspace** to select the parent, and **\*** or **_** to expand or collapse recursively. **s** cycles size, name, modification, and creation sort. **/** searches names and paths through collapsed branches. Add `glob:` to use the shared wildcard matcher. **n/N** cycle matches and **c** clears the search and restores the prior cursor and expansion.
+
+The tree shows recursive bytes in the map's active metric using binary units and labels incomplete totals as partial. Directories have a folder icon or `[D]` in ASCII mode. The modification and creation columns show local dates and relative ages when both fit. **d** shows both byte metrics, coverage, and the entry's modification, creation, and observation times at any width. **Tab** toggles a path mark independently of the cursor. Reverse video and `*` indicate a marked row. The cursor retains its own `>` marker.
+
+The map and tree share path marks. The map marks individual entries with **Tab** and displays them with `*`. Open a map group with **Enter** to access its members. **Delete** or Vim **D** opens a Trash review. **Ctrl+Delete** opens a permanent deletion review. Review uses marked paths when present and the focused path otherwise. Both choices default to **No**. The preview lists exact targets, coverage, estimates, and reviewed descendants. Choose **Yes** and press **Enter** to execute, or press **Esc** to cancel. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
 
 ## Development fixture
 

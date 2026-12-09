@@ -1,16 +1,21 @@
 //! Read-only snapshot navigation and terminal presentation.
 
+pub mod cleanup_job;
+pub mod cleanup_review;
 mod config;
 #[cfg(windows)]
 mod console_modes;
 pub mod input;
 mod map_input;
+pub mod panels;
 mod renderer;
 mod search;
 mod state;
 mod terminal;
 #[cfg(unix)]
 mod terminal_input;
+pub mod tree;
+mod tree_host;
 mod volumes;
 mod widgets;
 
@@ -19,7 +24,8 @@ pub use search::run_search;
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
 pub use terminal::{
     INDEXED_MAP_PAGE_SIZE, run, run_configured, run_indexed_directory,
-    run_indexed_directory_appearance, run_map_configured, run_roots_configured, run_with_vim,
+    run_indexed_directory_appearance, run_local_configured, run_local_roots_configured,
+    run_map_configured, run_roots_configured, run_with_vim,
 };
 pub use volumes::run_volumes;
 pub use widgets::MapApp;

@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path};
 
 use super::{Case, Error, Field, Match, Query, View};
 
-pub(super) struct Matcher {
+pub(crate) struct Matcher {
     view: View,
     field: Field,
     folding: bool,
@@ -23,7 +23,7 @@ enum Token {
 }
 
 impl Matcher {
-    pub(super) fn new(query: &Query) -> Result<Self, Error> {
+    pub(crate) fn new(query: &Query) -> Result<Self, Error> {
         if query.text.len() > 4096 {
             return Err(Error::Invalid("query text exceeds 4096 encoded bytes"));
         }
@@ -62,7 +62,7 @@ impl Matcher {
         })
     }
 
-    pub(super) fn matches(&self, entry: &Path, root: &Path) -> Option<Match> {
+    pub(crate) fn matches(&self, entry: &Path, root: &Path) -> Option<Match> {
         if self.view == View::List || matches!(&self.name, Needle::Literal(text) if text.is_empty())
         {
             return Some(Match::Listed);

@@ -642,7 +642,7 @@ fn dispatch(
                 }
             }
             tui::run_map_configured(
-                &snapshots,
+                snapshots,
                 map_options,
                 config,
                 config_cli::scope(options),
@@ -743,7 +743,7 @@ fn dispatch(
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
                 tui::run_map_configured(
-                    std::slice::from_ref(&snapshot),
+                    vec![snapshot],
                     map_options,
                     config.map_or_else(|| config_cli::startup(options), Ok)?,
                     config_cli::scope(options),

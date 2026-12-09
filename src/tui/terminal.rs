@@ -4,6 +4,7 @@ use input::MapInput;
 
 use std::{
     io::{self, IsTerminal},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 
 use super::{
     FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource, config::ConfigView,
+    widgets::MapSnapshot,
 };
 use crate::{
     api::{DirectoryPage, DirectoryRequest, Error as ApiError},
@@ -114,16 +116,18 @@ pub fn run_with_vim(
     vim: bool,
 ) -> Result<(), FrameError> {
     run_app(
-        std::slice::from_ref(snapshot),
+        vec![MapSnapshot::Borrowed(snapshot)],
         options,
         renderer,
         vim,
         None,
         false,
+        false,
     )
 }
 
-/// Open the local map and enable the Config route with the launch settings.
+/// Open a snapshot and enable the Config route with the launch settings.
+/// Use this route for snapshots supplied by an index or remote service.
 pub fn run_configured(
     snapshot: &Snapshot,
     options: Options,
@@ -152,19 +156,55 @@ pub fn run_roots_configured(
 ) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     run_app(
-        snapshots,
+        snapshots.iter().map(MapSnapshot::Borrowed).collect(),
         options,
         renderer,
         vim,
         Some((config, scope, palette)),
         false,
+        false,
+    )
+}
+
+/// Open the configured TUI with cleanup available for a locally scanned tree.
+pub fn run_local_configured(
+    snapshot: Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_local_roots_configured(vec![snapshot], options, renderer, config, scope, palette)
+}
+
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    run_app(
+        snapshots
+            .into_iter()
+            .map(|snapshot| MapSnapshot::Shared(Arc::new(snapshot)))
+            .collect(),
+        options,
+        renderer,
+        vim,
+        Some((config, scope, palette)),
+        false,
+        true,
     )
 }
 
 /// Open the production map, resolving appearance before Windows native input, or
 /// alongside the sole Unix input reader.
 pub fn run_map_configured(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Snapshot>,
     options: Options,
     config: Config,
     scope: Scope,
@@ -182,22 +222,27 @@ pub fn run_map_configured(
         ..options
     };
     run_app(
-        snapshots,
+        snapshots
+            .into_iter()
+            .map(|snapshot| MapSnapshot::Shared(Arc::new(snapshot)))
+            .collect(),
         options,
         TerminalMapSource::new(palette),
         vim,
         Some((config, scope, palette)),
         appearance.eligible(),
+        true,
     )
 }
 
 fn run_app(
-    snapshots: &[Snapshot],
+    snapshots: Vec<MapSnapshot<'_>>,
     options: Options,
     renderer: impl FrameSource,
     vim: bool,
     configuration: Option<(Config, Scope, TerminalPalette)>,
     automatic: bool,
+    local_scan: bool,
 ) -> Result<(), FrameError> {
     with_session(
         "the disk map",
@@ -206,10 +251,12 @@ fn run_app(
         automatic,
         |terminal| {
             let mut input = MapInput::new(automatic)?;
-            let mut app = MapApp::from_roots(snapshots, options, renderer)
+            let mut app = MapApp::new_roots(snapshots, options, renderer)
                 .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
             app.set_config_available(configuration.is_some());
+            app.local_roots = local_scan;
+            app.tree.native = local_scan && app.snapshot.archive().is_none();
             let result = event_loop(terminal, &mut input, app, configuration, vim, None);
             result.and(input.finish().map_err(Into::into)).map(|_| ())
         },
@@ -445,6 +492,7 @@ fn event_loop(
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     loop {
+        dirty |= app.poll_tree_cleanup();
         let now = Instant::now();
         let pane = if config_open { "config" } else { "map" };
         if dirty && now >= next_draw {
@@ -469,7 +517,13 @@ fn event_loop(
                 reader.request()?;
             }
         }
-        let (event, theme) = reader.read(dirty.then_some(next_draw))?;
+        let deadline = if app.tree.cleanup_pending() {
+            let poll = Instant::now() + FRAME_INTERVAL;
+            Some(if dirty { next_draw.min(poll) } else { poll })
+        } else {
+            dirty.then_some(next_draw)
+        };
+        let (event, theme) = reader.read(deadline)?;
         if let Some(theme) = theme {
             app.set_theme(theme);
             if let Some((_, _, palette)) = configuration.as_mut() {
@@ -505,6 +559,7 @@ fn event_loop(
             continue;
         }
         if let Some(edges) = edges
+            && app.panels.focus() == super::panels::Pane::Map
             && !app.help.is_open()
             && app.overlay.is_none()
             && app.list.is_none()

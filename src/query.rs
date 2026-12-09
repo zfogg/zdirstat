@@ -19,7 +19,7 @@ use crate::{
 
 mod display;
 mod managed;
-mod matcher;
+pub(crate) mod matcher;
 mod options;
 pub use display::{bytes, time};
 pub use managed::Managed;
