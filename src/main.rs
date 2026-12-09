@@ -26,6 +26,7 @@ use zdirstat::{
 mod api_cli;
 mod candidate_cli;
 mod config_cli;
+mod daemon_cli;
 mod local_input;
 mod query_cli;
 
@@ -42,6 +43,7 @@ fn command() -> Command {
         .about("Explore disk usage with a read-only local scan.")
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
+        .subcommand(daemon_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
         .args([
@@ -455,6 +457,9 @@ fn main() -> ExitCode {
     }
     if let Some(("server", server)) = matches.subcommand() {
         return finish(api_cli::server(server, tls_password), appearance);
+    }
+    if let Some(("daemon", daemon)) = matches.subcommand() {
+        return finish(daemon_cli::run(daemon), appearance);
     }
     let options = &matches;
     let root = options

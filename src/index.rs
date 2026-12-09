@@ -308,7 +308,7 @@ impl Index {
         root: &Path,
         progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
-        self.prepare_scan(root, None, progress)
+        self.prepare_scan(root, None, usize::MAX, progress)
     }
 
     /// Scan an indexed directory within an existing root and prepare a scoped
@@ -319,13 +319,14 @@ impl Index {
         entry: EntryId,
         progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
-        self.prepare_scan(root, Some(entry), progress)
+        self.prepare_scan(root, Some(entry), usize::MAX, progress)
     }
 
-    fn prepare_scan(
+    pub(crate) fn prepare_scan(
         &self,
         root: &Path,
         subtree: Option<EntryId>,
+        worker_limit: usize,
         mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
@@ -368,6 +369,7 @@ impl Index {
             &path,
             previous.as_ref(),
             &ancestors,
+            worker_limit,
             |event| {
                 match &event {
                     ScanEvent::Observed(observation) => {

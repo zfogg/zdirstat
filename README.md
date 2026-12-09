@@ -50,9 +50,9 @@ for whole names or paths, or `--view list` for a filtered report. Add `--tui` to
 hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
 database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
 
-Start `zdirstat server --root ~/src` in one terminal. Open a committed map with `zdirstat --indexed ~/src` or `zdirstat --indexed --tui ~/src`. Both ask the server to catch up. The first open waits for the initial scan. [Server setup, endpoint configuration, and API](docs/api.md)
+Install the managed service or run `zdirstat server --root ~/src` in a terminal. Use `zdirstat --indexed PATH` or `zdirstat --tui --indexed PATH` to open the committed map and request a catch-up refresh. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
 
-The API streams committed batches over WebSocket and supports replay after reconnect. The managed service will watch for disk changes and the TUI will apply those updates while you navigate. Database writes and WebSocket delivery each have a ceiling of 60 batches per second.
+The daemon processes watcher changes in batches. The API streams committed revisions over WebSocket and supports replay after reconnect. Database writes and stream publication each have a ceiling of 60 batches per second. Live application of incoming revisions to the open TUI is tracked in [#14](https://github.com/zfogg/zdirstat/issues/14).
 
 ## A terminal interface you can leave open
 
