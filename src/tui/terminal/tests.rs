@@ -1810,6 +1810,82 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_discovery_retries_after_daemon_reconnects() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let mut workspace = Workspace {
+            client: Some(client),
+            paged: Some(feed),
+            ..Workspace::default()
+        };
+        let mut app: Option<MapApp<'_, TerminalMapSource>> = None;
+        let mut dirty = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workspace.source_roots_retry_at.is_none() {
+            poll_source_roots(&mut workspace, &mut app, &mut dirty).unwrap();
+            assert!(Instant::now() < deadline, "offline request did not fail");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !workspace.source_roots.contains(&b) {
+            poll_source_roots(&mut workspace, &mut app, &mut dirty).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "source discovery did not recover"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(workspace.source_roots.contains(&a));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_root_keys_restore_a_verified_marked_source() {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
