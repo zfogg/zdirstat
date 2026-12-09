@@ -19,11 +19,12 @@ use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragr
 
 use super::{
     FrameError, FrameSource, MapApp, MapState, Options, Outcome, TerminalMapSource,
-    cleanup::{Candidates, Review, flagged_ids, toggle_path},
+    cleanup::{Candidates, Job, Review, flagged_ids, toggle_path},
     config::ConfigView,
     input::{Action, Context, Input},
     live::{LiveFeed, LiveView},
     search::SearchPane,
+    volumes::VolumeView,
 };
 use crate::{
     api::Client,
@@ -46,15 +47,28 @@ struct Workspace {
     search_open: bool,
     starts_in_search: bool,
     local: bool,
+    reconcile: Option<Client>,
     selection: CleanupSelection,
     candidates: Option<Candidates>,
     candidates_open: bool,
+    volume_open: bool,
+    volume: Option<VolumeView>,
+    volume_job: Option<Job<Vec<String>>>,
     review: Option<Review>,
     search_source: Option<(Revision, Arc<Snapshot>)>,
     maps: HashMap<PathBuf, (MapState, Arc<Snapshot>)>,
 }
 
 impl Workspace {
+    fn open_volumes(&mut self, glyphs: super::Glyphs) -> io::Result<()> {
+        if self.volume.is_none() && self.volume_job.is_none() {
+            self.volume_job = Some(Job::start(move || {
+                crate::volumes::inspect(&[]).lines(glyphs)
+            })?);
+        }
+        self.volume_open = true;
+        Ok(())
+    }
     fn open_review<R: FrameSource>(
         &mut self,
         app: Option<&mut MapApp<'_, R>>,
@@ -90,10 +104,45 @@ impl Workspace {
                 }),
         };
         self.review = Some(Review::open(
-            selection, snapshot, revision, self.local, vim,
+            selection,
+            snapshot,
+            revision,
+            self.local,
+            self.reconcile.clone(),
+            vim,
         )?);
         Ok(())
     }
+}
+
+pub(super) fn run_volume(
+    volume: VolumeView,
+    glyphs: super::Glyphs,
+    palette: TerminalPalette,
+    vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    with_terminal("the volume inspector", false, |terminal| {
+        let workspace = Workspace {
+            volume: Some(volume),
+            volume_open: true,
+            ..Workspace::default()
+        };
+        let options = Options {
+            glyphs,
+            mouse: false,
+            ..Options::default()
+        };
+        event_loop::<TerminalMapSource>(
+            terminal,
+            None,
+            options,
+            None,
+            Some((workspace, None, palette)),
+            vim,
+            fps,
+        )
+    })
 }
 
 pub(super) fn run_query(
@@ -176,6 +225,55 @@ pub fn run_configured_at(
     palette: TerminalPalette,
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
+    configured_map(
+        snapshot, options, renderer, config, scope, palette, fps, None,
+    )
+}
+
+struct LocalCleanup {
+    index: Option<Client>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Native scan uses the same launch options plus an optional index"
+)]
+pub fn run_local_configured(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+) -> Result<(), FrameError> {
+    configured_map(
+        snapshot,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        Some(LocalCleanup { index }),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Launch options plus optional local cleanup provenance"
+)]
+fn configured_map(
+    snapshot: &Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    local: Option<LocalCleanup>,
+) -> Result<(), FrameError> {
     let vim = config.open(scope.clone())?.vim_bindings()?;
     with_terminal("the disk map", options.mouse, |terminal| {
         let mut app = MapApp::shared(Arc::new(snapshot.clone()), options, renderer);
@@ -184,7 +282,8 @@ pub fn run_configured_at(
         app.input.set_types_available(true);
         app.input.set_workspace_available(true, false);
         let workspace = Workspace {
-            local: snapshot.archive().is_none(),
+            local: local.is_some() && snapshot.archive().is_none(),
+            reconcile: local.and_then(|local| local.index),
             ..Workspace::default()
         };
         event_loop(
@@ -288,13 +387,21 @@ fn event_loop<R: FrameSource>(
             dirty = true;
         }
         if let Some(workspace) = &mut workspace {
+            if let Some(job) = &workspace.volume_job
+                && let Some(lines) = job.poll()?
+            {
+                workspace.volume = Some(VolumeView::new(lines, vim));
+                workspace.volume_job = None;
+                dirty = true;
+            }
             if let Some(review) = &mut workspace.review {
+                let executing = review.executing();
                 let (changed, refreshed) = review.poll(&mut workspace.selection)?;
                 if changed
-                    && !review.busy()
+                    && executing
                     && let Some(candidates) = &mut workspace.candidates
                 {
-                    candidates.invalidate_docker();
+                    candidates.invalidate_docker()?;
                 }
                 if let Some(snapshot) = refreshed
                     && let Some(map) = &mut app
@@ -455,6 +562,13 @@ fn event_loop<R: FrameSource>(
                     if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
                         review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
                         Ok(())
+                    } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
+                        if let Some(volume) = &mut workspace.volume {
+                            volume.draw(frame, body, palette.expect("workspace palette"));
+                        } else {
+                            frame.render_widget(Paragraph::new("Inspecting volumes…  Esc Back"), body);
+                        }
+                        Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.candidates_open) {
                         if let Some(candidates) = &mut workspace.candidates {
                             candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
@@ -483,6 +597,7 @@ fn event_loop<R: FrameSource>(
         let delay = if endpoint.is_some()
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
+                    || workspace.volume_job.is_some()
                     || workspace.review.as_ref().is_some_and(Review::busy)
                     || workspace
                         .candidates
@@ -538,6 +653,30 @@ fn event_loop<R: FrameSource>(
             dirty |= outcome != Outcome::Wait;
             continue;
         }
+        if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.volume_open) {
+            let outcome = if let Some(volume) = &mut workspace.volume {
+                volume.event(&event)
+            } else if let Event::Key(key) = event {
+                if matches!(
+                    waiting_input.resolve(key, Context::Volumes),
+                    Some(Action::Quit | Action::Escape)
+                ) {
+                    Outcome::Quit
+                } else {
+                    Outcome::Wait
+                }
+            } else {
+                Outcome::Redraw
+            };
+            if outcome == Outcome::Quit {
+                if app.is_none() {
+                    return Ok(());
+                }
+                workspace.volume_open = false;
+            }
+            dirty |= outcome != Outcome::Wait;
+            continue;
+        }
         if let Some(workspace) = workspace
             .as_mut()
             .filter(|workspace| workspace.candidates_open)
@@ -552,6 +691,7 @@ fn event_loop<R: FrameSource>(
                         }
                     }
                     Outcome::Review => workspace.open_review(app.as_mut(), vim)?,
+                    Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
                     _ => {}
                 }
                 dirty |= outcome != Outcome::Wait;
@@ -640,6 +780,15 @@ fn event_loop<R: FrameSource>(
             Outcome::Review => {
                 if let Some(workspace) = &mut workspace {
                     workspace.open_review(app.as_mut(), vim)?;
+                    dirty = true;
+                }
+            }
+            Outcome::Volumes => {
+                if let Some(workspace) = &mut workspace {
+                    if let Some(map) = &mut app {
+                        map.reset_input();
+                    }
+                    workspace.open_volumes(options.glyphs)?;
                     dirty = true;
                 }
             }

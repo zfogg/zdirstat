@@ -69,6 +69,12 @@ fn command() -> Command {
                 .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
                 .requires("tui")
                 .help("Maximum TUI frames per second [default: 60]"),
+            Arg::new("refresh-index")
+                .long("refresh-index")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .conflicts_with_all(["indexed", "view", "volumes"])
+                .help("Reconcile the index after confirmed cleanup from a local scan"),
             Arg::new("volumes")
                 .long("volumes")
                 .action(ArgAction::SetTrue)
@@ -126,7 +132,7 @@ fn command() -> Command {
         ])
         .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
-        .group(ArgGroup::new("indexed-selection").args(["indexed", "view"]).multiple(true))
+        .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
         .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
 }
 
@@ -525,7 +531,7 @@ fn main() -> ExitCode {
         let result = if options.get_flag("tui") {
             config_cli::startup(options).and_then(|config| {
                 let vim = config.open(config_cli::scope(options))?.vim_bindings()?;
-                tui::run_volumes(&report, glyphs, output_palette, vim)
+                tui::run_volumes_at(&report, glyphs, output_palette, vim, fps)
             })
         } else {
             let mut stdout = stdout.lock();
@@ -598,14 +604,20 @@ fn main() -> ExitCode {
             if let Some(output) = output {
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
-                tui::run_configured_at(
+                let config = config.map_or_else(|| config_cli::startup(options), Ok)?;
+                let reconcile = options
+                    .get_flag("refresh-index")
+                    .then(|| api_cli::client(&config, options))
+                    .transpose()?;
+                tui::run_local_configured(
                     &snapshot,
                     map_options,
                     TerminalMapSource::new(output_palette),
-                    config.map_or_else(|| config_cli::startup(options), Ok)?,
+                    config,
                     config_cli::scope(options),
                     output_palette,
                     fps,
+                    reconcile,
                 )
             }
         };

@@ -1,5 +1,7 @@
-use crossterm::event::{self, Event};
-use ratatui::{Frame, widgets::Paragraph};
+use std::num::NonZeroU16;
+
+use crossterm::event::Event;
+use ratatui::{Frame, layout::Rect, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -12,7 +14,7 @@ use crate::{
 use super::{
     Direction, FrameError, Outcome,
     input::{Action, Context, Input, ShortcutHelp},
-    terminal::with_terminal,
+    terminal::run_volume,
 };
 
 pub fn run_volumes(
@@ -21,22 +23,26 @@ pub fn run_volumes(
     palette: TerminalPalette,
     vim: bool,
 ) -> Result<(), FrameError> {
-    with_terminal("the volume inspector", false, |terminal| {
-        let mut view = View::new(report.lines(glyphs), vim);
-        loop {
-            terminal.draw(|frame| view.draw(frame, palette))?;
-            loop {
-                match view.event(&event::read()?) {
-                    Outcome::Quit => return Ok(()),
-                    Outcome::Redraw => break,
-                    _ => {}
-                }
-            }
-        }
-    })
+    run_volumes_at(report, glyphs, palette, vim, NonZeroU16::new(60).unwrap())
 }
 
-struct View {
+pub fn run_volumes_at(
+    report: &Report,
+    glyphs: Glyphs,
+    palette: TerminalPalette,
+    vim: bool,
+    fps: NonZeroU16,
+) -> Result<(), FrameError> {
+    run_volume(
+        VolumeView::new(report.lines(glyphs), vim),
+        glyphs,
+        palette,
+        vim,
+        fps,
+    )
+}
+
+pub(super) struct VolumeView {
     input: Input,
     help: ShortcutHelp,
     lines: Vec<String>,
@@ -46,8 +52,8 @@ struct View {
     height: usize,
 }
 
-impl View {
-    fn new(lines: Vec<String>, vim: bool) -> Self {
+impl VolumeView {
+    pub fn new(lines: Vec<String>, vim: bool) -> Self {
         Self {
             input: Input::new(vim),
             help: ShortcutHelp::default(),
@@ -59,7 +65,7 @@ impl View {
         }
     }
 
-    fn event(&mut self, event: &Event) -> Outcome {
+    pub fn event(&mut self, event: &Event) -> Outcome {
         if let Some(outcome) = self.help.event(&mut self.input, event, Context::Volumes) {
             return outcome;
         }
@@ -96,8 +102,7 @@ impl View {
         Outcome::Redraw
     }
 
-    fn draw(&mut self, frame: &mut Frame<'_>, palette: TerminalPalette) {
-        let area = frame.area();
+    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, palette: TerminalPalette) {
         if area.is_empty() {
             return;
         }
@@ -212,13 +217,15 @@ mod tests {
     #[test]
     fn volume_help_and_navigation_share_the_effective_vim_bindings() {
         for vim in [false, true] {
-            let mut view = View::new((0..60).map(|n| format!("Volume {n}")).collect(), vim);
+            let mut view = VolumeView::new((0..60).map(|n| format!("Volume {n}")).collect(), vim);
             let palette = TerminalPalette {
                 theme: Theme::Dark,
                 depth: ColorDepth::Monochrome,
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
-            terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+            terminal
+                .draw(|frame| view.draw(frame, frame.area(), palette))
+                .unwrap();
 
             for code in [KeyCode::Down, KeyCode::Char('j')] {
                 view.event(&key(code));
@@ -226,7 +233,9 @@ mod tests {
             assert_eq!(view.offset, if vim { 2 } else { 1 });
             let offset = view.offset;
             assert_eq!(view.event(&key(KeyCode::Char('?'))), Outcome::Redraw);
-            terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+            terminal
+                .draw(|frame| view.draw(frame, frame.area(), palette))
+                .unwrap();
             let buffer = terminal.backend().buffer();
             let screen = (0..22)
                 .map(|y| {
@@ -250,7 +259,7 @@ mod tests {
 
     #[test]
     fn scrolls_and_rewraps_with_a_visible_exit_hint() {
-        let mut view = View::new(
+        let mut view = VolumeView::new(
             vec![
                 "Mounted filesystems".into(),
                 "Backing images".into(),
@@ -264,20 +273,28 @@ mod tests {
             depth: ColorDepth::Monochrome,
         };
         let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
-        terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+        terminal
+            .draw(|frame| view.draw(frame, frame.area(), palette))
+            .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), "V");
         assert_eq!(buffer[(0, 4)].symbol(), "?");
 
         view.event(&key(KeyCode::End));
-        terminal.draw(|frame| view.draw(frame, palette)).unwrap();
+        terminal
+            .draw(|frame| view.draw(frame, frame.area(), palette))
+            .unwrap();
         assert_eq!(view.offset, 1);
         assert_eq!(terminal.backend().buffer()[(0, 3)].symbol(), "H");
 
         let mut narrow = Terminal::new(TestBackend::new(12, 3)).unwrap();
-        narrow.draw(|frame| view.draw(frame, palette)).unwrap();
+        narrow
+            .draw(|frame| view.draw(frame, frame.area(), palette))
+            .unwrap();
         view.apply(Action::Last);
-        narrow.draw(|frame| view.draw(frame, palette)).unwrap();
+        narrow
+            .draw(|frame| view.draw(frame, frame.area(), palette))
+            .unwrap();
         assert_eq!(narrow.backend().buffer()[(0, 2)].symbol(), "?");
         assert!(view.wrapped.iter().all(|line| line.width() <= 12));
         assert_eq!(view.event(&key(KeyCode::Esc)), Outcome::Quit);

@@ -20,8 +20,10 @@ mod widgets;
 pub use renderer::TerminalMapSource;
 pub use search::{run_search, run_search_at};
 pub use state::{Direction, MapState, Viewport, VisibleTiles};
-pub use terminal::{run, run_configured, run_configured_at, run_indexed, run_with_vim};
-pub use volumes::run_volumes;
+pub use terminal::{
+    run, run_configured, run_configured_at, run_indexed, run_local_configured, run_with_vim,
+};
+pub use volumes::{run_volumes, run_volumes_at};
 pub use widgets::MapApp;
 
 use std::borrow::Cow;
@@ -45,6 +47,7 @@ pub enum Outcome {
     Candidates,
     Flag,
     Review,
+    Volumes,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

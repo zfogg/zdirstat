@@ -16,6 +16,7 @@ use ratatui::{
 };
 
 use crate::{
+    api::Client,
     candidates::{Report, Rules},
     cleanup::{
         CleanupMode, CleanupOutcome, CleanupPlan, CleanupResults, CleanupSelection, CleanupTarget,
@@ -169,8 +170,12 @@ impl Candidates {
         self.fs_job.is_some() || self.docker_job.is_some()
     }
 
-    pub fn invalidate_docker(&mut self) {
+    pub fn invalidate_docker(&mut self) -> io::Result<()> {
         self.docker = None;
+        if self.show_docker {
+            self.open_docker()?;
+        }
+        Ok(())
     }
 
     fn rows(&mut self, selected: Option<EntryId>) {
@@ -270,9 +275,13 @@ impl Candidates {
                 self.input.clear();
                 return Ok(Outcome::Review);
             }
+            Some(Action::OpenVolumes) => {
+                self.input.clear();
+                return Ok(Outcome::Volumes);
+            }
             Some(Action::ToggleMark) if self.show_docker => {
                 if let Some(object) = self.object() {
-                    let target = CleanupTarget::Docker(object.object_ref.clone());
+                    let target = CleanupTarget::Docker(Box::new(object.object_ref.clone()));
                     if selection
                         .docker()
                         .iter()
@@ -532,6 +541,7 @@ type Execution = (CleanupResults, Option<Arc<Snapshot>>);
 
 pub(super) struct Review {
     snapshot: Option<Arc<Snapshot>>,
+    index: Option<Client>,
     revision: Option<Revision>,
     view: Option<super::cleanup_review::CleanupReview>,
     state: ReviewState,
@@ -545,6 +555,7 @@ impl Review {
         snapshot: Option<Arc<Snapshot>>,
         revision: Option<Revision>,
         local: bool,
+        index: Option<Client>,
         vim: bool,
     ) -> io::Result<Self> {
         let source = snapshot.clone();
@@ -557,6 +568,7 @@ impl Review {
         })?;
         Ok(Self {
             snapshot,
+            index,
             revision,
             view: None,
             state: ReviewState::Planning(work),
@@ -612,6 +624,10 @@ impl Review {
         !matches!(self.state, ReviewState::Ready)
     }
 
+    pub fn executing(&self) -> bool {
+        matches!(self.state, ReviewState::Executing(_))
+    }
+
     pub fn event(&mut self, event: &Event) -> io::Result<Outcome> {
         use super::cleanup_review::ReviewEvent;
 
@@ -635,13 +651,26 @@ impl Review {
                 ReviewEvent::Close => Outcome::Quit,
                 ReviewEvent::Confirmed(confirmed) => {
                     let source = self.snapshot.clone();
+                    let index = self.index.clone();
                     self.state = ReviewState::Executing(Job::start(move || {
                         let mut refreshed = None;
                         let report = confirmed.execute(&DockerEngine::default(), |root: &Path| {
-                            let snapshot = NativeSnapshotProvider
-                                .scan(root, source.as_deref(), |_| ControlFlow::Continue(()))
-                                .map_err(|error| error.to_string())?;
-                            refreshed = Some(Arc::new(snapshot));
+                            let scanned =
+                                NativeSnapshotProvider
+                                    .scan(root, source.as_deref(), |_| ControlFlow::Continue(()));
+                            let reconciled = index
+                                .as_ref()
+                                .map(|client| {
+                                    tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                        .map_err(|error| error.to_string())?
+                                        .block_on(client.reconcile_after_mutation(root))
+                                        .map_err(|error| error.to_string())
+                                })
+                                .transpose();
+                            refreshed = Some(Arc::new(scanned.map_err(|error| error.to_string())?));
+                            reconciled?;
                             Ok(())
                         });
                         (report, refreshed)

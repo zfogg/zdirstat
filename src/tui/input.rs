@@ -71,6 +71,7 @@ pub enum Action {
     Filter,
     OpenSearch,
     OpenCandidates,
+    OpenVolumes,
     SwitchCandidates,
     ChoosePermanent,
     ChooseTrash,
@@ -184,6 +185,8 @@ const SEARCH_EDIT: Binding = binding!(Filter, "Edit query and filters", "/" => [
 const OPEN_SEARCH: Binding = binding!(OpenSearch, "Open indexed search", "/" => [key(Char('/'))]);
 const OPEN_CANDIDATES: Binding =
     binding!(OpenCandidates, "Open cleanup candidates", "F5" => [key(KeyCode::F(5))]);
+const OPEN_VOLUMES: Binding =
+    binding!(OpenVolumes, "Inspect volumes", "F7" => [key(KeyCode::F(7))]);
 const FLAG: Binding = binding!(ToggleMark, "Toggle path flag", "Space" => [key(Char(' '))]);
 const REVIEW: Binding = binding!(ReviewCleanup, "Review flagged paths for Trash", "Delete" => [key(KeyCode::Delete)], "D" => [key(Char('D'))]);
 const REVIEW_MODES: &[Binding] = &[
@@ -193,6 +196,7 @@ const REVIEW_MODES: &[Binding] = &[
 const CANDIDATE_ACTIONS: &[Binding] = &[
     FLAG,
     REVIEW,
+    OPEN_VOLUMES,
     binding!(SwitchCandidates, "Switch filesystem / Docker candidates", "F6" => [key(KeyCode::F(6))]),
 ];
 const MOVE_UP: Binding =
@@ -315,7 +319,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, NAVIGATION),
             (Group::Map, MAP),
             (Group::Navigation, PANELS),
-            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, FLAG, REVIEW]),
+            (
+                Group::Global,
+                &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
+            ),
         ],
         Tree | Types => &[
             (Group::Global, QUIT),
@@ -324,7 +331,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Navigation, PANELS),
             (Group::Map, PANE_ACTIONS),
-            (Group::Global, &[OPEN_CANDIDATES]),
+            (Group::Global, &[OPEN_CANDIDATES, OPEN_VOLUMES]),
         ],
         CleanupReview => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
@@ -338,7 +345,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS]),
             (Group::Map, &[CLOSE_LIST]),
-            (Group::Global, &[OPEN_SEARCH, OPEN_CANDIDATES, FLAG, REVIEW]),
+            (
+                Group::Global,
+                &[OPEN_SEARCH, OPEN_CANDIDATES, OPEN_VOLUMES, FLAG, REVIEW],
+            ),
         ],
         Details => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, CLOSE_DETAILS]),
@@ -476,7 +486,7 @@ impl Input {
             ToggleTypes => types,
             FocusPane(_) => vim,
             OpenSearch => indexed,
-            OpenCandidates => workspace,
+            OpenCandidates | OpenVolumes => workspace,
             ToggleMark | ReviewCleanup => {
                 workspace || matches!(context, Context::Tree | Context::Types)
             }
