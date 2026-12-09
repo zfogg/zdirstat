@@ -1094,3 +1094,81 @@ async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
     assert_eq!(workspace.selection.docker().len(), 1);
     assert!(focused.exists() && marked.exists());
 }
+
+#[tokio::test]
+async fn indexed_docker_only_review_keeps_provider_marks_read_only() {
+    use crate::cleanup::CleanupTarget;
+    use crate::docker::DockerObject;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(fixture.path()).unwrap();
+    let snapshot = Arc::new(
+        NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap(),
+    );
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut map = MapApp::shared(
+        snapshot.clone(),
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    map.revision = Some(Revision(1));
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: Some(snapshot.root().id),
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let (feed, _, _) = PagedFeed::fixture(request);
+    let mut workspace = Workspace {
+        paged: Some(feed),
+        client: Some(crate::api::Client::new("http://127.0.0.1:1/", None, None).unwrap()),
+        ..Workspace::default()
+    };
+    // These are the same marks produced by the Docker candidates and volumes views.
+    for id in ["f5-docker-fixture", "f6-docker-fixture"] {
+        workspace
+            .selection
+            .flag_docker(DockerObject::dangling_test_image(id));
+    }
+    workspace.open_review(Some(&mut map), false, None).unwrap();
+    assert!(workspace.indexed_capture.is_none());
+    assert!(workspace.indexed_review.is_none());
+    wait(&mut workspace).await;
+    let mut terminal = Terminal::new(TestBackend::new(160, 28)).unwrap();
+    let review = workspace.review.as_mut().unwrap();
+    let preview = review_text(review, &mut terminal, palette);
+    assert!(preview.contains("f5-docker-fixture"));
+    assert!(preview.contains("f6-docker-fixture"));
+    assert!(preview.contains("read-only preview"));
+    assert_eq!(review.plan().rows().len(), 2);
+    assert!(
+        review
+            .plan()
+            .rows()
+            .iter()
+            .all(|row| matches!(row.target, CleanupTarget::Docker(_)) && row.blocked.is_some())
+    );
+    review
+        .event(&key(KeyCode::Char('p'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(review.plan().mode(), CleanupMode::Permanent);
+    assert!(review.plan().rows().iter().all(|row| row.blocked.is_some()));
+    review
+        .event(&key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    review
+        .event(&key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    review
+        .event(&key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!review.executing());
+    assert_eq!(workspace.selection.docker().len(), 2);
+}
