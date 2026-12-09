@@ -30,7 +30,11 @@ fn page(
             previous: request
                 .after
                 .and_then(|_| entries.first().map(|entry| entry.id)),
-            total: 300,
+            total: if request.after.is_none() && next.is_none() {
+                entries.len() as u64
+            } else {
+                300
+            },
             children: entries,
             next,
         },
@@ -333,7 +337,7 @@ fn changing_sort_invalidates_an_in_flight_sorted_page() {
 
 #[test]
 fn nested_browse_root_keeps_the_indexed_source_scope() {
-    use zdirstat::tui::tree::TreeQuery;
+    use zdirstat::tui::tree::{TreeMotion, TreeQuery};
     let snapshot = fixture::snapshot(Path::new("root"));
     let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
     let mut tree = RemoteTree::new_in_root(
@@ -346,6 +350,8 @@ fn nested_browse_root_keeps_the_indexed_source_scope() {
     let request = tree.pending_requests().pop().unwrap();
     assert_eq!(request.root, snapshot.root().path);
     assert_eq!(request.directory, directory.id);
+    tree.action(TreeAction::Move(TreeMotion::Parent), 4);
+    assert_eq!(tree.cursor(), directory.id);
     tree.action(
         TreeAction::SetQuery(TreeQuery {
             text: "current".into(),
@@ -475,4 +481,134 @@ fn page_down_continues_across_a_remote_window_boundary() {
     )
     .unwrap();
     assert_eq!(tree.cursor(), children[258].id);
+}
+
+#[test]
+fn revision_restores_a_cursor_outside_the_first_sorted_window() {
+    use zdirstat::snapshot::{EntryId, ObjectId};
+    use zdirstat::tui::tree::TreeMotion;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut root = snapshot.root().clone();
+    root.object = Some(ObjectId { volume: 1, file: 1 });
+    let template = snapshot.entry(fixture::RECENT).unwrap();
+    let children: Vec<_> = (0..300)
+        .map(|i| {
+            let mut entry = template.clone();
+            entry.id = EntryId(3000 + i);
+            entry.object = Some(ObjectId {
+                volume: 1,
+                file: (3000 + i).into(),
+            });
+            entry.parent = Some(root.id);
+            entry.path = root.path.join(format!("child-{i:03}"));
+            entry
+        })
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(10), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &first,
+        &root,
+        children[..256].to_vec(),
+        Some(children[255].id),
+    );
+    tree.action(TreeAction::Move(TreeMotion::Last), 8);
+    let last = tree.pending_requests().pop().unwrap();
+    tree.accept_page(
+        &last,
+        DirectoryResult {
+            revision: Revision(10),
+            directory: root.clone(),
+            children: children[44..].to_vec(),
+            previous: Some(children[44].id),
+            next: None,
+            total: 300,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[299].id);
+    tree.reset_revision(root.clone(), Revision(11)).unwrap();
+    let first = tree.pending_requests().pop().unwrap();
+    page(
+        &mut tree,
+        &first,
+        &root,
+        children[..256].to_vec(),
+        Some(children[255].id),
+    );
+    assert_eq!(tree.cursor(), root.id);
+    let next = tree.pending_requests().pop().unwrap();
+    assert_eq!(next.after, Some(children[255].id));
+    tree.accept_page(
+        &next,
+        DirectoryResult {
+            revision: Revision(11),
+            directory: root,
+            children: children[256..].to_vec(),
+            previous: Some(children[256].id),
+            next: None,
+            total: 300,
+        },
+    )
+    .unwrap();
+    assert_eq!(tree.cursor(), children[299].id);
+}
+
+#[test]
+fn end_waits_for_the_last_expanded_directory() {
+    use zdirstat::tui::tree::{Expansion, TreeMotion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let children: Vec<_> = snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(directory.id))
+        .cloned()
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &first, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 4);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
+    tree.action(TreeAction::Move(TreeMotion::Last), 4);
+    assert_eq!(tree.cursor(), directory.id);
+    let nested = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &nested, &directory, children, None);
+    assert_ne!(tree.cursor(), directory.id);
+}
+
+#[test]
+fn page_down_waits_for_an_expanded_unloaded_directory() {
+    use zdirstat::tui::tree::{Expansion, TreeMotion};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let children: Vec<_> = snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(directory.id))
+        .cloned()
+        .collect();
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let first = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &first, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 4);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 4);
+    tree.action(TreeAction::Move(TreeMotion::PageDown), 1);
+    assert_eq!(tree.cursor(), directory.id);
+    let nested = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &nested, &directory, children.clone(), None);
+    assert!(children.iter().any(|entry| entry.id == tree.cursor()));
+}
+
+#[test]
+fn metric_switch_invalidates_a_size_sorted_request() {
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let root = snapshot.root().clone();
+    let mut tree = RemoteTree::new(root, Revision(7), ByteMetric::Allocated);
+    let old = tree.pending_requests().pop().unwrap();
+    tree.set_metric(ByteMetric::Apparent);
+    let next = tree.pending_requests().pop().unwrap();
+    assert_eq!(next.metric, ByteMetric::Apparent);
+    assert_ne!(old.generation, next.generation);
 }
