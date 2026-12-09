@@ -8,7 +8,8 @@ use crate::{
     api::{Client, SelectionAppend, SelectionPageRequest, SelectionSession, SelectionStart},
     cleanup::{
         CleanupMode, IndexedDockerMarks, IndexedEvidence, IndexedMarks, IndexedReview,
-        MixedIndexedResults, MixedIndexedReview, NativeCleanupRoot,
+        IndexedReviewUnion, IndexedScopeMarks, IndexedUnionResults, MixedIndexedResults,
+        MixedIndexedReview, NativeCleanupRoot, normalize_indexed_scopes,
     },
     docker::{DockerEngine, DockerObject},
     index::{
@@ -98,6 +99,25 @@ pub struct UnstagedMixedWorkerConfig {
     pub test_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Multiple frozen source stores. The caller may assert `local` only after
+/// explicit user authorization and verification that the service is local.
+pub struct UnstagedUnionWorkerConfig {
+    pub directory: PathBuf,
+    pub client: Client,
+    pub scopes: Vec<IndexedScopeMarks>,
+    pub local: bool,
+    pub docker: MixedDockerInput,
+    pub expected_docker: u64,
+    pub engine: DockerEngine,
+    pub refresh: RefreshCallback,
+    #[cfg(test)]
+    pub test_remove: Option<TestRemove>,
+    #[cfg(test)]
+    pub test_sessions: Option<std::sync::Arc<std::sync::Mutex<Vec<SelectionSession>>>>,
+    #[cfg(test)]
+    pub test_stage_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
 pub enum MixedWorkerReply {
     Ready(Box<IndexedCleanupReview>),
     Page(IndexedPage),
@@ -132,6 +152,34 @@ pub struct MixedReviewWorker {
     cancel: watch::Sender<bool>,
 }
 impl MixedReviewWorker {
+    pub fn start_from_scopes(config: UnstagedUnionWorkerConfig) -> io::Result<Self> {
+        let (jobs, requests) = mpsc::channel();
+        let (send, replies) = mpsc::channel();
+        let (cancel, cancelled) = watch::channel(false);
+        thread::Builder::new()
+            .name("zdirstat-union-review".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = send.send(MixedWorkerReply::Failed {
+                            request: None,
+                            error: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                runtime.block_on(run_union(config, requests, send, cancelled));
+            })?;
+        Ok(Self {
+            jobs,
+            replies,
+            cancel,
+        })
+    }
     /// A nonempty filesystem union is required. Docker-only selections use the
     /// existing provider review; no filesystem provenance is inferred for them.
     pub fn start_from_marks(config: UnstagedMixedWorkerConfig) -> io::Result<Self> {
@@ -748,6 +796,614 @@ fn make_page(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_union_page(
+    plan: Option<&IndexedReviewUnion>,
+    results: Option<&IndexedUnionResults>,
+    reasons: &[IndexedMarks],
+    revision: Revision,
+    review_id: u64,
+    request_id: u64,
+    kind: IndexedPageKind,
+    direction: IndexedPageDirection,
+    previous: Option<&Cursor>,
+) -> io::Result<(IndexedPage, Cursor)> {
+    use IndexedPageDirection::{After, Before, First, Last};
+    let previous = match direction {
+        Before(id) => Some(
+            previous
+                .filter(|p| p.kind == kind && p.first == Some(id))
+                .ok_or_else(|| io::Error::other("invalid preceding cursor"))?,
+        ),
+        After(id) => Some(
+            previous
+                .filter(|p| p.kind == kind && p.last == Some(id))
+                .ok_or_else(|| io::Error::other("invalid following cursor"))?,
+        ),
+        First | Last => None,
+    };
+    let reverse = matches!(direction, Last | Before(_));
+    let boundary = match direction {
+        Before(id) | After(id) => Some(id),
+        First | Last => None,
+    };
+    let reason = |item: &InventoryEntry| -> io::Result<String> {
+        let mut text = Vec::new();
+        for store in reasons {
+            if item.indexed.entry.path.starts_with(store.root()) {
+                text.extend(store.reasons(&item.indexed.entry.path)?);
+            }
+        }
+        Ok(if text.is_empty() {
+            "Marked selection".into()
+        } else {
+            text.join("; ")
+        })
+    };
+    let mut rows = Vec::new();
+    let total = match kind {
+        IndexedPageKind::Targets => {
+            let plan = plan.ok_or_else(|| io::Error::other("review is unavailable"))?;
+            for item in plan.targets_page(boundary, LIMIT, reverse)? {
+                let text = reason(&item)?;
+                rows.push(IndexedReviewRow::target(item, text)?);
+            }
+            plan.target_count()?
+        }
+        IndexedPageKind::Members(owner) => {
+            let plan = plan.ok_or_else(|| io::Error::other("review is unavailable"))?;
+            for item in plan.target_members_page(owner, boundary, LIMIT, reverse)? {
+                let text = reason(&item)?;
+                rows.push(IndexedReviewRow::member(item, Some(text)));
+            }
+            plan.target_member_count(owner)?
+        }
+        IndexedPageKind::Results => {
+            let results = results.ok_or_else(|| io::Error::other("results are unavailable"))?;
+            for item in results.items_page(boundary, LIMIT, reverse)? {
+                rows.push(IndexedReviewRow::result(item)?);
+            }
+            results.target_count()?
+        }
+        IndexedPageKind::Names(owner) => {
+            let results = results.ok_or_else(|| io::Error::other("results are unavailable"))?;
+            rows.extend(
+                results
+                    .names_page(owner, boundary, LIMIT, reverse)?
+                    .into_iter()
+                    .map(IndexedReviewRow::name),
+            );
+            results.target_member_count(owner)?
+        }
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults => {
+            let total = if kind == IndexedPageKind::DockerTargets {
+                plan.ok_or_else(|| io::Error::other("review is unavailable"))?
+                    .docker()
+                    .len()
+            } else {
+                results
+                    .ok_or_else(|| io::Error::other("results are unavailable"))?
+                    .docker_count()
+            };
+            let offset = match direction {
+                First => 0,
+                Last => total.saturating_sub(LIMIT as u64),
+                Before(_) => previous.unwrap().offset.saturating_sub(LIMIT as u64),
+                After(_) => previous.unwrap().offset + previous.unwrap().len,
+            };
+            let limit = if matches!(direction, Before(_)) {
+                (previous.unwrap().offset - offset) as u32
+            } else {
+                LIMIT
+            };
+            if limit > 0 {
+                if kind == IndexedPageKind::DockerTargets {
+                    rows.extend(
+                        plan.unwrap()
+                            .docker()
+                            .page(offset, limit)?
+                            .into_iter()
+                            .map(IndexedReviewRow::docker),
+                    );
+                } else {
+                    rows.extend(
+                        results
+                            .unwrap()
+                            .docker_page(offset, limit)?
+                            .into_iter()
+                            .map(IndexedReviewRow::docker_result),
+                    );
+                }
+            }
+            total
+        }
+    };
+    let len = rows.len() as u64;
+    let offset = match direction {
+        First => Some(0),
+        Last => total.checked_sub(len),
+        Before(_) => previous.unwrap().offset.checked_sub(len),
+        After(_) => previous.unwrap().offset.checked_add(previous.unwrap().len),
+    }
+    .ok_or_else(|| io::Error::other("invalid page offset"))?;
+    let end = offset
+        .checked_add(len)
+        .filter(|end| *end <= total)
+        .ok_or_else(|| io::Error::other("invalid page length"))?;
+    let cursor = Cursor {
+        kind,
+        offset,
+        first: rows.first().map(IndexedReviewRow::id),
+        last: rows.last().map(IndexedReviewRow::id),
+        len,
+    };
+    Ok((
+        IndexedPage {
+            review_id,
+            request_id,
+            revision,
+            kind,
+            offset,
+            total,
+            rows,
+            has_previous: offset > 0,
+            has_next: end < total,
+        },
+        cursor,
+    ))
+}
+
+async fn close_union_sessions(
+    client: &Client,
+    sessions: &mut Vec<SelectionSession>,
+) -> Option<String> {
+    let mut errors = Vec::new();
+    for session in sessions.drain(..) {
+        if let Some(error) = close_session(client, &session).await {
+            errors.push(error);
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+async fn run_union(
+    config: UnstagedUnionWorkerConfig,
+    requests: mpsc::Receiver<IndexedReviewEvent>,
+    replies: mpsc::Sender<MixedWorkerReply>,
+    mut cancelled: watch::Receiver<bool>,
+) {
+    let UnstagedUnionWorkerConfig {
+        directory,
+        client,
+        scopes,
+        local,
+        docker,
+        expected_docker,
+        engine,
+        mut refresh,
+        #[cfg(test)]
+        mut test_remove,
+        #[cfg(test)]
+        test_sessions,
+        #[cfg(test)]
+        test_stage_probe,
+    } = config;
+    if local && !client.local_endpoint() {
+        let _ = replies.send(MixedWorkerReply::Failed {
+            request: None,
+            error: "local cleanup requires a local indexed endpoint".into(),
+        });
+        return;
+    }
+    let normalized =
+        match normalize_indexed_scopes(&directory, &client, scopes, &mut cancelled).await {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                let reply = if *cancelled.borrow() {
+                    MixedWorkerReply::Closed { error: None }
+                } else {
+                    MixedWorkerReply::Failed {
+                        request: None,
+                        error: error.to_string(),
+                    }
+                };
+                let _ = replies.send(reply);
+                return;
+            }
+        };
+    let docker = match docker {
+        MixedDockerInput::Frozen(docker)
+            if docker.is_frozen() && docker.len() == expected_docker =>
+        {
+            Ok(docker)
+        }
+        MixedDockerInput::Frozen(_) => Err("Docker selection is incomplete".to_owned()),
+        MixedDockerInput::Owned(objects) => (|| {
+            let mut frozen = IndexedDockerMarks::new(&directory).map_err(|e| e.to_string())?;
+            for batch in objects.chunks(128) {
+                if *cancelled.borrow() {
+                    return Err("cancelled".into());
+                }
+                frozen.append(batch).map_err(|e| e.to_string())?;
+            }
+            frozen.freeze(expected_docker).map_err(|e| e.to_string())?;
+            Ok(frozen)
+        })(),
+    };
+    let docker = match docker {
+        Ok(docker) => docker,
+        Err(error) => {
+            let reply = if *cancelled.borrow() {
+                MixedWorkerReply::Closed { error: None }
+            } else {
+                MixedWorkerReply::Failed {
+                    request: None,
+                    error,
+                }
+            };
+            let _ = replies.send(reply);
+            return;
+        }
+    };
+    let mut sessions = Vec::new();
+    let mut reasons = Vec::new();
+    let mut scopes = Vec::new();
+    for scope in normalized {
+        let local_root = if local {
+            match NativeCleanupRoot::capture(&scope.root.path) {
+                Ok(root) => Some(root),
+                Err(error) => {
+                    let close_error = close_union_sessions(&client, &mut sessions).await;
+                    let _ = replies.send(MixedWorkerReply::Failed { request: None, error: format!("local cleanup root could not be verified: {error}; close: {close_error:?}") });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (dummy, stage_replies) = mpsc::channel();
+        let staged = stage(
+            UnstagedMixedWorkerConfig {
+                directory: directory.clone(),
+                client: client.clone(),
+                marks: scope.marks,
+                root_identity: scope.root.object,
+                local_root,
+                docker: MixedDockerInput::Owned(Vec::new()),
+                expected_docker: 0,
+                engine: engine.clone(),
+                refresh: Box::new(|_| Ok(())),
+                reason: Box::new(|_| "Marked selection".into()),
+                #[cfg(test)]
+                test_remove: None,
+                #[cfg(test)]
+                test_probe: None,
+            },
+            &dummy,
+            &mut cancelled,
+        )
+        .await;
+        let (staged, marks) = match staged {
+            Ok(Some(staged)) => staged,
+            other => {
+                let close_error = close_union_sessions(&client, &mut sessions).await;
+                let reply = match other {
+                    Err(error) => MixedWorkerReply::Failed {
+                        request: None,
+                        error: format!("{error}; close: {close_error:?}"),
+                    },
+                    _ if *cancelled.borrow() => MixedWorkerReply::Closed { error: close_error },
+                    _ => match stage_replies.try_recv() {
+                        Ok(MixedWorkerReply::Failed { request, error }) => {
+                            MixedWorkerReply::Failed {
+                                request,
+                                error: format!("{error}; close: {close_error:?}"),
+                            }
+                        }
+                        Ok(MixedWorkerReply::Closed { error }) => MixedWorkerReply::Closed {
+                            error: error.or(close_error),
+                        },
+                        _ => MixedWorkerReply::Failed {
+                            request: None,
+                            error: format!("staging failed; close: {close_error:?}"),
+                        },
+                    },
+                };
+                let _ = replies.send(reply);
+                return;
+            }
+        };
+        #[cfg(test)]
+        if let Some(recorded) = &test_sessions {
+            recorded.lock().unwrap().push(staged.session.clone());
+        }
+        #[cfg(test)]
+        if let Some(probe) = &test_stage_probe {
+            probe();
+        }
+        let evidence = IndexedEvidence::from_session_cancellable(
+            &directory,
+            &client,
+            &staged.session,
+            &staged.summary,
+            async {
+                if !*cancelled.borrow() {
+                    let _ = cancelled.changed().await;
+                }
+            },
+        )
+        .await;
+        let evidence = match evidence {
+            Ok(Some(evidence)) => evidence,
+            other => {
+                let close_error = close_union_sessions(&client, &mut sessions).await;
+                let reply = match other {
+                    Err(error) => MixedWorkerReply::Failed {
+                        request: None,
+                        error: format!("{error}; close: {close_error:?}"),
+                    },
+                    _ => MixedWorkerReply::Closed { error: close_error },
+                };
+                let _ = replies.send(reply);
+                return;
+            }
+        };
+        sessions.push(staged.session);
+        match IndexedReview::new(
+            evidence,
+            staged.summary.watermark,
+            staged.local_root.as_ref(),
+        ) {
+            Ok(scope) => scopes.push(scope),
+            Err(error) => {
+                let close_error = close_union_sessions(&client, &mut sessions).await;
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: None,
+                    error: format!("{error}; close: {close_error:?}"),
+                });
+                return;
+            }
+        }
+        reasons.push(marks);
+    }
+    let mut plan = match IndexedReviewUnion::new(scopes, docker) {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            let close_error = close_union_sessions(&client, &mut sessions).await;
+            let _ = replies.send(MixedWorkerReply::Failed {
+                request: None,
+                error: format!("{error}; close: {close_error:?}"),
+            });
+            return;
+        }
+    };
+    let check = cancelled.clone();
+    let is_cancelled = || *check.borrow();
+    let estimate = plan
+        .as_ref()
+        .unwrap()
+        .reclaim_estimate_cancellable(&is_cancelled)
+        .unwrap_or(Bytes::Unknown);
+    if *cancelled.borrow() {
+        let error = close_union_sessions(&client, &mut sessions).await;
+        let _ = replies.send(MixedWorkerReply::Closed { error });
+        return;
+    }
+    let widget = match IndexedCleanupReview::from_union(plan.as_ref().unwrap(), estimate) {
+        Ok(widget) => widget,
+        Err(error) => {
+            let close_error = close_union_sessions(&client, &mut sessions).await;
+            let _ = replies.send(MixedWorkerReply::Failed {
+                request: None,
+                error: format!("{error}; close: {close_error:?}"),
+            });
+            return;
+        }
+    };
+    let revision = plan.as_ref().unwrap().revision();
+    let review_id = widget.review_id();
+    if replies
+        .send(MixedWorkerReply::Ready(Box::new(widget)))
+        .is_err()
+    {
+        close_union_sessions(&client, &mut sessions).await;
+        return;
+    }
+    let mut results: Option<IndexedUnionResults> = None;
+    let mut cursor = None;
+    let mut last_request = None;
+    while let Ok(request) = requests.recv() {
+        if *cancelled.borrow() {
+            break;
+        }
+        let identity = match request {
+            IndexedReviewEvent::Page {
+                review_id,
+                request_id,
+                ..
+            }
+            | IndexedReviewEvent::Mode {
+                review_id,
+                request_id,
+                ..
+            }
+            | IndexedReviewEvent::Confirm {
+                review_id,
+                request_id,
+                ..
+            } => Some((review_id, request_id)),
+            _ => None,
+        };
+        if let Some((id, sequence)) = identity {
+            if id != review_id || last_request.is_some_and(|old| sequence <= old) {
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: Some(request),
+                    error: "stale mixed review request".into(),
+                });
+                continue;
+            }
+            last_request = Some(sequence);
+        }
+        match request {
+            IndexedReviewEvent::Close => break,
+            IndexedReviewEvent::Page {
+                review_id: id,
+                request_id,
+                kind,
+                direction,
+            } if id == review_id => {
+                match make_union_page(
+                    plan.as_ref(),
+                    results.as_ref(),
+                    &reasons,
+                    revision,
+                    id,
+                    request_id,
+                    kind,
+                    direction,
+                    cursor.as_ref(),
+                ) {
+                    Ok((page, next)) => {
+                        cursor = Some(next);
+                        if replies.send(MixedWorkerReply::Page(page)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = replies.send(MixedWorkerReply::Failed {
+                            request: Some(request),
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+            IndexedReviewEvent::Mode {
+                review_id: id,
+                request_id,
+                mode,
+            } if id == review_id && plan.is_some() => {
+                let changed = plan.take().unwrap().with_mode(mode);
+                let estimate = changed
+                    .reclaim_estimate_cancellable(&is_cancelled)
+                    .unwrap_or(Bytes::Unknown);
+                if *cancelled.borrow() {
+                    break;
+                }
+                plan = Some(changed);
+                let _ = replies.send(MixedWorkerReply::Mode {
+                    review_id: id,
+                    request_id,
+                    mode,
+                    estimate,
+                });
+            }
+            IndexedReviewEvent::Confirm {
+                review_id: id,
+                request_id,
+                mode,
+            } if id == review_id && plan.as_ref().is_some_and(|p| p.mode() == mode) => {
+                let current = plan.take().unwrap();
+                match current.confirm_cancellable(mode.confirmation(), &is_cancelled) {
+                    Err(_) if *cancelled.borrow() => break,
+                    Err(rejected) => {
+                        plan = Some(*rejected);
+                        let _ = replies.send(MixedWorkerReply::Failed {
+                            request: Some(request),
+                            error: "combined review failed revalidation".into(),
+                        });
+                    }
+                    Ok(confirmed) => {
+                        #[cfg(test)]
+                        let executed = match test_remove.as_mut() {
+                            Some(remove) => {
+                                confirmed
+                                    .execute_with_cancellable(
+                                        &mut refresh,
+                                        remove,
+                                        &is_cancelled,
+                                        &mut cancelled,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                confirmed
+                                    .execute_cancellable(
+                                        &engine,
+                                        &mut refresh,
+                                        &is_cancelled,
+                                        &mut cancelled,
+                                    )
+                                    .await
+                            }
+                        };
+                        #[cfg(not(test))]
+                        let executed = confirmed
+                            .execute_cancellable(
+                                &engine,
+                                &mut refresh,
+                                &is_cancelled,
+                                &mut cancelled,
+                            )
+                            .await;
+                        match executed {
+                            Ok(value) => {
+                                let mut execution = Vec::new();
+                                let mut refresh_errors = Vec::new();
+                                for scope in &value.scopes {
+                                    if let crate::cleanup::IndexedUnionScopeResult::Complete {
+                                        result,
+                                        ..
+                                    } = scope
+                                    {
+                                        if let Some(error) = &result.execution_error {
+                                            execution.push(error.clone());
+                                        }
+                                        if let Some(error) = &result.refresh_error {
+                                            refresh_errors.push(error.clone());
+                                        }
+                                    }
+                                }
+                                let close_error =
+                                    close_union_sessions(&client, &mut sessions).await;
+                                let reply = MixedWorkerReply::Results {
+                                    review_id: id,
+                                    request_id,
+                                    execution_error: (!execution.is_empty())
+                                        .then(|| execution.join("; ")),
+                                    refresh_error: (!refresh_errors.is_empty())
+                                        .then(|| refresh_errors.join("; ")),
+                                    docker_error: value.docker_error.clone(),
+                                    close_error,
+                                };
+                                results = Some(value);
+                                cursor = None;
+                                let _ = replies.send(reply);
+                            }
+                            Err(_) if *cancelled.borrow() => break,
+                            Err(error) => {
+                                let _ = replies.send(MixedWorkerReply::Failed {
+                                    request: Some(request),
+                                    error: error.to_string(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            IndexedReviewEvent::Wait | IndexedReviewEvent::Redraw => {}
+            _ => {
+                let _ = replies.send(MixedWorkerReply::Failed {
+                    request: Some(request),
+                    error: "invalid combined review request".into(),
+                });
+            }
+        }
+    }
+    let error = close_union_sessions(&client, &mut sessions).await;
+    let _ = replies.send(MixedWorkerReply::Closed { error });
+}
+
 async fn stage(
     config: UnstagedMixedWorkerConfig,
     replies: &mpsc::Sender<MixedWorkerReply>,
@@ -937,6 +1593,219 @@ mod tests {
     }
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn union_worker_reviews_confirms_executes_and_closes_all_sessions() {
+        struct Roots(Vec<PathBuf>);
+        impl Refresh for Roots {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let root = temp.path().join(name);
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("file"), b"disposable").unwrap();
+                fs::canonicalize(root).unwrap()
+            })
+            .collect();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let mut scope_sets = Vec::new();
+        for _ in 0..2 {
+            let mut scopes = Vec::new();
+            for root in &roots {
+                let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+                let entry = read
+                    .by_path(root, &root.join("file"))
+                    .unwrap()
+                    .unwrap()
+                    .entry;
+                let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
+                marks
+                    .append(
+                        root,
+                        revision,
+                        &[SelectionMark {
+                            path: entry.path,
+                            object: entry.object,
+                            kind: entry.kind,
+                            created: entry.created_at,
+                        }],
+                    )
+                    .unwrap();
+                scopes.push(IndexedScopeMarks {
+                    root: root_entry,
+                    marks,
+                });
+            }
+            scope_sets.push(scopes);
+        }
+        let scopes = scope_sets.remove(0);
+        let cancel_scopes = scope_sets.remove(0);
+        drop(read);
+        let api = Api::new(index, Arc::new(Roots(roots.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let cancelled_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered_probe = entered.clone();
+        let barrier_probe = barrier.clone();
+        let cancelled_worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes: cancel_scopes,
+            local: true,
+            docker: MixedDockerInput::Owned(Vec::new()),
+            expected_docker: 0,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| panic!("cancelled staging must not refresh")),
+            test_remove: None,
+            test_sessions: Some(cancelled_sessions.clone()),
+            test_stage_probe: Some(Arc::new(move || {
+                entered_probe.notify_one();
+                barrier_probe.wait();
+            })),
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        cancelled_worker.cancel();
+        barrier.wait();
+        assert!(matches!(
+            next(&cancelled_worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
+        let recorded_cancel = cancelled_sessions.lock().unwrap().clone();
+        assert_eq!(recorded_cancel.len(), 1);
+        assert!(client.selection_close(&recorded_cancel[0]).await.is_err());
+        assert!(roots.iter().all(|root| root.join("file").exists()));
+        let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refreshed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refresh_capture = refreshed.clone();
+        let docker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let docker_capture = docker_calls.clone();
+        let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            scopes,
+            local: true,
+            docker: MixedDockerInput::Owned(vec![DockerObject::dangling_test_image(
+                "worker-union",
+            )]),
+            expected_docker: 1,
+            engine: DockerEngine::default(),
+            refresh: Box::new(move |root| {
+                refresh_capture.lock().unwrap().push(root.to_owned());
+                Ok(())
+            }),
+            test_remove: Some(Box::new(move |_| {
+                docker_capture.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::cleanup::CleanupOutcome::Removed
+            })),
+            test_sessions: Some(sessions.clone()),
+            test_stage_probe: None,
+        })
+        .unwrap();
+        let mut widget = match next(&worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected union review"),
+        };
+        worker.submit(widget.initial_request()).unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected union page"),
+        };
+        assert_eq!((page.total, page.rows.len()), (2, 2));
+        widget.set_page(page).unwrap();
+        let mut input = Input::new(false);
+        assert_eq!(
+            widget.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        assert_eq!(
+            widget.event(&mut input, &key(KeyCode::Enter)),
+            IndexedReviewEvent::Redraw
+        );
+        assert!(roots.iter().all(|root| root.join("file").exists()));
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
+            .unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Mode {
+                review_id,
+                request_id,
+                mode,
+                estimate,
+            } => widget
+                .set_mode(review_id, request_id, mode, estimate)
+                .unwrap(),
+            _ => panic!("expected permanent mode"),
+        }
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &key(KeyCode::Char('y')));
+        widget.event(&mut input, &key(KeyCode::Enter));
+        widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Enter)))
+            .unwrap();
+        let request = match next(&worker).await {
+            MixedWorkerReply::Results {
+                review_id,
+                request_id,
+                execution_error,
+                refresh_error,
+                docker_error,
+                close_error,
+            } => {
+                assert!(docker_error.is_none() && close_error.is_none());
+                widget
+                    .show_results(review_id, request_id, execution_error, refresh_error)
+                    .unwrap()
+            }
+            _ => panic!("expected union results"),
+        };
+        worker.submit(request).unwrap();
+        match next(&worker).await {
+            MixedWorkerReply::Page(page) => assert_eq!((page.total, page.rows.len()), (2, 2)),
+            _ => panic!("expected union result page"),
+        }
+        assert!(roots.iter().all(|root| !root.join("file").exists()));
+        assert_eq!(*refreshed.lock().unwrap(), roots);
+        assert_eq!(docker_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let recorded = sessions.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for session in recorded {
+            assert!(client.selection_close(&session).await.is_err());
+        }
+        worker.cancel();
+        assert!(matches!(
+            next(&worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

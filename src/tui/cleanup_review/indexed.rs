@@ -19,7 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     cleanup::{
         CleanupMode, FrozenDockerMark, IndexedCleanupItem, IndexedCleanupName, IndexedNameState,
-        IndexedReview, MixedDockerResult, MixedIndexedReview,
+        IndexedReview, IndexedReviewUnion, MixedDockerResult, MixedIndexedReview,
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
@@ -278,6 +278,24 @@ impl IndexedCleanupReview {
             filesystem.blocked_reason().map(str::to_owned),
             plan.docker().len(),
             filesystem.evidence().target_count()?,
+        )?;
+        review.mixed = !plan.docker().is_empty();
+        Ok(review)
+    }
+
+    pub fn from_union(plan: &IndexedReviewUnion, estimate: Bytes) -> io::Result<Self> {
+        let blocked = plan
+            .scopes()
+            .iter()
+            .find_map(|scope| scope.blocked_reason())
+            .map(str::to_owned);
+        let mut review = Self::new(
+            plan.revision(),
+            plan.mode(),
+            estimate,
+            blocked,
+            plan.docker().len(),
+            plan.target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
         Ok(review)

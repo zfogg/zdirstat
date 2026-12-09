@@ -79,8 +79,13 @@ impl FilesystemMark {
         &self.path
     }
 
-    pub(crate) fn source_root(&self) -> &Path {
+    /// Indexed source identity captured with this mark, retained across views.
+    pub fn source_root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn source_root_identity(&self) -> Option<ObjectId> {
+        self.root_identity
     }
 
     pub fn reasons(&self) -> &[String] {
