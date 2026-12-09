@@ -15,21 +15,21 @@ mod extensive {
     };
     use zdirstat::{
         api::{Api, Client, ListenerConfig, Refresh, RefreshReply},
-        cleanup::{CleanupMode, IndexedMarkWithReasons, IndexedMarks, NativeCleanupRoot},
+        cleanup::{CleanupMode, IndexedMarkWithReasons, IndexedMarks, IndexedScopeMarks},
         docker::{DockerDisposition, DockerEngine, DockerKind},
         index::{Index, selection::SelectionMark},
         tui::{
             cleanup_review::{
-                MixedDockerInput, MixedReviewWorker, MixedWorkerReply, UnstagedMixedWorkerConfig,
+                MixedDockerInput, MixedReviewWorker, MixedWorkerReply, UnstagedUnionWorkerConfig,
             },
             input::Input,
         },
     };
 
-    struct FixtureRefresh(PathBuf);
+    struct FixtureRefresh(Vec<PathBuf>);
     impl Refresh for FixtureRefresh {
         fn roots(&self) -> Vec<PathBuf> {
-            vec![self.0.clone()]
+            self.0.clone()
         }
         fn request(&self, _: &Path) -> RefreshReply {
             RefreshReply::Fresh
@@ -58,7 +58,7 @@ mod extensive {
     /// and Unix socket are disposable. The harness sets both environment values.
     #[tokio::test]
     #[ignore = "extensive"]
-    async fn mixed_worker_removes_disposable_file_and_volume() {
+    async fn mixed_worker_removes_disposable_files_and_volume() {
         let Some(socket) = std::env::var_os("ZDIRSTAT_DISPOSABLE_DOCKER_SOCKET") else {
             eprintln!("set ZDIRSTAT_DISPOSABLE_DOCKER_SOCKET to run the isolated Docker test");
             return;
@@ -117,32 +117,46 @@ mod extensive {
         fs::create_dir(&root).unwrap();
         let file = root.join("file");
         fs::write(&file, b"disposable fixture").unwrap();
+        let other_root = fs::canonicalize(temp.path()).unwrap().join("other-root");
+        fs::create_dir(&other_root).unwrap();
+        let other_file = other_root.join("other-file");
+        fs::write(&other_file, b"second disposable fixture").unwrap();
+        let roots = vec![root.clone(), other_root.clone()];
         let index = Index::open(temp.path().join("index")).unwrap();
-        index
-            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
-            .unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
         let read = index.read().unwrap();
-        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
-        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
         let revision = read.watermark();
-        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
-        marks
-            .append_with_reasons(
-                &root,
-                revision,
-                &[IndexedMarkWithReasons {
-                    mark: SelectionMark {
-                        path: entry.path,
-                        object: entry.object,
-                        kind: entry.kind,
-                        created: entry.created_at,
-                    },
-                    reasons: vec!["Old cache candidate".into(), "Selected type".into()],
-                }],
-            )
-            .unwrap();
+        let mut scopes = Vec::new();
+        for (root, path) in [(&root, &file), (&other_root, &other_file)] {
+            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+            let entry = read.by_path(root, path).unwrap().unwrap().entry;
+            let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
+            marks
+                .append_with_reasons(
+                    root,
+                    revision,
+                    &[IndexedMarkWithReasons {
+                        mark: SelectionMark {
+                            path: entry.path,
+                            object: entry.object,
+                            kind: entry.kind,
+                            created: entry.created_at,
+                        },
+                        reasons: vec!["Old cache candidate".into(), "Selected type".into()],
+                    }],
+                )
+                .unwrap();
+            scopes.push(IndexedScopeMarks {
+                root: root_entry,
+                marks,
+            });
+        }
         drop(read);
-        let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+        let api = Api::new(index, Arc::new(FixtureRefresh(roots.clone()))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..Default::default()
@@ -154,12 +168,11 @@ mod extensive {
         let server = tokio::spawn(bound.serve(std::future::pending()));
         let refreshed = Arc::new(AtomicUsize::new(0));
         let refreshed_worker = refreshed.clone();
-        let worker = MixedReviewWorker::start_from_marks(UnstagedMixedWorkerConfig {
+        let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
             directory: temp.path().into(),
             client,
-            marks,
-            root_identity: root_entry.object,
-            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            scopes,
+            local: true,
             docker: MixedDockerInput::Owned(objects),
             expected_docker: 2,
             engine,
@@ -167,7 +180,6 @@ mod extensive {
                 refreshed_worker.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),
-            reason: Box::new(|_| "selected fixture".into()),
         })
         .unwrap();
         let mut widget = match next(&worker).await {
@@ -209,6 +221,7 @@ mod extensive {
         widget.event(&mut input, &key(KeyCode::Enter));
         widget.event(&mut input, &key(KeyCode::Enter));
         assert!(file.exists());
+        assert!(other_file.exists());
         assert!(docker(&["volume", "inspect", &volume]).status.success());
         assert!(docker(&["volume", "inspect", &replaced]).status.success());
         assert!(docker(&["volume", "rm", &replaced]).status.success());
@@ -273,7 +286,8 @@ mod extensive {
             _ => panic!("expected Docker results"),
         }
         assert!(!file.exists());
-        assert_eq!(refreshed.load(Ordering::SeqCst), 1);
+        assert!(!other_file.exists());
+        assert_eq!(refreshed.load(Ordering::SeqCst), 2);
         assert!(!docker(&["volume", "inspect", &volume]).status.success());
         assert!(
             docker(&["volume", "inspect", &replaced]).status.success(),
