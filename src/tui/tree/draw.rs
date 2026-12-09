@@ -222,7 +222,7 @@ fn append_timestamp(
     }
 }
 
-fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
+pub(super) fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
     const SIZE_SLOT: u16 = 18;
     const TIME_SLOT: u16 = 39;
     const MIN_NAME: u16 = 18;
@@ -246,7 +246,7 @@ fn columns(area: Rect) -> (Rect, Rect, Rect, Rect) {
     )
 }
 
-fn write_time(
+pub(super) fn write_time(
     buf: &mut Buffer,
     area: Rect,
     value: Option<SystemTime>,
@@ -265,7 +265,7 @@ fn write_time(
     }
 }
 
-fn write(buf: &mut Buffer, area: Rect, value: &str, style: Style) {
+pub(super) fn write(buf: &mut Buffer, area: Rect, value: &str, style: Style) {
     if !area.is_empty() {
         Line::from(value).style(style).render(area, buf);
     }
