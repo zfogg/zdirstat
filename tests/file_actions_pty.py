@@ -365,6 +365,7 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-keyboard-more-") as temp:
             assert "> Tree" in screen()
             assert screen().splitlines()[0] == f"Root {root}"
             tmux("resize-window", "-t", "check", "-x", "80", "-y", "24")
+            expect("d Dates")
             key("End")
             expect("/f00.txt")
             key("PageUp")

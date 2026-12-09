@@ -735,6 +735,7 @@ fn event_loop<R: FrameSource>(
                     .as_ref()
                     .is_some_and(|map| map.snapshot.root().path == root);
                 if !same_root && let Some(client) = &workspace.client {
+                    drop(workspace.feed.take());
                     workspace.feed = Some(LiveFeed::start(
                         client.clone(),
                         root.clone(),
