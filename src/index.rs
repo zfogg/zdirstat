@@ -1,7 +1,11 @@
 //! Persistent root-scoped index. See docs/index.md for writer and reader contracts.
 
+#[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
+mod generated;
+mod queries;
 mod storage;
 mod writer;
+
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
 
 pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {
@@ -44,6 +48,11 @@ pub enum Error {
     Scan(io::Error),
     Snapshot(crate::snapshot::InvalidSnapshot),
     Invalid(&'static str),
+    LimitExceeded {
+        operation: &'static str,
+        limit: u32,
+        unit: &'static str,
+    },
     Conflict {
         expected: Revision,
         actual: Revision,
@@ -59,6 +68,13 @@ impl fmt::Display for Error {
             Self::Scan(error) => write!(f, "index scan: {error}"),
             Self::Snapshot(error) => write!(f, "index snapshot: {error}"),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::LimitExceeded {
+                operation,
+                limit,
+                unit,
+            } => {
+                write!(f, "{operation} exceeded the index limit of {limit} {unit}")
+            }
             Self::Conflict { expected, actual } => {
                 write!(
                     f,
@@ -102,10 +118,18 @@ impl From<io::Error> for Error {
 }
 
 impl Error {
+    fn limit(operation: &'static str, limit: u32, unit: &'static str) -> Self {
+        Self::LimitExceeded {
+            operation,
+            limit,
+            unit,
+        }
+    }
+
     fn is_rejected_update(&self) -> bool {
         matches!(
             self,
-            Self::Conflict { .. } | Self::Stale(_) | Self::Invalid(_)
+            Self::Conflict { .. } | Self::Stale(_) | Self::Invalid(_) | Self::LimitExceeded { .. }
         )
     }
 }
@@ -271,9 +295,27 @@ impl IndexWriter {
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                let (commit, failures) = writer::commit(&self.index.database, updates, true)?;
-                rejected = failures;
-                Ok(commit)
+                match writer::commit(&self.index.database, updates, true) {
+                    Ok((commit, failures)) => {
+                        rejected = failures;
+                        Ok(commit)
+                    }
+                    Err(Error::LimitExceeded {
+                        operation,
+                        limit,
+                        unit,
+                    }) => {
+                        // The transaction rolled back. Retrying the same oversized batch
+                        // would block every later submission.
+                        rejected.extend(submissions.iter().map(|submission| RejectedUpdate {
+                            ticket: submission.ticket,
+                            root: submission.update.root.clone(),
+                            error: Error::limit(operation, limit, unit),
+                        }));
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
             },
             publish,
         );
@@ -364,31 +406,89 @@ impl Index {
         let previous = storage::previous_snapshot(&path, &records)?;
         let mut direct = std::collections::HashMap::new();
         let mut links = std::collections::HashMap::new();
-        let mut cancelled = false;
+        let mut observed = 0;
+        let mut issues = 0;
+        let mut scan_bytes = 0usize;
+        let mut limit_error = None;
         let next = NativeSnapshotProvider.scan_with_ancestors(
             &path,
             previous.as_ref(),
             &ancestors,
             worker_limit,
+            false,
             |event| {
+                scan_bytes += match &event {
+                    ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
+                    ScanEvent::Issue(issue) => issue.path.as_os_str().len() + issue.message.len(),
+                    _ => 0,
+                };
+                if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
+                    limit_error = Some(Error::limit(
+                        "indexed scan",
+                        storage::MAX_MATERIALIZED_BYTES,
+                        "path and issue bytes",
+                    ));
+                    return ControlFlow::Break(());
+                }
                 match &event {
                     ScanEvent::Observed(observation) => {
+                        if observed == storage::MAX_ENTRIES {
+                            limit_error = Some(Error::limit(
+                                "indexed scan",
+                                storage::MAX_ENTRIES,
+                                "entries",
+                            ));
+                            return ControlFlow::Break(());
+                        }
+                        observed += 1;
                         links.insert(observation.path.clone(), observation.links);
                     }
                     ScanEvent::DirectoryFinished { path, coverage } => {
                         direct.insert(path.to_path_buf(), *coverage);
                     }
+                    ScanEvent::Issue(_) => {
+                        if issues == storage::MAX_SCAN_ISSUES {
+                            limit_error = Some(Error::limit(
+                                "indexed scan",
+                                storage::MAX_SCAN_ISSUES,
+                                "issues",
+                            ));
+                            return ControlFlow::Break(());
+                        }
+                        issues += 1;
+                    }
                     _ => {}
                 }
-                let result = progress(event);
-                cancelled |= result.is_break();
-                result
+                progress(event)
             },
-        )?;
-        if cancelled {
-            return Err(
-                io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into(),
-            );
+        );
+        if let Some(error) = limit_error {
+            return Err(error);
+        }
+        let next = next?;
+        drop(previous);
+        if next.entries().len() > storage::MAX_ENTRIES as usize {
+            return Err(Error::limit(
+                "indexed scan with retained entries",
+                storage::MAX_ENTRIES,
+                "entries",
+            ));
+        }
+        let retained_bytes = next
+            .entries()
+            .map(|entry| entry.path.as_os_str().len())
+            .sum::<usize>()
+            + next
+                .issues()
+                .iter()
+                .map(|issue| issue.path.as_os_str().len() + issue.message.len())
+                .sum::<usize>();
+        if retained_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
+            return Err(Error::limit(
+                "indexed scan with retained entries",
+                storage::MAX_MATERIALIZED_BYTES,
+                "path and issue bytes",
+            ));
         }
         Ok(Update {
             root,

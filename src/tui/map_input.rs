@@ -4,7 +4,7 @@ use ratatui::layout::{Position, Rect};
 use super::{
     Direction, FrameError, FrameSource, MapApp, Outcome,
     input::{Action, Context},
-    widgets::{EntryList, Overlay, cell_rect},
+    widgets::{Overlay, cell_rect},
 };
 use crate::{map::TileId, snapshot::EntryId};
 
@@ -91,8 +91,8 @@ impl<R: FrameSource> MapApp<'_, R> {
         area: Rect,
         aspect: f64,
     ) -> Result<Outcome, FrameError> {
+        let page = self.body_height(area).max(1);
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
-            let page = super::widgets::body_height(area).max(1);
             match action {
                 Action::Escape | Action::Details => {
                     self.overlay = None;
@@ -115,6 +115,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 return Ok(Outcome::Config);
             }
             Action::Details => self.inspect(),
+            Action::PreviousRoot | Action::NextRoot => self.switch_root(action == Action::NextRoot),
             Action::ToggleAge => {
                 use crate::map::AgeSource;
                 self.options.age_source = match self.options.age_source {
@@ -131,9 +132,26 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.input.clear();
             }
             _ if self.list.is_some() => return Ok(self.list_action(action, area)),
-            Action::Escape => return Ok(Outcome::Quit),
+            Action::Escape => {
+                // Legacy terminals send Ctrl+[ as the same byte as Escape.
+                if !self.state.history_back() {
+                    return Ok(Outcome::Quit);
+                }
+                self.reset_input();
+            }
             Action::Parent => {
                 if !self.state.back(self.snapshot) {
+                    return Ok(Outcome::Wait);
+                }
+                self.reset_input();
+            }
+            Action::HistoryBack | Action::HistoryForward => {
+                let moved = if action == Action::HistoryBack {
+                    self.state.history_back()
+                } else {
+                    self.state.history_forward()
+                };
+                if !moved {
                     return Ok(Outcome::Wait);
                 }
                 self.reset_input();
@@ -146,7 +164,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             }
             Action::ZoomIn | Action::ZoomOut => {
                 let selection = self.state.selection();
-                let pane = cell_rect(super::widgets::map_pane(area));
+                let pane = cell_rect(self.map_pane(area));
                 let anchor = self
                     .map(area, aspect)?
                     .and_then(|visible| visible.anchor(selection?, pane))
@@ -169,7 +187,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                     .and_then(|visible| visible.next(selection, direction))
                 {
                     self.select(next);
-                } else if super::widgets::map_pane(area).is_empty() {
+                } else if self.map_pane(area).is_empty() {
                     self.show_entries();
                 } else {
                     return Ok(Outcome::Wait);
@@ -181,9 +199,9 @@ impl<R: FrameSource> MapApp<'_, R> {
     }
 
     fn list_action(&mut self, action: Action, area: Rect) -> Outcome {
+        let page = usize::from(self.body_height(area).saturating_sub(1)).max(1);
         let list = self.list.as_mut().unwrap();
         let last = list.entries.len().saturating_sub(1);
-        let page = usize::from(super::widgets::body_height(area).saturating_sub(1)).max(1);
         match action {
             Action::Parent | Action::Escape => self.close_list(),
             Action::Move(Direction::Up) => list.focus = list.focus.saturating_sub(1),
@@ -240,11 +258,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 let Some(entries) = self.group_members(target) else {
                     return Outcome::Wait;
                 };
-                self.list = Some(EntryList {
-                    title: "Other items",
-                    entries,
-                    focus: 0,
-                });
+                self.open_group_page(target, entries);
             }
             _ => return Outcome::Wait,
         }
