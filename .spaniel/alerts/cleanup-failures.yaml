@@ -1,0 +1,35 @@
+version: 1
+id: zdirstat-cleanup-failures
+name: zdirstat cleanup backend failures
+query: |
+  SELECT
+    coalesce(
+      sum(
+        try_cast(
+          json_extract_string(attributes, '$."cleanup.failed_targets"') AS BIGINT
+        )
+      ),
+      0
+    ) + count(*) FILTER (
+      WHERE json_extract_string(attributes, '$."cleanup.outcome"') = 'failed' AND name IN ('zdirstat-cli.cleanup.refresh', 'zdirstat-tui.cleanup.refresh')
+    ) AS value
+  FROM spans
+  WHERE
+    service_name IN ('zdirstat-cli', 'zdirstat-tui')
+    AND name IN (
+      'zdirstat-cli.cleanup.execute',
+      'zdirstat-tui.cleanup.execute',
+      'zdirstat-cli.cleanup.refresh',
+      'zdirstat-tui.cleanup.refresh'
+    )
+    AND status_code = 2
+    AND start_ns >= epoch_ns(current_timestamp) - 300000000000
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 0
+pending_for: 1m
+cooldown: 5m
+severity: warning
+annotations:
+  description: A reviewed cleanup target or its post-mutation refresh failed in the past five minutes. Inspect the cleanup results and correlated trace.

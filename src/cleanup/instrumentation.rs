@@ -118,6 +118,7 @@ pub(super) fn execute(mode: CleanupMode, run: impl FnOnce() -> CleanupResults) -
 
     let mut groups = BTreeMap::new();
     let mut successes = 0;
+    let mut failed_targets = 0i64;
     let mut changed_paths = 0;
     for item in &results.items {
         let label = match item.outcome {
@@ -126,7 +127,10 @@ pub(super) fn execute(mode: CleanupMode, run: impl FnOnce() -> CleanupResults) -
             CleanupOutcome::Gone => "gone",
             CleanupOutcome::Changed(_) => "changed",
             CleanupOutcome::Blocked(_) => "blocked",
-            CleanupOutcome::Failed(_) => "failed",
+            CleanupOutcome::Failed(_) => {
+                failed_targets += 1;
+                "failed"
+            }
         };
         let target = match item.target {
             CleanupTarget::Filesystem(_) => "filesystem",
@@ -160,6 +164,8 @@ pub(super) fn execute(mode: CleanupMode, run: impl FnOnce() -> CleanupResults) -
         "failed"
     };
     let attributes = [mode_label(mode), KeyValue::new("cleanup.outcome", label)];
+    operation.attribute("cleanup.outcome", label);
+    operation.attribute("cleanup.failed_targets", failed_targets);
     EXECUTE_DURATION.record(start.elapsed().as_secs_f64(), &attributes);
     CHANGED_COUNT.record(changed_paths, &attributes);
     if failed {
@@ -194,6 +200,7 @@ pub(super) fn refresh(
         "callback_accepted"
     };
     let attributes = [mode_label(mode), KeyValue::new("cleanup.outcome", label)];
+    operation.attribute("cleanup.outcome", label);
     REFRESH_COUNT.add(1, &attributes);
     REFRESH_DURATION.record(start.elapsed().as_secs_f64(), &attributes);
     operation.finish(if error.is_some() {

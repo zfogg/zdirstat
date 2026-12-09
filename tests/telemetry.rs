@@ -631,6 +631,7 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
     assert_eq!(durations.len(), 3);
 
     let mut rejected = None;
+    let mut execution = None;
     for body in &captured["/v1/traces"] {
         for batch in ExportTraceServiceRequest::decode(&body[..])
             .unwrap()
@@ -641,10 +642,24 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
                     && attribute(&span.attributes, "cleanup.outcome") == Some("rejected")
                 {
                     rejected = Some((span.trace_id, span.span_id));
+                } else if span.name == "zdirstat-cli.cleanup.execute" {
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.outcome"),
+                        Some("success")
+                    );
+                    assert_eq!(
+                        attribute(&span.attributes, "cleanup.mode"),
+                        Some("permanent")
+                    );
+                    assert!(execution.is_none());
+                    execution = span.attributes.into_iter().find_map(|item| {
+                        (item.key == "cleanup.failed_targets").then_some(item.value?.value?)
+                    });
                 }
             }
         }
     }
+    assert_eq!(execution, Some(Value::IntValue(0)));
     let rejected = rejected.expect("rejected cleanup confirmation span");
     assert!(captured["/v1/logs"].iter().any(|body| {
         ExportLogsServiceRequest::decode(&body[..])
