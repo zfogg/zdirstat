@@ -36,7 +36,9 @@ pub struct CandidatePane {
     state: CandidatePaneState,
     cursor: usize,
     first: usize,
-    groups: Vec<EntryId>,
+    groups: Vec<Entry>,
+    remembered: Option<Entry>,
+    window_limit: u32,
 }
 
 impl CandidatePane {
@@ -44,9 +46,13 @@ impl CandidatePane {
         if self
             .scope
             .as_ref()
-            .is_none_or(|shown| !scope.matches(shown))
+            .is_none_or(|shown| !scope.matches(shown) && !scope.same_browse(shown))
         {
             self.groups.clear();
+            self.remembered = None;
+            self.window_limit = 0;
+        } else if matches!(self.state, CandidatePaneState::Ready(_)) {
+            self.remembered = self.selected().map(|row| row.indexed.entry.clone());
         }
         self.pending = Some(generation);
         self.scope = Some(scope.clone());
@@ -74,9 +80,16 @@ impl CandidatePane {
         };
         self.pending = None;
         match outcome {
-            Ok(window) => {
-                if let Some(group) = window.rank.group {
-                    match self.groups.iter().position(|id| *id == group) {
+            Ok(mut window) => {
+                self.window_limit = window.rank.limit;
+                if let Some(groups) = window.restored_groups.take() {
+                    self.groups = groups;
+                } else if let Some(group) = window.group_entry.take() {
+                    match self
+                        .groups
+                        .iter()
+                        .position(|entry| same_entry(entry, &group))
+                    {
                         Some(index) => self.groups.truncate(index + 1),
                         None => self.groups.push(group),
                     }
@@ -90,6 +103,7 @@ impl CandidatePane {
                 };
                 self.first = 0;
                 self.state = CandidatePaneState::Ready(window);
+                self.remembered = self.selected().map(|row| row.indexed.entry.clone());
             }
             Err(error) => self.state = CandidatePaneState::Unavailable(error),
         }
@@ -98,6 +112,42 @@ impl CandidatePane {
 
     pub fn state(&self) -> &CandidatePaneState {
         &self.state
+    }
+
+    pub fn in_group(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    /// Capture the current position before starting a same-scope refresh.
+    /// Loading a newer watermark again can reuse the last accepted position.
+    pub fn refresh_request(
+        &self,
+        scope: CandidateScope,
+        rules: CandidateRules,
+    ) -> Option<CandidateRefreshRequest> {
+        let previous = self.scope.as_ref()?;
+        if self.window_limit == 0
+            || scope.watermark <= previous.watermark
+            || !previous.same_browse(&scope)
+        {
+            return None;
+        }
+        let selected = self
+            .selected()
+            .map(|row| &row.indexed.entry)
+            .or(self.remembered.as_ref());
+        let selected = selected.filter(|entry| entry.object.is_some()).cloned();
+        let rank = CandidateRankSpec {
+            limit: self.window_limit,
+            ..Self::first_window()
+        };
+        Some(CandidateRefreshRequest {
+            window: CandidateWindowRequest { scope, rules, rank },
+            focus: CandidateFocus {
+                selected,
+                groups: self.groups.clone(),
+            },
+        })
     }
 
     pub fn selected(&self) -> Option<&CandidateEvidence> {
@@ -149,6 +199,13 @@ impl CandidatePane {
     /// an exclusive cursor spec for the host to submit.
     pub fn navigate(&mut self, action: CandidateNavigation) -> Option<CandidateRankSpec> {
         use CandidateNavigation::*;
+        if action == Back {
+            return self.in_group().then(|| CandidateRankSpec {
+                group: self.groups.iter().rev().nth(1).map(|entry| entry.id),
+                limit: self.window_limit,
+                ..Self::first_window()
+            });
+        }
         let CandidatePaneState::Ready(window) = &self.state else {
             return None;
         };
@@ -199,10 +256,7 @@ impl CandidatePane {
                 let row = self.selected().filter(|item| item.grouping.is_some())?;
                 rank.group = Some(row.indexed.entry.id);
             }
-            Back => {
-                rank.group?;
-                rank.group = self.groups.iter().rev().nth(1).copied();
-            }
+            Back => unreachable!("handled before accessing the current window"),
         }
         Some(rank)
     }

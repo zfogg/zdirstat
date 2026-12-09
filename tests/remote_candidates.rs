@@ -258,6 +258,7 @@ async fn candidate_worker_pages_groups_and_keeps_review_evidence_separate_from_a
     assert_eq!(second.page.total, 301);
     assert_eq!(second.page.hits.len(), 45);
     assert!(second.page.next.is_none());
+    assert!(pane.in_group());
     assert!(
         pane.navigate(CandidateNavigation::Back)
             .unwrap()
@@ -265,17 +266,84 @@ async fn candidate_worker_pages_groups_and_keeps_review_evidence_separate_from_a
             .is_none()
     );
 
+    let rank = pane.navigate(CandidateNavigation::Next).unwrap();
+    generation = worker.request_window(CandidateWindowRequest {
+        scope: scope.clone(),
+        rules: rules.clone(),
+        rank,
+    });
+    pane.begin(generation, &scope);
+    assert!(pane.apply(event(&worker, generation).await));
+    let selected = pane.selected().unwrap().indexed.entry.clone();
+    assert!(selected.path.ends_with("item-0256.pyc"));
+
+    fs::write(group.join("item-000a.pyc"), b"before the selection").unwrap();
     fs::write(group.join("new.pyc"), b"new").unwrap();
     rescan();
     generation = worker.request_review(CandidateReviewRequest {
         scope: scope.clone(),
-        rules,
+        rules: rules.clone(),
         marks: vec![(first, mark)],
     });
     assert!(matches!(
         event(&worker, generation).await.outcome,
         CandidateOutcome::Review(Err(CandidateError::Changed))
     ));
+    let latest_scope = || {
+        let read = index.read().unwrap();
+        let source = read.by_path(&root, &root).unwrap().unwrap().entry;
+        CandidateScope::new(&source, &source, read.watermark()).unwrap()
+    };
+    let current = latest_scope();
+    let mut unverified = current.source().clone();
+    unverified.object = None;
+    let unverified = CandidateScope::new(&unverified, &unverified, current.watermark()).unwrap();
+    assert!(pane.refresh_request(unverified, rules.clone()).is_none());
+    let request = pane
+        .refresh_request(current.clone(), rules.clone())
+        .unwrap();
+    generation = worker.request_refresh(request);
+    pane.begin(generation, &current);
+    assert!(pane.in_group());
+    assert!(pane.selected().is_none());
+    assert!(pane.apply(event(&worker, generation).await));
+    let CandidatePaneState::Ready(window) = pane.state() else {
+        panic!("expected refreshed group")
+    };
+    assert_eq!(window.summary.watermark, current.watermark());
+    assert_eq!(window.rank.group, Some(cached.id));
+    assert_eq!(window.page.previous, Some(selected.id));
+    assert_eq!(pane.selected().unwrap().indexed.entry.path, selected.path);
+    assert_eq!(
+        pane.selected().unwrap().indexed.entry.object,
+        selected.object
+    );
+
+    fs::rename(&selected.path, temp.path().join("kept-original.pyc")).unwrap();
+    fs::write(&selected.path, b"new object at the identical path").unwrap();
+    rescan();
+    let current = latest_scope();
+    let request = pane
+        .refresh_request(current.clone(), rules.clone())
+        .unwrap();
+    generation = worker.request_refresh(request);
+    pane.begin(generation, &current);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert!(pane.in_group());
+    assert_eq!(pane.selected().unwrap().indexed.entry.id, first);
+
+    fs::rename(&group, root.join("former-cache")).unwrap();
+    rescan();
+    let current = latest_scope();
+    let request = pane
+        .refresh_request(current.clone(), rules.clone())
+        .unwrap();
+    generation = worker.request_refresh(request);
+    pane.begin(generation, &current);
+    assert!(pane.apply(event(&worker, generation).await));
+    assert!(!pane.in_group());
+    assert!(pane.navigate(CandidateNavigation::Back).is_none());
+
     let generation = worker.close();
     assert!(matches!(
         event(&worker, generation).await.outcome,

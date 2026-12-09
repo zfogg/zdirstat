@@ -120,6 +120,13 @@ impl CandidateScope {
             && same_entry(&self.browse, &other.browse)
     }
 
+    fn same_browse(&self, other: &Self) -> bool {
+        self.source.object.is_some()
+            && self.browse.object.is_some()
+            && same_entry(&self.source, &other.source)
+            && same_entry(&self.browse, &other.browse)
+    }
+
     fn contains(&self, entry: &Entry) -> bool {
         entry.path.starts_with(&self.browse.path)
             && entry
@@ -155,10 +162,23 @@ pub struct CandidateWindowRequest {
     pub rank: CandidateRankSpec,
 }
 
+pub struct CandidateRefreshRequest {
+    window: CandidateWindowRequest,
+    focus: CandidateFocus,
+}
+
+struct CandidateFocus {
+    selected: Option<Entry>,
+    groups: Vec<Entry>,
+}
+
+#[non_exhaustive]
 pub struct CandidateWindow {
     pub summary: CandidateSummary,
     pub rank: CandidateRankSpec,
     pub page: CandidateRanked,
+    group_entry: Option<Entry>,
+    restored_groups: Option<Vec<Entry>>,
 }
 
 pub struct CandidateSearchRequest {

@@ -166,6 +166,7 @@ impl Session {
         client: &Client,
         scope: &CandidateScope,
         mut rank: CandidateRankSpec,
+        focus: Option<&CandidateFocus>,
     ) -> Result<CandidateWindow, CandidateError> {
         self.check_browse(client, scope).await?;
         if rank
@@ -176,19 +177,124 @@ impl Session {
             return Err(CandidateError::InvalidScope);
         }
         rank.scope = Some(scope.browse.path.clone());
-        let group_path = if let Some(id) = rank.group {
+        let restored_groups = if let Some(focus) = focus {
+            let groups = self.active_groups(client, scope, &focus.groups).await?;
+            rank.group = groups.last().map(|entry| entry.id);
+            Some(groups)
+        } else {
+            None
+        };
+        let group_entry = if let Some(groups) = &restored_groups {
+            groups.last().cloned()
+        } else if let Some(id) = rank.group {
             let mut rows = self.lookup(client, scope, vec![id]).await?;
             let group = rows
                 .pop()
                 .flatten()
-                .filter(|row| {
-                    row.grouping.is_some() && row.indexed.entry.kind == EntryKind::Directory
-                })
+                .filter(is_group)
                 .ok_or(CandidateError::InvalidScope)?;
-            Some(group.indexed.entry.path)
+            Some(group.indexed.entry)
         } else {
             None
         };
+        let group_path = group_entry.as_ref().map(|entry| entry.path.as_path());
+        let mut preferred = None;
+        if let Some(focus) = focus
+            && rank.group == focus.groups.last().map(|entry| entry.id)
+            && let Some(entry) = &focus.selected
+            && self
+                .contains_selection(client, scope, entry, group_path)
+                .await?
+        {
+            let predecessor = self
+                .rank(
+                    client,
+                    scope,
+                    &CandidateRankSpec {
+                        before: Some(entry.id),
+                        limit: 1,
+                        ..rank.clone()
+                    },
+                    group_path,
+                )
+                .await?;
+            rank.after = predecessor.next;
+            preferred = Some(entry.id);
+        }
+        let page = self.rank(client, scope, &rank, group_path).await?;
+        if preferred.is_some()
+            && page.candidates.first().map(|row| row.indexed.entry.id) != preferred
+        {
+            return Err(CandidateError::Inconsistent);
+        }
+        Ok(CandidateWindow {
+            summary: self.summary.clone(),
+            rank,
+            page,
+            group_entry,
+            restored_groups,
+        })
+    }
+
+    async fn active_groups(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        previous: &[Entry],
+    ) -> Result<Vec<Entry>, CandidateError> {
+        let mut active = Vec::new();
+        for chunk in previous.chunks(BATCH) {
+            let rows = self
+                .lookup(client, scope, chunk.iter().map(|entry| entry.id).collect())
+                .await?;
+            for (before, now) in chunk.iter().zip(rows) {
+                if let Some(group) = now
+                    .filter(is_group)
+                    .map(|row| row.indexed.entry)
+                    .filter(|entry| entry.object.is_some() && same_entry(entry, before))
+                {
+                    active.push(group);
+                }
+            }
+        }
+        Ok(active)
+    }
+
+    async fn contains_selection(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        previous: &Entry,
+        group_path: Option<&std::path::Path>,
+    ) -> Result<bool, CandidateError> {
+        let mut rows = self.lookup(client, scope, vec![previous.id]).await?;
+        let Some(row) = rows
+            .pop()
+            .flatten()
+            .filter(|row| same_entry(&row.indexed.entry, previous))
+        else {
+            return Ok(false);
+        };
+        if let Some(group) = group_path {
+            let path = &row.indexed.entry.path;
+            return Ok(path != group && path.starts_with(group));
+        }
+        if let Some(owner) = row.group {
+            // A group's rows are visible at the top level only when its
+            // owner is outside the browse scope of the ranked report.
+            let groups = self.lookup(client, scope, vec![owner]).await?;
+            return Ok(groups.first().is_some_and(Option::is_none));
+        }
+        Ok(true)
+    }
+
+    async fn rank(
+        &self,
+        client: &Client,
+        scope: &CandidateScope,
+        rank: &CandidateRankSpec,
+        group_path: Option<&std::path::Path>,
+    ) -> Result<CandidateRanked, CandidateError> {
         let opened = client
             .candidate_rank_start(&CandidateRankStart {
                 session: self.pending.handle.session.clone(),
@@ -207,18 +313,8 @@ impl Session {
             match (page.next_offset, page.result) {
                 (Some(next), None) if next > request.offset => request.offset = next,
                 (None, Some(page)) => {
-                    validate_window(
-                        scope,
-                        &rank,
-                        &page,
-                        group_path.as_deref(),
-                        self.summary.candidates,
-                    )?;
-                    return Ok(CandidateWindow {
-                        summary: self.summary.clone(),
-                        rank,
-                        page,
-                    });
+                    validate_window(scope, rank, &page, group_path, self.summary.candidates)?;
+                    return Ok(page);
                 }
                 _ => return Err(CandidateError::Inconsistent),
             }
@@ -395,6 +491,10 @@ impl Session {
             }
         }
     }
+}
+
+fn is_group(row: &CandidateEvidence) -> bool {
+    row.grouping.is_some() && row.indexed.entry.kind == EntryKind::Directory
 }
 
 fn check_watermark(expected: Revision, actual: Revision) -> Result<(), CandidateError> {

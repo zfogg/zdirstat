@@ -38,7 +38,7 @@ impl CandidateOutcome {
 }
 
 enum Work {
-    Window(CandidateWindowRequest),
+    Window(CandidateWindowRequest, Option<CandidateFocus>),
     Search(CandidateSearchRequest),
     Review(CandidateReviewRequest),
 }
@@ -46,7 +46,7 @@ enum Work {
 impl Work {
     fn inputs(&self) -> (&CandidateScope, &CandidateRules) {
         match self {
-            Self::Window(request) => (&request.scope, &request.rules),
+            Self::Window(request, _) => (&request.scope, &request.rules),
             Self::Search(request) => (&request.scope, &request.rules),
             Self::Review(request) => (&request.scope, &request.rules),
         }
@@ -54,7 +54,7 @@ impl Work {
 
     fn failed(&self, error: CandidateError) -> CandidateOutcome {
         match self {
-            Self::Window(_) => CandidateOutcome::Window(Err(error)),
+            Self::Window(..) => CandidateOutcome::Window(Err(error)),
             Self::Search(_) => CandidateOutcome::Search(Err(error)),
             Self::Review(_) => CandidateOutcome::Review(Err(error)),
         }
@@ -100,7 +100,11 @@ impl CandidateWorker {
     }
 
     pub fn request_window(&mut self, request: CandidateWindowRequest) -> u64 {
-        self.submit(Work::Window(request))
+        self.submit(Work::Window(request, None))
+    }
+
+    pub fn request_refresh(&mut self, request: CandidateRefreshRequest) -> u64 {
+        self.submit(Work::Window(request.window, Some(request.focus)))
     }
 
     pub fn request_search(&mut self, request: CandidateSearchRequest) -> u64 {
@@ -224,9 +228,9 @@ async fn execute(
     let ready = session.as_ref().expect("complete candidate report");
     let result = until_superseded(updates, async {
         match work {
-            Work::Window(request) => CandidateOutcome::Window(
+            Work::Window(request, focus) => CandidateOutcome::Window(
                 ready
-                    .window(client, scope, request.rank.clone())
+                    .window(client, scope, request.rank.clone(), focus.as_ref())
                     .await
                     .map(Box::new),
             ),
