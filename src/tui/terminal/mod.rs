@@ -98,7 +98,6 @@ struct Workspace {
     local: bool,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
-    #[expect(dead_code, reason = "Consumed by the multi-source review host")]
     trusted_cleanup_roots: Vec<crate::cleanup::NativeCleanupRoot>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
@@ -3915,7 +3914,7 @@ where
                             directory: std::env::temp_dir(),
                             client: client.clone(),
                             scopes,
-                            authorized_local_roots: Vec::new(),
+                            authorized_local_roots: workspace.trusted_cleanup_roots.clone(),
                             docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
                             expected_docker,
                             engine: crate::docker::DockerEngine::default(),
