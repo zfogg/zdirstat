@@ -159,3 +159,42 @@ mod png_cross_output;
 - Returning `ControlFlow::Break` ends callback delivery immediately. A cancelled scan records an `Interrupted` issue in the snapshot and keeps incomplete directories partial or unobserved. Cancellation before any usable root without a previous snapshot returns an `Interrupted` error.
 
 Run `cargo test --locked --test native_scan` for disposable-tree tests. The scanner uses ordinary native lookups, so concurrent filesystem changes can produce partial observations rather than a point-in-time image.
+
+## Telemetry development
+
+zdirstat owns one provider lifetime per process through gotel's Rust process
+runtime. The enabled features are `process`, `otlp-grpc`, `http-axum`, and
+`db-rusqlite`. Cargo pins the reviewed gotel revision in the manifest and
+lockfile. gotel owns exporter configuration, delivery, and the Axum and
+rusqlite adapters. zdirstat owns route identity, the metric catalog, and
+propagation on its native Hyper and WebSocket client. OpenTelemetry API and SDK
+dependencies are aligned with gotel. The rusqlite adapter and the index share
+the same bundled SQLite linkage. The fixed watermark query omits SQL text.
+
+OTLP uses HTTP/protobuf on loopback port 29462 by default. Set
+`OTEL_EXPORTER_OTLP_PROTOCOL=grpc` to use loopback port 29463. Standard
+`OTEL_EXPORTER_OTLP_*_ENDPOINT` and `OTEL_EXPORTER_OTLP_*_PROTOCOL` settings
+can override individual signals. When you rely on the loopback defaults, set
+an explicit endpoint for any signal whose protocol uses a different transport.
+For example, use `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc` with
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:29463` to send only
+traces over gRPC. A signal with a mismatched transport and a missing endpoint
+is disabled. If log export is available, the process emits
+`telemetry.signal.endpoint_required` with the affected signal.
+Use `OTEL_SDK_DISABLED=true` to disable the SDK, or set the appropriate
+`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, or `OTEL_LOGS_EXPORTER`
+to `none`. Transport configuration comes from the process environment.
+The default exporter request timeout is 2.5 seconds. Normal shutdown gives the
+exporters up to four seconds to drain after output, terminal restoration, or
+service shutdown.
+
+The application emits bounded operation names, categories, status codes, and
+numeric measurements. Keep raw filenames, paths, user queries, request data,
+configuration values, credentials, and exception messages out of
+instrumentation. Attach contexts around synchronous work. Pass owned contexts
+or attach them per future poll on asynchronous work and across worker threads.
+
+Run `cargo test --locked --test telemetry` for subprocess and OTLP tests.
+Use [the dedicated Spaniel stack](telemetry-spaniel.md) to inspect all three
+signals through HTTP and MCP. The [metric catalog](telemetry-metrics.md) lists
+the units and emitting production callsites.

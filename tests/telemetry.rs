@@ -1,0 +1,539 @@
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use opentelemetry_proto::tonic::{
+    collector::{
+        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+        trace::v1::ExportTraceServiceRequest,
+    },
+    common::v1::{KeyValue, any_value::Value},
+    metrics::v1::metric,
+};
+use prost::Message;
+
+type Requests = BTreeMap<String, Vec<Vec<u8>>>;
+
+struct Collector {
+    url: String,
+    stopped: Arc<AtomicBool>,
+    requests: Arc<Mutex<Requests>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Collector {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Requests::new()));
+        let worker = {
+            let stopped = stopped.clone();
+            let requests = requests.clone();
+            thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let (path, body) = accept_export(stream);
+                            requests.lock().unwrap().entry(path).or_default().push(body);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept OTLP request: {error}"),
+                    }
+                }
+            })
+        };
+        Self {
+            url,
+            stopped,
+            requests,
+            worker: Some(worker),
+        }
+    }
+
+    fn finish(mut self) -> Requests {
+        self.stop();
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+
+    fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(thread) = self.worker.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_export(stream: TcpStream) -> (String, Vec<u8>) {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+    let mut size = None;
+    let mut content_type = None;
+    loop {
+        line.clear();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "incomplete HTTP headers"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => size = Some(value.trim().parse::<usize>().unwrap()),
+                "content-type" => content_type = Some(value.trim().to_owned()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(content_type.as_deref(), Some("application/x-protobuf"));
+    let mut body = vec![0; size.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    reader.get_mut().write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ).unwrap();
+    (path, body)
+}
+
+fn zdirstat() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("OTEL_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command.env("NO_PROXY", "*");
+    command
+}
+
+fn cli(root: &Path) -> Command {
+    let mut command = zdirstat();
+    command.arg("--color=never").arg(root);
+    command
+}
+
+fn attribute<'a>(attributes: &'a [KeyValue], name: &str) -> Option<&'a str> {
+    let item = attributes.iter().find(|item| item.key == name)?;
+    match item.value.as_ref()?.value.as_ref()? {
+        Value::StringValue(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn assert_service(resource: &Option<opentelemetry_proto::tonic::resource::v1::Resource>) {
+    let attributes = &resource.as_ref().unwrap().attributes;
+    assert_eq!(attribute(attributes, "service.name"), Some("zdirstat-cli"));
+    assert_eq!(attribute(attributes, "zdirstat.mode"), Some("cli"));
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().unwrap()
+}
+
+#[test]
+fn short_commands_export_correlated_redacted_signals_and_units() {
+    const PRIVATE_NAME: &str = "local-filename-must-stay-private-59";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(PRIVATE_NAME), vec![42; 8192]).unwrap();
+    let collector = Collector::start();
+    let configure = |mut command: Command| {
+        command
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .env(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                format!("{}/custom/logs", collector.url),
+            )
+            .env("OTEL_SERVICE_NAME", "ignored-external-service-name")
+            .env(
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.name=ignored-resource-name",
+            );
+        command
+    };
+    let successful = run(&mut configure(cli(root.path())));
+    assert!(successful.status.success());
+    assert!(successful.stderr.is_empty());
+    let missing = root.path().join(format!("missing-{PRIVATE_NAME}"));
+    let failed = run(&mut configure(cli(&missing)));
+    assert!(!failed.status.success());
+    assert!(!failed.stderr.is_empty());
+
+    let captured = collector.finish();
+    for body in captured.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE_NAME.len())
+                .any(|part| part == PRIVATE_NAME.as_bytes())
+        );
+    }
+    let mut commands = BTreeMap::new();
+    for body in &captured["/v1/traces"] {
+        for batch in ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+        {
+            assert_service(&batch.resource);
+            for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
+                if span.name == "zdirstat-cli.cli.command" {
+                    let outcome = attribute(&span.attributes, "operation.outcome")
+                        .unwrap()
+                        .to_owned();
+                    commands.insert(span.trace_id, (span.span_id, outcome));
+                }
+            }
+        }
+    }
+    assert_eq!(commands.len(), 2);
+    assert!(commands.values().any(|(_, outcome)| outcome == "success"));
+    assert!(commands.values().any(|(_, outcome)| outcome == "error"));
+
+    let mut correlated = 0;
+    for body in &captured["/custom/logs"] {
+        for batch in ExportLogsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_logs
+        {
+            assert_service(&batch.resource);
+            for log in batch
+                .scope_logs
+                .into_iter()
+                .flat_map(|scope| scope.log_records)
+            {
+                assert!(log.time_unix_nano > 0);
+                assert!(log.observed_time_unix_nano >= log.time_unix_nano);
+                if let Some((span, outcome)) = commands.get(&log.trace_id) {
+                    assert_eq!(&log.span_id, span);
+                    if attribute(&log.attributes, "operation.outcome") == Some(outcome.as_str()) {
+                        correlated += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(correlated >= 2);
+
+    let mut saw_duration = false;
+    let mut saw_bytes = false;
+    for body in &captured["/v1/metrics"] {
+        for batch in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+        {
+            assert_service(&batch.resource);
+            for metric in batch
+                .scope_metrics
+                .into_iter()
+                .flat_map(|scope| scope.metrics)
+            {
+                if metric.name == "zdirstat.operation.duration" {
+                    assert_eq!(metric.unit, "s");
+                    saw_duration = true;
+                }
+                if metric.name == "zdirstat.output.size" {
+                    assert_eq!(metric.unit, "By");
+                    let Some(metric::Data::Histogram(histogram)) = metric.data else {
+                        panic!("output size must be a histogram");
+                    };
+                    assert!(
+                        histogram
+                            .data_points
+                            .iter()
+                            .any(|point| { point.sum == Some(successful.stdout.len() as f64) })
+                    );
+                    saw_bytes = true;
+                }
+            }
+        }
+    }
+    assert!(saw_duration && saw_bytes);
+}
+
+#[test]
+fn disabled_signals_and_unavailable_collector_preserve_cli_output() {
+    let root = tempfile::tempdir().unwrap();
+    let collector = Collector::start();
+    let disabled = run(cli(root.path())
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_SDK_DISABLED", "true"));
+    assert!(disabled.status.success());
+    assert!(collector.finish().is_empty());
+
+    let collector = Collector::start();
+    let logs_only = run(cli(root.path())
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_TRACES_EXPORTER", "none")
+        .env("OTEL_METRICS_EXPORTER", "none"));
+    let captured = collector.finish();
+    assert_eq!(captured.keys().collect::<Vec<_>>(), vec!["/v1/logs"]);
+
+    let offline = TcpListener::bind("127.0.0.1:0").unwrap();
+    let start = Instant::now();
+    let unavailable = run(cli(root.path()).env(
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        format!("http://{}", offline.local_addr().unwrap()),
+    ));
+    assert!(start.elapsed() < Duration::from_secs(7));
+    let content = |output: &Output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("Snapshot time:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for output in [logs_only, unavailable] {
+        assert!(output.status.success());
+        assert_eq!(content(&output), content(&disabled));
+        assert_eq!(output.stderr, disabled.stderr);
+    }
+}
+
+#[test]
+fn reject_a_signal_that_cannot_use_the_default_transport_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let collector = Collector::start();
+    let output = run(cli(root.path())
+        .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
+        .env("OTEL_METRICS_EXPORTER", "none")
+        .env(
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            format!("{}/v1/logs", collector.url),
+        ));
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let captured = collector.finish();
+    assert_eq!(captured.keys().collect::<Vec<_>>(), vec!["/v1/logs"]);
+    assert!(
+        captured["/v1/logs"]
+            .iter()
+            .flat_map(|body| {
+                ExportLogsServiceRequest::decode(&body[..])
+                    .unwrap()
+                    .resource_logs
+            })
+            .flat_map(|batch| batch.scope_logs)
+            .flat_map(|scope| scope.log_records)
+            .any(|log| {
+                log.event_name == "telemetry.signal.endpoint_required"
+                    && attribute(&log.attributes, "telemetry.signal") == Some("traces")
+            })
+    );
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().is_ok_and(|status| status.is_none()) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn localhost_request(
+    port: u16,
+    verb: &str,
+    route: &str,
+    body: &str,
+    parent: Option<&str>,
+) -> std::io::Result<String> {
+    let mut client = TcpStream::connect(("127.0.0.1", port))?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    write!(
+        client,
+        "{verb} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    )?;
+    if let Some(parent) = parent {
+        write!(client, "traceparent: {parent}\r\n")?;
+    }
+    write!(client, "\r\n{body}")?;
+    let mut response = String::new();
+    client.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the disposable daemon"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan() {
+    const PRIVATE: &str = "private-input-must-stay-out-of-otlp-59";
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join(PRIVATE);
+    let state = fixture.path().join("state");
+    let config = fixture.path().join("daemon.toml");
+    std::fs::create_dir(&root).unwrap();
+    for file in 0..64 {
+        std::fs::write(root.join(format!("{PRIVATE}-{file}")), b"fixture").unwrap();
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let encoded_root = serde_json::to_string(root.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[daemon]\nroots = [{encoded_root}]\nobservations_per_second = 4\n\n[api]\nport = {port}\n"
+        ),
+    )
+    .unwrap();
+    let collector = Collector::start();
+    let mut child = ChildGuard(
+        zdirstat()
+            .args([
+                "daemon",
+                "--service-scope=user",
+                "--service-name",
+                "telemetry-fixture",
+            ])
+            .arg("--config")
+            .arg(config)
+            .arg("--data-dir")
+            .arg(&state)
+            .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        let response = localhost_request(port, "GET", "/v1/status", "", None).ok()?;
+        let (_, json) = response.split_once("\r\n\r\n")?;
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        value["progress"]
+            .as_array()?
+            .iter()
+            .any(|progress| progress["phase"] == "scanning")
+            .then_some(())
+    });
+    let unmatched = localhost_request(
+        port,
+        "GET",
+        &format!("/unknown/{PRIVATE}?path={PRIVATE}"),
+        "",
+        None,
+    )
+    .unwrap();
+    assert!(unmatched.starts_with("HTTP/1.1 404"));
+    let trace_id = "12345678123456781234567812345678";
+    let parent_id = "abcdef1234567890";
+    let parent = format!("00-{trace_id}-{parent_id}-01");
+    let malformed = localhost_request(
+        port,
+        "POST",
+        "/v1/snapshot",
+        &format!("{{{PRIVATE}"),
+        Some(&parent),
+    )
+    .unwrap();
+    assert!(malformed.starts_with("HTTP/1.1 400"));
+    assert!(
+        run(zdirstat()
+            .args(["daemon", "request-stop", "--data-dir"])
+            .arg(&state)
+            .env("OTEL_SDK_DISABLED", "true"))
+        .status
+        .success()
+    );
+    assert!(wait_for(|| child.0.try_wait().unwrap()).success());
+
+    let captured = collector.finish();
+    for body in captured.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|part| part == PRIVATE.as_bytes())
+        );
+        assert!(
+            !body
+                .windows(b"SELECT revision FROM state".len())
+                .any(|part| part == b"SELECT revision FROM state")
+        );
+    }
+    let spans: Vec<_> = captured["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|batch| {
+            let resource = batch.resource.unwrap();
+            assert_eq!(
+                attribute(&resource.attributes, "service.name"),
+                Some("zdirstat-server")
+            );
+            assert_eq!(
+                attribute(&resource.attributes, "zdirstat.mode"),
+                Some("daemon")
+            );
+            batch.scope_spans
+        })
+        .flat_map(|scope| scope.spans)
+        .collect();
+    assert!(spans.iter().any(|span| {
+        attribute(&span.attributes, "http.route") == Some("unmatched")
+            && span.parent_span_id.is_empty()
+    }));
+    assert!(spans.iter().any(|span| {
+        attribute(&span.attributes, "http.route") == Some("/v1/snapshot")
+            && span.trace_id == hex::decode(trace_id).unwrap()
+            && span.parent_span_id == hex::decode(parent_id).unwrap()
+    }));
+    assert!(spans.iter().any(|span| {
+        attribute(&span.attributes, "db.system.name") == Some("sqlite")
+            && span
+                .attributes
+                .iter()
+                .all(|field| field.key != "db.query.text")
+    }));
+    assert!(spans.iter().any(|span| {
+        span.name == "zdirstat-server.scan"
+            && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
+    }));
+}

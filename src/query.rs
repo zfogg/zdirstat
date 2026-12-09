@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     candidates::{Reason, Report, Rules},
     index::{self, IndexedEntry, Revision},
+    operation_metrics::{Count, Size, measured_as},
     snapshot::{ByteMetric, Bytes, EntryId, EntryKind, Snapshot},
+    telemetry::{self, KeyValue, Outcome},
 };
 
 mod display;
@@ -151,8 +153,10 @@ impl Backend for Local {
         cursor: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Page, Error> {
-        cancelled(cancel)?;
-        page(&self.open()?, query, limit, cursor, cancel)
+        measured_page("local", cursor, || {
+            cancelled(cancel)?;
+            rank_page(&self.open()?, query, limit, cursor, cancel)
+        })
     }
 
     fn jump(
@@ -161,23 +165,30 @@ impl Backend for Local {
         revision: Revision,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Error> {
-        cancelled(cancel)?;
-        let read = self.open()?;
-        check_revision(&read, revision)?;
-        let snapshot = read
-            .snapshot_with(&hit.root, |_| {
-                if cancel() {
-                    Err(
-                        std::io::Error::new(std::io::ErrorKind::Interrupted, "map jump cancelled")
-                            .into(),
-                    )
-                } else {
-                    Ok(())
-                }
-            })
-            .map_err(index_error)?;
-        cancelled(cancel)?;
-        hit.check_snapshot(snapshot)
+        measured_as(
+            "search.jump",
+            || {
+                cancelled(cancel)?;
+                let read = self.open()?;
+                check_revision(&read, revision)?;
+                let snapshot = read
+                    .snapshot_with(&hit.root, |_| {
+                        if cancel() {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "map jump cancelled",
+                            )
+                            .into())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(index_error)?;
+                cancelled(cancel)?;
+                hit.check_snapshot(snapshot)
+            },
+            query_outcome,
+        )
     }
 }
 
@@ -270,10 +281,16 @@ impl Source for index::Read {
         cancel: &dyn Fn() -> bool,
         visit: &mut dyn FnMut(IndexedEntry) -> Result<ControlFlow<()>, Error>,
     ) -> Result<bool, Error> {
-        self.visit_query_entries(root, scope, start, &mut |entry| {
-            cancelled(cancel)?;
-            visit(entry)
-        })
+        measured_as(
+            "sqlite.read",
+            || {
+                self.visit_query_entries(root, scope, start, &mut |entry| {
+                    cancelled(cancel)?;
+                    visit(entry)
+                })
+            },
+            query_outcome,
+        )
     }
 }
 
@@ -478,6 +495,60 @@ struct Cursor {
 }
 
 pub fn page(
+    source: &dyn Source,
+    query: &Query,
+    limit: u32,
+    cursor: Option<&str>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Page, Error> {
+    measured_page("index", cursor, || {
+        rank_page(source, query, limit, cursor, cancel)
+    })
+}
+
+fn query_outcome<T>(result: &Result<T, Error>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Success,
+        Err(Error::Cancelled) => Outcome::Cancelled,
+        Err(_) => Outcome::Error,
+    }
+}
+
+fn measured_page(
+    source: &'static str,
+    cursor: Option<&str>,
+    run: impl FnOnce() -> Result<Page, Error>,
+) -> Result<Page, Error> {
+    static PAGES: Count = Count::new("zdirstat.search.pages", "{page}");
+    static RESULTS: Size = Size::new("zdirstat.search.results", "{result}");
+    measured_as(
+        "search.page",
+        || {
+            let result = run();
+            if telemetry::enabled() {
+                let attributes = [
+                    KeyValue::new("search.source", source),
+                    KeyValue::new(
+                        "search.page",
+                        if cursor.is_some() {
+                            "continuation"
+                        } else {
+                            "first"
+                        },
+                    ),
+                ];
+                if let Ok(page) = &result {
+                    PAGES.add(1, &attributes);
+                    RESULTS.record(page.hits.len() as u64, &attributes);
+                }
+            }
+            result
+        },
+        query_outcome,
+    )
+}
+
+fn rank_page(
     source: &dyn Source,
     query: &Query,
     limit: u32,

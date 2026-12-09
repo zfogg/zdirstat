@@ -179,7 +179,7 @@ impl Config {
     }
 
     pub fn open(&self, scope: Scope) -> Result<Draft, Error> {
-        Draft::new(self.clone(), scope)
+        crate::operation_metrics::measured("config.open", || Draft::new(self.clone(), scope))
     }
 
     /// Resolve client connection settings through the existing trusted config layers.

@@ -1,0 +1,21 @@
+version: 1
+id: zdirstat-slow-queries
+name: zdirstat repeated slow search queries
+query: |
+  SELECT
+    count(*) AS value
+  FROM spans
+  WHERE
+    service_name IN ('zdirstat-cli', 'zdirstat-tui', 'zdirstat-server')
+    AND regexp_matches(name, '\.search\.(page|query)$')
+    AND start_ns >= epoch_ns(current_timestamp) - 300000000000
+    AND duration_ns >= 500000000
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 2
+pending_for: 1m
+cooldown: 5m
+severity: warning
+annotations:
+  description: At least three search pages or queries taking 500 ms or more in five minutes.
