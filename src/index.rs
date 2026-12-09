@@ -8,11 +8,6 @@ pub(crate) mod staging;
 mod storage;
 mod writer;
 
-/// Flush configured index telemetry before the CLI exits.
-#[doc(hidden)]
-pub fn flush_telemetry() {
-    queries::flush_telemetry();
-}
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
 
 pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {

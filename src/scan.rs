@@ -10,15 +10,23 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, mpsc},
     thread,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use crate::accounting::{incomplete, sum};
 use crate::index::staging::DiskTree;
+use crate::operation_metrics::{Count, Distribution, Size};
 use crate::snapshot::{
     ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
     LocalSnapshotProvider, ObjectId, ScanIssue, Snapshot, SnapshotTimes,
 };
+use crate::telemetry::{self, KeyValue, Outcome, Severity};
+
+static ENTRIES: Count = Count::new("zdirstat.scan.entries", "{entry}");
+static BYTES: Size = Size::new("zdirstat.scan.bytes", "By");
+static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
+static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
+static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
 
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;
@@ -86,6 +94,113 @@ impl NativeSnapshotProvider {
         ancestors: &[Entry],
         worker_limit: usize,
         staging_directory: Option<&Path>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        if !telemetry::enabled() {
+            return self.scan_impl(
+                root,
+                previous,
+                ancestors,
+                worker_limit,
+                keep_partial_on_cancel,
+                on_event,
+            );
+        }
+        let (operation, scope) = if ancestors.is_empty() {
+            ("scan", "root")
+        } else {
+            ("scan.subtree", "subtree")
+        };
+        let operation = telemetry::operation(operation);
+        let attached = operation.attach();
+        let started = Instant::now();
+        let mut counts = [0_u64; 4];
+        let mut issue_count = 0;
+        let mut cancelled = false;
+        let result = self.scan_impl(
+            root,
+            previous,
+            ancestors,
+            worker_limit,
+            keep_partial_on_cancel,
+            |event| {
+                match &event {
+                    ScanEvent::Observed(observation) => {
+                        let index = match observation.kind {
+                            EntryKind::File => 0,
+                            EntryKind::Directory => 1,
+                            EntryKind::Symlink => 2,
+                            EntryKind::Other => 3,
+                        };
+                        counts[index] += 1;
+                    }
+                    ScanEvent::Issue(_) => issue_count += 1,
+                    _ => {}
+                }
+                let flow = on_event(event);
+                cancelled |= flow.is_break();
+                flow
+            },
+        );
+        let scope = KeyValue::new("scan.scope", scope);
+        let elapsed = started.elapsed().as_secs_f64();
+        for (kind, count) in ["file", "directory", "symlink", "other"]
+            .into_iter()
+            .zip(counts)
+        {
+            ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
+        }
+        if elapsed > 0.0 {
+            THROUGHPUT.record(
+                counts.iter().sum::<u64>() as f64 / elapsed,
+                std::slice::from_ref(&scope),
+            );
+        }
+        if let Ok(snapshot) = &result {
+            issue_count = snapshot.issues().len() as u64;
+            let root = snapshot.root();
+            for (metric, bytes) in [
+                ("apparent", root.subtree_bytes.apparent),
+                ("allocated", root.subtree_bytes.allocated),
+            ] {
+                if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
+                    BYTES.record(
+                        value,
+                        &[scope.clone(), KeyValue::new("byte.metric", metric)],
+                    );
+                }
+            }
+            if root.coverage != Coverage::Complete {
+                PARTIAL.add(1, std::slice::from_ref(&scope));
+                operation.event(
+                    Severity::Warn,
+                    "scan incomplete",
+                    &[
+                        scope.clone(),
+                        KeyValue::new("scan.coverage", root.coverage.as_str()),
+                    ],
+                );
+            }
+        }
+        ISSUES.add(issue_count, &[scope]);
+        drop(attached);
+        operation.finish(if cancelled {
+            Outcome::Cancelled
+        } else if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        });
+        result
+    }
+
+    fn scan_impl(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        keep_partial_on_cancel: bool,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let started_at = SystemTime::now();

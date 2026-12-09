@@ -67,7 +67,7 @@ The journal and tombstones currently retain their history. The service can build
 
 ## SQL and storage spans
 
-The local build uses the updated Gotel adapter from the adjacent `gotel/rust` checkout.
+Index SQL uses the same pinned gotel version and process runtime as the rest of zdirstat.
 
 Edit [`sql/queries.sql`](../sql/queries.sql) to change an index query.
 Choose a stable `-- name:` label and write binds as `:parameter`. The generated
@@ -81,5 +81,5 @@ Rust toolchain. The script runs the pinned sqlc-gen-rust plugin and emits
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to Spaniel's OTLP/HTTP origin, or set
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to its full traces URL. Query spans appear
-under service `zdirstat` with names such as `storage.sqlite.ListSubtree`.
-The adapter passes bind values directly to SQLite.
+under the process service name (`zdirstat-cli`, `zdirstat-tui`, or `zdirstat-server`).
+Statement labels come from the checked-in queries. Bind values and SQL text stay out of telemetry.

@@ -12,7 +12,9 @@ use std::{
 use crate::{
     accounting::sum,
     index::{self, Read, Revision},
+    operation_metrics::{Size, measured_as},
     snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot},
+    telemetry::{self, KeyValue, Outcome},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -137,6 +139,44 @@ impl Report {
     }
 
     fn build(
+        snapshot: &Snapshot,
+        rules: &Rules,
+        links: impl Fn(EntryId) -> Option<u64>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, index::Error> {
+        static MATCHES: Size = Size::new("zdirstat.candidates.matches", "{candidate}");
+        static GROUPS: Size = Size::new("zdirstat.candidates.groups", "{group}");
+        measured_as(
+            "candidates.discover",
+            || {
+                let report = Self::build_report(snapshot, rules, links, cancelled)?;
+                if telemetry::enabled() {
+                    let labels = [KeyValue::new("scan.coverage", report.coverage.as_str())];
+                    MATCHES.record(report.candidates.len() as u64, &labels);
+                    GROUPS.record(
+                        report
+                            .candidates
+                            .iter()
+                            .filter(|candidate| {
+                                candidate.grouping.is_some() && candidate.group.is_none()
+                            })
+                            .count() as u64,
+                        &labels,
+                    );
+                }
+                Ok(report)
+            },
+            |result| match result {
+                Ok(_) => Outcome::Success,
+                Err(index::Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    Outcome::Cancelled
+                }
+                Err(_) => Outcome::Error,
+            },
+        )
+    }
+
+    fn build_report(
         snapshot: &Snapshot,
         rules: &Rules,
         links: impl Fn(EntryId) -> Option<u64>,

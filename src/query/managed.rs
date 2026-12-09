@@ -2,10 +2,11 @@ use std::{cell::Cell, future::Future, time::Duration};
 
 use tokio::runtime::{Builder, Runtime};
 
-use super::{Backend, Error, Hit, Page, Query, cancelled};
+use super::{Backend, Error, Hit, Page, Query, cancelled, measured_page, query_outcome};
 use crate::{
     api::{self, Client, SearchRequest},
     index::Revision,
+    operation_metrics::measured_as,
     snapshot::Snapshot,
 };
 
@@ -69,17 +70,19 @@ impl Backend for Managed {
         cursor: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Page, Error> {
-        let request = SearchRequest {
-            query: query.clone(),
-            limit,
-            cursor: cursor.map(str::to_owned),
-            catch_up: cursor.is_none() && self.needs_refresh.get(),
-        };
-        let result = self.run(cancel, self.client.search(&request));
-        if result.is_ok() && request.catch_up {
-            self.needs_refresh.set(false);
-        }
-        result
+        measured_page("managed", cursor, || {
+            let request = SearchRequest {
+                query: query.clone(),
+                limit,
+                cursor: cursor.map(str::to_owned),
+                catch_up: cursor.is_none() && self.needs_refresh.get(),
+            };
+            let result = self.run(cancel, self.client.search(&request));
+            if result.is_ok() && request.catch_up {
+                self.needs_refresh.set(false);
+            }
+            result
+        })
     }
 
     fn jump(
@@ -88,20 +91,26 @@ impl Backend for Managed {
         revision: Revision,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Error> {
-        let response = self.run(cancel, self.client.snapshot(&hit.root))?;
-        if response.watermark != revision {
-            return Err(Error::Changed {
-                expected: revision,
-                actual: response.watermark,
-            });
-        }
-        let snapshot = response
-            .snapshot
-            .map(api::SnapshotData::into_snapshot)
-            .transpose()
-            .map_err(|error| Error::Source(Box::new(error)))?;
-        cancelled(cancel)?;
-        hit.check_snapshot(snapshot)
+        measured_as(
+            "search.jump",
+            || {
+                let response = self.run(cancel, self.client.snapshot(&hit.root))?;
+                if response.watermark != revision {
+                    return Err(Error::Changed {
+                        expected: revision,
+                        actual: response.watermark,
+                    });
+                }
+                let snapshot = response
+                    .snapshot
+                    .map(api::SnapshotData::into_snapshot)
+                    .transpose()
+                    .map_err(|error| Error::Source(Box::new(error)))?;
+                cancelled(cancel)?;
+                hit.check_snapshot(snapshot)
+            },
+            query_outcome,
+        )
     }
 }
 

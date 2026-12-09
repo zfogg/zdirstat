@@ -14,6 +14,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use opentelemetry::{Context, trace::FutureExt};
 use pkcs8::{EncryptedPrivateKeyInfoRef, der::Decode, der::SecretDocument};
 use rustls::{
     ServerConfig,
@@ -32,6 +33,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 use super::{Api, DEFAULT_PORT};
+use crate::telemetry;
 
 /// An advisory lock retained by the foreground or managed writer for its lifetime.
 /// The lock file stays in place so every contender locks the same file identity.
@@ -362,7 +364,7 @@ impl BoundApi {
             }
             let tls = self.tls.clone();
             let routes = self.routes.clone();
-            connections.spawn(async move {
+            let connection = async move {
                 let _ = stream.set_nodelay(true);
                 if let Some(tls) = tls {
                     if let Ok(Ok(stream)) =
@@ -373,7 +375,14 @@ impl BoundApi {
                 } else {
                     serve_connection(stream, routes).await;
                 }
-            });
+            };
+            if telemetry::enabled() {
+                // Only the request's W3C parent should connect an incoming request
+                // to another trace. The service command can live for months.
+                connections.spawn(connection.with_context(Context::new()));
+            } else {
+                connections.spawn(connection);
+            }
         };
         self.api.stop();
         connections.shutdown().await;

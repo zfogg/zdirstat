@@ -1,42 +1,29 @@
-use gotel::{Application, ApplicationConfig, opentelemetry::Context, tracers::rusqlite::Tracer};
+use gotel::{Query, SqlTracer, process, sequel::Dialect};
 use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::{ops::ControlFlow, sync::OnceLock};
 
-static TELEMETRY: OnceLock<Option<(Application, Tracer)>> = OnceLock::new();
+use crate::telemetry::Context;
 
-fn tracer() -> Option<&'static Tracer> {
-    TELEMETRY
-        .get_or_init(|| {
-            if std::env::var("OTEL_SDK_DISABLED")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
-                || [
-                    "OTEL_EXPORTER_OTLP_ENDPOINT",
-                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                ]
-                .into_iter()
-                .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
-            {
-                return None;
-            }
-            match Application::otlp(ApplicationConfig::new("zdirstat")).and_then(|app| {
-                let tracer = Tracer::new(&app, "storage.sqlite", "zdirstat.index")?;
-                Ok((app, tracer))
-            }) {
-                Ok(telemetry) => Some(telemetry),
-                Err(_) => {
-                    eprintln!("zdirstat: could not initialize SQLite telemetry");
-                    None
-                }
-            }
-        })
-        .as_ref()
-        .map(|(_, tracer)| tracer)
-}
+static TRACER: OnceLock<SqlTracer> = OnceLock::new();
 
-pub(super) fn flush_telemetry() {
-    if let Some(Some((app, _))) = TELEMETRY.get() {
-        let _ = app.force_flush();
+fn traced<T, E>(
+    name: &'static str,
+    sql: &'static str,
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(app) = process::application() {
+        if TRACER.get().is_none()
+            && let Ok(tracer) = app.database("zdirstat", Dialect::Sqlite, "index")
+        {
+            let _ = TRACER.set(tracer);
+        }
+        if let Some(tracer) = TRACER.get() {
+            let mut query = Query::new(name, sql);
+            query.analysis.omit_query_text = true;
+            return tracer.query(&Context::current(), query, run);
+        }
     }
+    run()
 }
 
 fn with_statement<T, E: From<rusqlite::Error>>(
@@ -45,13 +32,10 @@ fn with_statement<T, E: From<rusqlite::Error>>(
     sql: &'static str,
     run: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
-    if let Some(tracer) = tracer() {
-        return tracer
-            .wrap(connection)
-            .with_statement(&Context::current(), name, sql, run);
-    }
-    let mut statement = connection.prepare_cached(sql)?;
-    run(&mut statement)
+    traced(name, sql, || {
+        let mut statement = connection.prepare_cached(sql)?;
+        run(&mut statement)
+    })
 }
 
 pub(super) fn batch(
@@ -59,11 +43,10 @@ pub(super) fn batch(
     name: &'static str,
     sql: &'static str,
 ) -> rusqlite::Result<()> {
-    match tracer() {
-        Some(tracer) => tracer
-            .wrap(connection)
-            .execute_batch(&Context::current(), name, sql),
-        None => connection.execute_batch(sql),
+    if let Some(traced) = crate::telemetry::sqlite(connection) {
+        traced.execute_batch(&Context::current(), name, sql)
+    } else {
+        connection.execute_batch(sql)
     }
 }
 

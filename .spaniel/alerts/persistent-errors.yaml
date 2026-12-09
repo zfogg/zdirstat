@@ -1,0 +1,20 @@
+version: 1
+id: zdirstat-persistent-errors
+name: zdirstat repeated operation errors
+query: |
+  SELECT
+    count(*) AS value
+  FROM spans
+  WHERE
+    service_name IN ('zdirstat-cli', 'zdirstat-tui', 'zdirstat-server')
+    AND status_code = 2
+    AND start_ns >= epoch_ns(current_timestamp) - 300000000000
+condition:
+  kind: threshold
+  operator: ">"
+  threshold: 5
+pending_for: 1m
+cooldown: 5m
+severity: warning
+annotations:
+  description: More than five error spans in five minutes. Inspect their operation names and traces.
