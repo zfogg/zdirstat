@@ -1885,7 +1885,6 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
         Duration::from_millis(16),
     )
     .unwrap();
-    let _feed_terminal = feed.drive_test_terminal();
     let first = time::timeout(WAIT, async {
         loop {
             let view = feed.view.borrow_and_update().clone();
@@ -1900,6 +1899,21 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
     })
     .await
     .unwrap();
+    // This test owns terminal interests and acknowledgement throughout the
+    // gap. A background fixture driver could otherwise overwrite a fresh
+    // interest with a decision made from the previous watch value.
+    assert!(feed.update_interest(
+        root.clone(),
+        first.page.watermark,
+        first.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    ));
+    assert_eq!(
+        time::timeout(WAIT, seen.recv()).await.unwrap().unwrap(),
+        "after=1"
+    );
     let mut app = MapApp::shared(
         Arc::new(first.snapshot.clone()),
         Options::default(),
@@ -1925,6 +1939,7 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
                 {
                     app.state.clear_selection();
                 }
+                feed.invalidate_interest();
                 feed.acknowledge_identities(revision, view.transition_epoch);
             }
             if let Some(frame) = view
@@ -1952,16 +1967,11 @@ async fn unacknowledged_invalid_paged_batch_resnapshots_after_identity_invalidat
         0,
         true,
     ));
-    let trace = time::timeout(WAIT, async {
-        let mut messages = Vec::new();
-        while messages.len() < 2 {
-            messages.push(seen.recv().await.unwrap());
-        }
-        messages
-    })
-    .await
-    .unwrap();
-    assert_eq!(trace, ["after=1", "after=2"]);
+    let trace = time::timeout(WAIT, seen.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        trace, "after=2",
+        "malformed commit must not be acknowledged"
+    );
     server.abort();
 }
 
