@@ -306,7 +306,8 @@ pub(super) async fn follow(
         let revision = frame.page.watermark;
         view.frame = Some(frame);
         view.observed = Some(revision);
-        view.refreshing = false;
+        view.connected = false;
+        view.refreshing = true;
         view.problem = None;
         updates.send_replace(view.clone());
         next_load = time::Instant::now() + interval;
