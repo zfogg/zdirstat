@@ -2065,8 +2065,6 @@ struct Session {
     #[cfg(unix)]
     paste: bool,
     #[cfg(unix)]
-    keyboard_supported: Option<bool>,
-    #[cfg(unix)]
     keyboard_active: bool,
     #[cfg(unix)]
     focus: bool,
@@ -2093,18 +2091,11 @@ impl Session {
                 self.focus = true;
                 execute!(io::stdout(), EnableFocusChange)?;
             }
-            let supported = *self
-                .keyboard_supported
-                .get_or_insert_with(|| terminal::supports_keyboard_enhancement().unwrap_or(false));
-            if supported {
-                self.keyboard_active = true;
-                execute!(
-                    io::stdout(),
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    )
-                )?;
-            }
+            self.keyboard_active = true;
+            execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
         }
         if mouse {
             self.mouse = true;
