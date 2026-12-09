@@ -38,7 +38,7 @@ pub(super) struct ProofInput {
 }
 
 impl ProofInput {
-    pub fn new(
+    fn new(
         saved: &SavedSource,
         marks: &[FilesystemMark],
         evidence: &HashMap<PathBuf, (Revision, Entry)>,
@@ -66,6 +66,39 @@ impl ProofInput {
             evidence,
             quarantined,
         })
+    }
+}
+
+/// Enforces the aggregate budget before any per-source proof copy is made.
+#[derive(Default)]
+pub(super) struct ProofInputs {
+    values: Vec<ProofInput>,
+    roots: HashSet<PathBuf>,
+    marks: usize,
+}
+
+impl ProofInputs {
+    pub fn add(
+        &mut self,
+        saved: &SavedSource,
+        marks: &[FilesystemMark],
+        evidence: &HashMap<PathBuf, (Revision, Entry)>,
+        quarantined: &HashSet<PathBuf>,
+    ) -> io::Result<()> {
+        let root = &saved.frame.snapshot.root().path;
+        let count = self
+            .marks
+            .checked_add(marks.len())
+            .filter(|count| *count <= MAX_TRACKED)
+            .ok_or_else(|| io::Error::other("too many marked paths"))?;
+        if self.values.len() >= MAX_SOURCES || self.roots.contains(root) {
+            return Err(io::Error::other("too many or duplicate source roots"));
+        }
+        let input = ProofInput::new(saved, marks, evidence, quarantined)?;
+        self.roots.insert(root.clone());
+        self.marks = count;
+        self.values.push(input);
+        Ok(())
     }
 }
 
@@ -243,7 +276,7 @@ impl ProofWorker {
     /// terminal loop. Inputs must contain `SavedSource::proof_copy()` values.
     pub fn start(
         client: Client,
-        inputs: Vec<ProofInput>,
+        inputs: ProofInputs,
         fence: ProofFence,
         admission: &ProofAdmission,
         interval: Duration,
@@ -258,23 +291,28 @@ impl ProofWorker {
             .name("zdirstat-source-proofs".into())
             .spawn(move || {
                 let _lease = lease;
-                let result =
-                    match SourceProofs::start(&client, inputs, target, interval, timeout, &stopped)
-                    {
-                        Ok(mut proofs) => loop {
-                            if stopped.load(Ordering::Acquire) {
-                                break Err("source proof cancelled".into());
+                let result = match SourceProofs::start(
+                    &client,
+                    inputs.values,
+                    target,
+                    interval,
+                    timeout,
+                    &stopped,
+                ) {
+                    Ok(mut proofs) => loop {
+                        if stopped.load(Ordering::Acquire) {
+                            break Err("source proof cancelled".into());
+                        }
+                        match proofs.poll() {
+                            Ok(Some(scopes)) => break Ok(scopes),
+                            Ok(None) => thread::sleep(Duration::from_millis(10)),
+                            Err(error) => {
+                                break Err(format!("source proof unavailable: {error:?}"));
                             }
-                            match proofs.poll() {
-                                Ok(Some(scopes)) => break Ok(scopes),
-                                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                                Err(error) => {
-                                    break Err(format!("source proof unavailable: {error:?}"));
-                                }
-                            }
-                        },
-                        Err(error) => Err(error.to_string()),
-                    };
+                        }
+                    },
+                    Err(error) => Err(error.to_string()),
+                };
                 if !stopped.load(Ordering::Acquire) {
                     let _ = send.send(result);
                 }

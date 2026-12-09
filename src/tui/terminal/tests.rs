@@ -2986,34 +2986,27 @@ mod paged_host_races {
         }
         drop(feed);
         if !replace {
-            let delayed_input = super::source_proofs::ProofInput::new(
-                &saved,
-                std::slice::from_ref(&mark),
-                &evidence,
-                &HashSet::new(),
-            )
-            .unwrap();
-            let retry_input = super::source_proofs::ProofInput::new(
-                &saved,
-                std::slice::from_ref(&mark),
-                &evidence,
-                &HashSet::new(),
-            )
-            .unwrap();
-            let input = super::source_proofs::ProofInput::new(
-                &saved,
-                std::slice::from_ref(&mark),
-                &evidence,
-                &HashSet::new(),
-            )
-            .unwrap();
-            let second_input = super::source_proofs::ProofInput::new(
-                &second_saved,
-                std::slice::from_ref(&second_mark),
-                &HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
-                &HashSet::new(),
-            )
-            .unwrap();
+            let make_inputs = || {
+                let mut inputs = super::source_proofs::ProofInputs::default();
+                inputs
+                    .add(
+                        &saved,
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &HashSet::new(),
+                    )
+                    .unwrap();
+                inputs
+            };
+            let mut inputs = make_inputs();
+            inputs
+                .add(
+                    &second_saved,
+                    std::slice::from_ref(&second_mark),
+                    &HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
+                    &HashSet::new(),
+                )
+                .unwrap();
             let fence = super::source_proofs::ProofFence {
                 generation: 1,
                 revision: target,
@@ -3025,7 +3018,7 @@ mod paged_host_races {
             let admission = super::source_proofs::ProofAdmission::default();
             let coordinator = super::source_proofs::ProofWorker::start(
                 client.clone(),
-                vec![input, second_input],
+                inputs,
                 fence.clone(),
                 &admission,
                 Duration::from_millis(16),
@@ -3064,7 +3057,7 @@ mod paged_host_races {
             let delayed_admission = super::source_proofs::ProofAdmission::default();
             let delayed = super::source_proofs::ProofWorker::start(
                 delayed_client.clone(),
-                vec![delayed_input],
+                make_inputs(),
                 fence.clone(),
                 &delayed_admission,
                 Duration::from_millis(16),
@@ -3077,7 +3070,7 @@ mod paged_host_races {
             assert!(
                 super::source_proofs::ProofWorker::start(
                     delayed_client,
-                    vec![retry_input],
+                    make_inputs(),
                     fence.clone(),
                     &delayed_admission,
                     Duration::from_millis(16),
@@ -3100,16 +3093,9 @@ mod paged_host_races {
             })
             .await
             .expect("cancelled proof worker did not exit");
-            let retry_input = super::source_proofs::ProofInput::new(
-                &saved,
-                std::slice::from_ref(&mark),
-                &evidence,
-                &HashSet::new(),
-            )
-            .unwrap();
             let retry = super::source_proofs::ProofWorker::start(
                 client,
-                vec![retry_input],
+                make_inputs(),
                 fence,
                 &delayed_admission,
                 Duration::from_millis(16),
