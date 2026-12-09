@@ -91,6 +91,13 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires_all(["tui", "indexed"])
                 .help("Assert that the indexed root was scanned on this machine for reviewed cleanup"),
+            Arg::new("trust-local-cleanup-root")
+                .long("trust-local-cleanup-root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires_all(["tui", "indexed"])
+                .help("Assert that this indexed source root was scanned on this machine for reviewed cleanup (repeatable)"),
             Arg::new("root")
                 .long("root")
                 .value_name("PATH")
@@ -736,12 +743,19 @@ fn dispatch(
                 .get_flag("trust-local-cleanup-index")
                 .then(|| local_input::resolve_directory(&root))
                 .transpose()?;
-            tui::run_indexed_appearance_with_local_cleanup(
+            let cleanup_roots = options
+                .get_many::<PathBuf>("trust-local-cleanup-root")
+                .into_iter()
+                .flatten()
+                .map(|path| Ok(std::path::absolute(local_input::expand_home(path)?)?))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            tui::run_indexed_appearance_with_cleanup_roots(
                 client,
                 root,
                 canonical,
                 local_files,
                 cleanup_root,
+                cleanup_roots,
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,
