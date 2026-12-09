@@ -144,6 +144,9 @@ fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
             .iter()
             .any(|request| request.directory == directories[0].id)
     );
+    let original = EntryId(100_000 + 39 * 256);
+    tree.action(TreeAction::Reveal(original), 4);
+    assert_eq!(tree.cursor(), original);
     tree.action(
         TreeAction::SetQuery(zdirstat::tui::tree::TreeQuery {
             text: "match".into(),
@@ -166,12 +169,32 @@ fn recursive_expansion_fetches_visible_windows_and_evicts_offscreen_pages() {
         SearchResult {
             revision: Revision(7),
             start_cursor: None,
-            next: None,
+            next: Some("next".into()),
             chains,
         },
     )
     .unwrap();
     assert!((900_000..900_256).contains(&tree.cursor().0));
+    tree.action(TreeAction::Reveal(EntryId(900_255)), 4);
+    tree.action(
+        TreeAction::Move(zdirstat::tui::tree::TreeMotion::NextMatch),
+        4,
+    );
+    let next = tree.pending_search().unwrap().clone();
+    let mut hit = file_template.clone();
+    hit.id = EntryId(999_999);
+    hit.parent = Some(root.id);
+    hit.path = root.path.join("last-match");
+    tree.accept_search(
+        &next,
+        SearchResult {
+            revision: Revision(7),
+            start_cursor: Some("next".into()),
+            next: None,
+            chains: vec![vec![root.clone(), hit]],
+        },
+    )
+    .unwrap();
     tree.action(TreeAction::SetQuery(Default::default()), 4);
     assert!(tree.entry(tree.cursor()).is_some());
     tree.action(TreeAction::SetExpanded(Expansion::CollapseRecursively), 4);
