@@ -2457,6 +2457,68 @@ mod paged_host_races {
     }
 
     #[test]
+    fn moved_tree_target_is_invalidated_before_a_replacement_page_arrives() {
+        use crate::tui::tree::{
+            TreeAction,
+            remote::{DirectoryResult, RemoteTree},
+        };
+        let source = snapshot(true);
+        let initial = frame(&source, EntryId(1), 1);
+        let root = source.entry(EntryId(1)).unwrap().clone();
+        let file = source.entry(EntryId(3)).unwrap().clone();
+        let mut tree = RemoteTree::new(root.clone(), Revision(1), ByteMetric::Allocated);
+        let request = tree.pending_requests().pop().unwrap();
+        tree.accept_page(
+            &request,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: root,
+                previous: None,
+                next: None,
+                total: 1,
+                children: vec![file],
+            },
+        )
+        .unwrap();
+        tree.action(TreeAction::Reveal(EntryId(3)), 10);
+        let mut map = Some(app(source.clone()));
+        map.as_mut()
+            .unwrap()
+            .panels
+            .toggle(crate::tui::panels::Pane::Tree);
+        map.as_mut().unwrap().remote_tree = Some(tree);
+        assert_eq!(
+            map.as_ref().unwrap().active_entry().map(|entry| entry.id),
+            Some(EntryId(3))
+        );
+        let mut workspace = Workspace {
+            displayed_page: Some(initial.clone()),
+            paged_view: view(initial.clone()),
+            ..Workspace::default()
+        };
+        let mut next = view(initial);
+        next.transition_revision = Some(Revision(2));
+        next.transition_epoch = 1;
+        next.identity_changes
+            .push(super::super::super::paged_projection::IdentityChange {
+                id: EntryId(3),
+                disappeared: false,
+                replaced: false,
+                moved: true,
+                unresolved: false,
+            });
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        accept_paged_view(&mut workspace, &mut map, &mut live, next, "map", &mut dirty).unwrap();
+        assert_ne!(
+            map.as_ref().unwrap().active_entry().map(|entry| entry.id),
+            Some(EntryId(3))
+        );
+        assert!(workspace.invalidated_page_ids.contains(&EntryId(3)));
+        assert_eq!(map.as_ref().unwrap().revision, Some(Revision(1)));
+    }
+
+    #[test]
     fn indexed_review_shortcuts_keep_docker_out_and_general_review_keeps_both() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
