@@ -87,18 +87,30 @@ mod extensive {
         );
         assert!(std::env::var_os("DOCKER_CONTEXT").is_none());
         let volume = format!("zdirstat-disposable-{}", std::process::id());
+        let replaced = format!("zdirstat-replaced-{}", std::process::id());
         assert!(docker(&["volume", "create", &volume]).status.success());
+        assert!(
+            docker(&["volume", "create", "--label", "fixture=old", &replaced])
+                .status
+                .success()
+        );
         let engine = DockerEngine::default();
-        let object = engine
+        let objects: Vec<_> = engine
             .inventory(None)
             .unwrap()
             .objects
             .into_iter()
-            .find(|object| {
-                object.object_ref.kind() == DockerKind::Volume && object.object_ref.id() == volume
+            .filter(|object| {
+                object.object_ref.kind() == DockerKind::Volume
+                    && (object.object_ref.id() == volume || object.object_ref.id() == replaced)
             })
-            .expect("disposable volume absent from inventory");
-        assert_eq!(object.disposition, DockerDisposition::UnusedVolume);
+            .collect();
+        assert_eq!(objects.len(), 2);
+        assert!(
+            objects
+                .iter()
+                .all(|object| object.disposition == DockerDisposition::UnusedVolume)
+        );
 
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap().join("root");
@@ -145,8 +157,8 @@ mod extensive {
             marks,
             root_identity: root_entry.object,
             local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
-            docker: MixedDockerInput::Owned(vec![object]),
-            expected_docker: 1,
+            docker: MixedDockerInput::Owned(objects),
+            expected_docker: 2,
             engine,
             refresh: Box::new(move |_| {
                 refreshed_worker.fetch_add(1, Ordering::SeqCst);
@@ -184,6 +196,13 @@ mod extensive {
         widget.event(&mut input, &key(KeyCode::Enter));
         assert!(file.exists());
         assert!(docker(&["volume", "inspect", &volume]).status.success());
+        assert!(docker(&["volume", "inspect", &replaced]).status.success());
+        assert!(docker(&["volume", "rm", &replaced]).status.success());
+        assert!(
+            docker(&["volume", "create", "--label", "fixture=new", &replaced])
+                .status
+                .success()
+        );
         widget.event(&mut input, &key(KeyCode::Enter));
         widget.event(&mut input, &key(KeyCode::Char('y')));
         widget.event(&mut input, &key(KeyCode::Enter));
@@ -220,12 +239,32 @@ mod extensive {
             .submit(widget.event(&mut input, &key(KeyCode::Tab)))
             .unwrap();
         match next(&worker).await {
-            MixedWorkerReply::Page(page) => assert_eq!((page.total, page.rows.len()), (1, 1)),
+            MixedWorkerReply::Page(page) => {
+                assert_eq!((page.total, page.rows.len()), (2, 2));
+                widget.set_page(page).unwrap();
+                let area = ratatui::layout::Rect::new(0, 0, 180, 20);
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                widget.draw(
+                    area,
+                    &mut buffer,
+                    ratatui::style::Style::default(),
+                    zdirstat::map::Glyphs::Utf8,
+                );
+                let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(
+                    rendered.contains("Changed"),
+                    "replaced volume must report changed identity"
+                );
+            }
             _ => panic!("expected Docker results"),
         }
         assert!(!file.exists());
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         assert!(!docker(&["volume", "inspect", &volume]).status.success());
+        assert!(
+            docker(&["volume", "inspect", &replaced]).status.success(),
+            "replacement must remain"
+        );
         assert!(
             docker(&["info", "--format", "{{.ID}}"]).status.success(),
             "daemon must still be available"
