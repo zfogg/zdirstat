@@ -399,15 +399,44 @@ async fn run(
                     }
                     Ok(_) if *cancelled.borrow() => break,
                     Ok(confirmed) => {
+                        let mut signal = cancelled.clone();
+                        let wait_cancel = async move {
+                            if !*signal.borrow() {
+                                let _ = signal.changed().await;
+                            }
+                        };
                         #[cfg(test)]
                         let executed = match config.test_remove.as_mut() {
                             Some(remove) => {
-                                confirmed.execute_with(&mut config.refresh, remove).await
+                                confirmed
+                                    .execute_with_cancellable(
+                                        &mut config.refresh,
+                                        remove,
+                                        &is_cancelled,
+                                        wait_cancel,
+                                    )
+                                    .await
                             }
-                            None => confirmed.execute(&config.engine, &mut config.refresh).await,
+                            None => {
+                                confirmed
+                                    .execute_cancellable(
+                                        &config.engine,
+                                        &mut config.refresh,
+                                        &is_cancelled,
+                                        wait_cancel,
+                                    )
+                                    .await
+                            }
                         };
                         #[cfg(not(test))]
-                        let executed = confirmed.execute(&config.engine, &mut config.refresh).await;
+                        let executed = confirmed
+                            .execute_cancellable(
+                                &config.engine,
+                                &mut config.refresh,
+                                &is_cancelled,
+                                wait_cancel,
+                            )
+                            .await;
                         match executed {
                             Ok(value) => {
                                 let close_error =
@@ -425,6 +454,7 @@ async fn run(
                                 cursor = None;
                                 let _ = replies.send(reply);
                             }
+                            Err(_) if *cancelled.borrow() => break,
                             Err(error) => {
                                 let _ = replies.send(MixedWorkerReply::Failed {
                                     request: Some(request),
@@ -932,6 +962,122 @@ mod tests {
             _ => panic!("expected cancelled local review to close"),
         }
         assert!(client.selection_close(&cancel_session).await.is_err());
+        assert!(file.exists());
+        let confirm_session = client
+            .selection_start(&SelectionStart {
+                root: root.clone(),
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: confirm_session.session.clone(),
+                offset: 0,
+                marks: vec![selection_mark.clone()],
+            })
+            .await
+            .unwrap();
+        let confirm_summary = client.selection_finish(&confirm_session).await.unwrap();
+        let measured_evidence =
+            IndexedEvidence::from_session(temp.path(), &client, &confirm_session, &confirm_summary)
+                .await
+                .unwrap();
+        let measured_root = NativeCleanupRoot::capture(&root).unwrap();
+        let measured_review =
+            IndexedReview::new(measured_evidence, revision, Some(&measured_root)).unwrap();
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        measured_review
+            .revalidate_cancellable(revision, &|| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            })
+            .unwrap();
+        let second_walk_check = checks.load(std::sync::atomic::Ordering::SeqCst) + 2;
+        drop(measured_review);
+        let mut confirm_docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        confirm_docker
+            .append(&[DockerObject::dangling_test_image("confirm-fixture")])
+            .unwrap();
+        confirm_docker.freeze(1).unwrap();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirm_entered = Arc::new(tokio::sync::Notify::new());
+        let confirm_barrier = Arc::new(std::sync::Barrier::new(2));
+        let confirm_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_checks = confirm_checks.clone();
+        let (armed_probe, entered_probe, barrier_probe) = (
+            armed.clone(),
+            confirm_entered.clone(),
+            confirm_barrier.clone(),
+        );
+        let confirm_worker = MixedReviewWorker::start(MixedWorkerConfig {
+            directory: temp.path().to_owned(),
+            client: client.clone(),
+            session: confirm_session.clone(),
+            summary: confirm_summary,
+            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            docker: confirm_docker,
+            engine: DockerEngine::default(),
+            refresh: Box::new(|_| Ok(())),
+            reason: Box::new(|_| "selected".into()),
+            test_remove: Some(Box::new(|_| {
+                panic!("cancelled review must not remove Docker objects")
+            })),
+            test_probe: Some(Arc::new(move || {
+                if armed_probe.load(std::sync::atomic::Ordering::SeqCst)
+                    && probe_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        == second_walk_check
+                {
+                    armed_probe.store(false, std::sync::atomic::Ordering::SeqCst);
+                    entered_probe.notify_one();
+                    barrier_probe.wait();
+                }
+            })),
+        })
+        .unwrap();
+        let confirm_widget = match next(&confirm_worker).await {
+            MixedWorkerReply::Ready(widget) => widget,
+            _ => panic!("expected confirmation review"),
+        };
+        let confirm_id = confirm_widget.review_id();
+        confirm_worker
+            .submit(confirm_widget.initial_request())
+            .unwrap();
+        assert!(matches!(
+            next(&confirm_worker).await,
+            MixedWorkerReply::Page(_)
+        ));
+        confirm_worker
+            .submit(IndexedReviewEvent::Mode {
+                review_id: confirm_id,
+                request_id: 1,
+                mode: CleanupMode::Permanent,
+            })
+            .unwrap();
+        assert!(matches!(
+            next(&confirm_worker).await,
+            MixedWorkerReply::Mode { .. }
+        ));
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        confirm_worker
+            .submit(IndexedReviewEvent::Confirm {
+                review_id: confirm_id,
+                request_id: 2,
+                mode: CleanupMode::Permanent,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), confirm_entered.notified())
+            .await
+            .unwrap();
+        confirm_worker.cancel();
+        confirm_barrier.wait();
+        assert!(confirm_checks.load(std::sync::atomic::Ordering::SeqCst) > second_walk_check);
+        assert!(matches!(
+            next(&confirm_worker).await,
+            MixedWorkerReply::Closed { error: None }
+        ));
+        assert!(client.selection_close(&confirm_session).await.is_err());
         assert!(file.exists());
         let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
         let marks: Vec<_> = (0..130)
