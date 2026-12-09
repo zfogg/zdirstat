@@ -63,7 +63,7 @@ impl VerifiedTypeScope {
 
 #[derive(Default)]
 pub(super) struct TypeScopeEvidence {
-    scopes: BTreeMap<(PathBuf, PathBuf), Scope>,
+    scopes: BTreeMap<(PathBuf, PathBuf, u64), Scope>,
 }
 
 /// A receipt bound to one dedicated feed and its exact offered baseline.
@@ -89,14 +89,13 @@ fn same_identity(old: &Entry, new: &Entry) -> bool {
 impl TypeScopeEvidence {
     /// Explicit unmark works even for quarantined evidence and never reactivates it.
     pub fn unmark(&mut self, source: &Path, browse: &Path, key: &TypeKey) -> bool {
-        let scope_key = (source.to_owned(), browse.to_owned());
-        let Some(scope) = self.scopes.get_mut(&scope_key) else {
-            return false;
-        };
-        let removed = scope.keys.remove(key);
-        if scope.keys.is_empty() {
-            self.scopes.remove(&scope_key);
-        }
+        let mut removed = false;
+        self.scopes.retain(|(root, path, _), scope| {
+            if root == source && path == browse {
+                removed |= scope.keys.remove(key);
+            }
+            !scope.keys.is_empty()
+        });
         removed
     }
 
@@ -133,55 +132,60 @@ impl TypeScopeEvidence {
         {
             return Err(io::Error::other("invalid type scope evidence"));
         }
-        let key = (chain[0].path.clone(), chain.last().unwrap().path.clone());
-        if keys.is_empty() {
-            self.scopes.remove(&key);
-            return Ok(());
-        }
-        let other_keys: usize = self
-            .scopes
-            .iter()
-            .filter(|(scope, _)| **scope != key)
-            .map(|(_, scope)| scope.keys.len())
-            .sum();
-        if other_keys.saturating_add(keys.len()) > MAX_TRACKED {
-            return Err(io::Error::other("too many type marks"));
-        }
-        if let Some(old) = self.scopes.get_mut(&key) {
-            if old.unresolved
-                || old.revision != revision
-                || old.chain.len() != chain.len()
-                || !old
-                    .chain
-                    .iter()
-                    .zip(chain)
-                    .all(|(a, b)| same_identity(a, b))
-            {
-                return Err(io::Error::other("type scope is unresolved"));
+        let source = &chain[0].path;
+        let browse = &chain.last().unwrap().path;
+        let key = (source.clone(), browse.clone(), revision.0);
+        // The caller supplies the complete current key set. Keep each existing
+        // mark on its original baseline; only newly marked keys get this one.
+        let mut scopes = self.scopes.clone();
+        let mut existing = BTreeSet::new();
+        for ((root, path, _), scope) in &mut scopes {
+            if root == source && path == browse {
+                if scope.unresolved {
+                    return Err(io::Error::other("type scope is unresolved"));
+                }
+                scope.keys.retain(|item| keys.contains(item));
+                existing.extend(scope.keys.iter().cloned());
             }
-            old.keys = keys;
-            return Ok(());
         }
-        if self.scopes.len() >= MAX_TRACKED
-            || self
-                .scopes
+        scopes.retain(|_, scope| !scope.keys.is_empty());
+        let added: BTreeSet<_> = keys.difference(&existing).cloned().collect();
+        if !added.is_empty() {
+            if let Some(old) = scopes.get_mut(&key) {
+                if old.revision != revision
+                    || old.chain.len() != chain.len()
+                    || !old
+                        .chain
+                        .iter()
+                        .zip(chain)
+                        .all(|(a, b)| same_identity(a, b))
+                {
+                    return Err(io::Error::other("type scope is unresolved"));
+                }
+                old.keys.extend(added);
+            } else {
+                scopes.insert(
+                    key,
+                    Scope {
+                        chain: chain.to_vec(),
+                        revision,
+                        keys: added,
+                        unresolved: chain.iter().any(|entry| !same_identity(entry, entry)),
+                    },
+                );
+            }
+        }
+        if scopes.len() > MAX_TRACKED
+            || scopes
                 .values()
                 .map(|scope| scope.chain.len())
                 .sum::<usize>()
-                .saturating_add(chain.len())
                 > MAX_TRACKED
+            || scopes.values().map(|scope| scope.keys.len()).sum::<usize>() > MAX_TRACKED
         {
             return Err(io::Error::other("too many type scopes or marks"));
         }
-        self.scopes.insert(
-            key,
-            Scope {
-                chain: chain.to_vec(),
-                revision,
-                keys,
-                unresolved: chain.iter().any(|entry| !same_identity(entry, entry)),
-            },
-        );
+        self.scopes = scopes;
         Ok(())
     }
 
@@ -421,7 +425,7 @@ impl TypeScopeEvidence {
         self.scopes
             .iter()
             .filter(|(_, scope)| scope.unresolved)
-            .map(|((source, browse), scope)| {
+            .map(|((source, browse, _), scope)| {
                 (
                     source.as_path(),
                     browse.as_path(),
@@ -539,6 +543,61 @@ mod tests {
             })),
             ..crate::tui::paged_live::PagedView::default()
         }
+    }
+
+    #[test]
+    fn same_scope_marks_keep_their_own_revision_and_gap_quarantines() {
+        let temp = tempfile::tempdir().unwrap();
+        let identities = chain(temp.path());
+        let source = &identities[0].path;
+        let browse = &identities[1].path;
+        let first = TypeKey::NoExtension;
+        let second = TypeKey::Extension("txt".into());
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(&identities, Revision(4), BTreeSet::from([first.clone()]))
+            .unwrap();
+        store
+            .set_keys(
+                &identities,
+                Revision(5),
+                BTreeSet::from([first.clone(), second.clone()]),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .interests(source)
+                .iter()
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>(),
+            vec![Revision(4), Revision(5)]
+        );
+        store
+            .apply(source, Revision(4), Revision(6), &[], &identities, true)
+            .unwrap();
+        store
+            .apply(source, Revision(5), Revision(6), &[], &identities, true)
+            .unwrap();
+        let scopes = store.verified(Revision(6)).unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(
+            scopes
+                .iter()
+                .flat_map(|scope| scope.keys.iter().cloned())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([first.clone(), second.clone()])
+        );
+        store.quarantine(source);
+        assert!(
+            store
+                .set_keys(&identities, Revision(7), BTreeSet::new())
+                .is_err()
+        );
+        assert_eq!(store.unresolved_count(), 2);
+        assert!(store.verified(Revision(6)).is_err());
+        assert!(store.unmark(source, browse, &first));
+        assert!(store.unmark(source, browse, &second));
+        assert_eq!(store.unresolved_count(), 0);
     }
 
     #[test]
