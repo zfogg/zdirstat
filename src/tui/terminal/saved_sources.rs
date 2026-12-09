@@ -2,12 +2,13 @@
 //! The indexed source-switch controls remain disabled until the host uses this.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crate::{
+    cleanup::{FilesystemMark, IndexedMarkWithReasons},
     index::Revision,
     snapshot::Entry,
     tui::{
@@ -28,6 +29,17 @@ pub(super) enum ReturnError {
     WrongSource,
     UnresolvedMarks,
     TokenExhausted,
+}
+
+/// Source and mark evidence proven at the same committed revision.
+#[allow(
+    dead_code,
+    reason = "Used by the upcoming multi-source review coordinator"
+)]
+pub(super) struct VerifiedMarkScope {
+    pub root: Entry,
+    pub revision: Revision,
+    pub marks: Vec<IndexedMarkWithReasons>,
 }
 
 pub(super) struct SavedSource {
@@ -128,6 +140,84 @@ impl SavedSource {
             .filter(|(at, _)| *at == revision)
             .map(|(_, entries)| entries.clone())
             .ok_or(ReturnError::Missing)
+    }
+
+    /// Freeze only mark-specific evidence after the saved baseline has replayed.
+    /// Callers must still fence the complete selection and all source scopes.
+    #[allow(
+        dead_code,
+        reason = "Used by the upcoming multi-source review coordinator"
+    )]
+    pub fn verify_marks_at(
+        &mut self,
+        feed: &PagedFeed,
+        view: &PagedView,
+        target: Revision,
+        marks: &[FilesystemMark],
+        evidence: &HashMap<PathBuf, (Revision, Entry)>,
+        quarantined: &HashSet<PathBuf>,
+    ) -> Result<VerifiedMarkScope, ReturnError> {
+        if marks.is_empty() || marks.len() > MAX_TRACKED || !self.observe(feed, view) {
+            return Err(ReturnError::UnresolvedMarks);
+        }
+        if view.observed != Some(target) {
+            return Err(ReturnError::Missing);
+        }
+        let frame = view.frame.as_ref().ok_or(ReturnError::Missing)?;
+        if frame.page.watermark != target {
+            return Err(ReturnError::Missing);
+        }
+        let original = self.frame.snapshot.root();
+        let root = frame.snapshot.root();
+        if root.path != original.path
+            || root.id != original.id
+            || root.object.is_none()
+            || root.object != original.object
+            || root.created_at != original.created_at
+            || root.stale
+        {
+            return Err(ReturnError::WrongSource);
+        }
+        let baseline = self
+            .interests
+            .as_ref()
+            .map_err(|error| ReturnError::Evidence(error.clone()))?;
+        let proven = self.proven_entries(view)?;
+        let mut result = Vec::with_capacity(marks.len());
+        let mut seen = HashSet::new();
+        for mark in marks {
+            if mark.source_root() != root.path
+                || quarantined.contains(mark.path())
+                || !seen.insert(mark.path())
+            {
+                return Err(ReturnError::UnresolvedMarks);
+            }
+            let (revision, original_entry) = evidence
+                .get(mark.path())
+                .ok_or(ReturnError::UnresolvedMarks)?;
+            if *revision != self.frame.page.watermark
+                || !mark.matches_in(&self.frame.snapshot, original_entry)
+                || !baseline.iter().any(|entry| entry == original_entry)
+                || !proven.iter().any(|entry| {
+                    entry.id == original_entry.id
+                        && mark.matches_in(&frame.snapshot, entry)
+                        && !entry.stale
+                })
+            {
+                return Err(ReturnError::UnresolvedMarks);
+            }
+            result.push(IndexedMarkWithReasons {
+                mark: mark
+                    .indexed_evidence(root)
+                    .ok_or(ReturnError::UnresolvedMarks)?,
+                reasons: mark.reasons().to_vec(),
+            });
+        }
+        Ok(VerifiedMarkScope {
+            root: root.clone(),
+            revision: target,
+            marks: result,
+        })
     }
 
     pub fn into_state(self) -> (MapState, PagedHistory) {

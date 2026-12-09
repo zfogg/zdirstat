@@ -2793,6 +2793,14 @@ mod paged_host_races {
             .unwrap()
             .id;
         let expected = first.snapshot.entry(id).unwrap().clone();
+        let mark = FilesystemMark::from_indexed(
+            first.snapshot.root(),
+            &expected,
+            vec!["fixture reason".into()],
+        )
+        .unwrap();
+        let evidence =
+            HashMap::from([(selected.clone(), (first.page.watermark, expected.clone()))]);
         let prepared = paged_live::prepare_source_jump(
             &client,
             first.snapshot.root(),
@@ -2877,6 +2885,62 @@ mod paged_host_races {
         } else {
             assert!(!saw_change);
             assert!(ready);
+        }
+        let view = views.borrow().clone();
+        let empty = HashSet::new();
+        let result = saved.verify_marks_at(
+            &feed,
+            &view,
+            target,
+            std::slice::from_ref(&mark),
+            &evidence,
+            &empty,
+        );
+        if replace {
+            assert!(result.is_err());
+        } else {
+            let verified = result.unwrap();
+            assert_eq!(verified.root.path, root);
+            assert_eq!(verified.revision, target);
+            assert_eq!(verified.marks.len(), 1);
+            assert_eq!(verified.marks[0].mark.path, selected);
+            assert_eq!(verified.marks[0].reasons, ["fixture reason"]);
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        Revision(target.0 + 1),
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &empty
+                    )
+                    .is_err()
+            );
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        target,
+                        std::slice::from_ref(&mark),
+                        &HashMap::new(),
+                        &empty
+                    )
+                    .is_err()
+            );
+            assert!(
+                saved
+                    .verify_marks_at(
+                        &feed,
+                        &view,
+                        target,
+                        std::slice::from_ref(&mark),
+                        &evidence,
+                        &HashSet::from([selected.clone()])
+                    )
+                    .is_err()
+            );
         }
         drop(feed);
         server.abort();
