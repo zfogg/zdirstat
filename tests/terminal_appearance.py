@@ -184,25 +184,27 @@ def config_route(exe, root, env):
     settings.write_text("vimBindings = false\n", encoding="utf-8")
     with Terminal([exe, "--tui", "--config", str(settings), root], env) as term:
         term.until(QUERY)
-        term.write(b"\x1bOQ" + WHITE)
+        term.write(b"\x1bOS" + WHITE)
         term.until(b"Target")
         term.until(LIGHT)
-        footer_count = term.output.count(b"F2 Config")
+        footer_count = term.output.count(b"F4 Config")
         term.write(b"\x1b")
-        term.until(b"F2 Config", count=footer_count + 1)
+        term.until(b"F4 Config", count=footer_count + 1)
         term.write(b"q")
         assert term.finish().count(QUERY) == 1
 
 
 def multiple_roots(exe, root, env):
     with tempfile.TemporaryDirectory(prefix="second-appearance-root-") as second:
+        marker = "ZZZZZZZZ"
+        (Path(second) / marker).write_text("second root", encoding="utf-8")
         with Terminal([exe, "--tui", "--root", root, "--root", second], env) as term:
             term.until(QUERY)
             term.write(WHITE)
             term.until(LIGHT)
             term.until(b"Root [2 selected]")
             term.write(b"]")
-            term.until(b"second-appearance-root-")
+            term.until(marker.encode("ascii"))
             term.write(b"q")
             term.finish()
 

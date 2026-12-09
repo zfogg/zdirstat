@@ -206,7 +206,11 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
-        let mut selection = self.selection.clone();
+        let mut selection = if mode.is_some() {
+            self.selection.filesystem_only()
+        } else {
+            self.selection.clone()
+        };
         let (revision, snapshot) = match app {
             Some(map) => {
                 if map.types.is_some() {
@@ -232,7 +236,6 @@ impl Workspace {
                 if mode.is_some()
                     && !marked_cohort
                     && selection.filesystem().is_empty()
-                    && selection.docker().is_empty()
                     && let Some(entry) = map.active_entry()
                     && entry.id != map.state.browse_root()
                     && let Some(mark) = FilesystemMark::from_snapshot(
@@ -409,7 +412,7 @@ pub fn run_configured_at(
     fps: NonZeroU16,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -457,7 +460,7 @@ pub fn run_roots_configured_at(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        snapshots,
+        snapshots.iter().cloned().map(Arc::new).collect(),
         options,
         renderer,
         config,
@@ -471,7 +474,7 @@ pub fn run_roots_configured_at(
 
 /// Open native roots with the production terminal appearance policy.
 pub fn run_map_configured(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Snapshot>,
     options: Options,
     config: Config,
     scope: Scope,
@@ -489,7 +492,7 @@ pub fn run_map_configured(
 }
 
 pub fn run_map_configured_at(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Snapshot>,
     options: Options,
     config: Config,
     scope: Scope,
@@ -503,7 +506,7 @@ pub fn run_map_configured_at(
         ..options
     };
     configured_map(
-        snapshots,
+        snapshots.into_iter().map(Arc::new).collect(),
         options,
         TerminalMapSource::new(palette),
         config,
@@ -524,6 +527,38 @@ fn appearance_settings(appearance: Appearance) -> (TerminalPalette, bool) {
     (appearance.palette(&io::stdout()), appearance.eligible())
 }
 
+pub fn run_local_configured(
+    snapshot: Snapshot,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    run_local_roots_configured(vec![snapshot], options, renderer, config, scope, palette)
+}
+
+pub fn run_local_roots_configured(
+    snapshots: Vec<Snapshot>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+) -> Result<(), FrameError> {
+    configured_map(
+        snapshots.into_iter().map(Arc::new).collect(),
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        DEFAULT_FPS,
+        Some(LocalCleanup { index: None }),
+        false,
+    )
+}
+
 struct LocalCleanup {
     index: Option<Client>,
 }
@@ -532,7 +567,7 @@ struct LocalCleanup {
     clippy::too_many_arguments,
     reason = "Native scan uses the same launch options plus an optional index"
 )]
-pub fn run_local_configured(
+pub fn run_local_configured_at(
     snapshot: &Snapshot,
     options: Options,
     renderer: impl FrameSource,
@@ -543,7 +578,7 @@ pub fn run_local_configured(
     index: Option<Client>,
 ) -> Result<(), FrameError> {
     configured_map(
-        std::slice::from_ref(snapshot),
+        vec![Arc::new(snapshot.clone())],
         options,
         renderer,
         config,
@@ -560,7 +595,7 @@ pub fn run_local_configured(
     reason = "Launch options plus optional local cleanup provenance"
 )]
 fn configured_map(
-    snapshots: &[Snapshot],
+    snapshots: Vec<Arc<Snapshot>>,
     options: Options,
     renderer: impl FrameSource,
     config: Config,
@@ -577,7 +612,7 @@ fn configured_map(
         options.mouse,
         automatic,
         |terminal, session| {
-            let mut app = MapApp::from_roots(snapshots, options, renderer)
+            let mut app = MapApp::from_shared_roots(snapshots, options, renderer)
                 .ok_or("the disk map needs at least one root")?;
             app.set_vim(vim);
             app.set_config_available(true);
@@ -769,12 +804,21 @@ fn with_appearance(
                     "{view} requires an interactive terminal"
                 )));
             }
-            let mut session = Session::default();
-            session.automatic = automatic;
-            #[cfg(windows)]
-            {
-                session.console = Some(super::console_modes::ConsoleModes::capture()?);
-            }
+            let mut session = Session {
+                automatic,
+                #[cfg(unix)]
+                focus: false,
+                #[cfg(not(windows))]
+                raw: false,
+                #[cfg(windows)]
+                console: Some(super::console_modes::ConsoleModes::capture()?),
+                screen: false,
+                mouse: false,
+                #[cfg(unix)]
+                paste: false,
+                #[cfg(unix)]
+                keyboard_active: false,
+            };
             session.enter(mouse)?;
             let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             Ok((session, terminal))
@@ -1484,7 +1528,6 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
         .unwrap_or(2.0)
 }
 
-#[derive(Default)]
 struct Session {
     automatic: bool,
     #[cfg(unix)]

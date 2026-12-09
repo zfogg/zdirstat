@@ -6,9 +6,10 @@ mod queries;
 mod replay;
 pub(crate) mod staging;
 mod storage;
+
+pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
 mod writer;
 
-pub(crate) const MAX_SNAPSHOT_ENTRIES: u32 = storage::MAX_ENTRIES;
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
 
 pub(crate) fn native_path_key(path: &Path) -> Vec<u8> {

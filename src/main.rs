@@ -4,9 +4,10 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::LazyLock,
     time::Instant,
 };
+
+use gotel::process::metrics::{ProcessF64Histogram, ProcessU64Histogram};
 
 use clap_builder::{
     Arg, ArgAction, ArgGroup, ArgMatches, Command,
@@ -334,13 +335,11 @@ fn render(
     if let Ok(Some(bytes)) = &result
         && telemetry::enabled()
     {
-        static SIZE: LazyLock<gotel::opentelemetry::metrics::Histogram<u64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .u64_histogram("zdirstat.output.size")
-                    .with_unit("By")
-                    .build()
-            });
+        static SIZE: ProcessU64Histogram = ProcessU64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.output.size",
+            "By",
+        );
         SIZE.record(*bytes, &attributes);
     }
     operation.finish_result(&result);
@@ -527,6 +526,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
         Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
         Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
         Some(("config", _)) => (Mode::Cli, "config"),
+        Some(("cleanup", _)) => (Mode::Cli, "cleanup"),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };
@@ -563,13 +563,11 @@ fn launch(
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
     operation.event(Severity::Info, "command.started", &attributes);
     if telemetry::enabled() {
-        static STARTUP: LazyLock<gotel::opentelemetry::metrics::Histogram<f64>> =
-            LazyLock::new(|| {
-                telemetry::meter()
-                    .f64_histogram("zdirstat.startup.duration")
-                    .with_unit("s")
-                    .build()
-            });
+        static STARTUP: ProcessF64Histogram = ProcessF64Histogram::new(
+            telemetry::INSTRUMENTATION_SCOPE,
+            "zdirstat.startup.duration",
+            "s",
+        );
         STARTUP.record(started.elapsed().as_secs_f64(), &attributes);
     }
     let exit = {
@@ -669,7 +667,7 @@ fn dispatch(
                 .then(|| api_cli::client(&config, options))
                 .transpose()?;
             tui::run_map_configured_at(
-                &snapshots,
+                snapshots,
                 map_options,
                 config,
                 config_cli::scope(options),
@@ -796,7 +794,7 @@ fn dispatch(
                     .then(|| api_cli::client(&config, options))
                     .transpose()?;
                 tui::run_map_configured_at(
-                    std::slice::from_ref(&snapshot),
+                    vec![snapshot],
                     map_options,
                     config,
                     config_cli::scope(options),

@@ -282,7 +282,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::PermanentlyDeleteSelection => {
                 return Ok(self.review_marks(CleanupMode::Permanent));
             }
-            Action::Parent | Action::Escape | Action::HistoryBack => {
+            Action::Parent | Action::Escape => {
                 if !self.state.history_back() && !self.state.back(&self.snapshot) {
                     return Ok(if action == Action::Escape {
                         Outcome::Quit
