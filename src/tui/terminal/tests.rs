@@ -2991,15 +2991,29 @@ mod paged_host_races {
                 vec![mark.clone()],
                 evidence.clone(),
                 HashSet::new(),
-            );
-            let input =
-                super::source_proofs::ProofInput::new(&saved, vec![mark], evidence, HashSet::new());
+            )
+            .unwrap();
+            let retry_input = super::source_proofs::ProofInput::new(
+                &saved,
+                vec![mark.clone()],
+                evidence.clone(),
+                HashSet::new(),
+            )
+            .unwrap();
+            let input = super::source_proofs::ProofInput::new(
+                &saved,
+                vec![mark.clone()],
+                evidence.clone(),
+                HashSet::new(),
+            )
+            .unwrap();
             let second_input = super::source_proofs::ProofInput::new(
                 &second_saved,
                 vec![second_mark],
                 HashMap::from([(other_marked.clone(), (second.page.watermark, second_entry))]),
                 HashSet::new(),
-            );
+            )
+            .unwrap();
             let fence = super::source_proofs::ProofFence {
                 generation: 1,
                 revision: target,
@@ -3008,10 +3022,12 @@ mod paged_host_races {
                 browse: first.snapshot.root().id,
                 browse_object: first.snapshot.root().object,
             };
+            let admission = super::source_proofs::ProofAdmission::default();
             let coordinator = super::source_proofs::ProofWorker::start(
                 client.clone(),
                 vec![input, second_input],
                 fence.clone(),
+                &admission,
                 Duration::from_millis(16),
                 Duration::from_secs(20),
             )
@@ -3031,6 +3047,7 @@ mod paged_host_races {
             assert_eq!(scopes[0].marks[0].mark.path, selected);
             assert_eq!(scopes[1].revision, target);
             assert_eq!(scopes[1].marks[0].mark.path, other_marked);
+            drop(coordinator);
 
             // Hold a real provider connection open: rejecting a changed fence
             // and dropping the host handle must not wait for the provider.
@@ -3044,10 +3061,12 @@ mod paged_host_races {
                 let _ = release_rx.recv_timeout(Duration::from_secs(10));
             });
             let delayed_client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            let delayed_admission = super::source_proofs::ProofAdmission::default();
             let delayed = super::source_proofs::ProofWorker::start(
-                delayed_client,
+                delayed_client.clone(),
                 vec![delayed_input],
                 fence.clone(),
+                &delayed_admission,
                 Duration::from_millis(16),
                 Duration::from_secs(10),
             )
@@ -3055,6 +3074,17 @@ mod paged_host_races {
             accept_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("delayed provider was not contacted");
+            assert!(
+                super::source_proofs::ProofWorker::start(
+                    delayed_client,
+                    vec![retry_input],
+                    fence.clone(),
+                    &delayed_admission,
+                    Duration::from_millis(16),
+                    Duration::from_secs(10)
+                )
+                .is_err()
+            );
             let mut changed = fence.clone();
             changed.generation += 1;
             let started = Instant::now();
@@ -3063,6 +3093,26 @@ mod paged_host_races {
             assert!(started.elapsed() < Duration::from_secs(1));
             release.send(()).unwrap();
             provider.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while delayed_admission.is_busy() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("cancelled proof worker did not exit");
+            let retry_input =
+                super::source_proofs::ProofInput::new(&saved, vec![mark], evidence, HashSet::new())
+                    .unwrap();
+            let retry = super::source_proofs::ProofWorker::start(
+                client,
+                vec![retry_input],
+                fence,
+                &delayed_admission,
+                Duration::from_millis(16),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            drop(retry);
         }
         server.abort();
     }

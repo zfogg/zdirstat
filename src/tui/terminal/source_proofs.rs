@@ -43,16 +43,19 @@ impl ProofInput {
         marks: Vec<FilesystemMark>,
         mut evidence: HashMap<PathBuf, (Revision, Entry)>,
         mut quarantined: HashSet<PathBuf>,
-    ) -> Self {
+    ) -> io::Result<Self> {
+        if marks.is_empty() || marks.len() > MAX_TRACKED {
+            return Err(io::Error::other("invalid number of source marks"));
+        }
         let selected: HashSet<_> = marks.iter().map(|mark| mark.path().to_path_buf()).collect();
         evidence.retain(|path, _| selected.contains(path));
         quarantined.retain(|path| selected.contains(path));
-        Self {
+        Ok(Self {
             saved: saved.proof_copy(),
             marks,
             evidence,
             quarantined,
-        }
+        })
     }
 }
 
@@ -78,6 +81,7 @@ impl SourceProofs {
         target: Revision,
         interval: Duration,
         timeout: Duration,
+        cancelled: &AtomicBool,
     ) -> io::Result<Self> {
         if inputs.is_empty()
             || inputs.len() > MAX_SOURCES
@@ -95,6 +99,12 @@ impl SourceProofs {
         }
         let mut sources = Vec::with_capacity(inputs.len());
         for mut input in inputs {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "source proof cancelled",
+                ));
+            }
             let feed = PagedFeed::start_with_canonical(
                 client.clone(),
                 input.saved.frame.request.clone(),
@@ -103,6 +113,12 @@ impl SourceProofs {
             )?;
             if input.saved.offer(&feed).is_err() {
                 return Err(io::Error::other("source evidence is unavailable"));
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "source proof cancelled",
+                ));
             }
             sources.push(SourceProof {
                 saved: input.saved,
@@ -185,6 +201,26 @@ pub(super) struct ProofWorker {
     reply: Receiver<Result<Vec<VerifiedMarkScope>, String>>,
 }
 
+/// Admission remains occupied until all child feeds have stopped, even after
+/// a caller cancels or drops its nonblocking handle.
+#[derive(Clone, Default)]
+pub(super) struct ProofAdmission(Arc<AtomicBool>);
+
+impl ProofAdmission {
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+struct AdmissionLease(Arc<AtomicBool>);
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl ProofWorker {
     /// Feed startup, replay, and all joins happen on this worker, never in the
     /// terminal loop. Inputs must contain `SavedSource::proof_copy()` values.
@@ -192,9 +228,18 @@ impl ProofWorker {
         client: Client,
         inputs: Vec<ProofInput>,
         fence: ProofFence,
+        admission: &ProofAdmission,
         interval: Duration,
         timeout: Duration,
     ) -> io::Result<Self> {
+        if admission
+            .0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::other("a source proof is still stopping"));
+        }
+        let lease = AdmissionLease(admission.0.clone());
         let (send, reply) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -202,21 +247,24 @@ impl ProofWorker {
         thread::Builder::new()
             .name("zdirstat-source-proofs".into())
             .spawn(move || {
-                let result = match SourceProofs::start(&client, inputs, target, interval, timeout) {
-                    Ok(mut proofs) => loop {
-                        if stopped.load(Ordering::Acquire) {
-                            break Err("source proof cancelled".into());
-                        }
-                        match proofs.poll() {
-                            Ok(Some(scopes)) => break Ok(scopes),
-                            Ok(None) => thread::sleep(Duration::from_millis(10)),
-                            Err(error) => {
-                                break Err(format!("source proof unavailable: {error:?}"));
+                let _lease = lease;
+                let result =
+                    match SourceProofs::start(&client, inputs, target, interval, timeout, &stopped)
+                    {
+                        Ok(mut proofs) => loop {
+                            if stopped.load(Ordering::Acquire) {
+                                break Err("source proof cancelled".into());
                             }
-                        }
-                    },
-                    Err(error) => Err(error.to_string()),
-                };
+                            match proofs.poll() {
+                                Ok(Some(scopes)) => break Ok(scopes),
+                                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                                Err(error) => {
+                                    break Err(format!("source proof unavailable: {error:?}"));
+                                }
+                            }
+                        },
+                        Err(error) => Err(error.to_string()),
+                    };
                 if !stopped.load(Ordering::Acquire) {
                     let _ = send.send(result);
                 }
