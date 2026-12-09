@@ -6,7 +6,7 @@ The pane uses the map's active byte metric. A size with `+` is a partial total. 
 
 ## Filename rules
 
-The version 1 rules in `src/file_type.rs` are shared with the persistent extension index. An ASCII-case-insensitive exact basename rule takes precedence over suffix lookup. For example, `Makefile` and `.env` stay in No extension and can have a distinct basename icon. Otherwise the longest registered compound suffix wins when it starts at a dot boundary and has a stem. `backup.TAR.GZ` matches `.tar.gz`, `.tar.gz` matches `.gz`, and `backup.notar.gz` matches `.gz`.
+The version 1 rules in `src/file_type/mod.rs` are shared with the persistent extension index. An ASCII-case-insensitive exact basename rule takes precedence over suffix lookup. For example, `Makefile` and `.env` stay in No extension and can have a distinct basename icon. Otherwise the longest registered compound suffix wins when it starts at a dot boundary and has a stem. `backup.TAR.GZ` matches `.tar.gz`, `.tar.gz` matches `.gz`, and `backup.notar.gz` matches `.gz`.
 
 The pinned SQLite adapter reads the snapshot and suffix keys in one transaction. For a nested browse, it loads the whole snapshot to preserve the map's existing attribution and limits suffix-key decoding to the native descendant range. A version 1 database uses the shared classifier against its pinned snapshot. The pane paints cached rows and does no database work.
 
