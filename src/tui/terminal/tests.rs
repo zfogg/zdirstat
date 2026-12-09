@@ -1670,6 +1670,151 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_source_replays_real_stream_before_return() {
+        source_replay_case(false).await;
+        source_replay_case(true).await;
+    }
+
+    async fn source_replay_case(replace: bool) {
+        use super::saved_sources::SavedSource;
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+            tui::{MapState, PagedHistory},
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let selected = root.join("selected");
+        fs::write(&selected, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed =
+            PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16)).unwrap();
+        let mut views = feed.view.clone();
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let v = views.borrow_and_update().clone();
+                if let Some(frame) = v.frame {
+                    break frame;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == selected)
+            .unwrap()
+            .id;
+        let mut state = MapState::new(&first.snapshot);
+        state.select(crate::map::TileId::Entry(id));
+        let mut saved = SavedSource::capture(
+            first.clone(),
+            state,
+            PagedHistory::default(),
+            first.page.watermark,
+            Vec::new(),
+            0,
+            false,
+        );
+        drop(feed);
+        if replace {
+            let replacement = temp.path().join("replacement");
+            fs::write(&replacement, b"new object").unwrap();
+            fs::rename(&selected, root.join("moved")).unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            let commit = db.commit(&[scan]).unwrap().unwrap();
+            api.publish(&[commit]).unwrap();
+            fs::rename(&replacement, &selected).unwrap();
+        } else {
+            fs::write(root.join("other"), b"new").unwrap();
+        }
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let target = commit.revision;
+        api.publish(&[commit]).unwrap();
+        let mut feed = PagedFeed::start(client, request, Duration::from_millis(16)).unwrap();
+        let token = saved.offer(&feed).unwrap();
+        let mut views = feed.view.clone();
+        let mut saw_change = false;
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                feed.poll_stage();
+                let view = views.borrow_and_update().clone();
+                if view.identity_changes.iter().any(|change| {
+                    change.id == id
+                        && (change.disappeared
+                            || change.replaced
+                            || change.moved
+                            || change.unresolved)
+                }) {
+                    saw_change = true;
+                }
+                let allowed = saved.observe(&feed, &view);
+                if let Some(revision) = view.transition_revision {
+                    feed.acknowledge_identities(revision, view.transition_epoch);
+                }
+                if view.interest_ready == Some(token)
+                    && view.observed.is_some_and(|revision| revision >= target)
+                {
+                    break allowed;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("saved source replay did not catch up");
+        if replace {
+            assert!(saw_change);
+            assert!(!ready);
+        } else {
+            assert!(!saw_change);
+            assert!(ready);
+        }
+        drop(feed);
+        server.abort();
+    }
+
     #[test]
     fn saved_source_waits_for_matching_replay_and_eviction_is_unresolved() {
         use super::saved_sources::{ReturnError, SavedSource, SavedSources};
