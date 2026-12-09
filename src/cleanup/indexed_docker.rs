@@ -279,14 +279,47 @@ impl ConfirmedMixedReview {
         engine: &crate::docker::DockerEngine,
         refresh: impl FnMut(&Path) -> Result<(), String>,
     ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
-        self.execute_with(refresh, |object| engine.remove_for_cleanup(object))
-            .await
+        self.execute_with_cancellable(
+            refresh,
+            |object| engine.remove_for_cleanup(object),
+            &|| false,
+            std::future::pending(),
+        )
+        .await
     }
 
+    pub async fn execute_cancellable(
+        self,
+        engine: &crate::docker::DockerEngine,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        cancelled: &impl Fn() -> bool,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
+        self.execute_with_cancellable(
+            refresh,
+            |object| engine.remove_for_cleanup(object),
+            cancelled,
+            signal,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn execute_with(
         self,
         refresh: impl FnMut(&Path) -> Result<(), String>,
         remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+    ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
+        self.execute_with_cancellable(refresh, remove, &|| false, std::future::pending())
+            .await
+    }
+
+    pub(crate) async fn execute_with_cancellable(
+        self,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+        cancelled: &impl Fn() -> bool,
+        signal: impl std::future::Future<Output = ()>,
     ) -> Result<MixedIndexedResults, IndexedEvidenceError> {
         let Self { filesystem, docker } = self;
         let mode = filesystem.mode();
@@ -294,10 +327,18 @@ impl ConfirmedMixedReview {
             .connection
             .execute_batch("INSERT INTO results(position,state) SELECT position,0 FROM marks")
             .map_err(db)?;
-        let filesystem = filesystem.execute(refresh).await?;
+        let filesystem = filesystem
+            .execute_cancellable(refresh, cancelled, signal)
+            .await?;
         let mut docker_error = None;
         if filesystem.execution_error.is_none() {
-            let result = apply_docker(&docker, mode, remove);
+            let result = apply_docker_cancellable(
+                &docker,
+                mode,
+                remove,
+                cancelled,
+                filesystem.mutation_attempted,
+            );
             docker_error = result.err().map(|error| error.to_string());
         }
         Ok(MixedIndexedResults {
@@ -308,10 +349,21 @@ impl ConfirmedMixedReview {
     }
 }
 
+#[cfg(test)]
 fn apply_docker(
     docker: &IndexedDockerMarks,
     mode: CleanupMode,
+    remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+) -> io::Result<()> {
+    apply_docker_cancellable(docker, mode, remove, &|| false, false)
+}
+
+fn apply_docker_cancellable(
+    docker: &IndexedDockerMarks,
+    mode: CleanupMode,
     mut remove: impl FnMut(&DockerObjectRef) -> CleanupOutcome,
+    cancelled: &impl Fn() -> bool,
+    mut attempted: bool,
 ) -> io::Result<()> {
     let mut offset = 0;
     loop {
@@ -328,6 +380,13 @@ fn apply_docker(
                     .connection
                     .execute("UPDATE results SET state=1 WHERE position=?1", [position])
                     .map_err(db)?;
+                if !attempted && cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "cleanup review cancelled",
+                    ));
+                }
+                attempted = true;
                 remove(&mark.object)
             };
             let encoded = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
@@ -467,6 +526,45 @@ mod tests {
             serde_json::from_slice::<CleanupOutcome>(&outcome).unwrap(),
             CleanupOutcome::Blocked(_)
         ));
+    }
+
+    #[test]
+    fn cancellation_stops_before_first_mutation_but_not_after_one_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = IndexedDockerMarks::new(dir.path()).unwrap();
+        store
+            .append(&[DockerObject::dangling_test_image("fixture")])
+            .unwrap();
+        store.freeze(1).unwrap();
+        store
+            .connection
+            .execute_batch("INSERT INTO results(position,state) SELECT position,0 FROM marks")
+            .unwrap();
+        let mut calls = 0;
+        let result = apply_docker_cancellable(
+            &store,
+            CleanupMode::Permanent,
+            |_| {
+                calls += 1;
+                CleanupOutcome::Removed
+            },
+            &|| true,
+            false,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, 0);
+        apply_docker_cancellable(
+            &store,
+            CleanupMode::Permanent,
+            |_| {
+                calls += 1;
+                CleanupOutcome::Removed
+            },
+            &|| true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]

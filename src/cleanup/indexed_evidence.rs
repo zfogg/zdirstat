@@ -1154,6 +1154,7 @@ pub struct IndexedCleanupResults {
     evidence: IndexedEvidence,
     pub refresh_error: Option<String>,
     pub execution_error: Option<String>,
+    pub(super) mutation_attempted: bool,
 }
 
 pub(super) struct IndexedTelemetryTotals {
@@ -1379,25 +1380,31 @@ fn verify_owner(
     root: &Entry,
     resolved: &Path,
     owner: EntryId,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<()> {
+    check_cancelled(cancelled)?;
     super::filesystem::verify_review_root(root, resolved)
         .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
     for ancestor in selected_ancestors(evidence, owner)? {
+        check_cancelled(cancelled)?;
         super::filesystem::verify_review_member(root, &ancestor, false)
             .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
     }
     let mut after = None;
     loop {
+        check_cancelled(cancelled)?;
         let members = evidence.target_members_page(owner, after, PAGE_LIMIT as u32)?;
         if members.is_empty() {
             break;
         }
         for member in &members {
+            check_cancelled(cancelled)?;
             let entry = &member.indexed.entry;
             super::filesystem::verify_review_member(root, entry, true)
                 .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
             if entry.kind == EntryKind::Directory {
                 for child in fs::read_dir(&entry.path)? {
+                    check_cancelled(cancelled)?;
                     let path = child?.path();
                     let exists: bool = evidence
                         .connection
@@ -1415,6 +1422,7 @@ fn verify_owner(
         }
         after = members.last().map(|member| member.indexed.entry.id);
     }
+    check_cancelled(cancelled)?;
     super::filesystem::verify_review_root(root, resolved)
         .map_err(|outcome| io::Error::other(format!("{outcome:?}")))
 }
@@ -1467,19 +1475,35 @@ impl ConfirmedIndexedReview {
         self,
         refresh: impl FnMut(&Path) -> Result<(), String>,
     ) -> Result<IndexedCleanupResults, IndexedEvidenceError> {
+        self.execute_cancellable(refresh, &|| false, std::future::pending())
+            .await
+    }
+
+    pub(crate) async fn execute_cancellable(
+        self,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        cancelled: &impl Fn() -> bool,
+        signal: impl std::future::Future<Output = ()>,
+    ) -> Result<IndexedCleanupResults, IndexedEvidenceError> {
+        check_cancelled(cancelled)?;
         let (client, session) = self
             .0
             .evidence
             .source
             .as_ref()
             .ok_or_else(|| error("indexed session is unavailable"))?;
-        let page = client
-            .selection_page(&SelectionPageRequest {
-                session: session.session.clone(),
-                offset: 0,
-                limit: 1,
-            })
-            .await?;
+        let request = SelectionPageRequest {
+            session: session.session.clone(),
+            offset: 0,
+            limit: 1,
+        };
+        tokio::pin!(signal);
+        let page = tokio::select! {
+            biased;
+            _ = &mut signal => return Err(io::Error::new(io::ErrorKind::Interrupted, "cleanup review cancelled").into()),
+            page = client.selection_page(&request) => page?,
+        };
+        check_cancelled(cancelled)?;
         let frozen = self.0.evidence.marks_page(0, 1)?;
         let current = page.members.first();
         if !page.identities_resolved
@@ -1498,18 +1522,31 @@ impl ConfirmedIndexedReview {
         }
         let mode = self.0.mode;
         Ok(super::instrumentation::indexed_execute(mode, || {
-            self.execute_with(page.watermark, refresh, |_| {}, |_| {})
+            self.execute_with_cancellable(page.watermark, refresh, |_| {}, |_| {}, cancelled)
         })?)
     }
 
+    #[cfg(test)]
     fn execute_with(
+        self,
+        current: Revision,
+        refresh: impl FnMut(&Path) -> Result<(), String>,
+        before_target: impl FnMut(&Path),
+        before_remove: impl FnMut(&Path),
+    ) -> io::Result<IndexedCleanupResults> {
+        self.execute_with_cancellable(current, refresh, before_target, before_remove, &|| false)
+    }
+
+    fn execute_with_cancellable(
         self,
         current: Revision,
         mut refresh: impl FnMut(&Path) -> Result<(), String>,
         mut before_target: impl FnMut(&Path),
         mut before_remove: impl FnMut(&Path),
+        cancelled: &impl Fn() -> bool,
     ) -> io::Result<IndexedCleanupResults> {
-        self.0.revalidate(current)?;
+        self.0.revalidate_cancellable(current, cancelled)?;
+        check_cancelled(cancelled)?;
         let review = self.0;
         let root = review
             .local_root
@@ -1544,7 +1581,12 @@ impl ConfirmedIndexedReview {
                     let entry = &target.indexed.entry;
                     let outside = selected_ancestors(&evidence, owner)?;
                     before_target(&entry.path);
-                    if let Err(error) = verify_owner(&evidence, &root, &resolved, owner) {
+                    if let Err(error) = verify_owner(&evidence, &root, &resolved, owner, &|| {
+                        !attempted && cancelled()
+                    }) {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            return Err(error);
+                        }
                         let outcome = super::CleanupOutcome::Changed(error.to_string());
                         evidence
                             .connection
@@ -1563,6 +1605,9 @@ impl ConfirmedIndexedReview {
                                 [key(owner).as_slice()],
                             )
                             .map_err(database)?;
+                        if !attempted {
+                            check_cancelled(cancelled)?;
+                        }
                         attempted = true;
                         match super::filesystem::trash_review_target(
                             &root, &resolved, entry, &outside,
@@ -1603,8 +1648,11 @@ impl ConfirmedIndexedReview {
                                 "UPDATE result_names SET state = 2 WHERE owner = ?1 AND id = ?2",
                                 params![key(owner).as_slice(), &id],
                             ).map_err(database)?;
-                            attempted = true;
                             before_remove(&member.indexed.entry.path);
+                            if !attempted {
+                                check_cancelled(cancelled)?;
+                            }
+                            attempted = true;
                             match super::filesystem::remove_review_member(
                                 &root,
                                 &resolved,
@@ -1651,6 +1699,7 @@ impl ConfirmedIndexedReview {
             evidence,
             refresh_error,
             execution_error: execution.err().map(|error| error.to_string()),
+            mutation_attempted: attempted,
         })
     }
 }
