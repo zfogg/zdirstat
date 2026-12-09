@@ -242,13 +242,17 @@ impl MixedIndexedResults {
     }
 
     pub fn docker_page(&self, offset: u64, limit: u32) -> io::Result<Vec<MixedDockerResult>> {
-        self.docker
-            .page(offset, limit)?
+        self.docker.result_page(offset, limit)
+    }
+}
+
+impl IndexedDockerMarks {
+    fn result_page(&self, offset: u64, limit: u32) -> io::Result<Vec<MixedDockerResult>> {
+        self.page(offset, limit)?
             .into_iter()
             .map(|mark| {
                 let position = i64::try_from(mark.position).map_err(io::Error::other)?;
                 let (state, outcome): (i64, Option<Vec<u8>>) = self
-                    .docker
                     .connection
                     .query_row(
                         "SELECT state,outcome FROM results WHERE position=?1",
@@ -381,6 +385,10 @@ fn apply_docker_cancellable(
                     .execute("UPDATE results SET state=1 WHERE position=?1", [position])
                     .map_err(db)?;
                 if !attempted && cancelled() {
+                    docker
+                        .connection
+                        .execute("UPDATE results SET state=0 WHERE position=?1", [position])
+                        .map_err(db)?;
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "cleanup review cancelled",
@@ -553,6 +561,10 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(calls, 0);
+        assert_eq!(
+            store.result_page(0, 1).unwrap()[0].state,
+            MixedDockerState::Untouched
+        );
         apply_docker_cancellable(
             &store,
             CleanupMode::Permanent,

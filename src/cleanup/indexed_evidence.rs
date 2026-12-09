@@ -1605,8 +1605,15 @@ impl ConfirmedIndexedReview {
                                 [key(owner).as_slice()],
                             )
                             .map_err(database)?;
-                        if !attempted {
-                            check_cancelled(cancelled)?;
+                        if !attempted && let Err(error) = check_cancelled(cancelled) {
+                            evidence
+                                .connection
+                                .execute(
+                                    "UPDATE result_names SET state = 0 WHERE owner = ?1",
+                                    [key(owner).as_slice()],
+                                )
+                                .map_err(database)?;
+                            return Err(error);
                         }
                         attempted = true;
                         match super::filesystem::trash_review_target(
@@ -1649,8 +1656,9 @@ impl ConfirmedIndexedReview {
                                 params![key(owner).as_slice(), &id],
                             ).map_err(database)?;
                             before_remove(&member.indexed.entry.path);
-                            if !attempted {
-                                check_cancelled(cancelled)?;
+                            if !attempted && let Err(error) = check_cancelled(cancelled) {
+                                evidence.connection.execute("UPDATE result_names SET state = 0 WHERE owner = ?1 AND id = ?2", params![key(owner).as_slice(), &id]).map_err(database)?;
+                                return Err(error);
                             }
                             attempted = true;
                             match super::filesystem::remove_review_member(
@@ -1712,6 +1720,75 @@ mod execution_tests {
         selection::{SelectionMark, SelectionStage},
     };
     use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn cancellation_at_first_removal_keeps_name_untouched() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("file");
+        fs::write(&path, b"fixture").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &path).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+            .unwrap()
+            .with_mode(CleanupMode::Permanent);
+        let cancelled = AtomicBool::new(false);
+        let mut refreshed = 0;
+        let results = ConfirmedIndexedReview(review)
+            .execute_with_cancellable(
+                summary.watermark,
+                |_| {
+                    refreshed += 1;
+                    Ok(())
+                },
+                |_| {},
+                |_| {
+                    cancelled.store(true, Ordering::SeqCst);
+                },
+                &|| cancelled.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        assert!(!results.mutation_attempted);
+        assert!(results.execution_error.is_some());
+        assert_eq!(refreshed, 0);
+        assert!(path.exists());
+        let names = results.names_page(entry.id, None, 1).unwrap();
+        assert_eq!(names[0].state, IndexedNameState::Untouched);
+    }
 
     #[test]
     fn partial_removal_retains_results_and_refreshes_after_new_descendant() {
