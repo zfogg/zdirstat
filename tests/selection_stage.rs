@@ -484,6 +484,17 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
         assert!(union.append_type_members(temp.path(), &page).is_err());
         assert_eq!(union.len(), before);
         union.append_type_members(&root, &page).unwrap();
+        if !page.entries.is_empty() {
+            let before = union.len();
+            let mut wrong_path = page.clone();
+            wrong_path.entries[0].indexed.entry.path = root.join("different-path");
+            assert!(union.append_type_members(&root, &wrong_path).is_err());
+            let mut wrong_id = page.clone();
+            wrong_id.entries[0].indexed.entry.id = zdirstat::snapshot::EntryId(u64::MAX);
+            assert!(union.append_type_members(&root, &wrong_id).is_err());
+            assert_eq!(union.len(), before);
+            union.append_type_members(&root, &page).unwrap();
+        }
         match page.next {
             Some(next) => types.after = Some(next),
             None => break,
