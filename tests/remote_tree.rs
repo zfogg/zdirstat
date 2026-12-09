@@ -307,3 +307,30 @@ fn changing_sort_invalidates_an_in_flight_sorted_page() {
     );
     assert_eq!(tree.cursor(), root.id);
 }
+
+#[test]
+fn nested_browse_root_keeps_the_indexed_source_scope() {
+    use zdirstat::tui::tree::TreeQuery;
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    let mut tree = RemoteTree::new_in_root(
+        snapshot.root().path.clone(),
+        directory.clone(),
+        Revision(7),
+        ByteMetric::Allocated,
+    )
+    .unwrap();
+    let request = tree.pending_requests().pop().unwrap();
+    assert_eq!(request.root, snapshot.root().path);
+    assert_eq!(request.directory, directory.id);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "current".into(),
+            pattern: false,
+        }),
+        4,
+    );
+    let search = tree.pending_search().unwrap();
+    assert_eq!(search.root, snapshot.root().path);
+    assert_eq!(search.browse, directory.id);
+}
