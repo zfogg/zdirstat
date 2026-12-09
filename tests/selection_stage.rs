@@ -428,13 +428,32 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     let folder_mark = mark(&folder);
     let a_mark = mark(&folder.join("a"));
     let b_mark = mark(&folder.join("b"));
-    let mut union = IndexedMarks::new(temp.path()).unwrap();
-    union.append(&[folder_mark, a_mark.clone()]).unwrap();
+    let mut union = IndexedMarks::new(temp.path(), &root, Revision(1)).unwrap();
+    union
+        .append(&root, Revision(1), &[folder_mark, a_mark.clone()])
+        .unwrap();
+    assert!(
+        union
+            .append(&root, Revision(2), std::slice::from_ref(&b_mark))
+            .is_err()
+    );
+    assert!(
+        union
+            .append(temp.path(), Revision(1), std::slice::from_ref(&b_mark))
+            .is_err()
+    );
+    let mut outside = b_mark.clone();
+    outside.path = root.join("..").join("outside");
+    assert!(union.append(&root, Revision(1), &[outside]).is_err());
     let mut conflict = a_mark.clone();
     conflict.kind = zdirstat::snapshot::EntryKind::Directory;
-    assert!(union.append(&[b_mark.clone(), conflict]).is_err());
+    assert!(
+        union
+            .append(&root, Revision(1), &[b_mark.clone(), conflict])
+            .is_err()
+    );
     assert_eq!(union.len(), 2, "a rejected batch leaves no partial marks");
-    union.append(&[a_mark, b_mark]).unwrap();
+    union.append(&root, Revision(1), &[a_mark, b_mark]).unwrap();
     assert_eq!(
         union.len(),
         3,
