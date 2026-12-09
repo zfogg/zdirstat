@@ -212,10 +212,19 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let mut reopened = fixture.start();
     until(|| fixture.control("probe").status.success());
     assert_eq!(status(&client).unwrap().pid, reopened.0.id());
-    let shown = expect_success(fixture.indexed_stdout(&endpoint));
-    assert!(shown.contains("8 B"), "{shown}");
-    // The retained read above is fixed to its snapshot. The background scan can
-    // publish the new revision before the next request arrives.
+    // Check retained data and its revision in the same response. Indexed stdout
+    // also requests catch-up, so a subsequent status call can already see revision 2.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let retained = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    assert_eq!(retained.watermark.0, 1);
+    let retained = retained.snapshot.unwrap().into_snapshot().unwrap();
+    assert_eq!(
+        retained.root().subtree_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(8)
+    );
     until(|| status(&client).is_some_and(|status| status.watermark.0 > 1));
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
     expect_success(fixture.control("request-stop"));
