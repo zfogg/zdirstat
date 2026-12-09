@@ -471,6 +471,10 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        if self.type_pending.is_some() {
+            self.file_message = Some("Wait for file types to refresh before review".into());
+            return Ok(());
+        }
         let Some((client, revision, browse)) =
             self.client
                 .clone()
@@ -1803,6 +1807,24 @@ fn event_loop_inner<R: FrameSource>(
                     job,
                 });
             }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            && workspace.indexed_capture.as_ref().is_some_and(|capture| {
+                !map.revision.is_some_and(|revision| {
+                    map.snapshot
+                        .entry(map.state.browse_root())
+                        .is_some_and(|browse| {
+                            capture.scope.matches(map.snapshot.root(), browse, revision)
+                        })
+                })
+            })
+        {
+            let pending = workspace.indexed_capture.take().expect("capture pending");
+            if let Some(worker) = &mut workspace.type_worker {
+                worker.cancel_indexed_capture(pending.generation);
+            }
+            workspace.file_message = Some("Index changed before review; retry".into());
+            dirty = true;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && workspace.indexed_capture.is_some()
