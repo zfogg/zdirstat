@@ -81,6 +81,7 @@ counts are unsigned 64-bit JSON integers.
 | `POST /v1/directory`       | Page direct children with a recursive rollup and pinned watermark. Use `after` or `before` cursors to navigate.                                                                                                                                                                                                                                                                                                                                                            |
 | `POST /v1/commit-chunk`    | Fetch a bounded journal fragment by revision and ordinal.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `POST /v1/semantic-replay` | Page semantic events for one retained chunked journal revision.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `POST /v2/semantic-replay` | Page semantic events with bounded fragments for large scan-issue messages.                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `POST /v1/type-summary`    | Read revision-pinned browse-scope file type cohorts and byte-age aggregates.                                                                                                                                                                                                                                                                                                                                                                                               |
 | `POST /v1/type-members`    | Page complete native member identities and ancestry for selected cohorts at the pinned watermark.                                                                                                                                                                                                                                                                                                                                                                          |
 | `POST /v1/search`          | `SearchRequest` contains a ranked query, page limit, optional cursor and optional catch-up flag. The result contains the revision, age reference, ranked hits and optional next cursor.                                                                                                                                                                                                                                                                                    |
@@ -119,10 +120,17 @@ scan-begin, scan-issue, scan-end and root-end events. A page may contain no even
 decoder locates the removal list. Only an explicit end event together with `next: null`
 completes the revision. Apply all its events atomically, then acknowledge the revision.
 
-Pages are limited to one MiB on the wire, and a single encoded journal item is limited to one
-MiB. The writer can accept a scan issue larger than this replay limit. If one occurs, the
-endpoint returns `422 index_limit`; discard the unfinished revision without acknowledging it
-and resnapshot or report the view unavailable. A cursor is authenticated, bound to its revision and page ordinal, and can be retried
+Pages are limited to one MiB on the wire. The v1 endpoint limits a single encoded journal item
+to one MiB; if a writer-valid issue exceeds that limit, it returns `422 index_limit`. The v2
+endpoint accepts the same request and emits large issue messages as `scan_issue_begin` with
+native `path`, `kind` and `message_bytes`, followed by `scan_issue_chunk` events containing a
+zero-based byte `offset` and hexadecimal `data_hex` (at most 64 KiB decoded), then
+`scan_issue_end`. Messages up to 64 KiB remain `scan_issue` events. Validate scan nesting, contiguous
+offsets, exact total length and UTF-8 across chunk boundaries before applying the revision.
+The server also validates UTF-8 incrementally and reports corrupt journal data as an error.
+If replay fails, discard the unfinished revision without acknowledging it and resnapshot or
+report the view unavailable. A cursor is authenticated, bound to its revision, endpoint version
+and page ordinal, and can be retried
 idempotently while the journal remains available. It expires when the server restarts; restart
 the revision from its beginning. Journal revisions are currently retained rather than pruned.
 The paged stream waits up to 120 seconds for acknowledgement; `replay_progress(revision,

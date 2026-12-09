@@ -23,6 +23,7 @@ const CHUNK_BYTES: usize = 256 * 1024;
 // A single journal record is bounded independently of the size of its commit.
 // This is a decoder limit, not a bound on the number of entries in a revision.
 const ITEM_BYTES: u64 = 1024 * 1024;
+const ISSUE_FRAGMENT_BYTES: usize = 64 * 1024;
 
 fn item<T: DeserializeOwned>(reader: &mut ChunkReader<'_>) -> Result<T, Error> {
     bincode::DefaultOptions::new()
@@ -78,6 +79,32 @@ fn issue(reader: &mut ChunkReader<'_>) -> Result<ScanIssue, Error> {
     })
 }
 
+fn validate_issue_utf8(
+    pending: [u8; 3],
+    pending_len: u8,
+    bytes: &[u8],
+) -> Result<([u8; 3], u8), Error> {
+    if pending_len as usize > pending.len() {
+        return Err(Error::Invalid("invalid scan issue UTF-8 state"));
+    }
+    let mut combined = Vec::with_capacity(pending_len as usize + bytes.len());
+    combined.extend_from_slice(&pending[..pending_len as usize]);
+    combined.extend_from_slice(bytes);
+    let mut next = [0; 3];
+    match std::str::from_utf8(&combined) {
+        Ok(_) => Ok((next, 0)),
+        Err(error) if error.error_len().is_none() => {
+            let tail = &combined[error.valid_up_to()..];
+            if tail.len() > next.len() {
+                return Err(Error::Invalid("invalid scan issue UTF-8"));
+            }
+            next[..tail.len()].copy_from_slice(tail);
+            Ok((next, tail.len() as u8))
+        }
+        Err(_) => Err(Error::Invalid("invalid scan issue UTF-8")),
+    }
+}
+
 /// The decoder's events form one atomic revision. Scan issues are individual
 /// events so a large issue vector never has to be materialized.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -97,6 +124,18 @@ pub enum SemanticEvent {
         times: SnapshotTimes,
     },
     ScanIssue(ScanIssue),
+    ScanIssueBegin {
+        #[serde(with = "crate::api::codec::path")]
+        path: std::path::PathBuf,
+        #[serde(with = "crate::api::codec::issue_kind")]
+        kind: io::ErrorKind,
+        message_bytes: u64,
+    },
+    ScanIssueChunk {
+        offset: u64,
+        data_hex: String,
+    },
+    ScanIssueEnd,
     ScanEnd,
     RootEnd,
     End,
@@ -139,6 +178,18 @@ enum Phase {
     },
     RootEnd,
     Done,
+    IssueFragments {
+        remaining_issues: u64,
+        subtrees: Option<u64>,
+        message_bytes: u64,
+        emitted: u64,
+        pending: [u8; 3],
+        pending_len: u8,
+    },
+    IssueEnd {
+        remaining_issues: u64,
+        subtrees: Option<u64>,
+    },
 }
 
 /// This cursor carries only fixed-size counters and offsets. A caller may
@@ -182,6 +233,7 @@ impl SemanticCursor {
         revision: i64,
         size: usize,
         budget: u32,
+        fragment_issues: bool,
     ) -> Result<Option<SemanticEvent>, Error> {
         if budget == 0 {
             return Err(Error::Invalid("zero journal decode budget"));
@@ -338,12 +390,107 @@ impl SemanticCursor {
                 remaining,
                 subtrees,
             } => {
-                let result = issue(&mut reader)?;
+                if fragment_issues {
+                    let path: NativePath = item(&mut reader)?;
+                    let kind: String = item(&mut reader)?;
+                    let message_bytes: u64 = item(&mut reader)?;
+                    if message_bytes > reader.remaining as u64 {
+                        return Err(Error::Invalid("truncated scan issue message"));
+                    }
+                    let path = path.decode()?;
+                    let kind = decode_issue_kind(&kind);
+                    if message_bytes <= ISSUE_FRAGMENT_BYTES as u64 {
+                        let mut bytes = vec![0; message_bytes as usize];
+                        reader.read_exact(&mut bytes).map_err(|error| {
+                            Error::Encoding(Box::new(bincode::ErrorKind::Io(error)))
+                        })?;
+                        let message = String::from_utf8(bytes)
+                            .map_err(|_| Error::Invalid("invalid scan issue UTF-8"))?;
+                        next.phase = Phase::Issues {
+                            remaining: remaining - 1,
+                            subtrees,
+                        };
+                        Some(SemanticEvent::ScanIssue(ScanIssue {
+                            path,
+                            kind,
+                            message,
+                        }))
+                    } else {
+                        next.phase = Phase::IssueFragments {
+                            remaining_issues: remaining - 1,
+                            subtrees,
+                            message_bytes,
+                            emitted: 0,
+                            pending: [0; 3],
+                            pending_len: 0,
+                        };
+                        Some(SemanticEvent::ScanIssueBegin {
+                            path,
+                            kind,
+                            message_bytes,
+                        })
+                    }
+                } else {
+                    let result = issue(&mut reader)?;
+                    next.phase = Phase::Issues {
+                        remaining: remaining - 1,
+                        subtrees,
+                    };
+                    Some(SemanticEvent::ScanIssue(result))
+                }
+            }
+            Phase::IssueFragments {
+                remaining_issues,
+                subtrees,
+                message_bytes,
+                emitted,
+                pending,
+                pending_len,
+            } => {
+                if emitted >= message_bytes {
+                    return Err(Error::Invalid("invalid scan issue fragment offset"));
+                }
+                let count =
+                    usize::try_from((message_bytes - emitted).min(ISSUE_FRAGMENT_BYTES as u64))
+                        .map_err(|_| Error::Invalid("invalid scan issue length"))?;
+                let mut bytes = vec![0; count];
+                reader
+                    .read_exact(&mut bytes)
+                    .map_err(|error| Error::Encoding(Box::new(bincode::ErrorKind::Io(error))))?;
+                let (pending, pending_len) = validate_issue_utf8(pending, pending_len, &bytes)?;
+                let after = emitted + count as u64;
+                if after == message_bytes {
+                    if pending_len != 0 {
+                        return Err(Error::Invalid("invalid scan issue UTF-8"));
+                    }
+                    next.phase = Phase::IssueEnd {
+                        remaining_issues,
+                        subtrees,
+                    };
+                } else {
+                    next.phase = Phase::IssueFragments {
+                        remaining_issues,
+                        subtrees,
+                        message_bytes,
+                        emitted: after,
+                        pending,
+                        pending_len,
+                    };
+                }
+                Some(SemanticEvent::ScanIssueChunk {
+                    offset: emitted,
+                    data_hex: hex::encode(bytes),
+                })
+            }
+            Phase::IssueEnd {
+                remaining_issues,
+                subtrees,
+            } => {
                 next.phase = Phase::Issues {
-                    remaining: remaining - 1,
+                    remaining: remaining_issues,
                     subtrees,
                 };
-                Some(SemanticEvent::ScanIssue(result))
+                Some(SemanticEvent::ScanIssueEnd)
             }
             Phase::SubtreeCount => {
                 let remaining = item(&mut reader)?;
@@ -491,6 +638,7 @@ impl<'a> SemanticDecoder<'a> {
         &self,
         cursor: &mut SemanticCursor,
         budget: u32,
+        fragment_issues: bool,
     ) -> Result<Option<SemanticEvent>, Error> {
         cursor.step(
             self.connection,
@@ -498,6 +646,7 @@ impl<'a> SemanticDecoder<'a> {
             self.revision,
             self.size,
             budget,
+            fragment_issues,
         )
     }
 }
@@ -875,10 +1024,11 @@ mod tests {
                 )
                 .unwrap();
             let mut journal = read(&connection, 1, size).unwrap();
+            let message = format!("{}€{}", "x".repeat(65_535), "y".repeat(1024 * 1024));
             let issue = ScanIssue {
                 path: root.join("large-issue"),
                 kind: io::ErrorKind::Other,
-                message: "x".repeat(1024 * 1024),
+                message: message.clone(),
             };
             journal[0].scan = Some(crate::index::storage::Scan::new(times, &[issue]));
             write(&connection, 3, &journal).unwrap();
@@ -893,8 +1043,139 @@ mod tests {
             };
             assert!(matches!(client.semantic_replay(&request).await,
                 Err(crate::api::Error::Response { status: 422, ref code, .. }) if code == "index_limit"));
+            let mut request = request;
+            let mut reconstructed = Vec::new();
+            let mut begun = false;
+            let mut finished = false;
+            loop {
+                let page = client.semantic_replay_v2(&request).await.unwrap();
+                assert_eq!(page.ordinal, request.ordinal);
+                assert!(serde_json::to_vec(&page).unwrap().len() <= 1024 * 1024);
+                if request.cursor.is_some() {
+                    assert!(client.semantic_replay(&request).await.is_err());
+                    let repeated = client.semantic_replay_v2(&request).await.unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&page).unwrap(),
+                        serde_json::to_value(&repeated).unwrap()
+                    );
+                }
+                let mut end_revision = false;
+                for event in page.events {
+                    match event {
+                        SemanticEvent::ScanIssueBegin {
+                            path,
+                            kind,
+                            message_bytes,
+                        } => {
+                            assert!(!begun);
+                            assert_eq!(path, root.join("large-issue"));
+                            assert_eq!(kind, io::ErrorKind::Other);
+                            assert_eq!(message_bytes, message.len() as u64);
+                            begun = true;
+                        }
+                        SemanticEvent::ScanIssueChunk { offset, data_hex } => {
+                            assert!(begun && !finished);
+                            assert_eq!(offset, reconstructed.len() as u64);
+                            let bytes = hex::decode(data_hex).unwrap();
+                            assert!(bytes.len() <= ISSUE_FRAGMENT_BYTES);
+                            reconstructed.extend_from_slice(&bytes);
+                        }
+                        SemanticEvent::ScanIssueEnd => {
+                            assert!(begun && !finished);
+                            finished = true;
+                        }
+                        SemanticEvent::End => end_revision = true,
+                        _ => {}
+                    }
+                }
+                match page.next {
+                    Some(cursor) => {
+                        assert!(!end_revision);
+                        request.ordinal += 1;
+                        request.cursor = Some(cursor);
+                    }
+                    None => {
+                        assert!(end_revision && finished);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(reconstructed, message.as_bytes());
             server.abort();
         }
+    }
+
+    #[test]
+    fn fragment_utf8_validation_carries_partial_sequences_and_rejects_corruption() {
+        let (pending, len) = validate_issue_utf8([0; 3], 0, &[b'a', 0xe2]).unwrap();
+        assert_eq!(len, 1);
+        let (pending, len) = validate_issue_utf8(pending, len, &[0x82]).unwrap();
+        assert_eq!(len, 2);
+        let (_, len) = validate_issue_utf8(pending, len, &[0xac, b'b']).unwrap();
+        assert_eq!(len, 0);
+        assert!(validate_issue_utf8([0; 3], 0, &[0xff]).is_err());
+        assert!(validate_issue_utf8([0xe2, 0, 0], 1, b"x").is_err());
+    }
+
+    #[test]
+    fn corrupt_or_truncated_fragmented_issue_never_completes() {
+        fn run(mut bytes: Vec<u8>, truncate: bool) {
+            if truncate {
+                bytes.pop().unwrap();
+            } else {
+                *bytes.last_mut().unwrap() = 0xff;
+            }
+            let connection = Connection::open_in_memory().unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE commit_chunks (revision INTEGER, ordinal INTEGER, data BLOB);",
+                )
+                .unwrap();
+            for (ordinal, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+                connection
+                    .execute(
+                        "INSERT INTO commit_chunks VALUES (1, ?1, ?2)",
+                        rusqlite::params![ordinal as i64, chunk],
+                    )
+                    .unwrap();
+            }
+            let cache = ChunkCache::default();
+            let mut cursor = SemanticCursor {
+                offset: 0,
+                roots: 1,
+                phase: Phase::Issues {
+                    remaining: 1,
+                    subtrees: None,
+                },
+            };
+            let mut failed = false;
+            for _ in 0..10 {
+                match cursor.step(&connection, &cache, 1, bytes.len(), 1, true) {
+                    Err(Error::Invalid(_)) => {
+                        assert!(matches!(
+                            cursor.step(&connection, &cache, 1, bytes.len(), 1, true),
+                            Err(Error::Invalid(_))
+                        ));
+                        failed = true;
+                        break;
+                    }
+                    Err(error) => panic!("unexpected error: {error}"),
+                    Ok(Some(SemanticEvent::ScanIssueEnd | SemanticEvent::End)) => {
+                        panic!("corrupt issue completed")
+                    }
+                    Ok(_) => {}
+                }
+            }
+            assert!(failed);
+        }
+        let bytes = bincode::serialize(&(
+            NativePath::new(std::path::Path::new("issue")),
+            "Other".to_owned(),
+            "x".repeat(ISSUE_FRAGMENT_BYTES + 1),
+        ))
+        .unwrap();
+        run(bytes.clone(), false);
+        run(bytes, true);
     }
 
     #[test]
@@ -1030,7 +1311,14 @@ mod tests {
         let mut scans = 0;
         loop {
             match cursor
-                .step(&connection, &cache, commit.revision.0 as i64, size, 1)
+                .step(
+                    &connection,
+                    &cache,
+                    commit.revision.0 as i64,
+                    size,
+                    1,
+                    false,
+                )
                 .unwrap()
             {
                 Some(SemanticEvent::Root { path }) => roots.push(path),
@@ -1048,6 +1336,11 @@ mod tests {
                     scans += 1;
                 }
                 Some(SemanticEvent::ScanIssue(issue)) => panic!("unexpected issue: {issue:?}"),
+                Some(
+                    SemanticEvent::ScanIssueBegin { .. }
+                    | SemanticEvent::ScanIssueChunk { .. }
+                    | SemanticEvent::ScanIssueEnd,
+                ) => panic!("unexpected fragment in v1"),
                 Some(SemanticEvent::End) => break,
                 Some(SemanticEvent::ScanEnd | SemanticEvent::RootEnd) | None => {}
             }
@@ -1083,6 +1376,7 @@ mod tests {
                     changed.revision.0 as i64,
                     size as usize,
                     1,
+                    false,
                 )
                 .unwrap()
             {

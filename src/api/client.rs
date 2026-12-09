@@ -194,6 +194,13 @@ impl Client {
         self.post("/v1/semantic-replay", request, false).await
     }
 
+    pub async fn semantic_replay_v2(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v2/semantic-replay", request, false).await
+    }
+
     pub async fn selection_start(
         &self,
         request: &super::SelectionStart,

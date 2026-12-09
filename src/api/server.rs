@@ -214,6 +214,7 @@ impl Api {
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
             .route("/v1/semantic-replay", post(semantic_replay))
+            .route("/v2/semantic-replay", post(semantic_replay_v2))
             .route(
                 "/v1/search",
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
@@ -1235,6 +1236,7 @@ fn decode_semantic_token(
     key: &[u8; 32],
     text: &str,
     revision: Revision,
+    version: u8,
 ) -> Result<SemanticToken, Failure> {
     if text.len() > 4096 {
         return Err(Failure::BadRequest);
@@ -1257,7 +1259,7 @@ fn decode_semantic_token(
         .reject_trailing_bytes()
         .deserialize(data)
         .map_err(|_| Failure::BadRequest)?;
-    if token.version != 1 || token.revision != revision {
+    if token.version != version || token.revision != revision {
         return Err(Failure::BadRequest);
     }
     Ok(token)
@@ -1268,11 +1270,27 @@ async fn semantic_replay(
     request: Result<Json<super::SemanticReplayRequest>, JsonRejection>,
 ) -> Result<Json<super::SemanticReplayPage>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    semantic_replay_version(api, request, 1).await
+}
+
+async fn semantic_replay_v2(
+    State(api): State<Api>,
+    request: Result<Json<super::SemanticReplayRequest>, JsonRejection>,
+) -> Result<Json<super::SemanticReplayPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    semantic_replay_version(api, request, 2).await
+}
+
+async fn semantic_replay_version(
+    api: Api,
+    request: super::SemanticReplayRequest,
+    version: u8,
+) -> Result<Json<super::SemanticReplayPage>, Failure> {
     let key = api.inner.semantic_key;
     let mut token = match request.cursor {
-        Some(cursor) => decode_semantic_token(&key, &cursor, request.revision)?,
+        Some(cursor) => decode_semantic_token(&key, &cursor, request.revision, version)?,
         None => SemanticToken {
-            version: 1,
+            version,
             revision: request.revision,
             ordinal: 0,
             cursor: Default::default(),
@@ -1305,7 +1323,7 @@ async fn semantic_replay(
                     return Err(Failure::BadRequest);
                 }
                 let mut candidate = token.cursor.clone();
-                let event = decoder.step(&mut candidate, 512).map_err(|error| match error {
+                let event = decoder.step(&mut candidate, 512, version == 2).map_err(|error| match error {
                     index::Error::Encoding(ref encoded) if matches!(encoded.as_ref(), bincode::ErrorKind::Io(error) if error.kind() == io::ErrorKind::NotFound) => Failure::MissingCommitChunk,
                     other => Failure::from(other),
                 })?;
@@ -1343,7 +1361,7 @@ async fn semantic_replay(
         Some(encode_semantic_token(
             &key,
             &SemanticToken {
-                version: 1,
+                version,
                 revision: request.revision,
                 ordinal: ordinal.checked_add(1).ok_or(Failure::BadRequest)?,
                 cursor,
