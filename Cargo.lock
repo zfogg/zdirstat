@@ -1515,11 +1515,13 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gotel"
 version = "0.14.4"
-source = "git+https://github.com/zfogg/gotel?rev=a6753714247c8f9ca63f3ec1e9568ed06142587b#a6753714247c8f9ca63f3ec1e9568ed06142587b"
+source = "git+https://github.com/zfogg/gotel?rev=1edc69e6b422947c5bd79cdb7fcb4a83d0365a40#1edc69e6b422947c5bd79cdb7fcb4a83d0365a40"
 dependencies = [
  "async-trait",
  "axum",
+ "http",
  "http-body",
+ "libc",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
@@ -1534,6 +1536,7 @@ dependencies = [
  "tokio",
  "tonic",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5669,7 +5672,6 @@ dependencies = [
  "notify",
  "opentelemetry",
  "opentelemetry-proto",
- "opentelemetry_sdk",
  "percent-encoding",
  "pkcs8",
  "plist",

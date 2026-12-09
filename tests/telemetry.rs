@@ -168,6 +168,73 @@ fn run(command: &mut Command) -> Output {
 }
 
 #[test]
+fn tui_exports_qualified_nested_operations() {
+    const CHILD: &str = "ZDIRSTAT_TELEMETRY_TUI_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        use zdirstat::{
+            telemetry::{self, Mode, Outcome},
+            util::env::Environment,
+        };
+        let runtime = telemetry::initialize(Mode::Tui, &Environment::capture()).unwrap();
+        let parent = telemetry::operation("tui.session");
+        let child = telemetry::operation_with_parent("zdirstat.tui.render", parent.context());
+        child.finish(Outcome::Success);
+        parent.finish(Outcome::Success);
+        telemetry::shutdown(Some(runtime));
+        return;
+    }
+    let collector = Collector::start();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("OTEL_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args(["--exact", "tui_exports_qualified_nested_operations"])
+        .env(CHILD, "1")
+        .env("NO_PROXY", "*")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captured = collector.finish();
+    let batches = captured["/v1/traces"].iter().flat_map(|body| {
+        ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+    });
+    let spans: Vec<_> = batches
+        .flat_map(|batch| {
+            assert_eq!(
+                attribute(&batch.resource.unwrap().attributes, "service.name"),
+                Some("zdirstat-tui")
+            );
+            batch.scope_spans
+        })
+        .flat_map(|scope| scope.spans)
+        .collect();
+    let parent = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.session")
+        .unwrap();
+    let child = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.render")
+        .unwrap();
+    assert_eq!(parent.trace_id, child.trace_id);
+    assert_eq!(child.parent_span_id, parent.span_id);
+}
+
+#[test]
 fn short_commands_export_correlated_redacted_signals_and_units() {
     const PRIVATE_NAME: &str = "local-filename-must-stay-private-59";
     let root = tempfile::tempdir().unwrap();
@@ -211,7 +278,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         {
             assert_service(&batch.resource);
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cli.command" {
+                if span.name == "zdirstat.cli.command" {
                     let outcome = attribute(&span.attributes, "operation.outcome")
                         .unwrap()
                         .to_owned();
@@ -341,7 +408,7 @@ fn tree_exports_bounded_actions_viewport_search_and_marks() {
     assert!(logs.any(|log| {
         log.event_name == "tui.tree.query.finished"
             && spans.iter().any(|span| {
-                span.name == "zdirstat-tui.tui.tree.query"
+                span.name == "zdirstat.tui.tree.query"
                     && span.trace_id == log.trace_id
                     && span.span_id == log.span_id
                     && attribute(&span.attributes, "tree.action") == Some("search_literal")
@@ -712,6 +779,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         .collect();
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "http.route") == Some("unmatched")
+            && span.name == "zdirstat.http.server.GET unmatched"
             && span.parent_span_id.is_empty()
     }));
     assert!(spans.iter().any(|span| {
@@ -721,15 +789,34 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
     }));
     assert!(spans.iter().any(|span| {
         attribute(&span.attributes, "db.system.name") == Some("sqlite")
+            && span.name.starts_with("zdirstat.")
             && span
                 .attributes
                 .iter()
                 .all(|field| field.key != "db.query.text")
     }));
     assert!(spans.iter().any(|span| {
-        span.name == "zdirstat-server.scan"
+        span.name == "zdirstat.scan"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
+
+    let metric_units: std::collections::BTreeMap<_, _> = captured["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|batch| batch.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .map(|metric| (metric.name, metric.unit))
+        .collect();
+    assert_eq!(metric_units["zdirstat.process.uptime"], "s");
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        assert_eq!(metric_units["zdirstat.process.cpu.time"], "s");
+        assert_eq!(metric_units["zdirstat.process.memory.peak"], "By");
+    }
 }
 
 #[test]
@@ -834,11 +921,11 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
             .resource_spans
         {
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                if span.name == "zdirstat-cli.cleanup.confirmation"
+                if span.name == "zdirstat.cleanup.confirmation"
                     && attribute(&span.attributes, "cleanup.outcome") == Some("rejected")
                 {
                     rejected = Some((span.trace_id, span.span_id));
-                } else if span.name == "zdirstat-cli.cleanup.execute" {
+                } else if span.name == "zdirstat.cleanup.execute" {
                     assert_eq!(
                         attribute(&span.attributes, "cleanup.outcome"),
                         Some("success")

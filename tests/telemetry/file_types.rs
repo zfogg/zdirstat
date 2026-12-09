@@ -85,7 +85,7 @@ fn operations_export_bounded_cohorts() {
         ("review", "committed_snapshot", "subtree"),
     ];
     for (operation, source, scope) in expected_spans {
-        let name = format!("zdirstat-tui.file_types.{operation}");
+        let name = format!("zdirstat.file_types.{operation}");
         assert!(
             spans.iter().any(|span| {
                 span.name == name
@@ -98,7 +98,7 @@ fn operations_export_bounded_cohorts() {
     }
     let review = spans
         .iter()
-        .find(|span| span.name == "zdirstat-tui.file_types.review")
+        .find(|span| span.name == "zdirstat.file_types.review")
         .unwrap();
     let logs = captured["/v1/logs"]
         .iter()

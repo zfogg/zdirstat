@@ -867,7 +867,12 @@ fn take_job(
                 }
             }
             state.pending.retain(|pending| !pending.starts_with(&path));
-            (path, ready_at, "reconcile")
+            let kind = if state.active_reconcile.is_some() {
+                "requested"
+            } else {
+                "reconcile"
+            };
+            (path, ready_at, kind)
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),

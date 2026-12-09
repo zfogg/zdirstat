@@ -772,12 +772,21 @@ fn with_appearance(
                     "{view} requires an interactive terminal"
                 )));
             }
-            let mut session = Session::default();
-            session.automatic = automatic;
-            #[cfg(windows)]
-            {
-                session.console = Some(super::console_modes::ConsoleModes::capture()?);
-            }
+            let mut session = Session {
+                automatic,
+                #[cfg(unix)]
+                focus: false,
+                #[cfg(not(windows))]
+                raw: false,
+                #[cfg(windows)]
+                console: Some(super::console_modes::ConsoleModes::capture()?),
+                screen: false,
+                mouse: false,
+                #[cfg(unix)]
+                paste: false,
+                #[cfg(unix)]
+                keyboard_active: false,
+            };
             session.enter(mouse)?;
             let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             Ok((session, terminal))
@@ -1487,7 +1496,6 @@ pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {
         .unwrap_or(2.0)
 }
 
-#[derive(Default)]
 struct Session {
     automatic: bool,
     #[cfg(unix)]
