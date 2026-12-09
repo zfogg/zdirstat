@@ -233,3 +233,84 @@ fn inventory_rejects_unsupported_member_kind() {
         Err(InventoryError::Incomplete(_))
     ));
 }
+
+#[test]
+fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
+    use zdirstat::cleanup::IndexedEvidence;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("review-root");
+    let folder = root.join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a"), b"hello").unwrap();
+    fs::hard_link(folder.join("a"), folder.join("b")).unwrap();
+
+    let index = Index::open(temp.path().join("review-index")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let mark = |path: &std::path::Path| {
+        let entry = read.by_path(&root, path).unwrap().unwrap().entry;
+        SelectionMark {
+            path: entry.path,
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+        }
+    };
+    let mut stage = SelectionStage::new(
+        temp.path(),
+        root.clone(),
+        root_entry.object,
+        read.watermark(),
+    )
+    .unwrap();
+    stage
+        .append(0, &[mark(&folder), mark(&folder.join("a"))])
+        .unwrap();
+    let result = stage.resolve(&read).unwrap();
+    let mut evidence = IndexedEvidence::new(temp.path(), &result).unwrap();
+    let mut first = stage.page(&read, 0, 1).unwrap();
+    first.watermark = Revision(9);
+    assert!(evidence.append_marks(0, &first).is_err());
+    first.watermark = result.watermark;
+    evidence.append_marks(0, &first).unwrap();
+    assert!(evidence.marks_page(0, 1).is_err());
+    assert!(evidence.append_marks(0, &first).is_err());
+    evidence
+        .append_marks(1, &stage.page(&read, 1, 1).unwrap())
+        .unwrap();
+
+    let first_inventory = stage.inventory(&read, None, 1).unwrap();
+    evidence.append_inventory(None, &first_inventory).unwrap();
+    assert!(!evidence.complete());
+    let mut cursor = first_inventory.next;
+    while !evidence.complete() {
+        let page = stage.inventory(&read, cursor, 1).unwrap();
+        evidence.append_inventory(cursor, &page).unwrap();
+        cursor = page.next;
+    }
+    evidence.require_revision(result.watermark).unwrap();
+    assert!(
+        evidence
+            .require_revision(Revision(result.watermark.0 + 1))
+            .is_err()
+    );
+    assert_eq!(evidence.marks_page(0, 1).unwrap().len(), 1);
+    let mut after = None;
+    let mut names = Vec::new();
+    loop {
+        let page = evidence.inventory_page(after, 1).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        after = Some(page[0].indexed.entry.id);
+        names.push(page[0].indexed.entry.path.clone());
+    }
+    assert_eq!(names.len(), 3);
+    assert!(names.contains(&folder));
+    assert!(names.contains(&folder.join("a")));
+    assert!(names.contains(&folder.join("b")));
+}
