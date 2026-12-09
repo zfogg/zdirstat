@@ -165,6 +165,9 @@ impl<R: FrameSource> MapApp<'_, R> {
             _ if self.panels.focus() == Pane::Tree => return Ok(self.tree_action(action, area)),
             Action::ToggleMark => return Ok(self.mark_map_selection()),
             Action::ReviewCleanup => return Ok(self.review_marks(CleanupMode::Trash)),
+            Action::PermanentlyDeleteSelection => {
+                return Ok(self.review_marks(CleanupMode::Permanent));
+            }
             Action::Parent | Action::Escape => {
                 if !self.state.back(&self.snapshot) {
                     return Ok(if action == Action::Escape {

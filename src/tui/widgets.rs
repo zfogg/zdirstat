@@ -210,6 +210,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub fn active_entry(&self) -> Option<&Entry> {
+        if self.list.is_none() && self.panels.focus() == Pane::Tree {
+            return self.tree_cursor().and_then(|id| self.snapshot.entry(id));
+        }
         self.listed_entry()
             .or_else(|| match self.state.selection() {
                 Some(TileId::Entry(id)) => Some(id),
@@ -712,19 +715,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
         }
         if context == Context::Tree {
-            let next = key(Action::FocusNext);
-            let pane = next.split_once(" / ").map_or(next, |(first, _)| first);
             return format!(
-                "{} Tree | {} Pane | {} Find | {} Help",
-                key(Action::ToggleTree),
-                pane,
-                key(Action::Filter),
+                "{} Mark | {} Pane | {} Help",
+                key(Action::ToggleMark),
+                key(Action::FocusPrevious),
                 key(Action::ToggleHelp)
             );
         }
         let age = format!("{} Age", key(Action::ToggleAge));
         let mark = format!("{} Mark", key(Action::ToggleMark));
-        let panes = format!("{} Pane", key(Action::FocusNext));
+        let panes = format!("{} Pane", key(Action::FocusPrevious));
         let zoom = format!("{}/{} Zoom", key(Action::ZoomIn), key(Action::ZoomOut));
         let pan =
             key(Action::Pan(Direction::Left)).replace(key(Action::Move(Direction::Left)), "Arrows");
@@ -973,6 +973,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 }
 
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn wide_tree_preserves_map_and_right_details_under_the_upper_row() {
+        let mut panels = Panels::default();
+        let area = Rect::new(0, 0, 120, 40);
+        let hidden = Regions::new(area, panels);
+        panels.toggle(Pane::Tree);
+        let tree_only = Regions::new(area, panels);
+        assert_eq!(tree_only.tree.width, area.width);
+        assert_eq!(tree_only.map.width, hidden.map.width);
+        assert_eq!(tree_only.tree.bottom(), tree_only.map.top());
+        assert!(hidden.map.height > tree_only.map.height);
+        assert!(tree_only.details.left() > tree_only.map.right());
+        assert_eq!(tree_only.details.top(), tree_only.map.top());
+        assert_eq!(tree_only.details.right(), area.right());
+        panels.toggle(Pane::Types);
+        let both = Regions::new(area, panels);
+        assert!(both.tree.width < area.width);
+        assert_eq!(both.map, tree_only.map);
+        assert_eq!(both.details, tree_only.details);
+    }
+}
+
 struct Regions {
     body: Rect,
     tree: Rect,
@@ -994,11 +1020,12 @@ impl Regions {
         let body = Rect::new(area.x, area.y + header, area.width, height);
         let layout = panels.layout(body);
         let lower = layout.map;
-        let (mut map, details) = if lower == body && area.width >= 78 && height >= 8 {
-            let width = area.width - 34;
+        let side_details = lower.width >= 78 && lower.height >= if lower == body { 8 } else { 4 };
+        let (mut map, details) = if side_details {
+            let width = lower.width - 34;
             (
-                Rect::new(body.x, body.y, width, height),
-                Rect::new(body.x + width + 1, body.y, 33, height),
+                Rect::new(lower.x, lower.y, width, lower.height),
+                Rect::new(lower.x + width + 1, lower.y, 33, lower.height),
             )
         } else if lower != body && lower.height > 0 {
             let details_height = match lower.height {

@@ -6,7 +6,12 @@ use std::{
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Style, widgets::Widget,
+    Terminal,
+    backend::TestBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+    widgets::Widget,
 };
 use zdirstat::{
     map::Glyphs,
@@ -382,7 +387,7 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
         let matched = screen(&mut app, &mut terminal);
         assert!(matched.contains("1 matches"));
         assert!(!matched.contains('\u{1b}'));
-        key(&mut app, KeyCode::Char(' '));
+        key(&mut app, KeyCode::Tab);
         key(
             &mut app,
             if vim {
@@ -397,10 +402,17 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(screen(&mut app, &mut terminal).contains("Trash | 1 targets"));
+        let trash = if cfg!(windows) {
+            "Recycle Bin"
+        } else {
+            "Trash"
+        };
+        let review = screen(&mut app, &mut terminal);
+        assert!(review.contains(&format!("{trash} | 1 targets")));
+        assert!(review.contains("[No]"));
         key(&mut app, KeyCode::Esc);
         assert!(screen(&mut app, &mut terminal).contains("> Tree"));
-        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::BackTab);
         let viewport = app.state().viewport();
         key(&mut app, KeyCode::Char('+'));
         assert_ne!(app.state().viewport(), viewport);
@@ -408,5 +420,134 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
         assert!(!screen(&mut app, &mut terminal).contains("Tree |"));
         key(&mut app, KeyCode::Char('e'));
         assert!(screen(&mut app, &mut terminal).contains("Entries ("));
+    }
+}
+
+#[test]
+fn folder_icons_and_marked_row_style_are_independent_of_cursor_and_glyph_mode() {
+    let snapshot = fixture::snapshot(Path::new("seed"));
+    let mut tree = TreeState::new(&snapshot, snapshot.root().id, ByteMetric::Allocated);
+    tree.reveal_entries(&snapshot, [fixture::DOCS], 8);
+    for (glyphs, icon) in [(Glyphs::Ascii, "[D]"), (Glyphs::Utf8, "📁")] {
+        let area = Rect::new(0, 0, 90, 10);
+        let mut buf = Buffer::empty(area);
+        TreeWidget {
+            state: &tree,
+            snapshot: &snapshot,
+            glyphs,
+            focused: true,
+            base: Style::default(),
+            focus: Style::new().add_modifier(Modifier::REVERSED),
+            marked: &|id| id == fixture::DOCS || id == fixture::ARCHIVE,
+            highlighted: &|_| false,
+        }
+        .render(area, &mut buf);
+        let lines: Vec<_> = buf
+            .content()
+            .chunks(usize::from(area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        let folder = lines.iter().position(|line| line.contains("docs")).unwrap() as u16;
+        let file = lines
+            .iter()
+            .position(|line| line.contains("archive"))
+            .unwrap() as u16;
+        assert!(lines[usize::from(folder)].contains(icon));
+        assert_eq!(buf[(0, folder)].symbol(), ">");
+        assert_eq!(buf[(0, file)].symbol(), " ");
+        for x in 0..area.width {
+            assert!(
+                buf[(x, folder)]
+                    .modifier
+                    .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+            );
+            assert!(buf[(x, file)].modifier.contains(Modifier::REVERSED));
+            assert!(!buf[(x, file)].modifier.contains(Modifier::UNDERLINED));
+            assert!(!buf[(x, 2)].modifier.contains(Modifier::REVERSED));
+        }
+    }
+}
+
+#[test]
+fn physical_tree_keys_page_the_current_viewport_and_keep_navigation_local() {
+    let snapshot = large_snapshot();
+    let root = snapshot.root().id;
+    let initial = TreeState::new(&snapshot, root, ByteMetric::Allocated);
+    let rows: Vec<_> = initial
+        .rows(&snapshot, 2048)
+        .map(|row| row.entry.id)
+        .collect();
+    for vim in [false, true] {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = MapApp::new(
+            &snapshot,
+            Options::default(),
+            TerminalMapSource::new(TerminalPalette {
+                theme: PaletteTheme::Dark,
+                depth: ColorDepth::Monochrome,
+            }),
+        );
+        app.set_vim(vim);
+        let wide = Rect::new(0, 0, 80, 24);
+        let narrow = Rect::new(0, 0, 40, 12);
+        let key = |app: &mut MapApp<'_, TerminalMapSource>, code, area| {
+            app.event(
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                area,
+                2.0,
+            )
+            .unwrap()
+        };
+        let assert_cursor = |app: &mut MapApp<'_, TerminalMapSource>,
+                             terminal: &mut Terminal<TestBackend>,
+                             expected| {
+            assert_eq!(app.active_entry().map(|entry| entry.id), Some(expected));
+            assert_eq!(app.state().root(), root);
+            terminal
+                .draw(|frame| app.draw(frame, 2.0).unwrap())
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            // The tree starts immediately below the four header lines. Its
+            // row cursor uses an independent marker at the left edge.
+            let height = buf.area.height.saturating_sub(5) / 2;
+            assert_eq!(buf[(0, 4)].symbol(), ">");
+            assert!((6..4 + height).any(|y| buf[(0, y)].symbol() == ">"));
+        };
+        key(&mut app, KeyCode::F(2), wide);
+        key(&mut app, KeyCode::Home, wide);
+        key(&mut app, KeyCode::Backspace, wide);
+        assert_cursor(&mut app, &mut terminal, root);
+        key(&mut app, KeyCode::PageDown, wide);
+        // Upper height is nine rows, with a title and column header.
+        assert_cursor(&mut app, &mut terminal, rows[7]);
+        key(&mut app, KeyCode::PageUp, wide);
+        assert_cursor(&mut app, &mut terminal, root);
+        key(&mut app, KeyCode::End, wide);
+        key(&mut app, KeyCode::PageDown, wide);
+        assert_cursor(&mut app, &mut terminal, *rows.last().unwrap());
+
+        terminal.backend_mut().resize(40, 12);
+        app.event(Event::Resize(40, 12), narrow, 2.0).unwrap();
+        assert_cursor(&mut app, &mut terminal, *rows.last().unwrap());
+        key(&mut app, KeyCode::PageUp, narrow);
+        assert_cursor(&mut app, &mut terminal, rows[rows.len() - 2]);
+
+        key(&mut app, KeyCode::Char('/'), narrow);
+        app.event(Event::Paste("folder-0000".into()), narrow, 2.0)
+            .unwrap();
+        key(&mut app, KeyCode::Enter, narrow);
+        key(&mut app, KeyCode::End, narrow);
+        assert_cursor(&mut app, &mut terminal, EntryId(201));
+        key(&mut app, KeyCode::Backspace, narrow);
+        assert_cursor(&mut app, &mut terminal, EntryId(200));
+        key(&mut app, KeyCode::Enter, narrow); // collapse the searched directory
+        key(&mut app, KeyCode::End, narrow);
+        key(&mut app, KeyCode::PageDown, narrow);
+        assert_cursor(&mut app, &mut terminal, EntryId(200));
+        key(&mut app, KeyCode::Right, narrow); // expand in place
+        key(&mut app, KeyCode::Right, narrow); // select its child
+        assert_cursor(&mut app, &mut terminal, EntryId(201));
+        key(&mut app, KeyCode::Left, narrow);
+        assert_cursor(&mut app, &mut terminal, EntryId(200));
     }
 }

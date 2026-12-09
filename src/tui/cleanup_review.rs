@@ -32,6 +32,7 @@ pub enum ReviewEvent {
 pub struct CleanupReview {
     plan: Option<CleanupPlan>,
     mode: CleanupMode,
+    choice: Option<bool>,
     editor: Option<LineEditor>,
     results: Option<CleanupResults>,
     message: Option<&'static str>,
@@ -54,6 +55,7 @@ impl CleanupReview {
         Self {
             plan: Some(plan),
             mode,
+            choice: None,
             editor: None,
             results: None,
             message: None,
@@ -64,8 +66,15 @@ impl CleanupReview {
         }
     }
 
+    pub(super) fn with_default_no(mut self) -> Self {
+        self.choice = Some(false);
+        self
+    }
+
     pub fn context(&self) -> Context {
-        if let Some(editor) = &self.editor {
+        if self.choice.is_some() {
+            Context::CleanupConfirm
+        } else if let Some(editor) = &self.editor {
             Context::Editor(editor.mode())
         } else if self.results.is_some() {
             Context::CleanupResults
@@ -87,6 +96,7 @@ impl CleanupReview {
     pub fn finish(&mut self, results: CleanupResults) {
         self.plan = None;
         self.editor = None;
+        self.choice = None;
         self.results = Some(results);
         self.scroll = 0;
         self.limit = 0;
@@ -94,6 +104,36 @@ impl CleanupReview {
     }
 
     pub fn event(&mut self, input: &mut Input, event: &Event) -> ReviewEvent {
+        if let Some(yes) = &mut self.choice
+            && let Event::Key(key) = event
+        {
+            match input.resolve(*key, Context::CleanupConfirm) {
+                Some(Action::Escape) => return ReviewEvent::Close,
+                Some(Action::Activate) if !*yes => return ReviewEvent::Close,
+                Some(Action::Activate) => {
+                    if let Some(plan) = self.plan.take() {
+                        let phrase = plan.mode().confirmation();
+                        match plan.confirm(phrase) {
+                            Ok(confirmed) => {
+                                self.choice = None;
+                                return ReviewEvent::Confirmed(confirmed);
+                            }
+                            Err(plan) => self.plan = Some(plan),
+                        }
+                    }
+                    return ReviewEvent::Wait;
+                }
+                Some(Action::ChooseYes) => *yes = true,
+                Some(Action::ChooseNo) => *yes = false,
+                Some(Action::ToggleConfirmation) => *yes = !*yes,
+                action => return self.scroll(action),
+            }
+            return ReviewEvent::Redraw;
+        }
+        self.scroll_review(input, event)
+    }
+
+    fn scroll_review(&mut self, input: &mut Input, event: &Event) -> ReviewEvent {
         let action = match event {
             Event::Resize(_, _) => return ReviewEvent::Redraw,
             Event::Paste(text) => {
@@ -161,6 +201,13 @@ impl CleanupReview {
                 self.message = None;
                 input.clear();
             }
+            action => return self.scroll(action),
+        }
+        ReviewEvent::Redraw
+    }
+
+    fn scroll(&mut self, action: Option<Action>) -> ReviewEvent {
+        match action {
             Some(Action::Move(Direction::Up)) => self.scroll = self.scroll.saturating_sub(1),
             Some(Action::Move(Direction::Down)) => self.scroll = (self.scroll + 1).min(self.limit),
             Some(Action::PageUp) => self.scroll = self.scroll.saturating_sub(self.page),
@@ -178,7 +225,23 @@ impl CleanupReview {
         }
         Clear.render(area, buf);
         buf.set_style(area, style);
-        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        let mut header_height = 1;
+        if let Some(yes) = self.choice
+            && area.height > 1
+        {
+            let selection = if yes { "[Yes]   No" } else { " Yes   [No]" };
+            let row = Rect::new(area.x, area.y + 1, area.width, 1);
+            Line::raw(format!("{selection}   Tab / y / n, Enter"))
+                .style(style)
+                .render(row, buf);
+            header_height += 1;
+        }
+        let body = Rect::new(
+            area.x,
+            area.y + header_height,
+            area.width,
+            area.height - header_height,
+        );
         let cached = self.display.take();
         if self.editor.is_some() {
             let (title, lines) = self.content(glyphs);
@@ -218,6 +281,7 @@ impl CleanupReview {
 
     fn content(&self, glyphs: Glyphs) -> (String, Vec<String>) {
         let title = match self.mode {
+            CleanupMode::Trash if self.choice.is_some() && cfg!(windows) => "Recycle Bin",
             CleanupMode::Trash => "Trash",
             CleanupMode::Permanent => "Permanent deletion",
         };
@@ -253,8 +317,8 @@ impl CleanupReview {
                 bytes(plan.filesystem_estimate())
             ));
             if plan.rows().is_empty() {
-                lines.push("Mark paths with Space to review them.".into());
-            } else {
+                lines.push("No eligible marked or focused paths.".into());
+            } else if self.choice.is_none() {
                 lines.push("Enter Confirm | p Permanent deletion | t Trash".into());
             }
             for row in plan.rows() {

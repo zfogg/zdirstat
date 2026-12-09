@@ -268,7 +268,15 @@ impl<R: FrameSource> MapApp<'_, R> {
             return Outcome::Redraw;
         }
         let local_snapshot = self.local_cleanup_snapshot();
-        let marks = self.tree.marks.clone();
+        let mut marks = self.tree.marks.clone();
+        if marks.filesystem().is_empty()
+            && marks.docker().is_empty()
+            && let Some(entry) = self.active_entry()
+            && let Some(mark) =
+                FilesystemMark::from_snapshot(&self.snapshot, entry.id, vec!["Focused path".into()])
+        {
+            marks.flag_filesystem(mark);
+        }
         self.tree.track_cleanup(Activity::Plan, move || {
             CleanupUpdate::Plan(marks.plan(local_snapshot.as_deref(), mode))
         });
@@ -404,7 +412,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         };
         self.tree.pending = None;
         match update {
-            CleanupUpdate::Plan(plan) => self.tree.review = Some(CleanupReview::new(plan)),
+            CleanupUpdate::Plan(plan) => {
+                self.tree.review = Some(CleanupReview::new(plan).with_default_no())
+            }
             CleanupUpdate::Finished(results, refreshed) => {
                 for path in results.items.iter().flat_map(|item| &item.changed_paths) {
                     self.tree
@@ -568,15 +578,15 @@ mod tests {
         for name in names {
             let id = find(&snapshot, &format!("{name}/pick.txt"));
             app.apply_tree(TreeAction::Reveal(id), 5);
-            event(&mut app, KeyCode::Char(' '));
+            event(&mut app, KeyCode::Tab);
         }
         let group = find(&snapshot, "a");
         app.apply_tree(TreeAction::Reveal(group), 5);
-        event(&mut app, KeyCode::Char(' '));
+        event(&mut app, KeyCode::Tab);
         app.apply_tree(TreeAction::SetExpanded(Expansion::CollapseRecursively), 5);
         assert_eq!(app.tree.marked_ids.len(), 6);
 
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::BackTab);
         app.state.select(TileId::Entry(group));
         event(&mut app, KeyCode::Char('?'));
         event(&mut app, KeyCode::Tab);
@@ -588,9 +598,9 @@ mod tests {
         assert!(app.tree.marked_ids.contains(&group));
         event(&mut app, KeyCode::Enter);
         assert_eq!(app.state.root(), group);
-        event(&mut app, KeyCode::F(8));
+        event(&mut app, KeyCode::BackTab);
         assert_eq!(app.prepare_tree(5).cursor(), Some(group));
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::BackTab);
         app.event(
             Event::Key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL)),
             AREA,
@@ -608,7 +618,7 @@ mod tests {
         }));
         event(&mut app, KeyCode::Tab);
         assert_eq!(app.tree.marked_ids.len(), 6);
-        event(&mut app, KeyCode::F(8));
+        event(&mut app, KeyCode::BackTab);
         assert_eq!(app.prepare_tree(5).cursor(), Some(group));
 
         let replaced = root.join("i/pick.txt");
@@ -649,24 +659,36 @@ mod tests {
                 && row.members == [root.join("a/pick.txt")]
         ));
 
-        event(&mut app, KeyCode::Esc);
+        event(&mut app, KeyCode::Enter);
+        assert!(app.tree.review.is_none());
         assert!(!app.tree.cleanup_pending());
         assert!(root.join("a/pick.txt").is_file());
         assert!(root.join("c/pick.txt").is_file());
 
-        event(&mut app, KeyCode::Delete);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+            AREA,
+            2.0,
+        )
+        .unwrap();
         wait_for_update(&mut app);
-        event(&mut app, KeyCode::Char('p'));
+        assert_eq!(
+            app.tree.review.as_ref().unwrap().plan().unwrap().mode(),
+            CleanupMode::Permanent
+        );
         assert_eq!(targets(app.tree.review.as_ref().unwrap()), expected);
-        event(&mut app, KeyCode::Enter);
-        app.event(Event::Paste("TRASH".into()), AREA, 2.0).unwrap();
+        app.event(Event::Paste("yes".into()), AREA, 2.0).unwrap();
         event(&mut app, KeyCode::Enter);
         assert!(!app.tree.cleanup_pending());
         assert!(root.join("a/pick.txt").is_file());
-        event(&mut app, KeyCode::Esc);
-        event(&mut app, KeyCode::Enter);
-        app.event(Event::Paste("DELETE PERMANENTLY".into()), AREA, 2.0)
-            .unwrap();
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+            AREA,
+            2.0,
+        )
+        .unwrap();
+        wait_for_update(&mut app);
+        event(&mut app, KeyCode::Char('y'));
         event(&mut app, KeyCode::Enter);
         wait_for_update(&mut app);
         assert!(!root.join("a").exists());
@@ -682,6 +704,65 @@ mod tests {
         );
         assert_eq!(app.tree.marks.filesystem().len(), 1);
         assert_eq!(app.tree.marks.filesystem()[0].path(), replaced);
+    }
+
+    #[test]
+    fn unmarked_focused_file_is_the_fallback_and_defaults_to_no_in_both_modes() {
+        for vim in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("résumé example.txt");
+            fs::write(&path, "temporary").unwrap();
+            let snapshot = Arc::new(NativeSnapshotProvider.open(root.path()).unwrap());
+            let target = find(&snapshot, "résumé example.txt");
+            let expected = BTreeSet::from([snapshot.entry(target).unwrap().path.clone()]);
+            let mut app = MapApp::shared(
+                Arc::clone(&snapshot),
+                Options::default(),
+                TerminalMapSource::new(TerminalPalette {
+                    theme: PaletteTheme::Dark,
+                    depth: ColorDepth::Monochrome,
+                }),
+            );
+            app.tree.native = true;
+            app.set_vim(vim);
+            app.apply_tree(TreeAction::Reveal(target), 5);
+            event(&mut app, KeyCode::F(2));
+            for mode in [CleanupMode::Trash, CleanupMode::Permanent] {
+                let modifiers = if mode == CleanupMode::Trash {
+                    KeyModifiers::NONE
+                } else {
+                    KeyModifiers::CONTROL
+                };
+                app.event(
+                    Event::Key(KeyEvent::new(KeyCode::Delete, modifiers)),
+                    AREA,
+                    2.0,
+                )
+                .unwrap();
+                wait_for_update(&mut app);
+                let review = app.tree.review.as_ref().unwrap();
+                assert_eq!(review.plan().unwrap().mode(), mode);
+                assert_eq!(targets(review), expected);
+                assert!(app.tree.marked_ids.is_empty());
+                event(&mut app, KeyCode::Backspace);
+                assert_eq!(app.active_entry().map(|entry| entry.id), Some(target));
+                event(&mut app, KeyCode::Enter);
+                assert!(app.tree.review.is_none());
+                assert!(path.is_file());
+            }
+            app.event(
+                Event::Key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL)),
+                AREA,
+                2.0,
+            )
+            .unwrap();
+            wait_for_update(&mut app);
+            event(&mut app, KeyCode::Char('y'));
+            event(&mut app, KeyCode::Enter);
+            wait_for_update(&mut app);
+            assert!(!path.exists());
+            assert!(app.snapshot.entry(target).is_none());
+        }
     }
 
     #[test]
