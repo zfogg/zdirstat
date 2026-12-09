@@ -2012,6 +2012,57 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
     let evidence = wrong_review.into_evidence();
     let remote_review = IndexedReview::new(evidence, summary.watermark, None).unwrap();
     assert!(remote_review.blocked_reason().is_some());
+    {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use zdirstat::{
+            snapshot::Bytes,
+            tui::{
+                cleanup_review::{
+                    IndexedCleanupReview, IndexedPage, IndexedPageKind, IndexedReviewEvent,
+                    IndexedReviewRow,
+                },
+                input::{Context, Input},
+            },
+        };
+        let mut view = IndexedCleanupReview::from_plan(&remote_review, Bytes::Unknown, 0).unwrap();
+        assert!(
+            IndexedReviewRow::target(
+                remote_review
+                    .evidence()
+                    .targets_page(None, 1)
+                    .unwrap()
+                    .remove(0),
+                String::new(),
+            )
+            .is_err()
+        );
+        view.set_page(IndexedPage {
+            review_id: view.review_id(),
+            request_id: 0,
+            revision: summary.watermark,
+            kind: IndexedPageKind::Targets,
+            offset: 0,
+            total: 1,
+            rows: vec![
+                IndexedReviewRow::target(
+                    remote_review
+                        .evidence()
+                        .targets_page(None, 1)
+                        .unwrap()
+                        .remove(0),
+                    "Selected path".into(),
+                )
+                .unwrap(),
+            ],
+            has_previous: false,
+            has_next: false,
+        })
+        .unwrap();
+        let mut input = Input::new(false);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(view.event(&mut input, &enter), IndexedReviewEvent::Redraw);
+        assert_eq!(view.context(), Context::IndexedCleanupReview);
+    }
     assert!(remote_review.confirm("TRASH").is_err());
     assert!(client.selection_close(&session).await.unwrap());
     let stale_session = client

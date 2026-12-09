@@ -1,5 +1,11 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
+mod indexed;
+pub use indexed::{
+    IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
+    IndexedReviewRow,
+};
+
 use std::path::PathBuf;
 
 use crossterm::event::Event;
@@ -288,7 +294,7 @@ impl CleanupReview {
             .take(self.page)
             .map(|line| Line::raw(line.as_str()))
             .collect::<Vec<_>>();
-        Paragraph::new(visible).style(style).render(body, buf);
+        render_rows(visible, body, buf, style);
         self.display = Some(display);
     }
 
@@ -373,6 +379,10 @@ fn render_title(title: &str, area: Rect, buf: &mut Buffer, style: Style) {
     Line::raw(title)
         .style(style)
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
+}
+
+fn render_rows(lines: Vec<Line<'_>>, area: Rect, buf: &mut Buffer, style: Style) {
+    Paragraph::new(lines).style(style).render(area, buf);
 }
 
 fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {

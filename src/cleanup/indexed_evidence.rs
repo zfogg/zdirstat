@@ -949,6 +949,36 @@ impl IndexedEvidence {
         Ok(result)
     }
 
+    /// Number of collapsed filesystem targets in the complete review.
+    pub fn target_count(&self) -> io::Result<u64> {
+        if !self.complete() {
+            return Err(error("review evidence is incomplete"));
+        }
+        let count: i64 = self
+            .connection
+            .query_row("SELECT count(*) FROM members WHERE id = owner", [], |row| {
+                row.get(0)
+            })
+            .map_err(database)?;
+        u64::try_from(count).map_err(|_| error("invalid target count"))
+    }
+
+    /// Number of frozen names belonging to one target, including itself.
+    pub fn target_member_count(&self, owner: EntryId) -> io::Result<u64> {
+        if !self.complete() {
+            return Err(error("review evidence is incomplete"));
+        }
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM members WHERE owner = ?1",
+                [key(owner).as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        u64::try_from(count).map_err(|_| error("invalid member count"))
+    }
+
     /// Page the exact frozen members of one outermost target, including itself.
     pub fn target_members_page(
         &self,
@@ -1048,6 +1078,14 @@ pub(super) struct IndexedTelemetryTotals {
 }
 
 impl IndexedCleanupResults {
+    pub fn target_count(&self) -> io::Result<u64> {
+        self.evidence.target_count()
+    }
+
+    pub fn target_member_count(&self, owner: EntryId) -> io::Result<u64> {
+        self.evidence.target_member_count(owner)
+    }
+
     pub(super) fn telemetry_totals(&self) -> io::Result<IndexedTelemetryTotals> {
         let mut totals = IndexedTelemetryTotals {
             counts: [0; 6],

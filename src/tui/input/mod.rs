@@ -24,10 +24,12 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    IndexedCleanupReview,
     CleanupConfirm,
     CleanupProgress,
     CleanupApplying,
     CleanupResults,
+    IndexedCleanupResults,
     Entries,
     Details,
     Search,
@@ -286,6 +288,17 @@ const CLEANUP_PREVIEW: &[Binding] = &[
     binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
     binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
 ];
+const INDEXED_REVIEW: &[Binding] = &[
+    binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
+    binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
+    binding!(Details, "Inspect selected members", "i" => [key(Char('i'))]),
+    binding!(Parent, "Return to targets", "Backspace" => [key(KeyCode::Backspace)]),
+];
+const INDEXED_RESULTS: &[Binding] = &[
+    binding!(Details, "Inspect selected names", "i / Enter" => [key(Char('i')), key(Enter)]),
+    binding!(Parent, "Return to results", "Backspace" => [key(KeyCode::Backspace)]),
+];
 const CLEANUP_CONFIRM: &[Binding] = &[
     binding!(Activate, "Confirm selected choice", "Enter" => [key(Enter)]),
     binding!(ChooseYes, "Select Yes", "y / Left" => [key(Char('y')), key(KeyCode::Left)]),
@@ -387,10 +400,26 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, CLEANUP_PREVIEW),
         ],
+        IndexedCleanupReview => &[
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Map, INDEXED_REVIEW),
+        ],
         CleanupProgress | CleanupApplying => &[],
         CleanupResults => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
+        ],
+        IndexedCleanupResults => &[
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Map, INDEXED_RESULTS),
         ],
         CleanupConfirm => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
