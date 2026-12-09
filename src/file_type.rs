@@ -6,6 +6,7 @@ use std::{
 };
 
 mod groups;
+pub(crate) mod metrics;
 pub use groups::{FileIcon, FileTypeIndex, FileTypeRow, TypeScope, TypeSort};
 
 /// Native, lossless identity of a filename extension cohort.

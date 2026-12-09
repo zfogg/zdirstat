@@ -241,6 +241,7 @@ async fn follow(
                         disconnected(
                             &mut state,
                             &updates,
+                            &mut disconnected_at,
                             Recovery::InvalidCommit,
                             error.to_string(),
                         );

@@ -16,6 +16,7 @@ use crate::{
     file_type::{FileTypeIndex, TypeKey, TypeScope, TypeSort},
     map::Glyphs,
     snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
+    telemetry::{self, Outcome},
 };
 
 use super::{
@@ -140,6 +141,25 @@ impl TypePanel {
         &self,
         tree_marks: impl IntoIterator<Item = EntryId>,
     ) -> Option<TypeSelection> {
+        let dimensions = self.index.telemetry;
+        let operation = dimensions.operation("file_types.review");
+        let selection = self.resolve_selection(tree_marks);
+        if let Some(operation) = operation {
+            let outcome = if let Some(selection) = &selection {
+                dimensions.review_targets(&operation, selection.entries.len());
+                Outcome::Success
+            } else {
+                Outcome::Deferred
+            };
+            operation.finish(outcome);
+        }
+        selection
+    }
+
+    fn resolve_selection(
+        &self,
+        tree_marks: impl IntoIterator<Item = EntryId>,
+    ) -> Option<TypeSelection> {
         let scope = self.index.scope();
         if scope.read_only {
             return None;
@@ -211,16 +231,7 @@ impl TypePanel {
                     .and_then(|key| self.index.members(key).first())
                     .map_or(TypeIntent::Unhandled, |id| TypeIntent::RevealEntry(*id));
             }
-            Action::ToggleMark if !self.index.scope().read_only => {
-                let Some(key) = self.selected().cloned() else {
-                    return TypeIntent::Unhandled;
-                };
-                let marks = self.marks.entry(self.mark_scope()).or_default();
-                if !marks.remove(&key) {
-                    marks.insert(key.clone());
-                }
-                return TypeIntent::ToggleMark(key);
-            }
+            Action::ToggleMark => return self.toggle_mark(),
             Action::ReviewCleanup if !self.index.scope().read_only => {
                 return TypeIntent::ReviewCleanup;
             }
@@ -228,6 +239,30 @@ impl TypePanel {
         }
         self.follow_cursor(page);
         TypeIntent::HighlightType(self.selected().cloned())
+    }
+
+    fn toggle_mark(&mut self) -> TypeIntent {
+        let operation = self.index.telemetry.operation("file_types.mark");
+        let key = if self.index.scope().read_only {
+            None
+        } else {
+            self.selected().cloned()
+        };
+        let Some(key) = key else {
+            if let Some(operation) = operation {
+                operation.finish(Outcome::Deferred);
+            }
+            return TypeIntent::Unhandled;
+        };
+        let marks = self.marks.entry(self.mark_scope()).or_default();
+        if !marks.remove(&key) {
+            marks.insert(key.clone());
+        }
+        self.record_group_state();
+        if let Some(operation) = operation {
+            operation.finish(Outcome::Success);
+        }
+        TypeIntent::ToggleMark(key)
     }
 
     /// Search paste is always text. The host routes it only to the topmost view.
@@ -255,15 +290,20 @@ impl TypePanel {
     }
 
     fn set_search(&mut self, search: String) {
+        if self.search == search {
+            return;
+        }
+        let operation = self.index.telemetry.operation("file_types.filter");
         let mut selected = self.selected().cloned();
         if self.search.is_empty() && !search.is_empty() {
             self.before_search = selected.clone();
         } else if search.is_empty() && !self.search.is_empty() {
             selected = self.before_search.take();
         }
-        if self.search != search {
-            self.search = search;
-            self.rebuild_rows(selected.as_ref());
+        self.search = search;
+        self.rebuild_rows(selected.as_ref());
+        if let Some(operation) = operation {
+            operation.finish(Outcome::Success);
         }
     }
 
@@ -287,6 +327,14 @@ impl TypePanel {
         self.cursor = selected
             .and_then(|key| self.rows.iter().position(|row| row == key))
             .or_else(|| (!self.rows.is_empty()).then_some(0));
+        self.record_group_state();
+    }
+
+    fn record_group_state(&self) {
+        if telemetry::enabled() {
+            let marked = self.marks.get(&self.mark_scope()).map_or(0, BTreeSet::len);
+            self.index.telemetry.panel_groups(self.rows.len(), marked);
+        }
     }
 
     fn page_size(area: Rect) -> usize {

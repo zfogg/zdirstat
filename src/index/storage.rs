@@ -851,7 +851,7 @@ impl Read {
         root: &Path,
         browse: Option<EntryId>,
     ) -> Result<Option<(Snapshot, crate::file_type::FileTypeIndex)>, Error> {
-        use crate::file_type::{FileTypeIndex, SuffixRules, TypeKey};
+        use crate::file_type::{FileTypeIndex, SuffixRules, TypeKey, metrics::Source};
         use std::collections::HashMap;
 
         let Some(snapshot) = self.snapshot(root)? else {
@@ -866,8 +866,13 @@ impl Read {
         };
         let revision = self.root_revision(root)?;
         if schema_version(&self.connection)? < EXTENSION_SCHEMA_VERSION {
-            let types =
-                FileTypeIndex::from_snapshot(&snapshot, browse, Some(revision), SuffixRules);
+            let types = FileTypeIndex::build(
+                &snapshot,
+                browse,
+                Some(revision),
+                Source::LegacySqlite,
+                |entry| Some(SuffixRules.classify(&entry.path)),
+            );
             return Ok(types.map(|types| (snapshot, types)));
         }
         let root = NativePath::new(&normalized(root)?);
@@ -901,12 +906,13 @@ impl Read {
                 Ok((id, key))
             })
             .collect::<Result<HashMap<_, _>, Error>>()?;
-        let types = FileTypeIndex::build(&snapshot, browse, Some(revision), |entry| {
-            keys.remove(&entry.id)
-        })
-        .ok_or(Error::Invalid(
-            "missing committed suffix key for indexed file",
-        ))?;
+        let types =
+            FileTypeIndex::build(&snapshot, browse, Some(revision), Source::Sqlite, |entry| {
+                keys.remove(&entry.id)
+            })
+            .ok_or(Error::Invalid(
+                "missing committed suffix key for indexed file",
+            ))?;
         Ok(Some((snapshot, types)))
     }
 
