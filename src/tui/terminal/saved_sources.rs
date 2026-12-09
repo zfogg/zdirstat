@@ -163,7 +163,7 @@ impl SavedSources {
         })
     }
 
-    #[expect(
+    #[allow(
         dead_code,
         reason = "Source-return controls remain disabled until replay recovery is integrated"
     )]

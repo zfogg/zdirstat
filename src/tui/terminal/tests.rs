@@ -1671,6 +1671,146 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_root_search_handoff_keeps_old_frame_until_verified() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let old_path = a.join("old");
+        let target_path = b.join("target");
+        fs::write(&old_path, b"old").unwrap();
+        fs::write(&target_path, b"target").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        for root in [&a, &b] {
+            let scan = db.scan(root, |_| ControlFlow::Continue(())).unwrap();
+            db.commit(&[scan]).unwrap();
+        }
+        let read = db.read().unwrap();
+        let target_source = read.by_path(&b, &b).unwrap().unwrap().entry;
+        let target = read.by_path(&b, &target_path).unwrap().unwrap().entry;
+        drop(read);
+        let api = Api::new(db, Arc::new(Fresh(vec![a.clone(), b.clone()]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: a.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let old = Arc::new(paged_live::fetch(&client, request.clone()).await.unwrap());
+        let revision = old.page.watermark;
+        let old_entry = old
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == old_path)
+            .unwrap()
+            .clone();
+        let mut map = app(Arc::new(old.snapshot.clone()));
+        map.revision = Some(revision);
+        map.state.select(crate::map::TileId::Entry(old_entry.id));
+        let (old_feed, _, _) = PagedFeed::fixture(request);
+        let mut workspace = Workspace {
+            client: Some(client.clone()),
+            paged: Some(old_feed),
+            displayed_page: Some(old.clone()),
+            paged_view: view(old.clone()),
+            ..Workspace::default()
+        };
+        toggle_path(
+            &mut workspace.selection,
+            &old.snapshot,
+            old_entry.id,
+            vec![],
+        );
+        workspace
+            .mark_evidence
+            .insert(old_path.clone(), (revision, old_entry));
+        let expected = target.clone();
+        let job = Job::start(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(paged_live::prepare_source_jump(
+                            &client,
+                            &target_source,
+                            &expected,
+                            revision,
+                        ))
+                        .map_err(|error| error.to_string())
+                })
+        })
+        .unwrap();
+        workspace.source_jump = Some(SourceJump::Preparing { entry: target, job });
+        workspace.page_loading = true;
+        let mut map = Some(map);
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while workspace.source_jump.is_some() {
+                poll_source_jump(
+                    &mut workspace,
+                    &mut map,
+                    &mut live,
+                    Duration::from_millis(16),
+                    &mut dirty,
+                )
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cross-root jump did not complete");
+        let map = map.as_ref().unwrap();
+        assert_eq!(map.snapshot.root().path, b);
+        assert_eq!(
+            map.active_entry().map(|entry| &entry.path),
+            Some(&target_path)
+        );
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert_eq!(workspace.selection.filesystem()[0].path(), old_path);
+        assert!(workspace.quarantine_all_marks);
+        assert!(workspace.saved_sources.get_mut(&a).is_ok());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saved_source_replays_real_stream_before_return() {
         source_replay_case(false).await;
         source_replay_case(true).await;
