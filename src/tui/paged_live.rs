@@ -201,7 +201,10 @@ async fn apply_semantic_revision(
                 }
                 SemanticEvent::ScanIssue(_) if in_root && in_scan && issue.is_none() => {}
                 SemanticEvent::ScanIssueBegin { message_bytes, .. }
-                    if in_root && in_scan && issue.is_none() && message_bytes > 64 * 1024 =>
+                    if in_root
+                        && in_scan
+                        && issue.is_none()
+                        && (64 * 1024 + 1..=32 * 1024 * 1024).contains(&message_bytes) =>
                 {
                     issue = Some(IssueFragment {
                         length: message_bytes,
