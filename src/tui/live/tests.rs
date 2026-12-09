@@ -143,6 +143,19 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(first.page.children.len(), 256);
     assert_eq!(first.snapshot.root().path, root);
     assert_eq!(first.snapshot.children(nested).count(), 256);
+    let source = first.snapshot.root();
+    let marked = &first.page.children[0].entry;
+    let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
+    assert_eq!(mark.path(), marked.path);
+    assert!(crate::cleanup::FilesystemMark::from_indexed(source, source, Vec::new()).is_none());
+    let mut outside = marked.clone();
+    outside.path = root.parent().unwrap().join("outside");
+    assert!(crate::cleanup::FilesystemMark::from_indexed(source, &outside, Vec::new()).is_none());
+    let mut unverified = marked.clone();
+    unverified.object = None;
+    assert!(
+        crate::cleanup::FilesystemMark::from_indexed(source, &unverified, Vec::new()).is_none()
+    );
     let tree_request = crate::tui::tree::remote::DirectoryFetch {
         generation: 1,
         revision: first.page.watermark,

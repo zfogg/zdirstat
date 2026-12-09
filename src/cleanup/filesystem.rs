@@ -31,6 +31,34 @@ pub struct FilesystemMark {
 }
 
 impl FilesystemMark {
+    /// Capture a remotely indexed entry and its source root at one watermark.
+    /// A mark is evidence for later resolution, not authorization to execute.
+    pub fn from_indexed(root: &Entry, entry: &Entry, reasons: Vec<String>) -> Option<Self> {
+        if root.kind != EntryKind::Directory
+            || root.parent.is_some()
+            || root.object.is_none()
+            || entry.object.is_none()
+            || root.id == entry.id
+            || entry.path == root.path
+            || !entry.path.starts_with(&root.path)
+            || entry
+                .path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return None;
+        }
+        Some(Self {
+            root: root.path.clone(),
+            root_identity: root.object,
+            path: entry.path.clone(),
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+            reasons,
+        })
+    }
+
     pub fn from_snapshot(snapshot: &Snapshot, id: EntryId, reasons: Vec<String>) -> Option<Self> {
         let entry = snapshot.entry(id)?;
         if snapshot.archive().is_some() || entry.id == snapshot.root().id {
