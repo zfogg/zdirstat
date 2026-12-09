@@ -88,6 +88,12 @@ struct Workspace {
     local_file_root: Option<PathBuf>,
     reconcile: Option<Client>,
     selection: CleanupSelection,
+    // Only entry identities captured at the displayed watermark can be fed
+    // to ordered replay. Other marks stay visible but cannot enter review.
+    mark_evidence: HashMap<PathBuf, (Revision, crate::snapshot::Entry)>,
+    quarantined_marks: HashSet<PathBuf>,
+    quarantine_all_marks: bool,
+    interest_blocked: bool,
     flags_changed: bool,
     file_message: Option<String>,
     edit_refresh: Option<Job<EditRefresh>>,
@@ -559,6 +565,16 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        if self.interest_blocked {
+            self.file_message =
+                Some("Displayed identity evidence is unavailable; wait for refresh".into());
+            return Ok(());
+        }
+        if self.quarantine_all_marks || !self.quarantined_marks.is_empty() {
+            self.file_message =
+                Some("Marked paths have unresolved history; unmark them before review".into());
+            return Ok(());
+        }
         if self.type_pending.is_some() {
             self.file_message = Some("Wait for file types to refresh before review".into());
             return Ok(());
@@ -1367,6 +1383,9 @@ fn begin_untrusted_reset<R: FrameSource>(
 ) {
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
+        workspace.mark_evidence.clear();
+        workspace.quarantined_marks.clear();
+        workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
         workspace.page_history = super::PagedHistory::default();
         workspace.maps.clear();
         workspace.page_transition = None;
@@ -1437,6 +1456,150 @@ fn begin_untrusted_reset<R: FrameSource>(
     }
 }
 
+/// Capture only identities that were actually visible when marked, or whose
+/// post-images were delivered by ordered replay. Never recover an old mark by
+/// querying the latest index at its path.
+fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<'_, R>) {
+    let (Some(feed), Some(frame), Some(revision)) =
+        (&workspace.paged, &workspace.displayed_page, map.revision)
+    else {
+        return;
+    };
+    if frame.page.watermark != revision || workspace.gap_barrier.is_some() {
+        return;
+    }
+    let root = map.snapshot.root();
+    let marks = workspace.selection.filesystem();
+    if marks.is_empty() {
+        workspace.mark_evidence.clear();
+        workspace.quarantined_marks.clear();
+        workspace.quarantine_all_marks = false;
+    } else if marks.len() > super::paged_projection::MAX_TRACKED {
+        workspace.mark_evidence.clear();
+        workspace.quarantined_marks.clear();
+        workspace.quarantine_all_marks = true;
+    } else {
+        let paths: HashSet<_> = marks.iter().map(|mark| mark.path()).collect();
+        workspace
+            .mark_evidence
+            .retain(|path, _| paths.contains(path.as_path()));
+        workspace
+            .quarantined_marks
+            .retain(|path| paths.contains(path.as_path()));
+    }
+    let changes = &workspace.paged_view.identity_changes;
+    for mark in marks {
+        if workspace.quarantine_all_marks || workspace.quarantined_marks.contains(mark.path()) {
+            continue;
+        }
+        if let Some((old_revision, old)) = workspace.mark_evidence.get(mark.path()).cloned() {
+            if changes.iter().any(|change| {
+                change.id == old.id
+                    && (change.disappeared || change.replaced || change.moved || change.unresolved)
+            }) {
+                workspace.mark_evidence.remove(mark.path());
+                workspace
+                    .quarantined_marks
+                    .insert(mark.path().to_path_buf());
+            } else if old_revision != revision {
+                let current = workspace
+                    .paged_view
+                    .interest_evidence
+                    .as_ref()
+                    .filter(|(at, _)| *at == revision)
+                    .and_then(|(_, entries)| entries.iter().find(|entry| entry.id == old.id))
+                    .filter(|entry| entry.path == old.path && mark.matches(entry));
+                if let Some(entry) = current {
+                    workspace
+                        .mark_evidence
+                        .insert(mark.path().to_path_buf(), (revision, entry.clone()));
+                } else {
+                    workspace.mark_evidence.remove(mark.path());
+                    workspace
+                        .quarantined_marks
+                        .insert(mark.path().to_path_buf());
+                }
+            }
+        } else {
+            let entry = workspace
+                .flags_changed
+                .then(|| map.active_entry())
+                .flatten()
+                .filter(|entry| entry.path == mark.path() && mark.matches(entry))
+                .filter(|_| mark.indexed_evidence(root).is_some());
+            if let Some(entry) = entry {
+                workspace
+                    .mark_evidence
+                    .insert(mark.path().to_path_buf(), (revision, entry.clone()));
+            } else {
+                workspace
+                    .quarantined_marks
+                    .insert(mark.path().to_path_buf());
+            }
+        }
+        if workspace.mark_evidence.len() + workspace.quarantined_marks.len()
+            > super::paged_projection::MAX_TRACKED
+        {
+            workspace.mark_evidence.clear();
+            workspace.quarantined_marks.clear();
+            workspace.quarantine_all_marks = true;
+            break;
+        }
+    }
+    let mut entries: Vec<_> = workspace
+        .mark_evidence
+        .values()
+        .map(|(_, entry)| entry.clone())
+        .collect();
+    let valid_tree = match map.remote_tree.as_ref() {
+        Some(tree) if tree.revision() == revision => match tree.cursor_interests() {
+            Ok(cursor) => {
+                entries.extend(cursor);
+                true
+            }
+            Err(_) => false,
+        },
+        Some(_) => false,
+        None => true,
+    };
+    entries.sort_by_key(|entry| entry.id);
+    let consistent = entries
+        .windows(2)
+        .all(|pair| pair[0].id != pair[1].id || pair[0] == pair[1]);
+    entries.dedup_by_key(|entry| entry.id);
+    let unresolved = if workspace.quarantine_all_marks {
+        marks.len()
+    } else {
+        workspace.quarantined_marks.len()
+    };
+    if unresolved > 0 {
+        workspace.file_message = Some(format!(
+            "{unresolved} marked path(s) have unresolved history; unmark before review"
+        ));
+        if let Some(capture) = workspace.indexed_capture.take()
+            && let Some(worker) = &mut workspace.type_worker
+        {
+            worker.cancel_indexed_capture(capture.generation);
+        }
+        if let Some(modal) = &mut workspace.indexed_review {
+            modal.host.invalidate_scope(&mut modal.input);
+        }
+    } else if !valid_tree || !consistent {
+        workspace.file_message =
+            Some("Displayed identity evidence is unavailable; waiting for a safe refresh".into());
+    }
+    let valid = valid_tree && consistent;
+    workspace.interest_blocked = !valid;
+    let _ = feed.update_interest(
+        root.path.clone(),
+        revision,
+        frame.request.clone(),
+        entries,
+        unresolved + usize::from(!valid),
+        valid,
+    );
+}
+
 fn install_snapshot_limit_fallback<R: FrameSource>(
     workspace: &mut Workspace,
     app: &mut Option<MapApp<'_, R>>,
@@ -1464,6 +1627,25 @@ fn accept_paged_view<R: FrameSource>(
     {
         let token = (revision, next.transition_epoch);
         begin_untrusted_reset(workspace, app, live_state, token, dirty);
+        if let Some(feed) = &workspace.paged {
+            feed.acknowledge_identities(revision, next.transition_epoch);
+        }
+        workspace.paged_view = next;
+        return Ok(true);
+    }
+    if !next.identity_changes.is_empty()
+        && let Some(map) = app.as_mut()
+        && let Some(tree) = &mut map.remote_tree
+        && !tree.invalidate_identities(&next.identity_changes)
+        && let Some(revision) = next.transition_revision
+    {
+        begin_untrusted_reset(
+            workspace,
+            app,
+            live_state,
+            (revision, next.transition_epoch),
+            dirty,
+        );
         if let Some(feed) = &workspace.paged {
             feed.acknowledge_identities(revision, next.transition_epoch);
         }
@@ -2086,6 +2268,12 @@ fn event_loop_inner<R: FrameSource>(
             let next = feed.view.borrow_and_update().clone();
             if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
                 continue;
+            }
+        }
+        if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+            sync_paged_interests(workspace, map);
+            if let Some(feed) = &mut workspace.paged {
+                feed.poll_stage();
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)

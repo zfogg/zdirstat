@@ -914,6 +914,48 @@ mod paged_host_races {
     }
 
     #[test]
+    fn quarantined_mark_stays_visible_and_blocks_indexed_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("marked");
+        fs::write(&path, b"fixture").unwrap();
+        let source = Arc::new(
+            NativeSnapshotProvider
+                .scan(&root, None, |_| ControlFlow::Continue(()))
+                .unwrap(),
+        );
+        let entry = source.entries().find(|entry| entry.path == path).unwrap();
+        let mark = FilesystemMark::from_snapshot(&source, entry.id, vec!["original reason".into()])
+            .unwrap();
+        let mut map = app(source.clone());
+        let (feed, _, _) = PagedFeed::fixture(request(source.root().id));
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            ..Workspace::default()
+        };
+        workspace.selection.flag_filesystem(mark);
+        workspace.quarantined_marks.insert(path.clone());
+        workspace
+            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .unwrap();
+        assert!(workspace.indexed_capture.is_none());
+        assert!(workspace.review.is_none());
+        assert_eq!(workspace.selection.filesystem()[0].path(), path);
+        assert_eq!(
+            workspace.selection.filesystem()[0].reasons(),
+            &["original reason"]
+        );
+        assert!(
+            workspace
+                .file_message
+                .as_deref()
+                .unwrap()
+                .contains("unresolved history")
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
     fn indexed_review_shortcuts_keep_docker_out_and_general_review_keeps_both() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();

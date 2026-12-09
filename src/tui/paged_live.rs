@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use bincode::Options;
 use opentelemetry::trace::FutureExt;
@@ -19,6 +26,9 @@ use crate::{
 
 use super::{
     FrameError,
+    paged_interest::{
+        InterestFence, InterestSnapshot, StageReceiver, StageSender, StagedRevision, stage_channel,
+    },
     tree::{
         TreeSort,
         remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
@@ -50,6 +60,21 @@ pub(super) fn validate_paged_commit(
         return Err("Duplicate root delta in index revision");
     }
     Ok(())
+}
+
+fn stage_commit<'a>(
+    reducer: &'a mut super::paged_projection::PagedProjection,
+    commit: &crate::index::Commit,
+) -> io::Result<super::paged_projection::ProjectionTransaction<'a>> {
+    let mut transaction = reducer.begin(commit.revision)?;
+    for root in &commit.roots {
+        transaction.begin_root(&root.root)?;
+        for change in &root.entries {
+            transaction.push(change)?;
+        }
+        transaction.end_root()?;
+    }
+    Ok(transaction)
 }
 
 /// Apply a complete semantic revision atomically. Empty progress pages do not
@@ -134,6 +159,9 @@ async fn apply_semantic_revision(
     stream: &mut Subscription,
     reducer: &mut super::paged_projection::PagedProjection,
     revision: Revision,
+    staged: StagedRevision,
+    stages: &StageSender,
+    fence: &InterestFence,
 ) -> Result<(), (bool, String)> {
     use crate::index::SemanticEvent;
     let invalid = |message: &str| (false, message.to_owned());
@@ -254,6 +282,9 @@ async fn apply_semantic_revision(
         if ended {
             if page.next.is_some() {
                 return Err(invalid("Semantic revision ended before final page"));
+            }
+            if !stages.approve(staged, fence).await {
+                return Err((true, "Displayed interests changed during replay".into()));
             }
             return transaction
                 .finish()
@@ -876,6 +907,9 @@ pub(super) struct PagedView {
     pub transition_revision: Option<Revision>,
     pub transition_epoch: u64,
     pub identity_changes: Vec<super::paged_projection::IdentityChange>,
+    /// Exact post-images of interests after ordered application, never a
+    /// latest-only lookup. The terminal only consumes these at this revision.
+    pub interest_evidence: Option<(Revision, Vec<crate::snapshot::Entry>)>,
     pub connected: bool,
     pub refreshing: bool,
     pub problem: Option<String>,
@@ -921,10 +955,25 @@ fn projection_reducer(
     )
 }
 
+fn remember_baseline(baselines: &mut VecDeque<Arc<PagedSnapshot>>, frame: Arc<PagedSnapshot>) {
+    baselines.retain(|old| {
+        old.page.watermark != frame.page.watermark
+            || old.snapshot.root().path != frame.snapshot.root().path
+            || old.request != frame.request
+    });
+    baselines.push_back(frame);
+    while baselines.len() > 16 {
+        baselines.pop_front();
+    }
+}
+
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     request: watch::Sender<DirectoryRequest>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
+    interest: watch::Sender<Option<InterestSnapshot>>,
+    fence: InterestFence,
+    stages: StageReceiver,
     stop: Option<watch::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -940,12 +989,17 @@ impl PagedFeed {
     ) {
         let (request, requests) = watch::channel(request);
         let (identity_ack, _) = watch::channel(None);
+        let (interest, _) = watch::channel(None);
+        let (_, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
         (
             Self {
                 view,
                 request,
                 identity_ack,
+                interest,
+                fence: InterestFence::default(),
+                stages,
                 stop: None,
                 worker: None,
             },
@@ -971,6 +1025,10 @@ impl PagedFeed {
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
         let (identity_ack, acknowledgements) = watch::channel(None);
+        let (interest, interests) = watch::channel(None);
+        let fence = InterestFence::default();
+        let worker_fence = fence.clone();
+        let (stage_sender, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
         let (stop, mut stopped) = watch::channel(());
         let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -983,7 +1041,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, updates, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, worker_fence, stage_sender, updates, canonical, interval) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -994,6 +1052,9 @@ impl PagedFeed {
             view,
             request,
             identity_ack,
+            interest,
+            fence,
+            stages,
             stop: Some(stop),
             worker: Some(worker),
         })
@@ -1022,6 +1083,53 @@ impl PagedFeed {
         self.identity_ack.send_replace(Some((revision, epoch)));
     }
 
+    /// Publish exactly what the terminal currently displays. Changing any
+    /// interest immediately cancels an older worker proposal.
+    pub fn update_interest(
+        &self,
+        source: PathBuf,
+        displayed: Revision,
+        page: DirectoryRequest,
+        entries: Vec<crate::snapshot::Entry>,
+        unresolved_marks: usize,
+        unresolved_quarantined: bool,
+    ) -> bool {
+        if self.interest.borrow().as_ref().is_some_and(|old| {
+            old.source == source
+                && old.displayed == displayed
+                && old.page == page
+                && old.entries == entries
+                && old.unresolved_marks == unresolved_marks
+                && old.unresolved_quarantined == unresolved_quarantined
+        }) {
+            return true;
+        }
+        let Some(token) = self.fence.advance() else {
+            return false;
+        };
+        self.interest.send_replace(Some(InterestSnapshot {
+            source,
+            displayed,
+            page,
+            token,
+            entries,
+            unresolved_marks,
+            unresolved_quarantined,
+        }));
+        true
+    }
+
+    pub fn poll_stage(&mut self) -> bool {
+        self.interest
+            .borrow()
+            .as_ref()
+            .is_some_and(|snapshot| self.stages.resolve_next(snapshot, &self.fence))
+    }
+    #[cfg(test)]
+    pub fn stage_pending(&self) -> bool {
+        self.stages.pending()
+    }
+
     #[cfg(test)]
     pub(super) fn acknowledged_identities(&self) -> Option<(Revision, u64)> {
         *self.identity_ack.borrow()
@@ -1041,6 +1149,9 @@ pub(super) async fn follow(
     client: Client,
     mut requests: watch::Receiver<DirectoryRequest>,
     mut acknowledgements: watch::Receiver<Option<(Revision, u64)>>,
+    mut interests: watch::Receiver<Option<InterestSnapshot>>,
+    fence: InterestFence,
+    stages: StageSender,
     updates: watch::Sender<PagedView>,
     canonical: Option<PathBuf>,
     interval: Duration,
@@ -1049,7 +1160,14 @@ pub(super) async fn follow(
     let mut next_load = time::Instant::now();
     let mut canonical_alias = None::<(PathBuf, PathBuf)>;
     let mut admitted_root = None::<PathBuf>;
-    let mut retained = None::<(super::paged_projection::PagedProjection, Revision, PathBuf)>;
+    let mut retained = None::<(
+        super::paged_projection::PagedProjection,
+        Revision,
+        PathBuf,
+        DirectoryRequest,
+    )>;
+    let mut baselines = VecDeque::<Arc<PagedSnapshot>>::new();
+    let mut reducer_interest = None::<InterestSnapshot>;
     let mut replay_failures = 0u8;
     loop {
         let mut request = requests.borrow_and_update().clone();
@@ -1104,40 +1222,104 @@ pub(super) async fn follow(
                 continue;
             }
         };
-        let (mut reducer, revision, mut refresh_root) = if let Some(saved) = saved {
-            saved
-        } else {
-            let frame = frame.expect("initial frame");
-            let revision = frame.page.watermark;
-            let refresh_root = frame.snapshot.root().path.clone();
-            let reducer = match projection_reducer(&frame) {
-                Ok(reducer) => reducer,
+        let (mut reducer, mut revision, mut refresh_root, mut baseline_request) =
+            if let Some(saved) = saved {
+                saved
+            } else {
+                let frame = frame.expect("initial frame");
+                let revision = frame.page.watermark;
+                let refresh_root = frame.snapshot.root().path.clone();
+                let reducer = match projection_reducer(&frame) {
+                    Ok(reducer) => reducer,
+                    Err(error) => {
+                        view.problem = Some(format!(
+                            "Could not initialize paged revision state: {error}"
+                        ));
+                        view.connected = false;
+                        updates.send_replace(view.clone());
+                        time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                };
+                let baseline_request = frame.request.clone();
+                remember_baseline(&mut baselines, frame.clone());
+                view.frame = Some(frame);
+                view.observed = Some(revision);
+                view.connected = false;
+                view.refreshing = true;
+                view.problem = None;
+                updates.send_replace(view.clone());
+                next_load = time::Instant::now() + interval;
+                (reducer, revision, refresh_root, baseline_request)
+            };
+        // The terminal is the authority on what is actually displayed. Do not
+        // consume a revision until it has supplied identity evidence for that
+        // frame. In particular, a newer worker page cannot supply evidence for
+        // an older cursor.
+        let interest = loop {
+            let current = interests.borrow_and_update().clone();
+            if let Some(current) = current
+                && fence.current(current.token)
+                && (current.unresolved_marks == 0 || current.unresolved_quarantined)
+                && baselines.iter().any(|frame| {
+                    current.source == frame.snapshot.root().path
+                        && current.displayed == frame.page.watermark
+                        && current.page == frame.request
+                })
+            {
+                break current;
+            }
+            tokio::select! {
+                changed = interests.changed() => if changed.is_err() { return; },
+                changed = requests.changed() => if changed.is_err() { return; },
+            }
+        };
+        if reducer_interest.as_ref() != Some(&interest) {
+            let frame = baselines
+                .iter()
+                .find(|frame| {
+                    interest.source == frame.snapshot.root().path
+                        && interest.displayed == frame.page.watermark
+                        && interest.page == frame.request
+                })
+                .expect("matched baseline");
+            reducer = match projection_reducer(frame) {
+                Ok(next) => next,
                 Err(error) => {
-                    view.problem = Some(format!(
-                        "Could not initialize paged revision state: {error}"
-                    ));
+                    view.problem = Some(format!("Cannot replay displayed identities: {error}"));
                     view.connected = false;
                     updates.send_replace(view.clone());
-                    time::sleep(Duration::from_millis(500)).await;
+                    if interests.changed().await.is_err() {
+                        return;
+                    }
                     continue;
                 }
             };
-            view.frame = Some(frame);
-            view.observed = Some(revision);
+            revision = interest.displayed;
+            refresh_root = interest.source.clone();
+            baseline_request = interest.page.clone();
+        }
+        if reducer_interest.as_ref() != Some(&interest)
+            && let Err(error) =
+                reducer.replace_identity_interests(revision, interest.entries.clone())
+        {
+            view.problem = Some(format!("Cannot track displayed identities: {error}"));
             view.connected = false;
-            view.refreshing = true;
-            view.problem = None;
             updates.send_replace(view.clone());
-            next_load = time::Instant::now() + interval;
-            (reducer, revision, refresh_root)
-        };
+            retained = Some((reducer, revision, refresh_root, baseline_request));
+            if interests.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        reducer_interest = Some(interest.clone());
         let mut stream = match client.subscribe_semantic(revision).await {
             Ok(stream) => stream,
             Err(error) => {
                 view.connected = false;
                 view.problem = Some(error.to_string());
                 updates.send_replace(view.clone());
-                retained = Some((reducer, revision, refresh_root));
+                retained = Some((reducer, revision, refresh_root, baseline_request));
                 time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
@@ -1163,8 +1345,15 @@ pub(super) async fn follow(
         let mut loading = None::<tokio::task::JoinHandle<Result<PagedSnapshot, FrameError>>>;
         let mut future_frame = None::<PagedSnapshot>;
         let mut reconnect_after_frame = false;
+        let mut restart_after_frame = false;
+        let mut replay_interests = false;
         loop {
             let event = tokio::select! {
+                changed = interests.changed() => {
+                    if changed.is_err() { return; }
+                    replay_interests = true;
+                    break;
+                }
                 changed = acknowledgements.changed() => {
                     if changed.is_err() { return; }
                     let acknowledged = *acknowledgements.borrow_and_update();
@@ -1175,7 +1364,7 @@ pub(super) async fn follow(
                         if let Some(frame) = future_frame.take() {
                             if frame.page.watermark == observed {
                                 match projection_reducer(&frame) {
-                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = None; baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = true; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if frame.page.watermark.0 > observed.0 {
@@ -1184,7 +1373,7 @@ pub(super) async fn follow(
                         }
                         update_catchup(&mut view, observed, replay_to, admitted);
                         updates.send_replace(view.clone());
-                        if reconnect_after_frame { admitted_root = None; break; }
+                        if restart_after_frame { if reconnect_after_frame { admitted_root = None; } break; }
                     }
                     continue;
                 }
@@ -1230,7 +1419,7 @@ pub(super) async fn follow(
                             view.problem = None;
                             if displayed == observed && view.identity_changes.is_empty() {
                                 match projection_reducer(&frame) {
-                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; view.frame = Some(Arc::new(frame)); dirty = false; }
+                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = None; baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = true; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if displayed == observed {
@@ -1260,7 +1449,7 @@ pub(super) async fn follow(
                         }
                     }
                     updates.send_replace(view.clone());
-                    if reconnect_after_frame { admitted_root = None; break; }
+                    if restart_after_frame { if reconnect_after_frame { admitted_root = None; } break; }
                     continue;
                 }
                 event = stream.recv_deferred() => event,
@@ -1280,31 +1469,50 @@ pub(super) async fn follow(
                     updates.send_replace(view.clone());
                 }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
+                    let staged = StagedRevision {
+                        source: interest.source.clone(),
+                        displayed: interest.displayed,
+                        revision: match &event {
+                            StreamEvent::Commit { commit } => commit.revision,
+                            StreamEvent::CommitPaged { revision } => *revision,
+                            _ => unreachable!(),
+                        },
+                        token: interest.token,
+                    };
                     let (revision, applied) = match event {
                         StreamEvent::Commit { commit } => {
                             let revision = commit.revision;
-                            let applied = validate_paged_commit(observed, &refresh_root, &commit)
-                                .map_err(|error| (false, error.to_owned()))
-                                .and_then(|()| {
-                                    (|| -> io::Result<()> {
-                                        let mut transaction = reducer.begin(revision)?;
-                                        for root in &commit.roots {
-                                            transaction.begin_root(&root.root)?;
-                                            for change in &root.entries {
-                                                transaction.push(change)?;
+                            let applied =
+                                match validate_paged_commit(observed, &refresh_root, &commit) {
+                                    Err(error) => Err((false, error.to_owned())),
+                                    Ok(()) => {
+                                        let staged_result = stage_commit(&mut reducer, &commit);
+                                        match staged_result {
+                                            Err(error) => Err((false, error.to_string())),
+                                            Ok(transaction)
+                                                if stages.approve(staged, &fence).await =>
+                                            {
+                                                transaction
+                                                    .finish()
+                                                    .map_err(|error| (false, error.to_string()))
                                             }
-                                            transaction.end_root()?;
+                                            Ok(_) => Err((
+                                                true,
+                                                "Displayed interests changed during replay".into(),
+                                            )),
                                         }
-                                        transaction.finish()
-                                    })()
-                                    .map_err(|error| (false, error.to_string()))
-                                });
+                                    }
+                                };
                             (revision, applied)
                         }
                         StreamEvent::CommitPaged { revision } => {
                             let applied = if observed.0.checked_add(1) == Some(revision.0) {
                                 tokio::select! {
-                                    result = apply_semantic_revision(&client, &mut stream, &mut reducer, revision) => result,
+                                    result = apply_semantic_revision(&client, &mut stream, &mut reducer, revision, staged, &stages, &fence) => result,
+                                    changed = interests.changed() => {
+                                        if changed.is_err() { return; }
+                                        Err((true, "Displayed interests changed during replay".into()))
+                                    }
                                     changed = requests.changed() => {
                                         if changed.is_err() { return; }
                                         Err((true, "Navigation changed during replay".into()))
@@ -1318,6 +1526,10 @@ pub(super) async fn follow(
                         _ => unreachable!(),
                     };
                     if let Err((retryable, error)) = applied {
+                        if error == "Displayed interests changed during replay" {
+                            replay_interests = true;
+                            break;
+                        }
                         admitted_root = None;
                         view.connected = false;
                         view.refreshing = true;
@@ -1332,6 +1544,14 @@ pub(super) async fn follow(
                     replay_failures = 0;
                     observed = revision;
                     view.observed = Some(observed);
+                    view.interest_evidence = Some((
+                        observed,
+                        interest
+                            .entries
+                            .iter()
+                            .filter_map(|entry| reducer.identity_entry(entry.id).cloned())
+                            .collect(),
+                    ));
                     for change in reducer.identity_changes() {
                         if let Some(existing) = view
                             .identity_changes
@@ -1367,7 +1587,12 @@ pub(super) async fn follow(
                                     reconnect_after_frame = root != refresh_root;
                                     refresh_root = root;
                                     reducer = next;
-                                    view.frame = Some(Arc::new(frame));
+                                    reducer_interest = None;
+                                    baseline_request = frame.request.clone();
+                                    let frame = Arc::new(frame);
+                                    remember_baseline(&mut baselines, frame.clone());
+                                    view.frame = Some(frame);
+                                    restart_after_frame = true;
                                 }
                                 Err(error) => {
                                     view.problem = Some(error.to_string());
@@ -1383,8 +1608,10 @@ pub(super) async fn follow(
                         .is_none_or(|frame| frame.page.watermark.0 < observed.0);
                     update_catchup(&mut view, observed, replay_to, admitted);
                     updates.send_replace(view.clone());
-                    if reconnect_after_frame {
-                        admitted_root = None;
+                    if restart_after_frame {
+                        if reconnect_after_frame {
+                            admitted_root = None;
+                        }
                         break;
                     }
                 }
@@ -1404,6 +1631,23 @@ pub(super) async fn follow(
         }
         if let Some(task) = loading {
             task.abort();
+        }
+        if replay_interests {
+            let current = interests.borrow_and_update().clone();
+            if let Some(current) = current
+                && let Some(frame) = baselines.iter().find(|frame| {
+                    current.source == frame.snapshot.root().path
+                        && current.displayed == frame.page.watermark
+                        && current.page == frame.request
+                })
+                && let Ok(next) = projection_reducer(frame)
+            {
+                retained = Some((next, current.displayed, current.source, current.page));
+                reducer_interest = None;
+                continue;
+            }
+            // Without the displayed baseline there is no safe identity replay.
+            resnapshot_required = true;
         }
         if resnapshot_required {
             view.connected = false;
@@ -1444,7 +1688,7 @@ pub(super) async fn follow(
             view.transition_revision = None;
             continue;
         }
-        retained = Some((reducer, observed, refresh_root));
+        retained = Some((reducer, observed, refresh_root, baseline_request));
     }
 }
 

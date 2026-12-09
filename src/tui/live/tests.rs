@@ -57,6 +57,178 @@ fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
 }
 
 #[tokio::test]
+async fn paged_worker_replays_changed_interest_before_acknowledging() {
+    let (_temp, root, db, snapshot) = indexed_tree();
+    let read = db.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    let file = read
+        .by_path(&root, &root.join("branch/file"))
+        .unwrap()
+        .unwrap();
+    drop(read);
+    let removed = file.entry.id;
+    let update = serde_json::to_string(&StreamEvent::Commit {
+        commit: commit(&root, 2, vec![EntryDelta::Remove(removed)]),
+    })
+    .unwrap();
+    let (trace, mut events) = mpsc::unbounded_channel::<String>();
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let root_entry = root_entry.clone();
+                let branch = branch.clone();
+                let reference_at = snapshot.times().reference_at;
+                move || {
+                    let root_entry = root_entry.clone();
+                    let branch = branch.clone();
+                    async move {
+                        Json(crate::api::DirectoryPage {
+                            watermark: Revision(1),
+                            reference_at,
+                            directory: root_entry,
+                            children: vec![branch],
+                            next: None,
+                            previous: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post({
+                let root_entry = root_entry.clone();
+                move || {
+                    let root_entry = root_entry.clone();
+                    async move {
+                        Json(crate::api::QueryResult {
+                            watermark: Revision(1),
+                            entries: vec![root_entry],
+                            next: None,
+                        })
+                    }
+                }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route(
+            "/v1/stream",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| {
+                    let trace = trace.clone();
+                    let update = update.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let after = params["after"].clone();
+                            trace.send(format!("after={after}")).unwrap();
+                            socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&StreamEvent::Ready {
+                                        watermark: Revision(2),
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            if after == "1" {
+                                socket.send(Message::Text(update.into())).await.unwrap();
+                            }
+                            if let Some(Ok(Message::Text(message))) = socket.recv().await {
+                                let _ = trace.send(format!("ack={message}"));
+                            }
+                        })
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        request,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let frame = time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    feed.update_interest(
+        root.clone(),
+        Revision(1),
+        frame.request.clone(),
+        Vec::new(),
+        0,
+        true,
+    );
+    assert_eq!(
+        time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
+        "after=1"
+    );
+    time::timeout(WAIT, async {
+        while !feed.stage_pending() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This focus is outside the map page. The unapproved first transaction
+    // must be discarded, then replayed with the new pinned evidence.
+    feed.update_interest(
+        root,
+        Revision(1),
+        frame.request.clone(),
+        vec![file.entry],
+        0,
+        true,
+    );
+    assert_eq!(
+        time::timeout(WAIT, events.recv()).await.unwrap().unwrap(),
+        "after=1"
+    );
+    time::timeout(WAIT, async {
+        loop {
+            feed.poll_stage();
+            if feed
+                .view
+                .borrow()
+                .identity_changes
+                .iter()
+                .any(|change| change.id == removed && change.disappeared)
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let acknowledged = time::timeout(WAIT, events.recv()).await.unwrap().unwrap();
+    assert!(acknowledged.starts_with("ack="), "{acknowledged}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
