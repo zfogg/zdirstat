@@ -3857,7 +3857,7 @@ where
                             directory: std::env::temp_dir(),
                             client: client.clone(),
                             scopes,
-                            local: false,
+                            authorized_local_roots: Vec::new(),
                             docker: super::cleanup_review::MixedDockerInput::Owned(pending.docker),
                             expected_docker,
                             engine: crate::docker::DockerEngine::default(),
