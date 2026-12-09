@@ -73,6 +73,62 @@ pub(super) struct TypeReplayFence {
     transition_epoch: u64,
 }
 
+/// A cheap, read-only view of a dedicated proof feed. The feed owner must
+/// remain alive for this monitor to be meaningful.
+#[derive(Clone)]
+pub(super) struct TypeReplayMonitor {
+    view: tokio::sync::watch::Receiver<crate::tui::paged_live::PagedView>,
+    interest: InterestSnapshot,
+    fence: InterestFence,
+    transition_epoch: u64,
+    target: Revision,
+}
+
+impl TypeReplayMonitor {
+    pub fn valid(&self) -> bool {
+        let view = self.view.borrow();
+        self.view.has_changed().is_ok()
+            && self.fence.current(self.interest.token)
+            && view.connected
+            && !view.refreshing
+            && view.problem.is_none()
+            && view.transition_epoch == self.transition_epoch
+            && view.transition_revision.is_none()
+            && view.identity_changes.is_empty()
+            && view.observed == Some(self.target)
+            && view.interest_ready == Some(self.interest.token)
+            && view.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == self.target
+                    && frame.request == self.interest.page
+                    && frame.snapshot.root().path == self.interest.source
+            })
+            && (self.target == self.interest.displayed
+                || view
+                    .interest_evidence
+                    .as_ref()
+                    .is_some_and(|(revision, _)| *revision == self.target))
+    }
+}
+
+impl TypeReplayFence {
+    /// Construct only from the same feed instance that supplied the receipt.
+    pub fn monitor(&self, feed: &PagedFeed, target: Revision) -> io::Result<TypeReplayMonitor> {
+        let (interest, fence) = feed
+            .proof_interest()
+            .ok_or_else(|| io::Error::other("type proof interest is unavailable"))?;
+        if interest != self.interest || !fence.same_instance(&self.feed_fence) {
+            return Err(io::Error::other("type proof feed changed"));
+        }
+        Ok(TypeReplayMonitor {
+            view: feed.view.clone(),
+            interest,
+            fence,
+            transition_epoch: self.transition_epoch,
+            target,
+        })
+    }
+}
+
 fn same_identity(old: &Entry, new: &Entry) -> bool {
     old.id == new.id
         && old.path == new.path
@@ -838,6 +894,14 @@ mod tests {
         );
         updates.send_replace(latest.clone());
         store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
+        let monitor = receipt.monitor(&feed, Revision(4)).unwrap();
+        assert!(monitor.valid());
+        let mut disconnected = latest.clone();
+        disconnected.connected = false;
+        updates.send_replace(disconnected);
+        assert!(!monitor.valid());
+        updates.send_replace(latest.clone());
+        assert!(monitor.valid());
         assert_eq!(store.verified(Revision(4)).unwrap().len(), 1);
 
         let mut store = TypeScopeEvidence::default();

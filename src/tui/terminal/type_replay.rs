@@ -73,6 +73,17 @@ impl TypeReplay {
         })
     }
 
+    /// Monitors are useful only while this coordinator continues to own and
+    /// service the feeds. The future host lease must keep it alive.
+    pub(super) fn monitors(
+        &self,
+    ) -> io::Result<Vec<crate::tui::types_evidence::TypeReplayMonitor>> {
+        self.feeds
+            .iter()
+            .map(|item| item.receipt.monitor(&item.feed, self.target))
+            .collect()
+    }
+
     pub(super) fn poll(&mut self) -> io::Result<Option<Vec<VerifiedTypeScope>>> {
         if Instant::now() >= self.deadline {
             return Err(io::Error::other("type proof timed out"));
@@ -358,11 +369,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(scopes.len(), 2);
+        let monitors = proof.monitors().unwrap();
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors.iter().all(|monitor| monitor.valid()));
         let captured = capture_scopes(&client, scopes, temp.path(), &cancelled)
             .await
             .unwrap();
         assert_eq!(captured.len(), 2);
         assert!(captured.iter().all(|scope| scope.marks.len() == 1));
+        drop(proof);
+        assert!(monitors.iter().all(|monitor| !monitor.valid()));
         // A replacement with the same path/key cannot overwrite the old
         // mark's evidence, even if the new scope is visible at a newer index.
         let old_revisions = marks.revisions();
@@ -407,7 +423,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 match invalidated.poll() {
-                    Err(_) => break,
+                    Err(error) => {
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("type replay continuity is unresolved"),
+                            "unexpected replay failure: {error}"
+                        );
+                        break;
+                    }
                     Ok(Some(_)) => panic!("replaced scope was accepted"),
                     Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
                 }
@@ -416,9 +440,13 @@ mod tests {
         .await
         .expect("replacement must be detected");
         assert_eq!(marks.revisions(), old_revisions);
+        let only_bin = BTreeSet::from([TypeKey::Extension("bin".into())]);
+        marks
+            .update(&root, &browse.path, &both, &only_bin, None, browse.id)
+            .unwrap();
+        assert_eq!(marks.revisions().len(), 1);
         drop(invalidated);
         drop(replacement_feed);
-        drop(proof);
         drop(first_feed);
         drop(second_feed);
         server.abort();
