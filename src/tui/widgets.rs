@@ -58,6 +58,7 @@ pub struct MapApp<'a, R> {
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
     pub(super) flags: HashSet<EntryId>,
+    pub(super) flags_dirty: bool,
 }
 
 pub(super) enum MapSnapshot<'a> {
@@ -143,6 +144,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             revision: None,
             types_dirty: true,
             flags: HashSet::new(),
+            flags_dirty: true,
         }
     }
 
@@ -160,9 +162,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.detail_cache = None;
         self.reconcile_group = matches!(self.state.selection(), Some(TileId::Group(_)));
         self.types_dirty = true;
-        if old_root != self.state.root() {
-            self.drag = None;
-        }
+        self.flags_dirty = true;
+        self.reconcile_pointer(old_root != self.state.root());
         if let Some(list) = &mut self.list {
             if list.title == "Entries" {
                 list.entries = self
@@ -207,6 +208,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.groups.clear();
         self.tree = TreeHost::default();
         self.types_dirty = true;
+        self.flags_dirty = true;
         self.list = None;
         self.overlay = None;
         self.reconcile_group = true;
@@ -236,11 +238,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     pub(super) fn prepare_types(&mut self) {
         let root = self.state.root();
         if !self.types_dirty
-            && self
-                .types
-                .as_ref()
-                .is_some_and(|types| types.index().scope().root == root)
+            && let Some(types) = &mut self.types
+            && types.index().scope().root == root
         {
+            types.set_revision(self.revision);
             return;
         }
         let Some(index) =
@@ -542,7 +543,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
-                let marked = |id| self.tree.marks.contains(&id) || self.flags.contains(&id);
+                let marked = |id| self.tree.marked_ids.contains(&id) || self.flags.contains(&id);
                 let highlighted = |id| {
                     self.panels.focus() == Pane::Types
                         && self
@@ -786,6 +787,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if context == Context::Entries {
             return format!("{} Open | {close} | {help}", key(Action::Activate));
+        }
+        if context == Context::Types {
+            return format!(
+                "{} Mark | {} Review | {} Search | {help}",
+                key(Action::ToggleMark),
+                key(Action::ReviewCleanup),
+                key(Action::Filter)
+            );
         }
         if context == Context::Tree {
             return format!(

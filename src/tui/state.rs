@@ -108,50 +108,60 @@ impl MapState {
     }
 
     pub(super) fn reconcile(&mut self, before: &Snapshot, after: &Snapshot) {
+        let remap = |id| {
+            let old = before.entry(id)?;
+            if let Some(entry) = after.entry(id).filter(|entry| {
+                entry.kind == old.kind
+                    && (entry.path == old.path
+                        || old.object.is_some() && entry.object == old.object)
+            }) {
+                return Some(entry);
+            }
+            // A replacement index can assign a different ID to the same native path.
+            let relative = old.path.strip_prefix(&after.root().path).ok()?;
+            let mut current = after.root();
+            for component in relative.components() {
+                current = after
+                    .children(current.id)
+                    .find(|child| child.path.file_name() == Some(component.as_os_str()))?;
+            }
+            (current.kind == old.kind).then_some(current)
+        };
         let mut root = Some(self.root);
         self.root = loop {
             let Some(id) = root else {
                 break after.root().id;
             };
-            if after
-                .entry(id)
-                .is_some_and(|entry| entry.kind == EntryKind::Directory)
-            {
-                break id;
+            if let Some(directory) = remap(id).filter(|entry| entry.kind == EntryKind::Directory) {
+                break directory.id;
             }
             root = before.entry(id).and_then(|entry| entry.parent);
         };
-        self.views.retain(|id, view| {
-            let Some(directory) = after
-                .entry(*id)
-                .filter(|entry| entry.kind == EntryKind::Directory)
-            else {
-                return false;
-            };
-            if let Some(TileId::Entry(selected)) = view.selected {
-                view.selected =
-                    std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
-                        .find(|candidate| {
-                            after.entry(*candidate).is_some_and(|entry| {
-                                entry.id != *id && entry.path.starts_with(&directory.path)
+        self.views = std::mem::take(&mut self.views)
+            .into_iter()
+            .filter_map(|(id, mut view)| {
+                let directory = remap(id).filter(|entry| entry.kind == EntryKind::Directory)?;
+                if let Some(TileId::Entry(selected)) = view.selected {
+                    view.selected =
+                        std::iter::successors(Some(selected), |id| before.entry(*id)?.parent)
+                            .filter_map(remap)
+                            .find(|entry| {
+                                entry.id != directory.id && entry.path.starts_with(&directory.path)
                             })
-                        })
-                        .or_else(|| {
-                            let children = after.children(*id);
-                            if let Some(old) = before.entry(selected) {
-                                children
-                                    .min_by_key(|entry| (entry.path < old.path, &entry.path))
-                                    .map(|entry| entry.id)
-                            } else {
-                                children
-                                    .min_by_key(|entry| &entry.path)
-                                    .map(|entry| entry.id)
-                            }
-                        })
-                        .map(TileId::Entry);
-            }
-            true
-        });
+                            .or_else(|| {
+                                let children = after.children(directory.id);
+                                if let Some(old) = before.entry(selected) {
+                                    children
+                                        .min_by_key(|entry| (entry.path < old.path, &entry.path))
+                                } else {
+                                    children.min_by_key(|entry| &entry.path)
+                                }
+                            })
+                            .map(|entry| TileId::Entry(entry.id));
+                }
+                Some((directory.id, view))
+            })
+            .collect();
         self.views.entry(self.root).or_default();
     }
 

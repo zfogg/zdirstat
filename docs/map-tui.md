@@ -1,4 +1,4 @@
-# Read-only disk map
+# Terminal disk map
 
 Details appear beside the map in a wide pane and below it in a split pane. A smaller pane keeps the root and active path visible. **d** opens scrollable details and **e** lists entries, including paths with no measurable area. **F4** opens Config when launch settings are available.
 
@@ -20,7 +20,15 @@ Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **g
 
 An aggregate opens an entry list. Backspace closes file details, then returns from the list to the map with the file still selected. Breadcrumbs also work from details. The map remembers each directory's selection and viewport. Visible selections have a `>` marker in every theme. Offscreen selections retain their path and details.
 
-Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand, with at least 33 ms between frame starts. It processes input in order and waits for input while idle.
+Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand at up to 60 FPS by default. Use `--fps FPS` to change the draw ceiling.
+
+## Indexed sessions
+
+Run `zdirstat --indexed --tui [PATH]` to open a committed snapshot from the daemon and request catch-up. The status line reports the displayed revision, first scan, refreshing, partial scan, or stale and disconnected data. While disconnected the map retains the last displayed snapshot and reconnects from the last successfully applied revision. A stream gap triggers a fresh snapshot. Each batch applies in order, including updates received with help, Config, or cleanup review open. The FPS ceiling affects drawing independently of daemon commits and WebSocket publication.
+
+Press **/** to open search for the indexed root. Press **Enter** on a result to return to the map at that path. Scope, filters, pagination, and map viewport remain available when you return. Press **F5** for cleanup candidates, **F6** within candidates to switch filesystem and Docker inventory, **F7** for volumes, and **F4** for Config.
+
+**Space** flags paths from the map, tree, search, and candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem reviews are previews. Open a local scan of the same directory to execute local filesystem cleanup. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed. Docker removal uses the selected Docker context and the permanent confirmation phrase.
 
 ## Filesystem tree
 
@@ -31,6 +39,8 @@ Use **Enter** to toggle a directory, **Left/Right** to collapse or expand and na
 The tree shows recursive bytes in the map's active metric, with `+` marking an incomplete total. **d** shows both byte metrics, coverage, and the directory's own modification and creation timestamps at any width. **Space** toggles a path mark independently of the cursor. The tree uses `>` for the cursor and `*` for marks.
 
 **Delete** or Vim **D** opens a cleanup preview for the marked paths with Trash selected. The preview lists the exact targets, coverage, estimates, and reviewed descendants. **Esc** cancels, and **Enter** opens confirmation. Select **p** to review permanent deletion and confirm with `DELETE PERMANENTLY`. A local scan refreshes after an attempted operation and the result for each target stays visible. Marks for paths whose identity has changed appear as blocked in review. Indexed snapshots can preview marks, and archive members are read-only.
+
+Press **F3** to show file types. With both panels visible, the tree and types share the upper area, and the map stays below them. On narrow terminals the active upper panel uses the full width. **Space** on a type marks its current cohort. The review resolves those marks and the tree's explicit marks to exact paths in the displayed snapshot.
 
 ## Development fixture
 
@@ -56,4 +66,4 @@ Use `--age birth` to start the TUI with birth-time texture or to select it for s
 
 `zdirstat --tui [PATH]` opens a local snapshot without a daemon. Omit the path to open the working directory. Add `--no-mouse` for keyboard-only input. Invalid roots and foreground permission denials fail before the terminal session opens. [Integration #27](https://github.com/zfogg/zdirstat/issues/27)
 
-The backend spike tracks the supported terminal matrix and terminal reply handling. Live revisions have a separate implementation lane. [Terminal spike #22](https://github.com/zfogg/zdirstat/issues/22) [Live sessions #14](https://github.com/zfogg/zdirstat/issues/14)
+The backend spike tracks the supported terminal matrix and terminal reply handling. [Terminal spike #22](https://github.com/zfogg/zdirstat/issues/22)

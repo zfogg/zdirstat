@@ -22,7 +22,7 @@ use super::{
     cleanup::{Candidates, Review, flagged_ids, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
-    input::{Action, Context, Input},
+    input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
     search::SearchPane,
     volumes::VolumeView,
@@ -50,6 +50,7 @@ struct Workspace {
     local: bool,
     reconcile: Option<Client>,
     selection: CleanupSelection,
+    flags_changed: bool,
     candidates: Option<Candidates>,
     candidates_open: bool,
     volume_open: bool,
@@ -371,6 +372,7 @@ fn event_loop<R: FrameSource>(
     let mut live_state = LiveView::default();
     let mut waiting_input = Input::new(vim);
     waiting_input.set_config_available(configuration.is_some());
+    let mut waiting_help = ShortcutHelp::default();
     let size = terminal.size()?;
     let mut area = Rect::new(0, 0, size.width, size.height);
     let mut aspect = cell_aspect(area.width, area.height);
@@ -379,6 +381,9 @@ fn event_loop<R: FrameSource>(
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     loop {
+        if let Some(map) = &mut app {
+            dirty |= map.poll_tree_cleanup();
+        }
         if let Some(feed) = workspace
             .as_mut()
             .and_then(|workspace| workspace.feed.as_mut())
@@ -404,6 +409,7 @@ fn event_loop<R: FrameSource>(
                 {
                     candidates.invalidate_docker()?;
                 }
+                workspace.flags_changed |= changed && executing;
                 if let Some(snapshot) = refreshed
                     && let Some(map) = &mut app
                 {
@@ -433,6 +439,7 @@ fn event_loop<R: FrameSource>(
                     selected,
                     vec!["Indexed search result".into()],
                 );
+                workspace.flags_changed = true;
                 workspace.search_source = Some((revision, Arc::new(snapshot)));
                 dirty = true;
             }
@@ -525,14 +532,20 @@ fn event_loop<R: FrameSource>(
                     map.input.set_workspace_available(true, true);
                     map.input.set_types_available(true);
                     map.revision = live_state.revision;
+                    map.help = std::mem::take(&mut waiting_help);
                     app = Some(map);
                 }
             }
             if let Some(workspace) = &mut workspace {
-                if let Some(map) = &mut app {
+                if let Some(map) = &mut app
+                    && (workspace.flags_changed || map.flags_dirty)
+                {
                     map.flags = flagged_ids(&workspace.selection, &map.snapshot);
+                    map.flags_dirty = false;
                 }
-                if let Some(search) = &mut workspace.search {
+                if let Some(search) = &mut workspace.search
+                    && workspace.flags_changed
+                {
                     search.set_flags(
                         workspace
                             .selection
@@ -542,6 +555,7 @@ fn event_loop<R: FrameSource>(
                             .collect(),
                     );
                 }
+                workspace.flags_changed = false;
             }
             terminal.try_draw(|frame| {
                 let current = frame.area();
@@ -555,10 +569,13 @@ fn event_loop<R: FrameSource>(
                 } else {
                     let body = if endpoint.is_some() { live_layout(area) } else { area };
                     if endpoint.is_some() {
-                    let status = crate::map::escape_label(
-                        std::ffi::OsStr::new(&live_state.status()), options.glyphs,
-                    );
-                    frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
+                        let status = if live_state.snapshot.is_none() && app.is_some() {
+                            format!("{} | cached map is stale", live_state.status())
+                        } else {
+                            live_state.status()
+                        };
+                        let status = crate::map::escape_label(std::ffi::OsStr::new(&status), options.glyphs);
+                        frame.render_widget(Paragraph::new(status), Rect::new(area.x, area.y, area.width, area.height.min(1)));
                     }
                     if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
                         review.draw(frame, body, palette.expect("workspace palette"), options.glyphs);
@@ -583,8 +600,10 @@ fn event_loop<R: FrameSource>(
                     } else if let Some(app) = &mut app {
                         app.draw_in(frame, body, aspect).map_err(io::Error::other)
                     } else if let Some(endpoint) = &endpoint {
-                        let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close");
+                        let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help");
                         frame.render_widget(Paragraph::new(hint).wrap(ratatui::widgets::Wrap { trim: true }), body);
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        waiting_help.draw(body, frame.buffer_mut(), style, &waiting_input, Context::Map);
                         Ok(())
                     } else {
                         Ok(())
@@ -596,6 +615,7 @@ fn event_loop<R: FrameSource>(
         }
         let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
         let delay = if endpoint.is_some()
+            || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
                     || workspace.volume_job.is_some()
@@ -684,6 +704,7 @@ fn event_loop<R: FrameSource>(
         {
             if let Some(candidates) = &mut workspace.candidates {
                 let outcome = candidates.event(&event, &mut workspace.selection)?;
+                workspace.flags_changed |= outcome == Outcome::Flag;
                 match outcome {
                     Outcome::Quit => {
                         workspace.candidates_open = false;
@@ -729,6 +750,8 @@ fn event_loop<R: FrameSource>(
                 },
                 aspect,
             )?
+        } else if let Some(outcome) = waiting_help.event(&mut waiting_input, &event, Context::Map) {
+            outcome
         } else if let Event::Key(key) = event {
             match waiting_input.resolve(key, Context::Map) {
                 Some(Action::Quit | Action::Escape) => Outcome::Quit,
@@ -775,6 +798,7 @@ fn event_loop<R: FrameSource>(
                         entry.id,
                         vec!["Selected path".into()],
                     );
+                    workspace.flags_changed = true;
                     dirty = true;
                 }
             }
@@ -818,6 +842,7 @@ fn event_loop<R: FrameSource>(
                             vim,
                             true,
                         )?);
+                        workspace.flags_changed = true;
                     }
                     workspace.search_open = workspace.search.is_some();
                     if let Some(app) = &mut app {

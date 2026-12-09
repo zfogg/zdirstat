@@ -7,7 +7,9 @@ use axum::{
     extract::{Query, WebSocketUpgrade, ws::Message},
     routing::{get, post},
 };
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use tokio::sync::mpsc;
 
@@ -74,6 +76,15 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }
 
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
 fn renderer() -> TerminalMapSource {
     TerminalMapSource::new(TerminalPalette {
         theme: Theme::Dark,
@@ -103,6 +114,9 @@ fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     let mut replica = Replica::default();
     replica.reset(&root, initial).unwrap();
     let initial = replica.snapshot.clone().unwrap();
+    let (published, displayed) = watch::channel(LiveView::default());
+    let mut view = LiveView::default();
+    replica.publish(&mut view, &published);
     let mut app = MapApp::shared(initial.clone(), Options::default(), renderer());
     app.jump(file.id);
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -125,6 +139,12 @@ fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     }
     assert_eq!(replica.revision, Revision(601));
     assert!(Arc::ptr_eq(replica.snapshot.as_ref().unwrap(), &initial));
+    replica.publish(&mut view, &published);
+    assert_eq!(displayed.borrow().revision, Some(Revision(1)));
+    assert!(Arc::ptr_eq(
+        displayed.borrow().snapshot.as_ref().unwrap(),
+        &initial
+    ));
     let viewport = app.state().viewport();
     assert!(viewport.scale() > 1.0);
     app.event(key(KeyCode::Char('?'), KeyModifiers::NONE), area, 2.0)
@@ -133,6 +153,17 @@ fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
         .apply(&root, commit(&root, 602, vec![EntryDelta::Remove(file.id)]))
         .unwrap();
     replica.materialize().unwrap();
+    replica.publish(&mut view, &published);
+    assert_eq!(displayed.borrow().revision, Some(Revision(602)));
+    assert!(
+        displayed
+            .borrow()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entry(file.id)
+            .is_none()
+    );
     app.replace_snapshot(replica.snapshot.unwrap());
     app.event(key(KeyCode::Char('-'), KeyModifiers::NONE), area, 2.0)
         .unwrap();
@@ -143,6 +174,86 @@ fn large_burst_applies_in_order_while_map_input_keeps_viewport_and_modal() {
     assert_eq!(app.state().root(), branch);
     assert_eq!(app.state().viewport(), viewport);
     assert_eq!(app.state().selection(), None);
+}
+
+#[test]
+fn resize_and_wheel_use_new_cells_and_a_revision_keeps_drag_without_a_stale_click() {
+    let (_temp, root, _, snapshot) = indexed_tree();
+    let mut app = MapApp::shared(Arc::new(snapshot.clone()), Options::default(), renderer());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let area = terminal.get_frame().area();
+    let pane = app.painted.pane;
+    let x = pane.x + pane.width / 2;
+    let y = pane.y + pane.height / 2;
+    app.event(mouse(MouseEventKind::ScrollUp, x, y), area, 2.0)
+        .unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let fitted = app.state().viewport();
+    app.event(
+        mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+        area,
+        2.0,
+    )
+    .unwrap();
+    let mut replica = Replica::default();
+    replica.reset(&root, response(&snapshot, 1)).unwrap();
+    let mut file = snapshot
+        .entries()
+        .find(|entry| entry.kind == EntryKind::File)
+        .unwrap()
+        .clone();
+    file.stale = true;
+    replica
+        .apply(&root, commit(&root, 2, vec![upsert(file)]))
+        .unwrap();
+    replica.materialize().unwrap();
+    app.replace_snapshot(replica.snapshot.unwrap());
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    app.event(
+        mouse(MouseEventKind::Up(MouseButton::Left), x, y),
+        area,
+        2.0,
+    )
+    .unwrap();
+    assert_eq!(app.state().selection(), None);
+    app.event(
+        mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+        area,
+        2.0,
+    )
+    .unwrap();
+    app.event(
+        mouse(MouseEventKind::Drag(MouseButton::Left), x + 4, y),
+        area,
+        2.0,
+    )
+    .unwrap();
+    assert_ne!(app.state().viewport(), fitted);
+    app.event(Event::Resize(40, 12), Rect::new(0, 0, 40, 12), 2.0)
+        .unwrap();
+    terminal.backend_mut().resize(40, 12);
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let pane = app.painted.pane;
+    let (_, _, hit) = (pane.x..pane.right())
+        .flat_map(|x| (pane.y..pane.bottom()).map(move |y| (x, y)))
+        .find_map(|(x, y)| {
+            app.painted
+                .cells
+                .as_ref()?
+                .hit_test(x, y)
+                .map(|hit| (x, y, hit))
+        })
+        .expect("resized frame has a pickable cell");
+    assert!(matches!(hit, TileId::Entry(_) | TileId::Group(_)));
 }
 
 async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> LiveView {
@@ -156,7 +267,12 @@ async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> Li
         }
     })
     .await
-    .expect("live state did not arrive")
+    .unwrap_or_else(|error| {
+        panic!(
+            "live state did not arrive: {error}; {}",
+            feed.view.borrow().status()
+        )
+    })
 }
 
 #[tokio::test]
@@ -244,6 +360,53 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
     server.abort();
 }
 
+#[tokio::test]
+async fn replay_limit_reloads_committed_snapshot_without_acking_a_gap() {
+    let (_temp, root, _, snapshot) = indexed_tree();
+    let first = response(&snapshot, 1);
+    let latest = response(&snapshot, 2050);
+    let (observations, mut seen) = mpsc::unbounded_channel();
+    let routes = Router::new()
+        .route("/v1/snapshot", post({
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            move || async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Json(if n == 0 { first } else { latest })
+            }
+        }))
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }))
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, u64>>, ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let after = params["after"];
+                observations.send(after).unwrap();
+                let event = if after == 1 {
+                    StreamEvent::Resnapshot { watermark: Revision(2050), reason: crate::api::Gap::ReplayLimit }
+                } else {
+                    StreamEvent::Ready { watermark: Revision(after) }
+                };
+                socket.send(Message::Text(serde_json::to_string(&event).unwrap().into())).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+        }));
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = LiveFeed::start(
+        Client::new(&endpoint, None, None).unwrap(),
+        root.clone(),
+        root,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let latest = until(&mut feed, |view| view.revision == Some(Revision(2050))).await;
+    assert_eq!(*latest.snapshot.unwrap(), snapshot);
+    assert_eq!(time::timeout(WAIT, seen.recv()).await.unwrap(), Some(1));
+    assert_eq!(time::timeout(WAIT, seen.recv()).await.unwrap(), Some(2050));
+    server.abort();
+}
+
 struct Fresh(Vec<PathBuf>);
 
 impl Refresh for Fresh {
@@ -256,7 +419,7 @@ impl Refresh for Fresh {
 }
 
 #[tokio::test]
-async fn real_api_applies_watcher_style_branch_updates_to_match_http_snapshot() {
+async fn real_api_applies_commits_and_replays_after_restart() {
     let (_temp, root, db, _) = indexed_tree();
     let api = Api::new(db.clone(), Arc::new(Fresh(vec![root.clone()]))).unwrap();
     let bound = ListenerConfig {
@@ -272,7 +435,15 @@ async fn real_api_applies_watcher_style_branch_updates_to_match_http_snapshot() 
         .copied()
         .find(|address| address.is_ipv4())
         .unwrap();
-    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        bound
+            .serve(async {
+                let _ = shutdown.await;
+            })
+            .await
+            .unwrap();
+    });
     let client = Client::new(&format!("http://{address}"), None, None).unwrap();
     let mut feed = LiveFeed::start(
         client.clone(),
@@ -296,6 +467,36 @@ async fn real_api_applies_watcher_style_branch_updates_to_match_http_snapshot() 
         .unwrap()
         .into_snapshot()
         .unwrap();
-    assert_eq!(*view.snapshot.unwrap(), http);
+    let cached = view.snapshot.unwrap();
+    assert_eq!(*cached, http);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    let stale = until(&mut feed, |view| view.status().contains("Disconnected")).await;
+    assert_eq!(stale.revision, Some(Revision(2)));
+    assert!(Arc::ptr_eq(stale.snapshot.as_ref().unwrap(), &cached));
+    for size in [8, 13] {
+        fs::write(root.join("branch/file"), vec![0; size]).unwrap();
+        let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[update]).unwrap();
+    }
+    let restarted = Api::new(db, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let rebound = ListenerConfig {
+        port: address.port(),
+        ..ListenerConfig::default()
+    }
+    .bind(restarted)
+    .await
+    .unwrap();
+    let server = tokio::spawn(async move { rebound.serve(std::future::pending()).await.unwrap() });
+    let recovered = until(&mut feed, |view| view.revision == Some(Revision(4))).await;
+    let http = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert_eq!(*recovered.snapshot.unwrap(), http);
     server.abort();
 }

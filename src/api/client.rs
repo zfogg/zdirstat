@@ -53,6 +53,8 @@ pub enum Error {
     Timeout,
     #[error("post-mutation reconciliation: {0}")]
     Reconcile(String),
+    #[error("post-mutation reconciliation: full scan was queued and remains in progress")]
+    ReconcileStillRunning,
     #[error("API protocol: {0}")]
     Protocol(String),
     #[error("API returned {status}: {message}")]
@@ -187,9 +189,7 @@ impl Client {
                 ReconcileReply::Complete => return Ok(()),
                 ReconcileReply::Failed(error) => return Err(Error::Reconcile(error)),
                 ReconcileReply::StillRunning => {
-                    return Err(Error::Reconcile(
-                        "full scan was queued and remains in progress".into(),
-                    ));
+                    return Err(Error::ReconcileStillRunning);
                 }
                 ReconcileReply::Busy if tokio::time::Instant::now() < admission_deadline => {
                     tokio::time::sleep(Duration::from_millis(50)).await;

@@ -204,6 +204,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &[".", "--tui"],
         &["--tui"],
         &["tui", "--scan", "."],
+        &["--tui", "--fps", "24"],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
@@ -224,6 +225,18 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(!temp.path().join("out.txt").exists());
+    for args in [
+        &["--tui", "--fps", "0"][..],
+        &["--fps", "24"],
+        &["--indexed", "--tui", "--refresh-index"],
+    ] {
+        let output = zdirstat()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]

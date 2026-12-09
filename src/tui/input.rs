@@ -24,6 +24,7 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    CleanupResults,
     Entries,
     Details,
     Search,
@@ -337,6 +338,10 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
             (Group::Global, REVIEW_MODES),
+        ],
+        CleanupResults => &[
+            (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
+            (Group::Navigation, SCROLL),
         ],
         Entries => &[
             (Group::Global, QUIT),

@@ -28,6 +28,7 @@ pub(super) struct LiveView {
     pub connected: bool,
     pub catching_up: bool,
     pub problem: Option<String>,
+    pub refresh_problem: Option<String>,
 }
 
 pub(super) struct LiveFeed {
@@ -108,6 +109,7 @@ async fn follow(
                 .and_then(|response| replica.reset(&root, response))
             {
                 Ok(()) => {
+                    needs_snapshot = false;
                     state = LiveView {
                         connected: true,
                         catching_up: true,
@@ -132,7 +134,16 @@ async fn follow(
             }
         };
         let mut replay_to = replica.revision;
-        let refresh = client.refresh(&root);
+        state.refresh_problem = None;
+        let refresh = async {
+            loop {
+                let reply = client.refresh(&root).await?;
+                if reply != RefreshReply::Busy {
+                    return Ok::<(), Error>(());
+                }
+                time::sleep(RETRY).await;
+            }
+        };
         tokio::pin!(refresh);
         let mut admitted = false;
         loop {
@@ -143,13 +154,10 @@ async fn follow(
                     reply = &mut refresh, if !admitted => {
                         admitted = true;
                         match reply {
-                            Ok(RefreshReply::Busy) => {
-                                disconnected(&mut state, &updates, "Refresh queue is full. Retrying…".into());
-                                needs_snapshot = false;
-                                time::sleep(RETRY).await;
-                                continue 'connect;
-                            }
-                            Ok(_) => {}
+                        Ok(()) => {}
+                        Err(Error::Response { message, .. }) => {
+                            state.refresh_problem = Some(message);
+                        }
                             Err(error) => {
                                 disconnected(&mut state, &updates, error.to_string());
                                 needs_snapshot = false;
@@ -157,7 +165,7 @@ async fn follow(
                                 continue 'connect;
                             }
                         }
-                        state.catching_up = replica.revision.0 < replay_to.0;
+                    state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
                         replica.publish(&mut state, &updates);
                     }
                     _ = time::sleep_until(next_materialize), if replica.dirty => {
@@ -167,6 +175,7 @@ async fn follow(
                             continue 'connect;
                         }
                         next_materialize = time::Instant::now() + interval;
+                    state.catching_up = !admitted || replica.revision.0 < replay_to.0;
                         replica.publish(&mut state, &updates);
                     }
                     result = &mut event => break result,
@@ -203,7 +212,7 @@ async fn follow(
                     break;
                 }
             }
-            state.catching_up = !admitted || replica.revision.0 < replay_to.0;
+            state.catching_up = !admitted || replica.dirty || replica.revision.0 < replay_to.0;
             replica.publish(&mut state, &updates);
         }
         time::sleep(RETRY).await;
@@ -213,6 +222,7 @@ async fn follow(
 fn disconnected(state: &mut LiveView, updates: &watch::Sender<LiveView>, problem: String) {
     state.connected = false;
     state.progress = None;
+    state.refresh_problem = None;
     state.problem = Some(problem);
     updates.send_replace(state.clone());
 }
@@ -226,6 +236,9 @@ impl LiveView {
                 "Disconnected"
             };
             return format!("{status} | {problem}");
+        }
+        if let Some(problem) = &self.refresh_problem {
+            return format!("Refresh unavailable | {problem}");
         }
         if let Some(progress) = &self.progress {
             match progress.phase {
@@ -523,6 +536,7 @@ impl Replica {
                 && view.catching_up == state.catching_up
                 && view.progress == state.progress
                 && view.problem == state.problem
+                && view.refresh_problem == state.refresh_problem
             {
                 return false;
             }

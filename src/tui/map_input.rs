@@ -29,6 +29,15 @@ enum Hit {
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
+    pub(super) fn reconcile_pointer(&mut self, root_changed: bool) {
+        if root_changed {
+            self.drag = None;
+        } else if let Some(drag) = &mut self.drag {
+            // Keep an active pan. A click needs both hits from the same snapshot.
+            drag.hit = None;
+        }
+    }
+
     pub fn set_vim(&mut self, enabled: bool) {
         self.input.set_vim(enabled);
         if let Some(types) = &mut self.types {
@@ -36,6 +45,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         }
         if let Some(editor) = &mut self.tree.editor {
             editor.set_vim(enabled);
+        }
+        if let Some(review) = &mut self.tree.review {
+            review.set_vim(enabled);
         }
     }
 

@@ -1,4 +1,10 @@
-use std::{collections::HashSet, io, ops::ControlFlow, path::Path, sync::Arc};
+use std::{
+    collections::HashSet,
+    io,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crossterm::event::Event;
 use ratatui::{
@@ -264,6 +270,7 @@ impl Candidates {
                         selection.flag_docker(object.clone());
                     }
                 }
+                return Ok(Outcome::Flag);
             }
             Some(Action::ToggleMark) => {
                 if let Some((snapshot, report)) = &self.filesystem
@@ -282,6 +289,7 @@ impl Candidates {
                             .collect(),
                     );
                 }
+                return Ok(Outcome::Flag);
             }
             Some(Action::Activate) if !self.show_docker => {
                 if let Some((_, report)) = &self.filesystem
@@ -509,7 +517,11 @@ enum ReviewState {
     Executing(Job<Execution>),
 }
 
-type Execution = (CleanupResults, Option<Arc<Snapshot>>);
+struct Execution {
+    results: CleanupResults,
+    snapshot: Option<Arc<Snapshot>>,
+    pending: Vec<PathBuf>,
+}
 
 pub(super) struct Review {
     snapshot: Option<Arc<Snapshot>>,
@@ -560,7 +572,12 @@ impl Review {
                 Ok((true, None))
             }
             ReviewState::Executing(work) => {
-                let Some((results, snapshot)) = work.poll()? else {
+                let Some(Execution {
+                    results,
+                    snapshot,
+                    pending,
+                }) = work.poll()?
+                else {
                     return Ok((false, None));
                 };
                 for result in &results.items {
@@ -574,10 +591,15 @@ impl Review {
                         selection.unflag(&CleanupTarget::Filesystem(path.clone()));
                     }
                 }
-                self.view
+                let view = self
+                    .view
                     .as_mut()
-                    .expect("review captured before execution")
-                    .finish(results);
+                    .expect("review captured before execution");
+                if self.index.is_some() {
+                    view.finish_with_reconciliation(results, pending);
+                } else {
+                    view.finish(results);
+                }
                 self.state = ReviewState::Ready;
                 Ok((true, snapshot))
             }
@@ -619,6 +641,7 @@ impl Review {
                     let index = self.index.clone();
                     self.state = ReviewState::Executing(Job::start(move || {
                         let mut refreshed = None;
+                        let mut pending = Vec::new();
                         let report = confirmed.execute(&DockerEngine::default(), |root: &Path| {
                             let scanned =
                                 NativeSnapshotProvider
@@ -631,6 +654,17 @@ impl Review {
                                         .build()
                                         .map_err(|error| error.to_string())?
                                         .block_on(client.reconcile_after_mutation(root))
+                                        .or_else(|error| {
+                                            if matches!(
+                                                error,
+                                                crate::api::Error::ReconcileStillRunning
+                                            ) {
+                                                pending.push(root.into());
+                                                Ok(())
+                                            } else {
+                                                Err(error)
+                                            }
+                                        })
                                         .map_err(|error| error.to_string())
                                 })
                                 .transpose();
@@ -638,7 +672,11 @@ impl Review {
                             reconciled?;
                             Ok(())
                         });
-                        (report, refreshed)
+                        Execution {
+                            results: report,
+                            snapshot: refreshed,
+                            pending,
+                        }
                     })?);
                     Outcome::Redraw
                 }
@@ -689,3 +727,6 @@ impl Review {
             .draw(review_area, frame.buffer_mut(), panel, &self.input, context);
     }
 }
+
+#[cfg(test)]
+mod tests;

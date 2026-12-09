@@ -97,13 +97,13 @@ class Screen:
         self.text(13, 0, location, bold=True)
         self.text(COLS - len(status) - 1, 0, status, status_color, True)
         for x, label in [
-            (1, "1 Map"),
-            (12, "2 Search"),
-            (25, "3 Cleanup"),
-            (39, "4 Volumes"),
-            (54, "5 Config"),
+            (1, "Map"),
+            (12, "/ Search"),
+            (25, "F5 Cleanup"),
+            (39, "F7 Volumes"),
+            (54, "F4 Config"),
         ]:
-            if label.endswith(" " + tab):
+            if label.split()[-1] == tab:
                 self.box(x - 1, 2, len(label) + 2, 1, "select")
                 self.text(x, 2, label, "cyan", True)
             else:
@@ -180,7 +180,7 @@ def shortcut_help(s, context, vim_keys):
                     else ("Home End", "gg G", "First or last setting")
                 ),
                 (
-                    ("Tab", "", "Toggle entry list")
+                    ("e", "", "Toggle entry list")
                     if is_map
                     else ("Tab", "", "Next field")
                 ),
