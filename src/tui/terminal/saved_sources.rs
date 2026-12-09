@@ -183,6 +183,12 @@ impl SavedSource {
             .as_ref()
             .map_err(|error| ReturnError::Evidence(error.clone()))?;
         let proven = self.proven_entries(view)?;
+        let baseline_by_id: BTreeMap<_, _> =
+            baseline.iter().map(|entry| (entry.id, entry)).collect();
+        let proven_by_id: BTreeMap<_, _> = proven.iter().map(|entry| (entry.id, entry)).collect();
+        if baseline_by_id.len() != baseline.len() || proven_by_id.len() != proven.len() {
+            return Err(ReturnError::UnresolvedMarks);
+        }
         let mut result = Vec::with_capacity(marks.len());
         let mut seen = HashSet::new();
         for mark in marks {
@@ -197,12 +203,10 @@ impl SavedSource {
                 .ok_or(ReturnError::UnresolvedMarks)?;
             if *revision != self.frame.page.watermark
                 || !mark.matches_in(&self.frame.snapshot, original_entry)
-                || !baseline.iter().any(|entry| entry == original_entry)
-                || !proven.iter().any(|entry| {
-                    entry.id == original_entry.id
-                        && mark.matches_in(&frame.snapshot, entry)
-                        && !entry.stale
-                })
+                || baseline_by_id.get(&original_entry.id).copied() != Some(original_entry)
+                || !proven_by_id
+                    .get(&original_entry.id)
+                    .is_some_and(|entry| mark.matches_in(&frame.snapshot, entry) && !entry.stale)
             {
                 return Err(ReturnError::UnresolvedMarks);
             }
