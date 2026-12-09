@@ -541,3 +541,54 @@ fn pinned_full_evidence_can_enrich_identity_only_interest() {
         .unwrap();
     assert_eq!(projection.entry(external.entry.id), Some(&external));
 }
+
+#[tokio::test]
+async fn terminal_interest_change_aborts_staged_revision_before_commit() {
+    use std::path::PathBuf;
+    use zdirstat::tui::paged_interest::{InterestFence, StagedRevision, stage_channel};
+    let (_temp, root, mut projection) = setup();
+    let fence = InterestFence::default();
+    let proposal = StagedRevision {
+        source: PathBuf::from(&root),
+        displayed: Revision(1),
+        revision: Revision(2),
+        token: fence.token(),
+    };
+    let (sender, _receiver) = stage_channel();
+    let worker_fence = fence.clone();
+    let worker_root = root.clone();
+    let staged = async {
+        let mut transaction = projection.begin(Revision(2)).unwrap();
+        transaction.begin_root(&worker_root).unwrap();
+        transaction.push(&EntryDelta::Remove(EntryId(299))).unwrap();
+        transaction.end_root().unwrap();
+        if sender.approve(proposal, &worker_fence).await {
+            transaction.finish().unwrap();
+            true
+        } else {
+            false
+        }
+    };
+    let terminal = async {
+        tokio::task::yield_now().await;
+        fence.advance().unwrap();
+    };
+    let (committed, ()) = tokio::join!(staged, terminal);
+    assert!(!committed);
+    assert_eq!(projection.revision(), Revision(1));
+    projection
+        .replace_identity_interests(Revision(1), vec![indexed(&root, 299, Some(1)).entry])
+        .unwrap();
+    commit(
+        &mut projection,
+        2,
+        &root,
+        &[EntryDelta::Remove(EntryId(299))],
+    );
+    assert!(
+        projection
+            .identity_changes()
+            .iter()
+            .any(|change| change.id == EntryId(299) && change.disappeared)
+    );
+}
