@@ -445,6 +445,15 @@ mod paged_host_races {
             types.action(Action::ToggleMark, false, Rect::new(0, 0, 40, 15));
             assert_eq!(types.marked_keys().count(), 1);
             prior.types = Some(types);
+            prior.tree.editor = Some(crate::tui::input::LineEditor::new("draft".into(), false));
+            prior
+                .event(
+                    key(KeyCode::Char('?'), KeyModifiers::NONE),
+                    Rect::new(0, 0, 80, 24),
+                    2.0,
+                )
+                .unwrap();
+            assert!(prior.help.is_open());
             workspace.page_history.record(&prior.state, &old).unwrap();
             assert!(
                 workspace
@@ -504,13 +513,50 @@ mod paged_host_races {
             assert_eq!(root_request.directory, None);
             assert_eq!(root_request.after, None);
             assert_eq!(root_request.before, None);
-            if let Some(map) = &map {
+            if let Some(map) = &mut map {
                 assert_eq!(map.state.root(), old.root().id);
                 assert_eq!(map.state.selection(), None);
                 assert_eq!(map.revision, None);
                 assert!(map.types.is_none());
                 assert!(!map.remote_types_ready);
                 assert_eq!(map.type_recovery.unresolved_count(), 1);
+                assert!(map.help.is_open());
+                assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draft");
+                map.event(
+                    key(KeyCode::Esc, KeyModifiers::NONE),
+                    Rect::new(0, 0, 80, 24),
+                    2.0,
+                )
+                .unwrap();
+                assert!(!map.help.is_open());
+                let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+                assert!(page_input_blocked(Some(&workspace), Some(map), &enter));
+                let edit = key(KeyCode::Char('x'), KeyModifiers::NONE);
+                assert!(!page_input_blocked(Some(&workspace), Some(map), &edit));
+                map.event(edit, Rect::new(0, 0, 80, 24), 2.0).unwrap();
+                assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draftx");
+                map.tree.editor = None;
+                workspace.page_loading = false; // The gap itself must gate actions.
+                for event in [
+                    key(KeyCode::Delete, KeyModifiers::NONE),
+                    key(KeyCode::Enter, KeyModifiers::NONE),
+                    key(KeyCode::F(2), KeyModifiers::NONE),
+                    Event::Mouse(crossterm::event::MouseEvent {
+                        kind: crossterm::event::MouseEventKind::Down(
+                            crossterm::event::MouseButton::Left,
+                        ),
+                        column: 1,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                ] {
+                    assert!(page_input_blocked(Some(&workspace), Some(map), &event));
+                }
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::Char('?'), KeyModifiers::NONE)
+                ));
             }
             let replacement = Arc::new(
                 Snapshot::new(

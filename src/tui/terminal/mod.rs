@@ -1263,8 +1263,9 @@ fn accept_paged_view<R: FrameSource>(
             workspace.refresh_page = None;
             workspace.refresh_blocked = None;
             workspace.search_seek = None;
-            workspace.search = None;
-            workspace.search_open = false;
+            if let Some(search) = &mut workspace.search {
+                search.suspend_index();
+            }
             workspace.search_source = None;
             workspace.search_revision = None;
             workspace.tree_requests.clear();
@@ -1297,10 +1298,14 @@ fn accept_paged_view<R: FrameSource>(
             workspace.flags_changed = true;
             if let Some(map) = app.as_mut() {
                 map.state = super::MapState::new(&map.snapshot);
+                let editor = map.tree.editor.take();
                 map.tree = Default::default();
+                map.tree.editor = editor;
                 map.remote_tree = None;
-                map.list = None;
-                map.overlay = None;
+                if let Some(list) = &mut map.list {
+                    list.entries.clear();
+                    list.focus = 0;
+                }
                 map.invalidate_types_history();
                 map.revision = None;
                 map.reset_input();
@@ -1545,6 +1550,28 @@ fn accept_paged_view<R: FrameSource>(
                 live_state.revision = Some(frame.page.watermark);
                 workspace.displayed_page = Some(Arc::clone(frame));
                 workspace.invalidated_page_ids.clear();
+                if workspace.gap_barrier.is_some()
+                    && let (Some(search), Some(client)) = (&mut workspace.search, &workspace.client)
+                {
+                    let root = frame.snapshot.root();
+                    match paged_live::PagedSearchBackend::new(
+                        client.clone(),
+                        root,
+                        root,
+                        frame.page.watermark,
+                    )
+                    .and_then(|backend| {
+                        search
+                            .rebind_index(Box::new(backend), root.path.clone())
+                            .map_err(|error| crate::query::Error::Source(Box::new(error)))
+                    }) {
+                        Ok(()) => workspace.search_revision = Some(frame.page.watermark),
+                        Err(error) => {
+                            workspace.file_message =
+                                Some(format!("Search remains unavailable: {error}"))
+                        }
+                    }
+                }
                 workspace.gap_barrier = None;
                 workspace.page_loading = false;
                 workspace.pending_page = None;
@@ -1780,6 +1807,23 @@ fn page_input_blocked<R: FrameSource>(
     app: Option<&MapApp<'_, R>>,
     event: &Event,
 ) -> bool {
+    if workspace.is_some_and(|workspace| workspace.gap_barrier.is_some())
+        && let Some(map) = app
+    {
+        if map.help.is_open()
+            || matches!(
+                event,
+                Event::Resize(..) | Event::FocusGained | Event::FocusLost
+            )
+        {
+            return false;
+        }
+        if map.tree.editor.is_some() {
+            return matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Enter)
+                || matches!(event, Event::Mouse(_));
+        }
+        return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
+    }
     workspace.is_some_and(|workspace| workspace.page_loading)
         && app.is_some_and(|map| !map.help.is_open())
         && (matches!(event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
@@ -2972,6 +3016,7 @@ fn event_loop_inner<R: FrameSource>(
         }
         if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &app, &event)
             && workspace.paged.is_some()
+            && workspace.gap_barrier.is_none()
             && map.context() == Context::Map
             && !map.help.is_open()
             && !workspace.page_loading
