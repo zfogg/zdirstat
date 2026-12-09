@@ -1,0 +1,424 @@
+//! Nonblocking adapter between the terminal and the indexed review worker.
+use std::io;
+
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::Style,
+    widgets::{Clear, Paragraph, Widget},
+};
+
+use super::super::input::{Context, Input};
+use super::{IndexedCleanupReview, IndexedReviewEvent, MixedReviewWorker, MixedWorkerReply};
+use crate::{index::Revision, map::Glyphs};
+
+trait Worker {
+    fn submit(&self, event: IndexedReviewEvent) -> io::Result<()>;
+    fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>>;
+    fn cancel(&self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[derive(Default)]
+    struct State {
+        replies: VecDeque<MixedWorkerReply>,
+        requests: Vec<IndexedReviewEvent>,
+        cancelled: bool,
+    }
+    struct Fake(Rc<RefCell<State>>);
+    impl Worker for Fake {
+        fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
+            self.0.borrow_mut().requests.push(event);
+            Ok(())
+        }
+        fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
+            Ok(self.0.borrow_mut().replies.pop_front())
+        }
+        fn cancel(&self) {
+            self.0.borrow_mut().cancelled = true;
+        }
+    }
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+    fn setup() -> (IndexedReviewHost, Rc<RefCell<State>>) {
+        let state = Rc::new(RefCell::new(State::default()));
+        (
+            IndexedReviewHost::with_worker(Box::new(Fake(state.clone()))),
+            state,
+        )
+    }
+
+    #[test]
+    fn ready_requests_first_page_and_keeps_mixed_execution_guarded() {
+        let (mut host, state) = setup();
+        let review = IndexedCleanupReview::host_fixture();
+        let id = review.review_id();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Ready(Box::new(review)));
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(
+            matches!(state.borrow().requests.as_slice(), [IndexedReviewEvent::Page { review_id, request_id: 0, .. }] if *review_id == id)
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|frame| {
+                host.draw(
+                    frame.area(),
+                    frame.buffer_mut(),
+                    Style::default(),
+                    Glyphs::Utf8,
+                )
+            })
+            .unwrap();
+        let text = format!("{:?}", terminal.backend().buffer());
+        assert!(text.contains("Mixed cleanup"));
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Char('?'))),
+            IndexedReviewHostEvent::Help
+        );
+        assert_eq!(
+            host.event(&mut input, &Event::Resize(40, 10)),
+            IndexedReviewHostEvent::Redraw
+        );
+    }
+
+    #[test]
+    fn loading_cancel_waits_for_close_and_displays_close_failure() {
+        let (mut host, state) = setup();
+        let mut input = Input::new(false);
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Esc)),
+            IndexedReviewHostEvent::Redraw
+        );
+        assert!(state.borrow().cancelled);
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed {
+                error: Some("unknown session".into()),
+            });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().unwrap().contains("unknown session"));
+        assert_eq!(
+            host.event(&mut input, &key(KeyCode::Esc)),
+            IndexedReviewHostEvent::Closed
+        );
+    }
+
+    #[test]
+    fn staging_error_is_visible_and_not_mistaken_for_successful_close() {
+        let (mut host, state) = setup();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Failed {
+                request: None,
+                error: "session start timed out; session ID unknown".into(),
+            });
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Closed { error: None });
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        assert!(host.error().unwrap().contains("session ID unknown"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                host.draw(
+                    frame.area(),
+                    frame.buffer_mut(),
+                    Style::default(),
+                    Glyphs::Ascii,
+                )
+            })
+            .unwrap();
+        assert!(format!("{:?}", terminal.backend().buffer()).contains("session start timed out"));
+    }
+}
+
+impl Worker for MixedReviewWorker {
+    fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
+        self.submit(event)
+    }
+    fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>> {
+        self.try_reply()
+    }
+    fn cancel(&self) {
+        self.cancel();
+    }
+}
+
+/// Signals for the outer terminal loop. Help remains owned by that loop so its
+/// existing modal can retain focus and restore it after dismissal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedReviewHostEvent {
+    Wait,
+    Redraw,
+    Help,
+    Closed,
+}
+
+/// Owns a worker until it reports closure, including any close failure.
+pub struct IndexedReviewHost {
+    worker: Box<dyn Worker>,
+    review: Option<IndexedCleanupReview>,
+    error: Option<String>,
+    closing: bool,
+    closed: bool,
+}
+
+impl IndexedReviewHost {
+    pub fn new(worker: MixedReviewWorker) -> Self {
+        Self::with_worker(Box::new(worker))
+    }
+
+    fn with_worker(worker: Box<dyn Worker>) -> Self {
+        Self {
+            worker,
+            review: None,
+            error: None,
+            closing: false,
+            closed: false,
+        }
+    }
+
+    pub fn context(&self) -> Context {
+        self.review
+            .as_ref()
+            .map_or(Context::IndexedCleanupReview, IndexedCleanupReview::context)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Called on every committed revision, even while help is visible.
+    pub fn invalidate_revision(&mut self, revision: Revision, input: &mut Input) -> bool {
+        let changed = self
+            .review
+            .as_mut()
+            .is_some_and(|review| review.invalidate_revision(revision));
+        if changed {
+            input.clear();
+        }
+        changed
+    }
+
+    fn submit(&mut self, event: IndexedReviewEvent) {
+        if let Err(error) = self.worker.submit(event) {
+            self.fail(format!("Review worker unavailable: {error}"));
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        if let Some(review) = &mut self.review {
+            review.block(error.clone());
+        }
+        self.error = Some(error);
+    }
+
+    /// Drain a bounded number of replies without waiting on the worker.
+    pub fn poll(&mut self) -> IndexedReviewHostEvent {
+        let mut changed = false;
+        for _ in 0..32 {
+            let reply = match self.worker.try_reply() {
+                Ok(Some(reply)) => reply,
+                Ok(None) => break,
+                Err(error) => {
+                    if !self.closed && self.error.is_none() {
+                        self.fail(format!("Review worker stopped: {error}"));
+                    }
+                    self.closed = true;
+                    break;
+                }
+            };
+            changed = true;
+            match reply {
+                MixedWorkerReply::Ready(mut review) if self.review.is_none() && !self.closing => {
+                    // The mixed route remains read-only until its separate clearance.
+                    review.block("Mixed cleanup execution is not yet available".into());
+                    let request = review.initial_request();
+                    self.review = Some(*review);
+                    self.submit(request);
+                }
+                MixedWorkerReply::Ready(_) if self.closing => {}
+                MixedWorkerReply::Ready(_) => self.fail("Unexpected review worker response".into()),
+                MixedWorkerReply::Page(page) => {
+                    let result = self
+                        .review
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("review is not ready"))
+                        .and_then(|review| review.set_page(page));
+                    if let Err(error) = result {
+                        self.fail(error.to_string());
+                    }
+                }
+                MixedWorkerReply::Mode {
+                    review_id,
+                    request_id,
+                    mode,
+                    estimate,
+                } => {
+                    let result = self
+                        .review
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("review is not ready"))
+                        .and_then(|review| review.set_mode(review_id, request_id, mode, estimate));
+                    if let Err(error) = result {
+                        self.fail(error.to_string());
+                    }
+                }
+                MixedWorkerReply::Results {
+                    review_id,
+                    request_id,
+                    execution_error,
+                    refresh_error,
+                    docker_error,
+                    close_error,
+                } => {
+                    let mut errors = Vec::new();
+                    if let Some(error) = execution_error {
+                        errors.push(error);
+                    }
+                    if let Some(error) = docker_error {
+                        errors.push(format!("Docker: {error}"));
+                    }
+                    if let Some(error) = close_error {
+                        errors.push(format!("Session close: {error}"));
+                    }
+                    let execution_error = (!errors.is_empty()).then(|| errors.join("; "));
+                    let result = self
+                        .review
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("review is not ready"))
+                        .and_then(|review| {
+                            review.show_results(
+                                review_id,
+                                request_id,
+                                execution_error,
+                                refresh_error,
+                            )
+                        });
+                    match result {
+                        Ok(request) => self.submit(request),
+                        Err(error) => self.fail(error.to_string()),
+                    }
+                }
+                MixedWorkerReply::Failed { request, error } => {
+                    let result = match (self.review.as_mut(), request) {
+                        (
+                            Some(review),
+                            Some(IndexedReviewEvent::Page {
+                                review_id,
+                                request_id,
+                                ..
+                            }),
+                        ) => review.fail_page(review_id, request_id, error.clone()),
+                        (
+                            Some(review),
+                            Some(IndexedReviewEvent::Mode {
+                                review_id,
+                                request_id,
+                                mode,
+                            }),
+                        ) => review.fail_mode(review_id, request_id, mode, error.clone()),
+                        (
+                            Some(review),
+                            Some(IndexedReviewEvent::Confirm {
+                                review_id,
+                                request_id,
+                                mode,
+                            }),
+                        ) => review.fail_confirmation(review_id, request_id, mode, error.clone()),
+                        _ => Err(io::Error::other(error.clone())),
+                    };
+                    if result.is_err() {
+                        self.fail(error);
+                    }
+                }
+                MixedWorkerReply::Closed { error } => {
+                    self.closed = true;
+                    if let Some(error) = error {
+                        self.fail(format!("Session close failed: {error}"));
+                    } else if self.closing && self.error.is_none() {
+                        return IndexedReviewHostEvent::Closed;
+                    } else if !self.closing && self.error.is_none() {
+                        self.fail("Review worker closed unexpectedly".into());
+                    }
+                }
+            }
+        }
+        if changed {
+            IndexedReviewHostEvent::Redraw
+        } else {
+            IndexedReviewHostEvent::Wait
+        }
+    }
+
+    pub fn event(&mut self, input: &mut Input, event: &Event) -> IndexedReviewHostEvent {
+        if matches!(event, Event::Resize(..)) {
+            return IndexedReviewHostEvent::Redraw;
+        }
+        if let Event::Key(key) = event
+            && key.code == KeyCode::Char('?')
+            && key.modifiers == KeyModifiers::NONE
+            && !matches!(self.context(), Context::Editor(_))
+        {
+            input.clear();
+            return IndexedReviewHostEvent::Help;
+        }
+        if self.closing || self.closed {
+            if self.closed && matches!(event, Event::Key(key) if key.code == KeyCode::Esc) {
+                return IndexedReviewHostEvent::Closed;
+            }
+            return IndexedReviewHostEvent::Wait;
+        }
+        let Some(review) = &mut self.review else {
+            if matches!(event, Event::Key(key) if key.code == KeyCode::Esc) {
+                self.closing = true;
+                self.worker.cancel();
+                return IndexedReviewHostEvent::Redraw;
+            }
+            return IndexedReviewHostEvent::Wait;
+        };
+        match review.event(input, event) {
+            IndexedReviewEvent::Wait => IndexedReviewHostEvent::Wait,
+            IndexedReviewEvent::Redraw => IndexedReviewHostEvent::Redraw,
+            IndexedReviewEvent::Close => {
+                self.closing = true;
+                self.worker.cancel();
+                IndexedReviewHostEvent::Redraw
+            }
+            request => {
+                self.submit(request);
+                IndexedReviewHostEvent::Redraw
+            }
+        }
+    }
+
+    pub fn draw(&self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
+        if let Some(review) = &self.review {
+            review.draw(area, buf, style, glyphs);
+        } else {
+            Clear.render(area, buf);
+            Paragraph::new(self.error.as_deref().unwrap_or(if self.closing {
+                "Closing review…"
+            } else {
+                "Preparing cleanup review…"
+            }))
+            .style(style)
+            .render(area, buf);
+        }
+    }
+}

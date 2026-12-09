@@ -231,6 +231,10 @@ pub struct IndexedCleanupReview {
 }
 
 impl IndexedCleanupReview {
+    #[cfg(test)]
+    pub(super) fn host_fixture() -> Self {
+        Self::new(Revision(7), CleanupMode::Trash, Bytes::Unknown, None, 1, 1).unwrap()
+    }
     /// Mixed Docker marks are explicitly shown and block this filesystem-only
     /// plan until the host can present and confirm the complete mixed scope.
     pub fn from_plan(plan: &IndexedReview, estimate: Bytes, docker_marks: u64) -> io::Result<Self> {

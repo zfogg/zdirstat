@@ -1,11 +1,13 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
 mod indexed;
+mod indexed_host;
 mod worker;
 pub use indexed::{
     IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
     IndexedReviewRow,
 };
+pub use indexed_host::{IndexedReviewHost, IndexedReviewHostEvent};
 pub use worker::{
     MixedDockerInput, MixedReviewWorker, MixedWorkerConfig, MixedWorkerReply,
     UnstagedMixedWorkerConfig,
