@@ -17,17 +17,11 @@ pub(super) fn write(
     revision: i64,
     roots: &[JournalRoot],
 ) -> Result<(), Error> {
-    let size = bincode::serialized_size(roots)?;
-    if size > u64::from(MAX_PAYLOAD_BYTES) {
-        return Err(Error::limit(
-            "commit journal",
-            MAX_PAYLOAD_BYTES,
-            "encoded bytes",
-        ));
-    }
+    let size = i64::try_from(bincode::serialized_size(roots)?)
+        .map_err(|_| Error::Invalid("commit journal exceeds SQLite integer range"))?;
     InsertCommit::builder()
         .revision(revision)
-        .payload_size(Some(size as i64))
+        .payload_size(Some(size))
         .build()
         .execute(connection)?;
 

@@ -35,7 +35,7 @@ The index stores the newest known file mtime and earliest known file birth under
 | Root list, branch report list, or ancestor walk            |                                                                             4,096 rows |
 | Direct entries, extension, or commit page                  |                                                                   4,096 requested rows |
 | Materialized SQL rows and indexed refresh paths/issues     | 64 MiB of text and blob values per read, or 64 MiB of paths and issue text per refresh |
-| Encoded scan reports and journal                           |           32 MiB per new report or commit, and per branch-report or commit replay page |
+| Encoded scan reports and journal                           |        32 MiB per new scan report and per branch-report or complete-commit replay page |
 
 A materialized read requests one extra row to distinguish a full result from an
 overflow. These limits return an error instead of publishing a partial tree or
@@ -95,7 +95,9 @@ scan leaves the last committed index visible.
 
 Schema version 3 stores new journal payloads in ordered chunks of up to 256 KiB.
 The header and chunks are written by the same transaction as the revision.
-Older journal rows retain their original encoding. Rolling up a directory
+Older journal rows retain their original encoding. The chunk endpoint can read
+a revision larger than the complete-replay page budget one fragment at a time.
+Rolling up a directory
 streams its child records through the parent index.
 
 The current reconciliation bridge converts staged nodes into the existing
