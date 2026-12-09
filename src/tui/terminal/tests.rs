@@ -1682,7 +1682,10 @@ mod paged_host_races {
         };
         let mut prior = app(old.clone());
         prior.state.select(crate::map::TileId::Entry(EntryId(3)));
-        workspace.page_history.record(&prior.state, &old).unwrap();
+        workspace
+            .page_history
+            .record(&prior.state, &old, Revision(1))
+            .unwrap();
         prior
             .event(
                 key(KeyCode::Char('?'), KeyModifiers::NONE),
@@ -1798,7 +1801,10 @@ mod paged_host_races {
                 )
                 .unwrap();
             assert!(prior.help.is_open());
-            workspace.page_history.record(&prior.state, &old).unwrap();
+            workspace
+                .page_history
+                .record(&prior.state, &old, Revision(1))
+                .unwrap();
             assert!(
                 workspace
                     .page_history
