@@ -232,6 +232,10 @@ impl Refresh for ManagedRefresh {
             RefreshRequest::UnknownRoot | RefreshRequest::Stopping => RefreshReply::Busy,
         }
     }
+
+    fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
+        self.0.reconcile_after_mutation(root, completion)
+    }
 }
 
 const PLATFORM: &str = if cfg!(windows) {

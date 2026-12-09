@@ -120,9 +120,16 @@ fn refuses_a_new_member_and_reports_gone_and_removed_individually() {
     for path in ["directory", "gone", "remove"] {
         selection.flag_filesystem(mark(&snapshot, path));
     }
-    let plan = selection.plan(Some(&snapshot), CleanupMode::Permanent);
+    let plan = selection.plan(Some(&snapshot), CleanupMode::Trash);
     fs::write(root.join("directory/new"), "later").unwrap();
     fs::remove_file(root.join("gone")).unwrap();
+    let plan = plan.with_mode(CleanupMode::Permanent);
+    assert!(
+        plan.rows()[0]
+            .members
+            .iter()
+            .all(|member| !member.ends_with("new"))
+    );
     let results = plan
         .confirm("DELETE PERMANENTLY")
         .unwrap()

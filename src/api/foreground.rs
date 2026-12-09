@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     num::NonZeroUsize,
     ops::ControlFlow,
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Api, Progress, Refresh, RefreshPhase, RefreshReply};
+use super::{Api, Progress, ReconcileCompletion, Refresh, RefreshPhase, RefreshReply};
 use crate::{
     index::{self, Index, IndexWriter, Submission},
     scan::ScanEvent,
@@ -25,7 +25,7 @@ const WAIT: Duration = Duration::from_millis(100);
 /// boundary with watchers, reconciliation and service-owned scheduling.
 pub struct Foreground {
     roots: BTreeSet<PathBuf>,
-    pending: Mutex<BTreeSet<PathBuf>>,
+    pending: Mutex<BTreeMap<PathBuf, Option<ReconcileCompletion>>>,
     requests: mpsc::SyncSender<PathBuf>,
     stop: AtomicBool,
 }
@@ -35,7 +35,7 @@ impl Foreground {
         let (requests, queue) = mpsc::sync_channel(32);
         let runtime = Arc::new(Self {
             roots: roots.into_iter().collect(),
-            pending: Mutex::new(BTreeSet::new()),
+            pending: Mutex::new(BTreeMap::new()),
             requests,
             stop: AtomicBool::new(false),
         });
@@ -53,17 +53,27 @@ impl Refresh for Foreground {
     }
 
     fn request(&self, root: &Path) -> RefreshReply {
+        self.enqueue(root, None)
+    }
+
+    fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        self.enqueue(root, Some(completion)) == RefreshReply::Queued
+    }
+}
+
+impl Foreground {
+    fn enqueue(&self, root: &Path, completion: Option<ReconcileCompletion>) -> RefreshReply {
         if self.stop.load(Ordering::Relaxed) || !self.roots.contains(root) {
             return RefreshReply::Busy;
         }
         let mut pending = self.pending.lock().expect("refresh queue mutex");
-        if pending.contains(root) {
+        if pending.contains_key(root) {
             return RefreshReply::AlreadyPending;
         }
         if self.requests.try_send(root.into()).is_err() {
             return RefreshReply::Busy;
         }
-        pending.insert(root.into());
+        pending.insert(root.into(), completion);
         RefreshReply::Queued
     }
 }
@@ -84,11 +94,15 @@ impl ForegroundWorker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let result = self.refresh(&index, &mut writer, &api, &root);
-            self.runtime
+            let completion = self
+                .runtime
                 .pending
                 .lock()
                 .expect("refresh queue mutex")
                 .remove(&root);
+            if let Some(Some(completion)) = completion {
+                let _ = completion.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
             if let Err(error) = result {
                 eprintln!("zdirstat refresh {root:?}: {error}");
             }

@@ -295,8 +295,10 @@ mod extensive {
         let mut cleanup = CleanupSelection::default();
         cleanup.flag_docker(row(&inventory, DockerKind::Container, &stopped_id).clone());
         cleanup.flag_docker(unused_image.clone());
-        let results = cleanup
-            .plan(None, CleanupMode::Permanent)
+        let plan = cleanup.plan(None, CleanupMode::Trash);
+        assert!(plan.rows().iter().all(|row| row.blocked.is_some()));
+        let results = plan
+            .with_mode(CleanupMode::Permanent)
             .confirm("DELETE PERMANENTLY")
             .unwrap()
             .execute(&cli, |_| panic!("Docker is not a filesystem-root refresh"));

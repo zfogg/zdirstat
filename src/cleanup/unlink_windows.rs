@@ -21,10 +21,7 @@ use super::{Bytes, EntryKind, Member};
 pub(super) fn remove(member: &Member, ancestors: &[&Member]) -> io::Result<()> {
     // Keep verified directories open without FILE_SHARE_DELETE and delete
     // through the same leaf handle that was verified.
-    let _ancestors = ancestors
-        .iter()
-        .map(|parent| open(parent, false))
-        .collect::<io::Result<Vec<_>>>()?;
+    let _ancestors = pin_ancestors(ancestors.iter().copied())?;
     let file = open(member, true)?;
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: file is live, and info is the input record for this class.
@@ -40,6 +37,12 @@ pub(super) fn remove(member: &Member, ancestors: &[&Member]) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(super) fn pin_ancestors<'a>(
+    ancestors: impl Iterator<Item = &'a Member>,
+) -> io::Result<Vec<File>> {
+    ancestors.map(|parent| open(parent, false)).collect()
 }
 
 fn open(member: &Member, delete: bool) -> io::Result<File> {

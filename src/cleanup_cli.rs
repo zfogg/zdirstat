@@ -2,12 +2,11 @@ use std::{
     collections::HashMap,
     io::{self, BufRead, Write},
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
 use zdirstat::{
-    api::{ClientOverrides, RefreshReply},
+    api::ClientOverrides,
     candidates::{Report, Rules},
     cleanup::{CleanupMode, CleanupOutcome, CleanupSelection, FilesystemMark},
     config::Config,
@@ -53,9 +52,7 @@ pub(super) fn command() -> Command {
             toggle("refresh-index")
                 .requires("path")
                 .requires("execute")
-                .help(
-                    "Also request catch-up for the affected root from the configured zdirstat API",
-                ),
+                .help("Also reconcile the affected root through the configured zdirstat API"),
             Arg::new("endpoint")
                 .long("endpoint")
                 .requires("refresh-index")
@@ -284,24 +281,9 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
     let results = confirmed.execute(&docker, |root| {
         let scanned = local_input::open(root);
         let requested = index.as_ref().map(|(client, runtime)| {
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        match client.refresh(root).await {
-                            Ok(RefreshReply::Queued | RefreshReply::Fresh) => return Ok(()),
-                            Ok(RefreshReply::AlreadyPending | RefreshReply::Busy) => {
-                                // An earlier scan can have started before cleanup.
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                            Err(error) => {
-                                return Err(format!("indexed refresh request failed: {error}"));
-                            }
-                        }
-                    }
-                })
-                .await
-                .map_err(|_| "timed out requesting a post-cleanup indexed refresh".to_owned())?
-            })
+            runtime
+                .block_on(client.reconcile_after_mutation(root))
+                .map_err(|error| error.to_string())
         });
         scanned.map_err(|error| error.to_string())?;
         requested.transpose()?;
@@ -328,7 +310,7 @@ pub(super) fn run(options: &ArgMatches, out: &mut impl Write) -> Result<(), Fram
                 "Rescanned {:?}{}",
                 refresh.root,
                 if index.is_some() {
-                    " and requested indexed refresh"
+                    " and reconciled the committed index"
                 } else {
                     ""
                 }
