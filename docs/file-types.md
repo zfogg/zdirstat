@@ -8,6 +8,8 @@ The pane uses the map's active byte metric. A size with `+` is a partial total. 
 
 The version 1 rules in `src/file_type.rs` are shared with the persistent extension index. An ASCII-case-insensitive exact basename rule takes precedence over suffix lookup. For example, `Makefile` and `.env` stay in No extension and can have a distinct basename icon. Otherwise the longest registered compound suffix wins when it starts at a dot boundary and has a stem. `backup.TAR.GZ` matches `.tar.gz`, `.tar.gz` matches `.gz`, and `backup.notar.gz` matches `.gz`.
 
+The pinned SQLite adapter reads the snapshot and suffix keys in one transaction. For a nested browse, it loads the whole snapshot to preserve the map's existing attribution and limits suffix-key decoding to the native descendant range. A version 1 database uses the shared classifier against its pinned snapshot. The pane paints cached rows and does no database work.
+
 The final suffix is used for other names, including unfamiliar extensions such as `.custom`. A lone leading dot, a trailing dot, and a wholly numeric ASCII suffix leave a path in No extension. For example, `.profile`, `log.`, and `report.v1.2` have no extension. `.config.toml` belongs to `.toml`. Extension keys preserve native spelling apart from ASCII case folding. Escaping a label for display never changes group membership.
 
 Add a registered compound rule to `COMPOUND_SUFFIXES` and cover the added rule, a shorter overlapping suffix, and a false match in the classifier tests. Changes to cohort boundaries require a rule version change and an index migration to rebuild existing keys.

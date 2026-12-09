@@ -11,7 +11,9 @@ use crate::{
     accounting,
     index::Revision,
     map::{Glyphs, escape_label},
-    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryId, EntryKind, ObjectId, Snapshot},
+    snapshot::{
+        ByteMetric, ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot,
+    },
 };
 
 impl TypeKey {
@@ -120,6 +122,7 @@ pub struct FileTypeRow {
     pub mime_hint: Option<&'static str>,
     pub icon: FileIcon,
     members: Vec<EntryId>,
+    directories: HashSet<EntryId>,
 }
 
 /// A breakdown over regular paths in one browse subtree at a fixed revision.
@@ -131,7 +134,6 @@ pub struct FileTypeIndex {
     coverage: Coverage,
     groups: BTreeMap<TypeKey, FileTypeRow>,
     entries: HashMap<EntryId, TypeKey>,
-    directory_types: HashMap<EntryId, HashSet<TypeKey>>,
 }
 
 impl FileTypeIndex {
@@ -146,8 +148,8 @@ impl FileTypeIndex {
         revision: Option<Revision>,
         rules: SuffixRules,
     ) -> Option<Self> {
-        Self::build(snapshot, root, revision, |id| {
-            rules.classify(&snapshot.entry(id).expect("snapshot file").path)
+        Self::build(snapshot, root, revision, |entry| {
+            Some(rules.classify(&entry.path))
         })
     }
 
@@ -155,7 +157,7 @@ impl FileTypeIndex {
         snapshot: &Snapshot,
         root: EntryId,
         revision: Option<Revision>,
-        mut classify: impl FnMut(EntryId) -> TypeKey,
+        mut classify: impl FnMut(&Entry) -> Option<TypeKey>,
     ) -> Option<Self> {
         let directory = snapshot
             .entry(root)
@@ -177,7 +179,6 @@ impl FileTypeIndex {
             coverage: directory.coverage,
             groups: BTreeMap::new(),
             entries: HashMap::new(),
-            directory_types: HashMap::new(),
         };
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
@@ -185,7 +186,7 @@ impl FileTypeIndex {
                 match entry.kind {
                     EntryKind::Directory => pending.push(entry.id),
                     EntryKind::File => {
-                        let key = classify(entry.id);
+                        let key = classify(entry)?;
                         let row = index.groups.entry(key.clone()).or_insert_with(|| {
                             let mime_hint = key.mime_hint();
                             FileTypeRow {
@@ -195,6 +196,7 @@ impl FileTypeIndex {
                                 files: 0,
                                 sizes: entry.subtree_bytes,
                                 members: Vec::new(),
+                                directories: HashSet::new(),
                             }
                         });
                         if row.files != 0 {
@@ -211,16 +213,10 @@ impl FileTypeIndex {
                         }
                         row.files += 1;
                         row.members.push(entry.id);
-                        index.entries.insert(entry.id, key.clone());
+                        index.entries.insert(entry.id, key);
                         let mut parent = Some(id);
                         while let Some(ancestor) = parent {
-                            if !index
-                                .directory_types
-                                .entry(ancestor)
-                                .or_default()
-                                .insert(key.clone())
-                                || ancestor == root
-                            {
+                            if !row.directories.insert(ancestor) || ancestor == root {
                                 break;
                             }
                             parent = snapshot.entry(ancestor).and_then(|entry| entry.parent);
@@ -275,9 +271,8 @@ impl FileTypeIndex {
     pub fn contains(&self, key: &TypeKey, entry: EntryId) -> bool {
         self.key_for(entry) == Some(key)
             || self
-                .directory_types
-                .get(&entry)
-                .is_some_and(|keys| keys.contains(key))
+                .row(key)
+                .is_some_and(|row| row.directories.contains(&entry))
     }
 }
 

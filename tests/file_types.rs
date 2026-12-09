@@ -236,6 +236,7 @@ fn three_independent_marks_resolve_once_with_tree_selections() {
     let index = FileTypeIndex::new(&snapshot, snapshot.root().id, SuffixRules).unwrap();
     let mut panel = TypePanel::new(index, ByteMetric::Apparent);
     let mut input = Input::new(false);
+    input.set_types_available(true);
     let area = Rect::new(0, 0, 40, 8);
     let id = |name: &str| {
         snapshot
@@ -313,6 +314,61 @@ fn three_independent_marks_resolve_once_with_tree_selections() {
 }
 
 #[test]
+fn nested_browse_marks_reappear_in_their_scope_and_resolve_again_after_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("disk");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("top.aaa"), b"top").unwrap();
+    fs::write(root.join("nested/first.aaa"), b"first").unwrap();
+    let provider = NativeSnapshotProvider;
+    let snapshot = provider.open(&root).unwrap();
+    let browse = snapshot
+        .entries()
+        .find(|entry| entry.path.ends_with("nested"))
+        .unwrap()
+        .id;
+    let panel_index =
+        |snapshot: &Snapshot, browse| FileTypeIndex::new(snapshot, browse, SuffixRules).unwrap();
+    let area = Rect::new(0, 0, 40, 8);
+    let mut panel = TypePanel::new(
+        panel_index(&snapshot, snapshot.root().id),
+        ByteMetric::Apparent,
+    );
+    panel.action(Action::ToggleMark, false, area);
+    let outer_review = panel.review_selection([]).unwrap();
+    assert_eq!(outer_review.entries.len(), 2);
+
+    panel.replace_index(panel_index(&snapshot, browse), ByteMetric::Apparent);
+    assert!(panel.review_selection([]).is_none());
+    panel.action(Action::ToggleMark, false, area);
+    let first_review = panel.review_selection([]).unwrap();
+    assert_eq!(first_review.scope.root, browse);
+    assert_eq!(first_review.entries.len(), 1);
+    panel.replace_index(
+        panel_index(&snapshot, snapshot.root().id),
+        ByteMetric::Apparent,
+    );
+    assert_eq!(panel.review_selection([]), Some(outer_review));
+
+    fs::rename(root.join("nested/first.aaa"), root.join("nested/first.bbb")).unwrap();
+    fs::write(root.join("nested/later.aaa"), b"seven!!").unwrap();
+    let refreshed = provider
+        .scan(&root, Some(&snapshot), |_| ControlFlow::Continue(()))
+        .unwrap();
+    panel.replace_index(panel_index(&refreshed, browse), ByteMetric::Apparent);
+    let second_review = panel.review_selection([]).unwrap();
+    assert_eq!(second_review.scope.root, browse);
+    assert_eq!(second_review.entries.len(), 1);
+    assert_ne!(second_review.entries, first_review.entries);
+    let later = refreshed.entry(second_review.entries[0]).unwrap();
+    assert!(later.path.ends_with("nested/later.aaa"));
+    assert_eq!(
+        panel.index().row(&key("later.aaa")).unwrap().sizes.apparent,
+        Bytes::Known(7)
+    );
+}
+
+#[test]
 fn archive_member_groups_are_read_only() {
     let snapshot = open_archive(Path::new("tests/fixtures/archives/nested.zip"))
         .unwrap()
@@ -331,6 +387,101 @@ fn archive_member_groups_are_read_only() {
         TypeIntent::Unhandled
     );
     assert!(panel.review_selection([EntryId(2)]).is_none());
+}
+
+#[test]
+fn stale_members_reach_review_but_a_replaced_scope_does_not_rebind_marks() {
+    use zdirstat::snapshot::ObjectId;
+
+    let fixture = fixture::snapshot(Path::new("disk"));
+    let scoped = |file| {
+        Snapshot::new(
+            fixture.root().id,
+            fixture.entries().cloned().map(|mut entry| {
+                if entry.id == fixture::ROOT {
+                    entry.object = Some(ObjectId { volume: 1, file });
+                } else if entry.id == fixture::OLD {
+                    entry.stale = true;
+                }
+                entry
+            }),
+            fixture.times(),
+            fixture.attribution(),
+            fixture.issues().to_vec(),
+        )
+        .unwrap()
+    };
+    let snapshot = scoped(1);
+    let mut panel = TypePanel::new(
+        FileTypeIndex::new(&snapshot, fixture::ROOT, SuffixRules).unwrap(),
+        ByteMetric::Apparent,
+    );
+    let area = Rect::new(0, 0, 40, 8);
+    assert_eq!(panel.selected(), Some(&key("sample.dat")));
+    panel.action(Action::ToggleMark, false, area);
+    let selection = panel.review_selection([]).unwrap();
+    assert!(selection.entries.contains(&fixture::OLD));
+    assert!(snapshot.entry(fixture::OLD).unwrap().stale);
+
+    let replaced = scoped(2);
+    panel.replace_index(
+        FileTypeIndex::new(&replaced, fixture::ROOT, SuffixRules).unwrap(),
+        ByteMetric::Apparent,
+    );
+    assert!(panel.review_selection([]).is_none());
+}
+
+#[test]
+fn identical_paths_with_unverified_scope_identity_do_not_retain_old_marks() {
+    use zdirstat::snapshot::ObjectId;
+
+    let fixture = fixture::snapshot(Path::new("disk"));
+    // The observed paths, revision clock, and entry IDs agree in all cases.
+    let snapshot = |source: bool, browse: bool| {
+        Snapshot::new(
+            fixture.root().id,
+            fixture.entries().cloned().map(|mut entry| {
+                let identity = |file| ObjectId { volume: 1, file };
+                match entry.id {
+                    fixture::ROOT => entry.object = source.then(|| identity(1)),
+                    fixture::DOCS => entry.object = browse.then(|| identity(2)),
+                    _ => {}
+                }
+                entry
+            }),
+            fixture.times(),
+            fixture.attribution(),
+            fixture.issues().to_vec(),
+        )
+        .unwrap()
+    };
+    let area = Rect::new(0, 0, 40, 8);
+    for (old, new, retained) in [
+        ((true, true), (true, true), true),
+        ((false, true), (false, true), false),
+        ((true, false), (true, false), false),
+        ((true, true), (false, true), false),
+        ((true, true), (true, false), false),
+        ((false, false), (true, true), false),
+    ] {
+        let original = snapshot(old.0, old.1);
+        let current = snapshot(new.0, new.1);
+        let mut panel = TypePanel::new(
+            FileTypeIndex::new(&original, fixture::DOCS, SuffixRules).unwrap(),
+            ByteMetric::Apparent,
+        );
+        panel.action(Action::ToggleMark, false, area);
+        assert!(panel.review_selection([]).is_some());
+        panel.replace_index(
+            FileTypeIndex::new(&current, fixture::DOCS, SuffixRules).unwrap(),
+            ByteMetric::Apparent,
+        );
+        assert_eq!(
+            panel.review_selection([]).is_some(),
+            retained,
+            "{old:?} to {new:?}"
+        );
+    }
 }
 
 #[test]
@@ -396,4 +547,12 @@ fn keyboard_navigation_and_painting_use_existing_bindings_and_focus_styles() {
     press(&mut panel, &mut input, KeyCode::Esc, area);
     assert_eq!(panel.context(), Context::Types);
     assert_eq!(panel.marked_keys().count(), 1);
+
+    press(&mut panel, &mut input, KeyCode::Char('/'), area);
+    panel.paste("text/plain");
+    press(&mut panel, &mut input, KeyCode::Enter, area);
+    assert_eq!(panel.selected(), Some(&key("sample.txt")));
+    assert_eq!(panel.marked_keys().count(), 1);
+    press(&mut panel, &mut input, KeyCode::Char('c'), area);
+    assert_eq!(panel.selected(), Some(&key("sample.dat")));
 }
