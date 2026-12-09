@@ -8,13 +8,18 @@ mod scoped_search;
 mod selection;
 mod server;
 mod sorted_directory;
-mod type_summary;
+mod type_sessions;
+pub(crate) mod type_summary;
 pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
 pub use selection::{
     SelectionAppend, SelectionInventoryRequest, SelectionOffset, SelectionPageRequest,
     SelectionSession, SelectionStart,
 };
 pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
+pub use type_sessions::{
+    TypeBuildRequest, TypeClosed, TypeLookup, TypeLookupRequest, TypeRankRequest, TypeRankStart,
+    TypeRankToken, TypeSession, TypeSessionRef, TypeSessionStart,
+};
 pub use type_summary::{
     AgeBuckets, TypeCohort, TypeKey, TypeMember, TypeMembers, TypeMembersRequest, TypeSummary,
     TypeSummaryRequest,

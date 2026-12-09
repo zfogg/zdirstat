@@ -136,6 +136,60 @@ pub(super) async fn tree_directory(
     })
 }
 
+/// Find a page starting at a still-existing direct child without assuming an
+/// unloaded page means that the child was deleted.
+#[derive(Debug)]
+pub(super) enum SeekResult {
+    Found(DirectoryRequest),
+    Missing,
+    Moved,
+}
+
+pub(super) async fn seek_child(
+    client: &Client,
+    root: &std::path::Path,
+    directory: EntryId,
+    selected: EntryId,
+    revision: Revision,
+) -> Result<SeekResult, FrameError> {
+    let result = client
+        .query(&QueryRequest {
+            root: root.to_path_buf(),
+            watermark: Some(revision),
+            query: Query::Entry { id: selected },
+        })
+        .await?;
+    let Some(entry) = result
+        .entries
+        .into_iter()
+        .find(|item| item.entry.id == selected)
+    else {
+        return Ok(SeekResult::Missing);
+    };
+    if entry.entry.parent != Some(directory) {
+        return Ok(SeekResult::Moved);
+    }
+    let preceding = client
+        .directory(&DirectoryRequest {
+            root: root.to_path_buf(),
+            directory: Some(directory),
+            after: None,
+            before: Some(selected),
+            limit: 1,
+            watermark: Some(revision),
+        })
+        .await?;
+    let after = preceding.children.last().map(|item| item.entry.id);
+    Ok(SeekResult::Found(DirectoryRequest {
+        root: root.to_path_buf(),
+        directory: Some(directory),
+        after,
+        before: None,
+        limit: 256,
+        watermark: None,
+    }))
+}
+
 /// Resolve a bounded result window, replaying cursor pages when needed.
 pub(super) async fn tree_search(
     client: &Client,
@@ -212,6 +266,7 @@ pub(super) struct PagedSnapshot {
     pub snapshot: Snapshot,
     pub page: DirectoryPage,
     pub request: DirectoryRequest,
+    pub effective_request: DirectoryRequest,
 }
 
 #[derive(Clone, Default)]
@@ -540,6 +595,8 @@ async fn fetch_page(
     // A commit can land between the directory read and its ancestry read.
     // Retry with a fresh watermark without mixing data from the two reads.
     for _ in 0..3 {
+        let mut effective = request.clone();
+        effective.watermark = None;
         let mut page = match client.directory(&request).await {
             Err(error) if error.watermark_changed() => {
                 request.watermark = None;
@@ -574,6 +631,8 @@ async fn fetch_page(
                     result => result?,
                 };
             }
+            effective = previous;
+            effective.watermark = None;
         }
         let query = QueryRequest {
             root: request.root.clone(),
@@ -594,6 +653,7 @@ async fn fetch_page(
             snapshot,
             page,
             request: requested,
+            effective_request: effective,
         });
     }
     Err("indexed directory changed repeatedly while loading its page".into())

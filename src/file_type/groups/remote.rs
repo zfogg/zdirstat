@@ -18,6 +18,12 @@ pub enum RemoteTypeError {
     CohortLimit { limit: usize },
     #[error("the indexed browse scope is incomplete or its identity is unavailable")]
     IncompleteScope,
+    #[error("ranked type marks require a lookup at the displayed revision")]
+    RankedLookupRequired,
+    #[error("the ranked file type session expired or was closed")]
+    SessionUnavailable,
+    #[error("the file type rank request was superseded")]
+    RankUnavailable,
     #[error("the remote file type response was incomplete or inconsistent")]
     Inconsistent,
     #[error(transparent)]
@@ -30,6 +36,12 @@ impl From<api::Error> for RemoteTypeError {
             api::Error::Response {
                 status: 409, code, ..
             } if code == "watermark_changed" => Self::Changed,
+            api::Error::Response {
+                status: 404, code, ..
+            } if code == "missing_type_session" => Self::SessionUnavailable,
+            api::Error::Response {
+                status: 404, code, ..
+            } if code == "missing_type_rank" => Self::RankUnavailable,
             _ => Self::Api(error),
         }
     }
@@ -38,10 +50,10 @@ impl From<api::Error> for RemoteTypeError {
 /// Cohorts captured from the displayed remote summary at review open.
 #[derive(Debug)]
 pub struct RemoteTypeReview {
-    scope: TypeScope,
-    watermark: Revision,
-    counts: BTreeMap<TypeKey, usize>,
-    telemetry: Dimensions,
+    pub(super) scope: TypeScope,
+    pub(super) watermark: Revision,
+    pub(super) counts: BTreeMap<TypeKey, usize>,
+    pub(super) telemetry: Dimensions,
 }
 
 impl FileTypeIndex {
@@ -177,6 +189,7 @@ impl FileTypeIndex {
             },
             telemetry,
             groups,
+            ranked_order: None,
             entries: HashMap::new(),
         })
     }
@@ -192,6 +205,9 @@ impl FileTypeIndex {
     ) -> Result<Option<RemoteTypeReview>, RemoteTypeError> {
         if !self.is_remote() {
             return Ok(None);
+        }
+        if self.is_ranked() {
+            return Err(RemoteTypeError::RankedLookupRequired);
         }
         let mut counts = BTreeMap::new();
         for key in keys {
@@ -336,14 +352,14 @@ impl RemoteTypeReview {
     }
 }
 
-fn wire_key(key: &TypeKey) -> api::TypeKey {
+pub(super) fn wire_key(key: &TypeKey) -> api::TypeKey {
     match key {
         TypeKey::NoExtension => api::TypeKey::NoExtension,
         TypeKey::Extension(suffix) => api::TypeKey::Extension(suffix.clone()),
     }
 }
 
-fn check_watermark(actual: Revision, expected: Revision) -> Result<(), RemoteTypeError> {
+pub(super) fn check_watermark(actual: Revision, expected: Revision) -> Result<(), RemoteTypeError> {
     if actual == expected {
         Ok(())
     } else {

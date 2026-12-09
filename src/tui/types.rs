@@ -13,7 +13,10 @@ use ratatui::{
 };
 
 use crate::{
-    file_type::{FileTypeIndex, RemoteTypeError, RemoteTypeReview, TypeKey, TypeScope, TypeSort},
+    file_type::{
+        FileTypeIndex, RankedTypeMarks, RemoteTypeError, RemoteTypeReview, TypeKey, TypeScope,
+        TypeSort,
+    },
     map::Glyphs,
     snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
     telemetry::{self, Outcome},
@@ -132,6 +135,19 @@ impl TypePanel {
 
     pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    pub fn sort(&self) -> TypeSort {
+        self.sort
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Capture native type keys independently of the visible ranked window.
+    pub fn freeze_ranked_marks(&self) -> Result<Option<RankedTypeMarks>, RemoteTypeError> {
+        self.index.freeze_ranked_marks(self.marked_keys())
     }
 
     /// Capture the marked remote cohorts before the host starts asynchronous review.

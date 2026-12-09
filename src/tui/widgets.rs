@@ -157,6 +157,11 @@ pub(super) enum Overlay {
 }
 
 impl<'a, R: FrameSource> MapApp<'a, R> {
+    pub(super) fn set_theme(&mut self, theme: crate::palette::Theme) {
+        self.options.theme = theme.into();
+        self.renderer.set_theme(theme);
+    }
+
     pub fn new(snapshot: &'a Snapshot, options: Options, renderer: R) -> Self {
         Self::new_snapshot(MapSnapshot::Borrowed(snapshot), options, renderer)
     }
@@ -317,6 +322,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .position(|id| Some(*id) == listed)
                 .unwrap_or_else(|| list.focus.min(list.entries.len().saturating_sub(1)));
         }
+    }
+
+    pub(super) fn replace_paged_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        let state = self.state.clone();
+        self.replace_snapshot(snapshot);
+        self.state = state;
+    }
+
+    pub(super) fn restore_pending_state(&mut self, state: MapState) {
+        self.state = state;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
     }
 
     pub(super) fn switch_root(

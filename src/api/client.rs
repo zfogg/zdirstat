@@ -243,6 +243,44 @@ impl Client {
         self.post("/v1/sorted-directory", request, false).await
     }
 
+    pub async fn type_session_start(
+        &self,
+        request: &super::TypeSessionStart,
+    ) -> Result<super::TypeSession, Error> {
+        self.post("/v1/type-session/start", request, false).await
+    }
+    pub async fn type_session_build(
+        &self,
+        request: &super::TypeBuildRequest,
+    ) -> Result<crate::index::type_stage::TypeBuildPage, Error> {
+        self.post("/v1/type-session/build", request, false).await
+    }
+    pub async fn type_rank_start(
+        &self,
+        request: &super::TypeRankStart,
+    ) -> Result<super::TypeRankToken, Error> {
+        self.post("/v1/type-session/rank-start", request, false)
+            .await
+    }
+    pub async fn type_rank(
+        &self,
+        request: &super::TypeRankRequest,
+    ) -> Result<crate::index::type_stage::TypeRankPage, Error> {
+        self.post("/v1/type-session/rank", request, false).await
+    }
+    pub async fn type_lookup(
+        &self,
+        request: &super::TypeLookupRequest,
+    ) -> Result<super::TypeLookup, Error> {
+        self.post("/v1/type-session/lookup", request, false).await
+    }
+    pub async fn type_session_close(
+        &self,
+        request: &super::TypeSessionRef,
+    ) -> Result<super::TypeClosed, Error> {
+        self.post("/v1/type-session/close", request, false).await
+    }
+
     pub async fn type_summary(
         &self,
         request: &super::TypeSummaryRequest,

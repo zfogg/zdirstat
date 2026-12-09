@@ -353,6 +353,35 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let last = paged_live::fetch(&client, request.clone()).await.unwrap();
     assert_eq!(last.page.children.len(), 1);
     assert!(last.page.previous.is_some());
+    let last_id = last.page.children[0].entry.id;
+    assert!(matches!(
+        paged_live::seek_child(
+            &client,
+            &root,
+            first.snapshot.root().id,
+            last_id,
+            last.page.watermark
+        )
+        .await
+        .unwrap(),
+        paged_live::SeekResult::Moved
+    ));
+    let paged_live::SeekResult::Found(seek) =
+        paged_live::seek_child(&client, &root, nested, last_id, last.page.watermark)
+            .await
+            .unwrap()
+    else {
+        panic!("saved entry should be found");
+    };
+    assert!(
+        paged_live::fetch(&client, seek)
+            .await
+            .unwrap()
+            .page
+            .children
+            .iter()
+            .any(|item| item.entry.id == last_id)
+    );
     let mut feed =
         paged_live::PagedFeed::start(client.clone(), request.clone(), Duration::from_millis(16))
             .unwrap();
@@ -486,7 +515,16 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     .unwrap();
     let fallback = paged_live::fetch(&client, last_request).await.unwrap();
     assert_eq!(fallback.page.children.len(), 256);
+    assert!(fallback.request.after.is_some());
+    assert!(fallback.effective_request.after.is_none());
+    assert!(fallback.effective_request.before.is_none());
     assert!(fallback.page.watermark.0 > updated.page.watermark.0);
+    assert!(matches!(
+        paged_live::seek_child(&client, &root, nested, last_id, fallback.page.watermark)
+            .await
+            .unwrap(),
+        paged_live::SeekResult::Missing
+    ));
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {
         fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();

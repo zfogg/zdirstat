@@ -78,6 +78,7 @@ struct Shared {
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
     selections: super::selection::Sessions,
+    type_sessions: super::type_sessions::Sessions,
     #[cfg(test)]
     reconcile_wait: Duration,
     #[cfg(test)]
@@ -102,6 +103,7 @@ impl Api {
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
                 selections: super::selection::Sessions::default(),
+                type_sessions: super::type_sessions::Sessions::default(),
                 #[cfg(test)]
                 reconcile_wait: RECONCILE_WAIT,
                 #[cfg(test)]
@@ -157,6 +159,12 @@ impl Api {
             .route("/v1/query", post(query))
             .route("/v1/directory", post(directory_page))
             .route("/v1/type-summary", post(type_summary))
+            .route("/v1/type-session/start", post(type_session_start))
+            .route("/v1/type-session/build", post(type_session_build))
+            .route("/v1/type-session/rank-start", post(type_rank_start))
+            .route("/v1/type-session/rank", post(type_rank))
+            .route("/v1/type-session/lookup", post(type_lookup))
+            .route("/v1/type-session/close", post(type_session_close))
             .route("/v1/sorted-directory", post(sorted_directory))
             .route("/v1/scoped-search", post(scoped_search))
             .route("/v1/selection/start", post(selection_start))
@@ -238,10 +246,16 @@ async fn observe_response(request: Request, next: Next) -> Response {
 pub(super) enum Failure {
     #[error("selection evidence is incomplete: {0}")]
     SelectionIncomplete(&'static str),
+    #[error("type session is unavailable")]
+    MissingTypeSession,
+    #[error("type rank token is unavailable")]
+    MissingTypeRank,
     #[error("selection session is unavailable")]
     MissingSession,
     #[error("too many selection sessions")]
     SessionLimit,
+    #[error("too many type sessions")]
+    TypeSessionLimit,
     #[error("invalid indexed API request")]
     BadRequest,
     #[error("root is absent from this index")]
@@ -286,7 +300,10 @@ impl IntoResponse for Failure {
                 (StatusCode::UNPROCESSABLE_ENTITY, "selection_incomplete")
             }
             Self::MissingSession => (StatusCode::NOT_FOUND, "missing_selection_session"),
+            Self::MissingTypeSession => (StatusCode::NOT_FOUND, "missing_type_session"),
+            Self::MissingTypeRank => (StatusCode::NOT_FOUND, "missing_type_rank"),
             Self::SessionLimit => (StatusCode::TOO_MANY_REQUESTS, "selection_sessions_full"),
+            Self::TypeSessionLimit => (StatusCode::TOO_MANY_REQUESTS, "type_sessions_full"),
             Self::MissingRoot => (StatusCode::NOT_FOUND, "unknown_root"),
             Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
             Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
@@ -430,6 +447,127 @@ async fn snapshot(
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
     })
     .await
+}
+
+async fn type_session_start(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSessionStart>, JsonRejection>,
+) -> Result<Json<super::TypeSession>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let directory = api.inner.index.staging_directory().to_path_buf();
+    let watermark = request.watermark;
+    let stage = api
+        .read(move |read| {
+            if read.watermark() != request.watermark {
+                return Err(Failure::Changed);
+            }
+            let browse = read
+                .entry(&request.root, request.browse_id)?
+                .filter(|row| row.entry.kind == crate::snapshot::EntryKind::Directory)
+                .ok_or(Failure::MissingDirectory)?;
+            let reference = read
+                .root_reference(&request.root)?
+                .ok_or(Failure::MissingRoot)?;
+            Ok(index::type_stage::TypeStage::new(
+                &directory,
+                request.root,
+                browse,
+                request.watermark,
+                reference,
+            )?)
+        })
+        .await?;
+    Ok(Json(super::TypeSession {
+        session: api.inner.type_sessions.insert(stage, watermark)?,
+        watermark,
+    }))
+}
+async fn type_session_build(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeBuildRequest>, JsonRejection>,
+) -> Result<Json<index::type_stage::TypeBuildPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .build(&read, request.after, &|| stop.load(Ordering::Relaxed))
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn type_rank_start(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeRankStart>, JsonRejection>,
+) -> Result<Json<super::TypeRankToken>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let (watermark, token) = api
+        .read(move |read| {
+            let token = stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .rank_start(&read, request.spec)?;
+            Ok((read.watermark(), token))
+        })
+        .await?;
+    Ok(Json(super::TypeRankToken { watermark, token }))
+}
+async fn type_rank(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeRankRequest>, JsonRejection>,
+) -> Result<Json<index::type_stage::TypeRankPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    Ok(Json(
+        api.read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            if !stage.has_rank(request.token) {
+                return Err(Failure::MissingTypeRank);
+            }
+            stage
+                .rank_step(&read, request.token, request.offset, &|| {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map_err(Into::into)
+        })
+        .await?,
+    ))
+}
+async fn type_lookup(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeLookupRequest>, JsonRejection>,
+) -> Result<Json<super::TypeLookup>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.type_sessions.get(&request.session)?;
+    let (watermark, rows) = api
+        .read(move |read| {
+            let rows = stage
+                .lock()
+                .map_err(|_| Failure::Internal)?
+                .lookup(&read, request.keys)?;
+            Ok((read.watermark(), rows))
+        })
+        .await?;
+    Ok(Json(super::TypeLookup { watermark, rows }))
+}
+async fn type_session_close(
+    State(api): State<Api>,
+    request: Result<Json<super::TypeSessionRef>, JsonRejection>,
+) -> Result<Json<super::TypeClosed>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let watermark = api.inner.type_sessions.remove(&request.session)?;
+    Ok(Json(super::TypeClosed {
+        watermark,
+        closed: true,
+    }))
 }
 
 async fn selection_start(
