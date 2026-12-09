@@ -1,0 +1,179 @@
+use std::{
+    collections::BTreeSet,
+    io,
+    num::NonZeroUsize,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Api, Progress, Refresh, RefreshPhase, RefreshReply};
+use crate::{
+    index::{self, Index, IndexWriter, Submission},
+    scan::ScanEvent,
+};
+
+const WAIT: Duration = Duration::from_millis(100);
+
+/// Foreground on-demand scans. The managed runtime implements the same refresh
+/// boundary with watchers, reconciliation and service-owned scheduling.
+pub struct Foreground {
+    roots: BTreeSet<PathBuf>,
+    pending: Mutex<BTreeSet<PathBuf>>,
+    requests: mpsc::SyncSender<PathBuf>,
+    stop: AtomicBool,
+}
+
+impl Foreground {
+    pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> (Arc<Self>, ForegroundWorker) {
+        let (requests, queue) = mpsc::sync_channel(32);
+        let runtime = Arc::new(Self {
+            roots: roots.into_iter().collect(),
+            pending: Mutex::new(BTreeSet::new()),
+            requests,
+            stop: AtomicBool::new(false),
+        });
+        (runtime.clone(), ForegroundWorker { runtime, queue })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Refresh for Foreground {
+    fn roots(&self) -> Vec<PathBuf> {
+        self.roots.iter().cloned().collect()
+    }
+
+    fn request(&self, root: &Path) -> RefreshReply {
+        if self.stop.load(Ordering::Relaxed) || !self.roots.contains(root) {
+            return RefreshReply::Busy;
+        }
+        let mut pending = self.pending.lock().expect("refresh queue mutex");
+        if pending.contains(root) {
+            return RefreshReply::AlreadyPending;
+        }
+        if self.requests.try_send(root.into()).is_err() {
+            return RefreshReply::Busy;
+        }
+        pending.insert(root.into());
+        RefreshReply::Queued
+    }
+}
+
+pub struct ForegroundWorker {
+    runtime: Arc<Foreground>,
+    queue: mpsc::Receiver<PathBuf>,
+}
+
+impl ForegroundWorker {
+    pub fn run(self, index: Index, api: Api) {
+        let one = NonZeroUsize::MIN;
+        let mut writer = IndexWriter::new(index.clone(), one, one);
+        while !self.runtime.stop.load(Ordering::Relaxed) {
+            let root = match self.queue.recv_timeout(WAIT) {
+                Ok(root) => root,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let result = self.refresh(&index, &mut writer, &api, &root);
+            self.runtime
+                .pending
+                .lock()
+                .expect("refresh queue mutex")
+                .remove(&root);
+            if let Err(error) = result {
+                eprintln!("zdirstat refresh {root:?}: {error}");
+            }
+        }
+    }
+
+    fn refresh(
+        &self,
+        index: &Index,
+        writer: &mut IndexWriter,
+        api: &Api,
+        root: &Path,
+    ) -> Result<(), index::Error> {
+        let mut progress = Progress {
+            root: root.into(),
+            phase: RefreshPhase::Scanning,
+            observed: 0,
+            issues: 0,
+            message: None,
+        };
+        let result = self.scan(index, writer, api, &mut progress);
+        progress.phase = if result.is_ok() {
+            RefreshPhase::Complete
+        } else {
+            RefreshPhase::Failed
+        };
+        progress.message = result.as_ref().err().map(ToString::to_string);
+        api.progress(progress);
+        result
+    }
+
+    fn scan(
+        &self,
+        index: &Index,
+        writer: &mut IndexWriter,
+        api: &Api,
+        progress: &mut Progress,
+    ) -> Result<(), index::Error> {
+        api.progress(progress.clone());
+        if std::fs::canonicalize(&progress.root)? != progress.root {
+            return Err(index::Error::Invalid(
+                "configured refresh root no longer resolves to its original path",
+            ));
+        }
+        let mut last_report = Instant::now();
+        let root = progress.root.clone();
+        let update = index.scan(&root, |event| {
+            if self.runtime.stop.load(Ordering::Relaxed) {
+                return ControlFlow::Break(());
+            }
+            match event {
+                ScanEvent::Observed(_) => progress.observed += 1,
+                ScanEvent::Issue(_) => progress.issues += 1,
+                _ => {}
+            }
+            if last_report.elapsed() >= WAIT {
+                api.progress(progress.clone());
+                last_report = Instant::now();
+            }
+            ControlFlow::Continue(())
+        })?;
+        progress.phase = RefreshPhase::Committing;
+        api.progress(progress.clone());
+        writer
+            .try_push(Submission { ticket: 0, update }, Instant::now())
+            .map_err(|_| index::Error::Invalid("foreground writer already has a pending update"))?;
+
+        // The shared scheduler opens the first collection window, then publishes
+        // after the durable write without a second full collection window.
+        while let Some(deadline) = writer.next_deadline() {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let result = writer.drive(Instant::now, |commits| api.publish(commits));
+            if let Some(rejected) = result.rejected.into_iter().next() {
+                return Err(rejected.error);
+            }
+            if let Some(Err(error)) = result.stages.commit {
+                // The pipeline retains this failed batch. Drop just this writer
+                // to abandon it and let the next refresh reconcile from the DB.
+                *writer = IndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
+                return Err(error);
+            }
+            if let Some(Err(error)) = result.stages.publish {
+                return Err(io::Error::other(error).into());
+            }
+        }
+        Ok(())
+    }
+}

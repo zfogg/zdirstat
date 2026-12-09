@@ -10,6 +10,7 @@ pub use key::KeyPath;
 use std::{
     env,
     ffi::OsStr,
+    ffi::OsString,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -179,6 +180,69 @@ impl Config {
 
     pub fn open(&self, scope: Scope) -> Result<Draft, Error> {
         Draft::new(self.clone(), scope)
+    }
+
+    /// Resolve client connection settings through the existing trusted config layers.
+    pub fn api_client(
+        &self,
+        overrides: crate::api::ClientOverrides,
+        explicit: Option<&Path>,
+    ) -> Result<crate::api::Client, Box<dyn std::error::Error + Send + Sync>> {
+        use crate::api::{Client, DEFAULT_ENDPOINT};
+
+        let scope = explicit.map(|path| Scope::File(path.into()));
+        let layers = self.layers(scope.as_ref())?;
+        let selected = |key: &str, variable: &str| -> Result<Option<OsString>, Error> {
+            if let Some(value) = self.environment.process(variable) {
+                return Ok(Some(value.to_owned()));
+            }
+            if let Some((value, _)) = self.environment.dotenv(variable) {
+                return Ok(Some(value.into()));
+            }
+            for (_, file) in layers.iter().rev() {
+                if let Some(item) = file.document.get("api").and_then(|api| api.get(key)) {
+                    let value = item.as_str().ok_or_else(|| {
+                        Error::at(
+                            "resolve API setting",
+                            &file.destination,
+                            format!("api.{key} must be a string"),
+                        )
+                    })?;
+                    if key == "endpoint" {
+                        return Ok(Some(value.into()));
+                    }
+                    let path = file
+                        .destination
+                        .parent()
+                        .expect("config path has a parent")
+                        .join(value);
+                    return Ok(Some(path.into_os_string()));
+                }
+            }
+            Ok(None)
+        };
+        let endpoint = match overrides.endpoint {
+            Some(endpoint) => endpoint,
+            None => selected("endpoint", "ZDIRSTAT_ENDPOINT")?
+                .map_or_else(
+                    || Ok(DEFAULT_ENDPOINT.to_owned()),
+                    |value| value.into_string(),
+                )
+                .map_err(|_| Error::message("API endpoint must be Unicode"))?,
+        };
+        let path = |explicit: Option<PathBuf>, key, variable| -> Result<Option<PathBuf>, Error> {
+            match explicit {
+                Some(path) => Ok(Some(path)),
+                None => Ok(selected(key, variable)?.map(Into::into)),
+            }
+        };
+        let token = path(
+            overrides.token_file,
+            "token_file",
+            "ZDIRSTAT_API_TOKEN_FILE",
+        )?;
+        let ca = path(overrides.ca_file, "ca_file", "ZDIRSTAT_API_CA_FILE")?;
+        Ok(Client::new(&endpoint, token.as_deref(), ca.as_deref())?)
     }
 
     fn resolve_vim(&self, file_value: Option<bool>) -> Result<(bool, Option<Origin>), Error> {

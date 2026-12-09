@@ -23,6 +23,7 @@ use zdirstat::{
     volumes,
 };
 
+mod api_cli;
 mod config_cli;
 mod local_input;
 
@@ -37,6 +38,7 @@ fn command() -> Command {
 
     Command::new("zdirstat")
         .about("Explore disk usage with a read-only local scan.")
+        .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand_precedence_over_arg(true)
         .args([
@@ -108,7 +110,8 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --volumes [--tui] [--disk-image PATH]")
+        .args(api_cli::indexed_args())
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --volumes [--tui] [--disk-image PATH]")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -388,6 +391,7 @@ fn write_text_file(path: &Path, content: &str) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
+    let tls_password = api_cli::redact_password(&mut args);
     normalize_compatibility(&mut args);
     let appearance = appearance(&args);
     let stdout = io::stdout();
@@ -444,6 +448,9 @@ fn main() -> ExitCode {
             diagnostic(appearance, StyleRole::Error, message)
         });
     }
+    if let Some(("server", server)) = matches.subcommand() {
+        return finish(api_cli::server(server, tls_password), appearance);
+    }
     let options = &matches;
     let root = options
         .get_one::<PathBuf>("path")
@@ -495,31 +502,55 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let result = local_input::open(root).and_then(|snapshot| {
-        if let Some(archive) = snapshot.archive()
-            && let Some(Output::Text(path) | Output::Png(path, _)) = &output
-            && std::fs::canonicalize(path)
-                .is_ok_and(|destination| destination == archive.container())
-        {
-            return Err(format!("output path {path:?} refers to the input archive").into());
+    let config = if options.get_flag("indexed") {
+        match config_cli::startup(options) {
+            Ok(config) => Some(config),
+            Err(error) => return finish(Err(error), appearance),
         }
-        report_scan(&snapshot, appearance);
-        if let Some(output) = output {
-            render(&snapshot, output, metric, glyphs, appearance)
+    } else {
+        None
+    };
+    let snapshot = if options.get_flag("indexed") {
+        api_cli::open(config.as_ref().expect("indexed config"), options, root)
+    } else {
+        local_input::open(root).map(|snapshot| (snapshot, None))
+    };
+    let result = snapshot.and_then(|(snapshot, catch_up)| {
+        let rendered = || -> Result<(), FrameError> {
+            if let Some(archive) = snapshot.archive()
+                && let Some(Output::Text(path) | Output::Png(path, _)) = &output
+                && std::fs::canonicalize(path)
+                    .is_ok_and(|destination| destination == archive.container())
+            {
+                return Err(format!("output path {path:?} refers to the input archive").into());
+            }
+            report_scan(&snapshot, appearance);
+            if let Some(output) = output {
+                render(&snapshot, output, metric, glyphs, appearance)
+            } else {
+                tui::run_configured(
+                    &snapshot,
+                    tui::Options {
+                        metric,
+                        glyphs,
+                        mouse: !options.get_flag("no-mouse"),
+                        ..tui::Options::default()
+                    },
+                    TerminalMapSource::new(output_palette),
+                    config.map_or_else(|| config_cli::startup(options), Ok)?,
+                    config_cli::scope(options),
+                    output_palette,
+                )
+            }
+        };
+        let result = rendered();
+        if let Some(catch_up) = catch_up {
+            // Publish cached stdout before waiting for the background admission.
+            let flushed = stdout.lock().flush();
+            catch_up.finish();
+            result.and(flushed.map_err(Into::into))
         } else {
-            tui::run_configured(
-                &snapshot,
-                tui::Options {
-                    metric,
-                    glyphs,
-                    mouse: !options.get_flag("no-mouse"),
-                    ..tui::Options::default()
-                },
-                TerminalMapSource::new(output_palette),
-                config_cli::startup(options)?,
-                config_cli::scope(options),
-                output_palette,
-            )
+            result
         }
     });
     finish(result, appearance)
