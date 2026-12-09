@@ -11,7 +11,7 @@ use tokio::{runtime::Builder, sync::watch, time};
 use crate::{
     api::{
         Client, DirectoryPage, DirectoryRequest, DirectorySort, Query, QueryRequest,
-        ScopedSearchRequest, SortedDirectoryRequest, StreamEvent,
+        ScopedSearchRequest, SelectionAppend, SelectionStart, SortedDirectoryRequest, StreamEvent,
     },
     index::{IndexedEntry, Revision},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
@@ -24,6 +24,55 @@ use super::{
         remote::{DirectoryFetch, DirectoryResult, SearchFetch},
     },
 };
+
+/// Stage the exact frozen marks for summary accounting. This result is not a
+/// cleanup plan; its identities must be resolved again during review.
+pub(super) async fn selection_summary(
+    client: &Client,
+    root: &crate::snapshot::Entry,
+    revision: Revision,
+    marks: &[crate::cleanup::FilesystemMark],
+) -> Result<crate::index::selection::SelectionResult, FrameError> {
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.path.clone(),
+            root_identity: root.object,
+            watermark: revision,
+        })
+        .await?;
+    let result = async {
+        let mut offset = 0;
+        for chunk in marks.chunks(512) {
+            let evidence = chunk
+                .iter()
+                .map(|mark| {
+                    mark.indexed_evidence(root)
+                        .ok_or("selection belongs to a different indexed root")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = client
+                .selection_append(&SelectionAppend {
+                    session: session.session.clone(),
+                    offset,
+                    marks: evidence,
+                })
+                .await?;
+            let expected = offset + chunk.len() as u64;
+            if result.next != expected {
+                return Err("selection staging returned an inconsistent offset".into());
+            }
+            offset = result.next;
+        }
+        let result = client.selection_finish(&session).await?;
+        if result.watermark != revision || result.marks != marks.len() as u64 {
+            return Err("selection staging returned an inconsistent summary".into());
+        }
+        Ok(result)
+    }
+    .await;
+    let _ = client.selection_close(&session).await;
+    result
+}
 
 /// Resolve a tree page without accepting a response from another generation.
 /// The tree checks generation and directory identity when it installs it.

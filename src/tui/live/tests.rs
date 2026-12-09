@@ -147,6 +147,16 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     let marked = &first.page.children[0].entry;
     let mark = crate::cleanup::FilesystemMark::from_indexed(source, marked, Vec::new()).unwrap();
     assert_eq!(mark.path(), marked.path);
+    let summary = paged_live::selection_summary(
+        &client,
+        source,
+        first.page.watermark,
+        std::slice::from_ref(&mark),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.marks, 1);
+    assert!(summary.identities_resolved);
     assert!(crate::cleanup::FilesystemMark::from_indexed(source, source, Vec::new()).is_none());
     let mut outside = marked.clone();
     outside.path = root.parent().unwrap().join("outside");
@@ -226,6 +236,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     )
     .unwrap();
     let updated = paged_live::fetch(&client, request).await.unwrap();
+    assert!(
+        paged_live::selection_summary(&client, source, first.page.watermark, &[mark])
+            .await
+            .is_err()
+    );
     assert!(
         paged_live::tree_search(&client, &search_request)
             .await

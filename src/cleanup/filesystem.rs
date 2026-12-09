@@ -79,6 +79,24 @@ impl FilesystemMark {
         &self.path
     }
 
+    pub(crate) fn indexed_evidence(
+        &self,
+        root: &Entry,
+    ) -> Option<crate::index::selection::SelectionMark> {
+        if self.root != root.path
+            || self.root_identity.is_none()
+            || self.root_identity != root.object
+        {
+            return None;
+        }
+        Some(crate::index::selection::SelectionMark {
+            path: self.path.clone(),
+            object: self.object,
+            kind: self.kind,
+            created: self.created,
+        })
+    }
+
     pub(crate) fn kind(&self) -> EntryKind {
         self.kind
     }
