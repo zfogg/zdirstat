@@ -3,7 +3,7 @@
 mod filesystem;
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -250,7 +250,7 @@ impl ConfirmedCleanup {
             CleanupMode,
         ) -> (CleanupOutcome, Vec<PathBuf>),
     ) -> CleanupResults {
-        let mut affected = BTreeSet::new();
+        let mut affected = BTreeMap::new();
         let items = self
             .0
             .rows
@@ -262,8 +262,8 @@ impl ConfirmedCleanup {
                     (CleanupTarget::Docker(object), None) => docker.remove_for_cleanup(object),
                     (CleanupTarget::Filesystem(_), None) => {
                         let target = row.checked.expect("executable filesystem row");
-                        affected.insert(target.root().to_owned());
                         let (outcome, paths) = execute_file(&target, self.0.mode);
+                        affected.insert(target.root().to_owned(), target.refresh_scope_matches());
                         changed_paths = paths;
                         outcome
                     }
@@ -277,8 +277,12 @@ impl ConfirmedCleanup {
             .collect();
         let refresh = affected
             .into_iter()
-            .map(|root| CleanupRefresh {
-                error: refresh(&root).err(),
+            .map(|(root, valid)| CleanupRefresh {
+                error: if valid {
+                    refresh(&root).err()
+                } else {
+                    Some("scan root identity changed during cleanup".into())
+                },
                 root,
             })
             .collect();

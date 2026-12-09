@@ -153,6 +153,41 @@ fn refuses_a_new_member_and_reports_gone_and_removed_individually() {
 
 #[cfg(unix)]
 #[test]
+fn a_native_root_with_an_alias_above_it_is_pinned_at_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let replacement = temp.path().join("replacement");
+    for tree in [&real, &replacement] {
+        fs::create_dir_all(tree.join("scope")).unwrap();
+        fs::write(tree.join("scope/item"), b"keep").unwrap();
+    }
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let snapshot = NativeSnapshotProvider.open(&alias.join("scope")).unwrap();
+    let mut selection = CleanupSelection::default();
+    selection.flag_filesystem(mark(&snapshot, "item"));
+    let plan = selection.plan(Some(&snapshot), CleanupMode::Permanent);
+    assert!(plan.rows()[0].blocked.is_none());
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+
+    let results = plan
+        .confirm("DELETE PERMANENTLY")
+        .unwrap()
+        .execute(&DockerEngine::default(), |_| {
+            panic!("refresh scope was redirected")
+        });
+    assert!(matches!(
+        results.items[0].outcome,
+        CleanupOutcome::Changed(_)
+    ));
+    assert!(results.refresh[0].error.is_some());
+    assert!(real.join("scope/item").exists());
+    assert!(replacement.join("scope/item").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_a_symlink_and_its_parent_group_without_following_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("scan");
@@ -269,9 +304,10 @@ mod extensive {
             b"recycle only this fixture"
         );
         #[cfg(target_os = "macos")]
-        assert_eq!(
-            fs::read(std::env::home_dir().unwrap().join(".Trash").join(name)).unwrap(),
-            b"recycle only this fixture"
-        );
+        {
+            let trashed = std::env::home_dir().unwrap().join(".Trash").join(name);
+            assert_eq!(fs::read(&trashed).unwrap(), b"recycle only this fixture");
+            fs::rename(trashed, original).unwrap();
+        }
     }
 }

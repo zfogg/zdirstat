@@ -130,6 +130,7 @@ impl Member {
 
 #[derive(Debug)]
 pub(super) struct CheckedTarget {
+    resolved_root: PathBuf,
     ancestors: Vec<Member>,
     // Directories sort before their descendants. The first entry is the target.
     members: Vec<Member>,
@@ -190,23 +191,39 @@ impl CheckedTarget {
         if entry.coverage != Coverage::Complete {
             return Err(INVALID);
         }
-        Ok(Self { ancestors, members })
+        let resolved_root =
+            fs::canonicalize(&root.path).map_err(|_| "could not resolve the local scan root")?;
+        Ok(Self {
+            resolved_root,
+            ancestors,
+            members,
+        })
     }
 
     pub(super) fn root(&self) -> &Path {
         &self.ancestors[0].path
     }
 
-    fn validate_ancestors(&self) -> Result<Mount, CleanupOutcome> {
+    pub(super) fn refresh_scope_matches(&self) -> bool {
+        self.validate_root().is_ok()
+    }
+
+    fn validate_root(&self) -> Result<Mount, CleanupOutcome> {
         let root = self.root();
         let canonical = fs::canonicalize(root).map_err(|error| io_outcome(root, error))?;
-        if dunce::simplified(&canonical) != dunce::simplified(root) {
+        if dunce::simplified(&canonical) != dunce::simplified(&self.resolved_root) {
             return Err(CleanupOutcome::Changed(format!(
                 "scan root redirected at {root:?}"
             )));
         }
         let mount = mount_id(root).map_err(|error| io_outcome(root, error))?;
-        for ancestor in &self.ancestors {
+        self.ancestors[0].check(mount, false)?;
+        Ok(mount)
+    }
+
+    fn validate_ancestors(&self) -> Result<Mount, CleanupOutcome> {
+        let mount = self.validate_root()?;
+        for ancestor in &self.ancestors[1..] {
             ancestor.check(mount, false)?;
         }
         Ok(mount)
@@ -239,12 +256,7 @@ impl CheckedTarget {
     }
 
     pub(super) fn execute(&self, mode: CleanupMode) -> (CleanupOutcome, Vec<PathBuf>) {
-        self.execute_with(
-            mode,
-            || {},
-            |path| trash::delete(path).map_err(|error| error.to_string()),
-            platform::remove,
-        )
+        self.execute_with(mode, || {}, move_to_trash, platform::remove)
     }
 
     fn execute_with(
@@ -269,8 +281,8 @@ impl CheckedTarget {
             if let Err(outcome) = target.check(mount, true) {
                 return (outcome, Vec::new());
             }
-            // The platform operation preserves the item's original location in
-            // Trash; it has no interface for an open file handle or manifest.
+            // Native Trash operates on the source name and has no interface
+            // for an open file handle or manifest.
             return match trash(dunce::simplified(&target.path)) {
                 Ok(()) => (
                     CleanupOutcome::Trashed,
@@ -319,6 +331,29 @@ impl CheckedTarget {
         }
         (CleanupOutcome::Removed, changed)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
+    let parent = path.parent().ok_or("Trash requires a parent directory")?;
+    let name = path.file_name().ok_or("Trash requires a filename")?;
+    let resolved = fs::canonicalize(parent)
+        .map_err(|error| error.to_string())?
+        .join(name);
+    if resolved.to_str().is_none() {
+        return Err("macOS Trash backend requires a Unicode pathname".into());
+    }
+    let mut context = trash::TrashContext::new();
+    // Finder automation prompts are unavailable in an SSH session.
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(resolved).map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| error.to_string())
 }
 
 fn io_outcome(path: &Path, error: io::Error) -> CleanupOutcome {
