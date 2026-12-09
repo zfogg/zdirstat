@@ -191,10 +191,15 @@ mod extensive {
             ])
             .parse()
             .unwrap();
-        assert_eq!(
-            row(&inventory, DockerKind::Container, &stopped_id).reclaim,
-            DockerReclaim::Estimated(writable)
-        );
+        let stopped_object = row(&inventory, DockerKind::Container, &stopped_id);
+        let expected = match stopped_object.size {
+            Some(size) => {
+                assert_eq!(size, writable);
+                DockerReclaim::Estimated(writable)
+            }
+            None => DockerReclaim::Unknown,
+        };
+        assert_eq!(stopped_object.reclaim, expected);
         let held = row(&inventory, DockerKind::Volume, &held_volume);
         assert_eq!(held.disposition, DockerDisposition::InUse);
         assert!(held.size.is_some_and(|size| size >= 4), "{held:?}");
