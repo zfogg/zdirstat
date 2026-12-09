@@ -1725,6 +1725,22 @@ mod paged_host_races {
             watermark: None,
         };
         let first = Arc::new(paged_live::fetch(&client, request.clone()).await.unwrap());
+        let mut target_request = request.clone();
+        target_request.root = b.clone();
+        let target_frame = paged_live::fetch(&client, target_request).await.unwrap();
+        let target_entry = target_frame
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == target)
+            .unwrap()
+            .clone();
+        let mut selection = CleanupSelection::default();
+        selection.flag_filesystem(
+            FilesystemMark::from_indexed(target_frame.snapshot.root(), &target_entry, vec![])
+                .unwrap(),
+        );
+        let mut mark_evidence = HashMap::new();
+        mark_evidence.insert(target.clone(), (target_frame.page.watermark, target_entry));
         let mut map = app(Arc::new(first.snapshot.clone()));
         map.revision = Some(first.page.watermark);
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
@@ -1762,6 +1778,8 @@ mod paged_host_races {
                 starts_in_search: false,
                 source_roots: vec![a, b],
                 source_roots_requested: true,
+                selection,
+                mark_evidence,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -1800,7 +1818,17 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.active.as_ref() == Some(&target));
+        wait(&|state| state.active.as_ref() == Some(&target) && state.quarantined == 1);
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("unresolved history"))
+                && !state.capture_open
+        });
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
