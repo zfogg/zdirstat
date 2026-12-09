@@ -135,12 +135,45 @@ impl MixedReviewWorker {
     /// A nonempty filesystem union is required. Docker-only selections use the
     /// existing provider review; no filesystem provenance is inferred for them.
     pub fn start_from_marks(config: UnstagedMixedWorkerConfig) -> io::Result<Self> {
+        Self::start_from_marks_inner(config, None)
+    }
+
+    /// Capture native root evidence on the worker thread. The host must pass a
+    /// path only after establishing that the indexed source is local; an API
+    /// endpoint or a matching path alone does not establish provenance.
+    pub fn start_from_local_marks(
+        config: UnstagedMixedWorkerConfig,
+        local_root: PathBuf,
+    ) -> io::Result<Self> {
+        Self::start_from_marks_inner(config, Some(local_root))
+    }
+
+    fn start_from_marks_inner(
+        mut config: UnstagedMixedWorkerConfig,
+        local_root: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         let (cancel, mut cancelled) = watch::channel(false);
         thread::Builder::new()
             .name("zdirstat-mixed-review".into())
             .spawn(move || {
+                if *cancelled.borrow() {
+                    let _ = send.send(MixedWorkerReply::Closed { error: None });
+                    return;
+                }
+                if let Some(path) = local_root {
+                    match NativeCleanupRoot::capture(&path) {
+                        Ok(root) => config.local_root = Some(root),
+                        Err(error) => {
+                            let _ = send.send(MixedWorkerReply::Failed {
+                                request: None,
+                                error: format!("local cleanup root could not be verified: {error}"),
+                            });
+                            return;
+                        }
+                    }
+                }
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1529,7 +1562,7 @@ mod tests {
             client: client.clone(),
             marks,
             root_identity: root_entry.object,
-            local_root: Some(NativeCleanupRoot::capture(&root).unwrap()),
+            local_root: None,
             docker: MixedDockerInput::Owned(docker),
             expected_docker,
             engine: DockerEngine::default(),
@@ -1552,7 +1585,21 @@ mod tests {
             _ => panic!("Docker-only selection must use provider review"),
         }
         assert!(file.exists());
-        let worker = MixedReviewWorker::start_from_marks(config(marks, vec![], 0)).unwrap();
+        let invalid = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        let invalid_worker = MixedReviewWorker::start_from_local_marks(
+            config(invalid, vec![], 0),
+            root.join("missing"),
+        )
+        .unwrap();
+        match next(&invalid_worker).await {
+            MixedWorkerReply::Failed { error, .. } => {
+                assert!(error.contains("local cleanup root could not be verified"));
+            }
+            _ => panic!("invalid native root must fail before staging"),
+        }
+        let worker =
+            MixedReviewWorker::start_from_local_marks(config(marks, vec![], 0), root.clone())
+                .unwrap();
         let mut widget = match next(&worker).await {
             MixedWorkerReply::Ready(widget) => widget,
             _ => panic!("expected filesystem review"),
