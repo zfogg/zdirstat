@@ -248,6 +248,47 @@ pub(super) enum SeekResult {
     Moved,
 }
 
+pub(super) struct RefreshProbe {
+    pub entry: Option<crate::snapshot::Entry>,
+    pub request: Option<DirectoryRequest>,
+}
+
+/// Resolve a displayed selection at one watermark before seeking its page.
+pub(super) async fn refresh_probe(
+    client: &Client,
+    root: &std::path::Path,
+    directory: EntryId,
+    selection: EntryId,
+    revision: Revision,
+) -> Result<RefreshProbe, FrameError> {
+    let result = client
+        .query(&QueryRequest {
+            root: root.to_path_buf(),
+            watermark: Some(revision),
+            query: Query::Entry { id: selection },
+        })
+        .await?;
+    let entry = result
+        .entries
+        .into_iter()
+        .find(|item| item.entry.id == selection)
+        .map(|item| item.entry);
+    let request = if entry
+        .as_ref()
+        .is_some_and(|entry| entry.parent == Some(directory))
+    {
+        match seek_child(client, root, directory, selection, revision).await? {
+            SeekResult::Found(request) => Some(request),
+            SeekResult::Missing | SeekResult::Moved => {
+                return Err("selection changed during pinned lookup".into());
+            }
+        }
+    } else {
+        None
+    };
+    Ok(RefreshProbe { entry, request })
+}
+
 pub(super) async fn seek_child(
     client: &Client,
     root: &std::path::Path,

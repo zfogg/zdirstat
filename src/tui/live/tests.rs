@@ -424,6 +424,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
     assert_eq!(last.page.children.len(), 1);
     assert!(last.page.previous.is_some());
     let last_id = last.page.children[0].entry.id;
+    let probe = paged_live::refresh_probe(&client, &root, nested, last_id, last.page.watermark)
+        .await
+        .unwrap();
+    assert_eq!(probe.entry.unwrap().id, last_id);
+    assert!(probe.request.unwrap().after.is_some());
     assert!(matches!(
         paged_live::seek_child(
             &client,
@@ -612,6 +617,11 @@ async fn paged_projection_keeps_ancestry_and_retries_changed_watermark() {
             .unwrap(),
         paged_live::SeekResult::Missing
     ));
+    let missing =
+        paged_live::refresh_probe(&client, &root, nested, last_id, fallback.page.watermark)
+            .await
+            .unwrap();
+    assert!(missing.entry.is_none() && missing.request.is_none());
     let mut final_revision = fallback.page.watermark;
     for number in 0..4 {
         fs::write(root.join(format!("nested/burst-{number}")), b"burst").unwrap();
