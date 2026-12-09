@@ -114,7 +114,7 @@ impl TypeScopeEvidence {
                 .collect::<BTreeSet<_>>()
                 .len()
                 != chain.len()
-            || chain.iter().any(|entry| !same_identity(entry, entry))
+            || chain.iter().any(|entry| entry.kind != EntryKind::Directory)
             || chain.windows(2).any(|pair| {
                 pair[1].parent != Some(pair[0].id)
                     || pair[1].path.parent() != Some(pair[0].path.as_path())
@@ -168,7 +168,7 @@ impl TypeScopeEvidence {
                 chain: chain.to_vec(),
                 revision,
                 keys,
-                unresolved: false,
+                unresolved: chain.iter().any(|entry| !same_identity(entry, entry)),
             },
         );
         Ok(())
@@ -265,6 +265,21 @@ impl TypeScopeEvidence {
             .filter(|scope| scope.unresolved)
             .map(|scope| scope.keys.len())
             .sum()
+    }
+
+    /// Preserve native keys and their original scope for display and unmarking.
+    pub fn unresolved(&self) -> impl Iterator<Item = (&Path, &Path, Revision, &BTreeSet<TypeKey>)> {
+        self.scopes
+            .iter()
+            .filter(|(_, scope)| scope.unresolved)
+            .map(|((source, browse), scope)| {
+                (
+                    source.as_path(),
+                    browse.as_path(),
+                    scope.revision,
+                    &scope.keys,
+                )
+            })
     }
 
     /// Return only scopes proven through the requested common watermark.
@@ -433,6 +448,30 @@ mod tests {
         assert!(store.verified(Revision(2)).is_err());
         assert!(store.unmark(&original[0].path, &original[1].path, &native_key));
         assert_eq!(store.unresolved_count(), 0);
+    }
+
+    #[test]
+    fn missing_mark_time_identity_preserves_keys_as_unresolved() {
+        let temp = tempfile::tempdir().unwrap();
+        for missing in [0, 1] {
+            let mut identities = chain(temp.path());
+            identities[missing].object = None;
+            let mut store = TypeScopeEvidence::default();
+            store
+                .set_keys(
+                    &identities,
+                    Revision(1),
+                    BTreeSet::from([TypeKey::NoExtension]),
+                )
+                .unwrap();
+            assert_eq!(store.unresolved_count(), 1);
+            assert_eq!(
+                store.unresolved().next().unwrap().3,
+                &BTreeSet::from([TypeKey::NoExtension])
+            );
+            assert!(store.interests(&identities[0].path).is_empty());
+            assert!(store.verified(Revision(1)).is_err());
+        }
     }
 
     #[test]
