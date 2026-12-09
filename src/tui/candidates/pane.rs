@@ -287,7 +287,7 @@ impl CandidatePane {
                 (None, "Candidates are unavailable for this view.".to_owned())
             }
             CandidatePaneState::Loading => (None, "Building candidate window…".to_owned()),
-            CandidatePaneState::Unavailable(error) => (None, error.to_string()),
+            CandidatePaneState::Unavailable(error) => (None, format!("{error} Enter Retry")),
             CandidatePaneState::Ready(window) => (Some(window), String::new()),
         };
         let title = window.map_or_else(

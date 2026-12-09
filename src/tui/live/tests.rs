@@ -123,6 +123,69 @@ async fn remote_candidates_toggle_the_shared_filesystem_selection() {
     server.abort();
 }
 
+#[tokio::test]
+async fn remote_candidates_retry_after_same_revision_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+    fs::write(root.join(".pytest_cache/item.pyc"), b"cached").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    db.commit(&[update]).unwrap();
+    let snapshot = db.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+    let mut pane = crate::tui::cleanup::RemoteCandidates::new(
+        client,
+        snapshot.root(),
+        snapshot.root(),
+        Revision(1),
+        false,
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        while !pane.unavailable() {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let api = Api::new(db, Arc::new(Fresh(vec![root]))).unwrap();
+    let bound = ListenerConfig {
+        port,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    assert!(pane.retry_if_unavailable());
+    let mut selection = crate::cleanup::CleanupSelection::default();
+    time::timeout(WAIT, async {
+        loop {
+            pane.update(snapshot.root(), snapshot.root(), Revision(1))
+                .unwrap();
+            if pane
+                .event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut selection)
+                .unwrap()
+                == crate::tui::Outcome::Flag
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selection.filesystem().len(), 1);
+    server.abort();
+}
+
 fn response(snapshot: &Snapshot, revision: u64) -> SnapshotResponse {
     SnapshotResponse {
         watermark: Revision(revision),

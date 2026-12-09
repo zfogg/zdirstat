@@ -2290,6 +2290,13 @@ fn event_loop_inner<R: FrameSource>(
                         } else if let Some(candidates) = &mut workspace.candidates {
                             candidates.draw(frame, body, palette.expect("workspace palette"), options.glyphs, &workspace.selection);
                         }
+                        let help_open = workspace.remote_candidates.as_ref().is_some_and(RemoteCandidates::help_open)
+                            || workspace.candidates.as_ref().is_some_and(Candidates::help_open);
+                        if let Some(message) = &workspace.file_message && body.height > 2 && !help_open {
+                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                            frame.render_widget(ratatui::widgets::Clear, row);
+                            frame.render_widget(Paragraph::new(crate::map::escape_label(message.as_ref(), options.glyphs)), row);
+                        }
                         Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.search_open) {
                         if let (Some(search), Some(palette)) = (&mut workspace.search, palette) {
@@ -2643,8 +2650,10 @@ fn event_loop_inner<R: FrameSource>(
             Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
             Outcome::Candidates => {
                 if let Some(workspace) = &mut workspace {
+                    workspace.file_message = None;
                     if workspace.paged.is_some() {
-                        if workspace.remote_candidates.is_some() {
+                        if let Some(candidates) = &mut workspace.remote_candidates {
+                            candidates.retry_if_unavailable();
                             workspace.candidates_open = true;
                         } else if let (Some(client), Some(map), Some(revision)) = (
                             &workspace.client,

@@ -123,6 +123,13 @@ pub(super) struct RemoteCandidates {
 }
 
 impl RemoteCandidates {
+    pub fn help_open(&self) -> bool {
+        if self.show_docker {
+            self.docker.help.is_open()
+        } else {
+            self.help.is_open()
+        }
+    }
     pub fn new(
         client: Client,
         source: &crate::snapshot::Entry,
@@ -191,6 +198,26 @@ impl RemoteCandidates {
         self.pane.begin(generation, &self.scope);
     }
 
+    pub fn retry_if_unavailable(&mut self) -> bool {
+        if matches!(
+            self.pane.state(),
+            super::candidates::CandidatePaneState::Unavailable(_)
+        ) {
+            self.request(super::candidates::CandidatePane::first_window());
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unavailable(&self) -> bool {
+        matches!(
+            self.pane.state(),
+            super::candidates::CandidatePaneState::Unavailable(_)
+        )
+    }
+
     pub fn event(
         &mut self,
         event: &Event,
@@ -225,6 +252,7 @@ impl RemoteCandidates {
             Some(Action::PageDown) => Some(Nav::Next),
             Some(Action::First) => Some(Nav::First),
             Some(Action::Last) => Some(Nav::Last),
+            Some(Action::Activate) if self.retry_if_unavailable() => return Ok(Outcome::Redraw),
             Some(Action::Activate) => Some(Nav::OpenGroup),
             Some(Action::ToggleMark) => {
                 if let Ok(Some(intent)) = self.pane.toggle_mark() {
@@ -287,6 +315,9 @@ impl RemoteCandidates {
 }
 
 impl Candidates {
+    pub fn help_open(&self) -> bool {
+        self.help.is_open()
+    }
     pub fn new(vim: bool) -> Self {
         let mut input = Input::new(vim);
         input.set_workspace_available(true, false);
