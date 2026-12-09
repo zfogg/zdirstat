@@ -161,6 +161,73 @@ fn run(command: &mut Command) -> Output {
 }
 
 #[test]
+fn tui_exports_qualified_nested_operations() {
+    const CHILD: &str = "ZDIRSTAT_TELEMETRY_TUI_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        use zdirstat::{
+            telemetry::{self, Mode, Outcome},
+            util::env::Environment,
+        };
+        let runtime = telemetry::initialize(Mode::Tui, &Environment::capture()).unwrap();
+        let parent = telemetry::operation("tui.session");
+        let child = telemetry::operation_with_parent("zdirstat.tui.render", parent.context());
+        child.finish(Outcome::Success);
+        parent.finish(Outcome::Success);
+        telemetry::shutdown(Some(runtime));
+        return;
+    }
+    let collector = Collector::start();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("OTEL_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args(["--exact", "tui_exports_qualified_nested_operations"])
+        .env(CHILD, "1")
+        .env("NO_PROXY", "*")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captured = collector.finish();
+    let batches = captured["/v1/traces"].iter().flat_map(|body| {
+        ExportTraceServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_spans
+    });
+    let spans: Vec<_> = batches
+        .flat_map(|batch| {
+            assert_eq!(
+                attribute(&batch.resource.unwrap().attributes, "service.name"),
+                Some("zdirstat-tui")
+            );
+            batch.scope_spans
+        })
+        .flat_map(|scope| scope.spans)
+        .collect();
+    let parent = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.session")
+        .unwrap();
+    let child = spans
+        .iter()
+        .find(|span| span.name == "zdirstat.tui.render")
+        .unwrap();
+    assert_eq!(parent.trace_id, child.trace_id);
+    assert_eq!(child.parent_span_id, parent.span_id);
+}
+
+#[test]
 fn short_commands_export_correlated_redacted_signals_and_units() {
     const PRIVATE_NAME: &str = "local-filename-must-stay-private-59";
     let root = tempfile::tempdir().unwrap();
