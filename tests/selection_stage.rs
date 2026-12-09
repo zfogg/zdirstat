@@ -308,6 +308,28 @@ fn indexed_cleanup_evidence_is_paged_and_fails_closed() {
             .is_err()
     );
     assert_eq!(evidence.marks_page(0, 1).unwrap().len(), 1);
+    let targets = evidence.targets_page(None, 1).unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].indexed.entry.path, folder);
+    assert!(
+        evidence
+            .targets_page(Some(targets[0].owner), 1)
+            .unwrap()
+            .is_empty()
+    );
+    let mut member_cursor = None;
+    let mut target_count = 0;
+    loop {
+        let page = evidence
+            .target_members_page(targets[0].owner, member_cursor, 1)
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        member_cursor = Some(page[0].indexed.entry.id);
+        target_count += 1;
+    }
+    assert_eq!(target_count, 3);
     let mut after = None;
     let mut names = Vec::new();
     loop {
