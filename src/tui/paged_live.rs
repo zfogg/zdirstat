@@ -1338,6 +1338,12 @@ impl PagedFeed {
             view.interest_ready == Some(interest.token) && self.fence.current(interest.token)
         })
     }
+    pub(super) fn proof_interest(&self) -> Option<(InterestSnapshot, InterestFence)> {
+        let interest = self.interest.borrow().clone()?;
+        self.fence
+            .current(interest.token)
+            .then(|| (interest, self.fence.clone()))
+    }
     pub fn invalidate_interest(&self) {
         if self.fence.advance().is_some() {
             self.interest.send_replace(None);

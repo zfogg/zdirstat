@@ -16,7 +16,11 @@ use crate::{
     file_type::TypeKey,
     index::Revision,
     snapshot::{Entry, EntryId, EntryKind},
-    tui::paged_projection::{IdentityChange, MAX_TRACKED},
+    tui::{
+        paged_interest::{InterestFence, InterestSnapshot},
+        paged_live::PagedFeed,
+        paged_projection::{IdentityChange, MAX_TRACKED},
+    },
 };
 
 #[derive(Clone)]
@@ -60,6 +64,13 @@ impl VerifiedTypeScope {
 #[derive(Default)]
 pub(super) struct TypeScopeEvidence {
     scopes: BTreeMap<(PathBuf, PathBuf), Scope>,
+}
+
+/// A receipt bound to one dedicated feed and its exact offered baseline.
+pub(super) struct TypeReplayFence {
+    interest: InterestSnapshot,
+    feed_fence: InterestFence,
+    transition_epoch: u64,
 }
 
 fn same_identity(old: &Entry, new: &Entry) -> bool {
@@ -194,7 +205,19 @@ impl TypeScopeEvidence {
         changes: &[IdentityChange],
         postimages: &[Entry],
     ) -> io::Result<()> {
-        let valid_batch = from.0.checked_add(1) == Some(to.0)
+        self.apply(source, from, to, changes, postimages, false)
+    }
+
+    fn apply(
+        &mut self,
+        source: &Path,
+        from: Revision,
+        to: Revision,
+        changes: &[IdentityChange],
+        postimages: &[Entry],
+        replayed: bool,
+    ) -> io::Result<()> {
+        let valid_batch = (from.0.checked_add(1) == Some(to.0) || (replayed && to >= from))
             && postimages.len() <= MAX_TRACKED
             && changes.len() <= MAX_TRACKED;
         let mut by_id = BTreeMap::<EntryId, &Entry>::new();
@@ -217,6 +240,9 @@ impl TypeScopeEvidence {
             .values_mut()
             .filter(|scope| scope.chain[0].path == source && !scope.unresolved)
         {
+            if replayed && scope.revision != from {
+                continue;
+            }
             if !bad_batch && scope.revision > from {
                 continue;
             }
@@ -245,6 +271,129 @@ impl TypeScopeEvidence {
             Err(io::Error::other("type scope replay is unresolved"))
         } else {
             Ok(())
+        }
+    }
+
+    /// Bind a replay to the feed's current offered baseline and all tracked
+    /// scope ancestors. Use a dedicated feed, and do not acknowledge any
+    /// transition before consuming it into this store.
+    pub fn begin_replay(
+        &self,
+        feed: &PagedFeed,
+        source: &Path,
+        from: Revision,
+    ) -> io::Result<TypeReplayFence> {
+        let (interest, feed_fence) = feed
+            .proof_interest()
+            .ok_or_else(|| io::Error::other("type replay interest is unavailable"))?;
+        let view = feed.view.borrow().clone();
+        if interest.source != source
+            || interest.displayed != from
+            || interest.page.root != source
+            || view.transition_revision.is_some()
+            || !view.identity_changes.is_empty()
+            || interest.entries.len() > MAX_TRACKED
+            || (interest.unresolved_marks > 0 && !interest.unresolved_quarantined)
+        {
+            return Err(io::Error::other("type replay baseline is unavailable"));
+        }
+        let mut by_id = BTreeMap::new();
+        if !interest
+            .entries
+            .iter()
+            .all(|entry| by_id.insert(entry.id, entry).is_none())
+        {
+            return Err(io::Error::other("duplicate type replay interests"));
+        }
+        let matching: Vec<_> = self
+            .scopes
+            .values()
+            .filter(|scope| {
+                !scope.unresolved && scope.chain[0].path == source && scope.revision == from
+            })
+            .collect();
+        if matching.is_empty()
+            || matching.iter().any(|scope| {
+                scope
+                    .chain
+                    .iter()
+                    .any(|entry| by_id.get(&entry.id).copied() != Some(entry))
+            })
+        {
+            return Err(io::Error::other(
+                "type replay is missing marked scope identities",
+            ));
+        }
+        Ok(TypeReplayFence {
+            interest,
+            feed_fence,
+            transition_epoch: view.transition_epoch,
+        })
+    }
+
+    /// Apply a coalesced result only after ordered replay reaches `target`.
+    /// A changed token, feed, or transition epoch quarantines the baseline;
+    /// latest-only lookups never constitute a replay receipt.
+    pub fn apply_replayed(
+        &mut self,
+        feed: &PagedFeed,
+        receipt: &TypeReplayFence,
+        target: Revision,
+    ) -> io::Result<()> {
+        let source = receipt.interest.source.clone();
+        let from = receipt.interest.displayed;
+        let view = feed.view.borrow().clone();
+        let current = feed.proof_interest();
+        let valid_interest = current.as_ref().is_some_and(|(interest, fence)| {
+            *interest == receipt.interest && fence.same_instance(&receipt.feed_fence)
+        });
+        if !valid_interest
+            || view.transition_epoch != receipt.transition_epoch
+            || view.transition_revision.is_some()
+            || !view.identity_changes.is_empty()
+            || target < from
+        {
+            self.quarantine_baseline(&source, from);
+            return Err(io::Error::other("type replay continuity is unresolved"));
+        }
+        if view.observed != Some(target)
+            || !feed.interest_ready(&view)
+            || !view.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == target
+                    && frame.request == receipt.interest.page
+                    && frame.snapshot.root().path == source
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "type replay has not reached its target",
+            ));
+        }
+        let postimages = if target == from {
+            &receipt.interest.entries
+        } else {
+            &view
+                .interest_evidence
+                .as_ref()
+                .filter(|(at, _)| *at == target)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "type replay postimages are not ready",
+                    )
+                })?
+                .1
+        };
+        self.apply(&source, from, target, &[], postimages, true)
+    }
+
+    fn quarantine_baseline(&mut self, source: &Path, revision: Revision) {
+        for scope in self
+            .scopes
+            .values_mut()
+            .filter(|scope| scope.chain[0].path == source && scope.revision == revision)
+        {
+            scope.unresolved = true;
         }
     }
 
@@ -339,6 +488,57 @@ mod tests {
             ..source.clone()
         };
         vec![source, browse]
+    }
+
+    fn replay_view(
+        chain: &[Entry],
+        revision: Revision,
+        request: &crate::api::DirectoryRequest,
+    ) -> crate::tui::paged_live::PagedView {
+        use crate::{
+            api::DirectoryPage,
+            index::IndexedEntry,
+            snapshot::{ByteAttribution, Snapshot, SnapshotTimes},
+            tui::paged_live::PagedSnapshot,
+        };
+        use std::{sync::Arc, time::UNIX_EPOCH};
+        let snapshot = Snapshot::new(
+            chain[0].id,
+            chain.to_vec(),
+            SnapshotTimes {
+                started_at: UNIX_EPOCH,
+                finished_at: UNIX_EPOCH,
+                reference_at: UNIX_EPOCH,
+            },
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+        let indexed = IndexedEntry {
+            entry: chain[0].clone(),
+            direct_coverage: chain[0].coverage,
+            links: None,
+            newest_file_mtime: None,
+            earliest_file_birth: None,
+        };
+        crate::tui::paged_live::PagedView {
+            observed: Some(revision),
+            frame: Some(Arc::new(PagedSnapshot {
+                snapshot,
+                page: DirectoryPage {
+                    watermark: revision,
+                    reference_at: UNIX_EPOCH,
+                    directory: indexed,
+                    children: Vec::new(),
+                    next: None,
+                    previous: None,
+                },
+                ancestors: Vec::new(),
+                request: request.clone(),
+                effective_request: request.clone(),
+            })),
+            ..crate::tui::paged_live::PagedView::default()
+        }
     }
 
     #[test]
@@ -512,6 +712,204 @@ mod tests {
         assert_eq!(store.verified(Revision(6)).unwrap().len(), 2);
     }
 
+    #[test]
+    fn feed_receipt_accepts_coalesced_replay_and_rejects_acknowledged_transitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let identities = chain(temp.path());
+        let request = crate::api::DirectoryRequest {
+            root: identities[0].path.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let (feed, _, updates) = PagedFeed::fixture(request.clone());
+        assert!(feed.update_interest(
+            request.root.clone(),
+            Revision(1),
+            request.clone(),
+            identities.clone(),
+            0,
+            true
+        ));
+        let mut initial = replay_view(&identities, Revision(1), &request);
+        initial.interest_ready = feed.interest_token();
+        updates.send_replace(initial.clone());
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(
+                &identities,
+                Revision(1),
+                BTreeSet::from([TypeKey::NoExtension]),
+            )
+            .unwrap();
+        let receipt = store
+            .begin_replay(&feed, &request.root, Revision(1))
+            .unwrap();
+        assert_eq!(
+            store
+                .apply_replayed(&feed, &receipt, Revision(4))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(store.unresolved_count(), 0);
+        let mut latest = replay_view(&identities, Revision(4), &request);
+        latest.interest_ready = feed.interest_token();
+        latest.interest_evidence = Some((Revision(4), identities.clone()));
+        updates.send_replace(latest.clone());
+        store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
+        assert_eq!(store.verified(Revision(4)).unwrap().len(), 1);
+
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(
+                &identities,
+                Revision(1),
+                BTreeSet::from([TypeKey::NoExtension]),
+            )
+            .unwrap();
+        updates.send_replace(initial.clone());
+        let receipt = store
+            .begin_replay(&feed, &request.root, Revision(1))
+            .unwrap();
+        // Even if another caller already acknowledged and cleared the change,
+        // the epoch reveals that identity continuity was interrupted.
+        latest.transition_epoch = 1;
+        updates.send_replace(latest);
+        assert!(store.apply_replayed(&feed, &receipt, Revision(4)).is_err());
+        assert_eq!(store.unresolved_count(), 1);
+    }
+
+    #[test]
+    fn feed_receipt_rejects_missing_interest_and_different_feed() {
+        let temp = tempfile::tempdir().unwrap();
+        let identities = chain(temp.path());
+        let request = crate::api::DirectoryRequest {
+            root: identities[0].path.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let (feed, _, updates) = PagedFeed::fixture(request.clone());
+        assert!(feed.update_interest(
+            request.root.clone(),
+            Revision(1),
+            request.clone(),
+            identities[..1].to_vec(),
+            0,
+            true
+        ));
+        let mut initial = replay_view(&identities, Revision(1), &request);
+        initial.interest_ready = feed.interest_token();
+        updates.send_replace(initial.clone());
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(
+                &identities,
+                Revision(1),
+                BTreeSet::from([TypeKey::NoExtension]),
+            )
+            .unwrap();
+        assert!(
+            store
+                .begin_replay(&feed, &request.root, Revision(1))
+                .is_err()
+        );
+        assert!(feed.update_interest(
+            request.root.clone(),
+            Revision(1),
+            request.clone(),
+            identities.clone(),
+            0,
+            true
+        ));
+        initial.interest_ready = feed.interest_token();
+        updates.send_replace(initial.clone());
+        let receipt = store
+            .begin_replay(&feed, &request.root, Revision(1))
+            .unwrap();
+        let (other, _, other_updates) = PagedFeed::fixture(request.clone());
+        assert!(other.update_interest(
+            request.root.clone(),
+            Revision(1),
+            request.clone(),
+            identities.clone(),
+            0,
+            true
+        ));
+        let mut latest = replay_view(&identities, Revision(2), &request);
+        latest.interest_ready = other.interest_token();
+        latest.interest_evidence = Some((Revision(2), identities));
+        other_updates.send_replace(latest);
+        assert!(store.apply_replayed(&other, &receipt, Revision(2)).is_err());
+        assert_eq!(store.unresolved_count(), 1);
+    }
+
+    #[test]
+    fn separate_replay_baselines_for_one_source_do_not_quarantine_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let identities = chain(temp.path());
+        let request = crate::api::DirectoryRequest {
+            root: identities[0].path.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let (feed, _, updates) = PagedFeed::fixture(request.clone());
+        let mut store = TypeScopeEvidence::default();
+        let keys = BTreeSet::from([TypeKey::NoExtension]);
+        store
+            .set_keys(&identities[..1], Revision(1), keys.clone())
+            .unwrap();
+        store.set_keys(&identities, Revision(2), keys).unwrap();
+        assert!(feed.update_interest(
+            request.root.clone(),
+            Revision(2),
+            request.clone(),
+            identities.clone(),
+            0,
+            true
+        ));
+        let mut initial = replay_view(&identities, Revision(2), &request);
+        initial.interest_ready = feed.interest_token();
+        updates.send_replace(initial);
+        let receipt = store
+            .begin_replay(&feed, &request.root, Revision(2))
+            .unwrap();
+        let mut latest = replay_view(&identities, Revision(4), &request);
+        latest.interest_ready = feed.interest_token();
+        latest.interest_evidence = Some((Revision(4), identities.clone()));
+        updates.send_replace(latest.clone());
+        store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
+        assert_eq!(store.unresolved_count(), 0);
+        assert!(store.verified(Revision(4)).is_err());
+        assert!(feed.update_interest(
+            request.root.clone(),
+            Revision(1),
+            request.clone(),
+            identities[..1].to_vec(),
+            0,
+            true
+        ));
+        let mut initial = replay_view(&identities, Revision(1), &request);
+        initial.interest_ready = feed.interest_token();
+        updates.send_replace(initial);
+        let receipt = store
+            .begin_replay(&feed, &request.root, Revision(1))
+            .unwrap();
+        latest.interest_ready = feed.interest_token();
+        latest.interest_evidence = Some((Revision(4), identities[..1].to_vec()));
+        updates.send_replace(latest);
+        store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
+        assert_eq!(store.verified(Revision(4)).unwrap().len(), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proven_scope_captures_ranked_members_at_pinned_revision() {
         use crate::api::{Api, Client, ListenerConfig, Refresh, RefreshReply};
@@ -598,6 +996,144 @@ mod tests {
                 .is_err(),
             "a stale proof must not capture latest membership"
         );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn feed_receipt_replays_real_commits_before_scope_capture() {
+        use crate::api::{Api, Client, DirectoryRequest, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::Index;
+        use std::{fs, ops::ControlFlow, sync::Arc, time::Duration};
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        fs::write(root.join("docs").join("sample.txt"), b"one").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let initial = db.commit(&[scan]).unwrap().unwrap().revision;
+        let read = db.read().unwrap();
+        let source = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let browse = read
+            .by_path(&root, &root.join("docs"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        drop(read);
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let mut feed =
+            PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = feed.view.borrow_and_update().clone();
+                if let Some(frame) = view.frame {
+                    break frame;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.page.watermark, initial);
+        let identities = vec![source, browse];
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(
+                &identities,
+                initial,
+                BTreeSet::from([TypeKey::Extension("txt".into())]),
+            )
+            .unwrap();
+        assert!(feed.update_interest(
+            root.clone(),
+            initial,
+            first.request.clone(),
+            identities.clone(),
+            0,
+            true
+        ));
+        let receipt = store.begin_replay(&feed, &root, initial).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                feed.poll_stage();
+                let view = feed.view.borrow_and_update().clone();
+                if feed.interest_ready(&view) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::write(root.join("unrelated.bin"), b"two").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let target = commit.revision;
+        api.publish(&[commit]).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                feed.poll_stage();
+                let view = feed.view.borrow_and_update().clone();
+                if view.observed == Some(target)
+                    && view
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.page.watermark == target)
+                    && feed.interest_ready(&view)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        store.apply_replayed(&feed, &receipt, target).unwrap();
+        let scope = store.verified(target).unwrap().pop().unwrap();
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        let result = scope
+            .capture(&client, temp.path().to_owned(), receiver)
+            .await
+            .unwrap();
+        assert_eq!(result.marks.watermark(), target);
+        assert_eq!(
+            result.marks.page(0, 128).unwrap()[0].path,
+            root.join("docs").join("sample.txt")
+        );
+        drop(feed);
         server.abort();
     }
 
