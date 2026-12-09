@@ -1,6 +1,7 @@
 //! Shared selection, review and execution for native files and Docker.
 
 mod filesystem;
+mod indexed_evidence;
 mod instrumentation;
 
 use std::{
@@ -14,6 +15,7 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
+pub use indexed_evidence::IndexedEvidence;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CleanupMode {
