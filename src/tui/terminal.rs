@@ -301,11 +301,7 @@ impl Workspace {
             return Ok(());
         }
         let mut selection = if mode.is_some() {
-            let mut filesystem = CleanupSelection::default();
-            for mark in self.selection.filesystem() {
-                filesystem.flag_filesystem(mark.clone());
-            }
-            filesystem
+            self.selection.filesystem_only()
         } else {
             self.selection.clone()
         };
@@ -334,7 +330,6 @@ impl Workspace {
                 if mode.is_some()
                     && !marked_cohort
                     && selection.filesystem().is_empty()
-                    && selection.docker().is_empty()
                     && let Some(entry) = map.active_entry()
                     && entry.id != map.state.browse_root()
                     && let Some(mark) = FilesystemMark::from_snapshot(

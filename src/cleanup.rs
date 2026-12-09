@@ -63,6 +63,13 @@ impl CleanupSelection {
         }
     }
 
+    pub(crate) fn filesystem_only(&self) -> Self {
+        Self {
+            filesystem: self.filesystem.clone(),
+            docker: Vec::new(),
+        }
+    }
+
     pub fn filesystem(&self) -> &[FilesystemMark] {
         &self.filesystem
     }
