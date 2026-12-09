@@ -556,6 +556,39 @@ pub struct IndexedEvidence {
 }
 
 impl IndexedEvidence {
+    /// Load a staged inventory while allowing cancellation of an in-flight
+    /// request. On cancellation or load failure, this closes the session
+    /// before returning; on success the caller retains session ownership.
+    /// The owning worker must not abort this future before cleanup finishes.
+    pub async fn from_session_cancellable(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Self>, IndexedEvidenceError> {
+        tokio::pin!(cancelled);
+        let loaded = tokio::select! {
+            biased;
+            _ = &mut cancelled => None,
+            result = Self::from_session(directory, client, session, summary) => Some(result),
+        };
+        if matches!(loaded, Some(Ok(_))) {
+            return loaded.expect("checked above").map(Some);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.selection_close(session),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "selection close timed out"))??;
+        match loaded {
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+            Some(Ok(_)) => unreachable!(),
+        }
+    }
+
     /// Consume the staged session's complete inventory. The caller owns the
     /// session and must close it after this operation succeeds or fails.
     pub async fn from_session(
