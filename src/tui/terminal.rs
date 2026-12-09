@@ -18,7 +18,7 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, widgets::Paragraph};
 
 use super::{
-    FrameError, FrameSource, MapApp, MapState, Options, Outcome, TerminalMapSource,
+    FrameError, FrameSource, MapApp, Options, Outcome, TerminalMapSource,
     cleanup::{Candidates, Review, toggle_path},
     cleanup_job::CleanupJob as Job,
     config::ConfigView,
@@ -26,6 +26,7 @@ use super::{
     live::{LiveFeed, LiveView},
     search::SearchPane,
     volumes::VolumeView,
+    widgets::RootHistory,
 };
 use crate::{
     api::Client,
@@ -58,7 +59,7 @@ struct Workspace {
     volume_job: Option<Job<Vec<String>>>,
     review: Option<Review>,
     search_source: Option<(Revision, Arc<Snapshot>)>,
-    maps: HashMap<PathBuf, (MapState, Arc<Snapshot>)>,
+    maps: HashMap<PathBuf, RootHistory>,
 }
 
 impl Workspace {
@@ -492,12 +493,10 @@ fn event_loop<R: FrameSource>(
                 if let Some(map) = &mut app {
                     if same_root {
                         map.replace_snapshot(target);
-                    } else if let Some((previous_root, state, previous_snapshot)) =
+                    } else if let Some((previous_root, history)) =
                         map.switch_root(target, workspace.maps.remove(&root))
                     {
-                        workspace
-                            .maps
-                            .insert(previous_root, (state, previous_snapshot));
+                        workspace.maps.insert(previous_root, history);
                     }
                 } else if let Some(renderer) = live_renderer.take() {
                     let mut map = MapApp::shared(target, options, renderer);

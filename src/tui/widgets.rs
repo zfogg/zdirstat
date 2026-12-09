@@ -64,6 +64,12 @@ pub struct MapApp<'a, R> {
     selection_summary: Option<SelectionSummary>,
 }
 
+pub(super) struct RootHistory {
+    state: MapState,
+    snapshot: Arc<Snapshot>,
+    tree: TreeHost,
+}
+
 pub(super) enum MapSnapshot<'a> {
     Borrowed(&'a Snapshot),
     Shared(Arc<Snapshot>),
@@ -196,21 +202,23 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     pub(super) fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,
-        history: Option<(MapState, Arc<Snapshot>)>,
-    ) -> Option<(std::path::PathBuf, MapState, Arc<Snapshot>)> {
-        let (mut state, previous_snapshot) = history.map_or_else(
-            || (MapState::new(&snapshot), None),
-            |(state, snapshot)| (state, Some(snapshot)),
-        );
-        if let Some(previous) = previous_snapshot {
-            state.reconcile(&previous, &snapshot);
-        }
+        history: Option<RootHistory>,
+    ) -> Option<(std::path::PathBuf, RootHistory)> {
+        let (state, tree) = if let Some(mut history) = history {
+            if !Arc::ptr_eq(&history.snapshot, &snapshot) {
+                history.state.reconcile(&history.snapshot, &snapshot);
+                history.tree.reconcile(&history.snapshot, &snapshot);
+            }
+            (history.state, history.tree)
+        } else {
+            (MapState::new(&snapshot), TreeHost::default())
+        };
         let old_state = std::mem::replace(&mut self.state, state);
+        let tree = std::mem::replace(&mut self.tree, tree);
         let old_snapshot = std::mem::replace(&mut self.snapshot, MapSnapshot::Shared(snapshot));
         self.cached = None;
         self.detail_cache = None;
         self.groups.clear();
-        self.tree = TreeHost::default();
         self.types_dirty = true;
         self.flags_dirty = true;
         self.list = None;
@@ -218,9 +226,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.reconcile_group = true;
         self.reset_input();
         match old_snapshot {
-            MapSnapshot::Shared(snapshot) => {
-                Some((snapshot.root().path.clone(), old_state, snapshot))
-            }
+            MapSnapshot::Shared(snapshot) => Some((
+                snapshot.root().path.clone(),
+                RootHistory {
+                    state: old_state,
+                    snapshot,
+                    tree,
+                },
+            )),
             MapSnapshot::Borrowed(_) => None,
         }
     }

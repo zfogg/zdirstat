@@ -3,6 +3,7 @@ use super::*;
 use std::{fs, ops::ControlFlow, path::Path};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend};
 
 use crate::{
     cleanup::CleanupSelection,
@@ -14,7 +15,16 @@ use crate::{
 const WIDE: Rect = Rect::new(0, 0, 120, 40);
 
 fn key(app: &mut MapApp<'_, TerminalMapSource>, code: KeyCode, modifiers: KeyModifiers) -> Outcome {
-    app.event(Event::Key(KeyEvent::new(code, modifiers)), WIDE, 2.0)
+    key_in(app, WIDE, code, modifiers)
+}
+
+fn key_in(
+    app: &mut MapApp<'_, TerminalMapSource>,
+    area: Rect,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Outcome {
+    app.event(Event::Key(KeyEvent::new(code, modifiers)), area, 2.0)
         .unwrap()
 }
 
@@ -99,12 +109,12 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     app.select(TileId::Entry(child_id));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(app.state().root(), child_id);
-    let (_, first_history, first_snapshot) = app.switch_root(second.clone(), None).unwrap();
+    let (_, first_history) = app.switch_root(second.clone(), None).unwrap();
     app.select(TileId::Entry(id(&second, &other.join("folder"))));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(app.snapshot.root().path, other);
     assert_ne!(app.state().root(), second.root().id);
-    app.switch_root(source.clone(), Some((first_history, first_snapshot)))
+    app.switch_root(source.clone(), Some(first_history))
         .unwrap();
     app.sync_selection(&marks);
     assert_eq!(app.state().root(), child_id);
@@ -154,4 +164,107 @@ fn upper_panes_leave_right_details_and_map_aligned_at_wide_sizes() {
     assert!(narrow.tree.is_empty());
     assert_eq!(narrow.map.top(), narrow.types.bottom());
     assert!(narrow.details.top() >= narrow.map.bottom());
+}
+
+#[test]
+fn tree_physical_page_and_parent_keys_follow_the_visible_rows_in_both_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let directory = root.join("directory");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("needle"), b"inside").unwrap();
+    for index in 0..48 {
+        fs::write(root.join(format!("row-{index:02}")), b"fixture").unwrap();
+    }
+    let snapshot = Arc::new(
+        NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap(),
+    );
+    let nested = id(&snapshot, &directory.join("needle"));
+    let parent = id(&snapshot, &directory);
+    let palette = TerminalPalette {
+        theme: PaletteTheme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    for vim in [false, true] {
+        let mut app = MapApp::shared(
+            snapshot.clone(),
+            Options::default(),
+            TerminalMapSource::new(palette),
+        );
+        app.input.set_workspace_available(true, true);
+        app.set_vim(vim);
+        key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        let page = TreeWidget::row_capacity(app.tree_pane(WIDE));
+        let visible: Vec<_> = app
+            .prepare_tree(page)
+            .rows(&snapshot, usize::MAX)
+            .map(|row| row.entry.id)
+            .collect();
+        assert!(visible.len() > page * 2);
+        assert_eq!(app.tree_cursor(), visible.first().copied());
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), Some(visible[page]));
+        key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.first().copied());
+        key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.first().copied());
+        key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.last().copied());
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.last().copied());
+        let narrow = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::new(TestBackend::new(narrow.width, narrow.height)).unwrap();
+        app.event(Event::Resize(narrow.width, narrow.height), narrow, 2.0)
+            .unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, 2.0).unwrap())
+            .unwrap();
+        assert!(
+            app.painted
+                .tree_rows
+                .iter()
+                .any(|(_, id)| Some(*id) == app.tree_cursor())
+        );
+        key_in(&mut app, narrow, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.first().copied());
+        key_in(&mut app, narrow, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), visible.first().copied());
+
+        app.prepare_tree(page)
+            .reveal_entries(&snapshot, [nested], page);
+        key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), Some(nested));
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), Some(parent));
+        assert_eq!(app.panels.focus(), Pane::Tree);
+        assert_eq!(app.state().root(), snapshot.root().id);
+
+        key(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.event(Event::Paste("needlex".into()), WIDE, 2.0)
+            .unwrap();
+        if vim {
+            key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), Some(nested));
+        assert_eq!(app.state().root(), snapshot.root().id);
+        let short: Vec<_> = app
+            .prepare_tree(page)
+            .rows(&snapshot, page)
+            .map(|row| row.entry.id)
+            .collect();
+        assert!(short.len() < page);
+        key(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), short.last().copied());
+        key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.tree_cursor(), short.first().copied());
+    }
 }
