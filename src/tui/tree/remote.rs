@@ -112,6 +112,7 @@ pub struct RemoteTree {
     search_matches: BTreeSet<EntryId>,
     search_context: BTreeSet<EntryId>,
     before_search: Option<(EntryId, BTreeSet<EntryId>)>,
+    before_search_restoration: Option<(Vec<Identity>, Vec<Identity>)>,
     recursive: BTreeSet<PathBuf>,
     saved_expanded: Vec<Identity>,
     saved_cursor: Vec<Identity>,
@@ -153,6 +154,7 @@ impl RemoteTree {
             search_matches: BTreeSet::new(),
             search_context: BTreeSet::new(),
             before_search: None,
+            before_search_restoration: None,
             recursive: BTreeSet::new(),
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
@@ -188,6 +190,27 @@ impl RemoteTree {
             return Err(FetchError::InvalidPage);
         }
         let same_root = Identity::of(&self.entries[&self.root]).matches(&root);
+        if same_root {
+            if let Some((selected, expanded)) = self.before_search.take() {
+                let mut ancestors = Vec::new();
+                let mut current = Some(selected);
+                while let Some(id) = current {
+                    let Some(entry) = self.entries.get(&id) else {
+                        break;
+                    };
+                    ancestors.push(Identity::of(entry));
+                    current = entry.parent.filter(|_| id != self.root);
+                }
+                let expanded = expanded
+                    .iter()
+                    .filter_map(|id| self.entries.get(id))
+                    .map(Identity::of)
+                    .collect();
+                self.before_search_restoration = Some((ancestors, expanded));
+            }
+        } else {
+            self.before_search_restoration = None;
+        }
         let mut cursor = same_root.then_some(self.selected);
         self.saved_cursor.clear();
         while let Some(id) = cursor {
@@ -525,6 +548,7 @@ impl RemoteTree {
 
     pub fn action(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
         let prior = self.selected;
+        let user_navigation = matches!(&action, TreeAction::Move(_) | TreeAction::Reveal(_));
         match action {
             TreeAction::Move(motion) => {
                 let rows = self.visible();
@@ -703,11 +727,41 @@ impl RemoteTree {
                     self.selected = selected;
                     self.expanded = expanded;
                 }
+                if self.search_ready
+                    && let Some((cursor, expanded)) = self.before_search_restoration.take()
+                {
+                    self.saved_cursor = cursor;
+                    self.saved_expanded = expanded;
+                    self.selected = self
+                        .saved_cursor
+                        .iter()
+                        .find_map(|identity| {
+                            self.entries
+                                .values()
+                                .find(|entry| identity.matches(entry))
+                                .map(|entry| entry.id)
+                        })
+                        .unwrap_or(self.root);
+                    self.expanded = self
+                        .entries
+                        .values()
+                        .filter(|entry| {
+                            self.saved_expanded
+                                .iter()
+                                .any(|identity| identity.matches(entry))
+                        })
+                        .map(|entry| entry.id)
+                        .collect();
+                    self.expanded.insert(self.root);
+                }
             }
             TreeAction::ToggleMark => {
                 return Some(PaneIntent::ToggleMark(MarkTarget::Entry(prior)));
             }
             TreeAction::ReviewCleanup(mode) => return Some(PaneIntent::ReviewCleanup(mode)),
+        }
+        if user_navigation && self.selected != prior {
+            self.saved_cursor.clear();
         }
         self.fit_viewport(height);
         (self.selected != prior).then_some(PaneIntent::RevealEntry(self.selected))

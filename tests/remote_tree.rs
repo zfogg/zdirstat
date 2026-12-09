@@ -334,3 +334,41 @@ fn nested_browse_root_keeps_the_indexed_source_scope() {
     assert_eq!(search.root, snapshot.root().path);
     assert_eq!(search.browse, directory.id);
 }
+
+#[test]
+fn clearing_search_after_revision_restores_verified_pre_search_cursor() {
+    use zdirstat::snapshot::ObjectId;
+    use zdirstat::tui::tree::{Expansion, TreeQuery};
+    let snapshot = fixture::snapshot(Path::new("root"));
+    let mut root = snapshot.root().clone();
+    root.object = Some(ObjectId { volume: 1, file: 1 });
+    let mut directory = snapshot.entry(fixture::DOCS).unwrap().clone();
+    directory.object = Some(ObjectId { volume: 1, file: 2 });
+    let mut leaf = snapshot.entry(fixture::RECENT).unwrap().clone();
+    leaf.object = Some(ObjectId { volume: 1, file: 3 });
+    let mut tree = RemoteTree::new(root.clone(), Revision(7), ByteMetric::Allocated);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &root, vec![directory.clone()], None);
+    tree.action(TreeAction::Reveal(directory.id), 5);
+    tree.action(TreeAction::SetExpanded(Expansion::Expand), 5);
+    let request = tree.pending_requests().pop().unwrap();
+    page(&mut tree, &request, &directory, vec![leaf.clone()], None);
+    tree.action(TreeAction::Reveal(leaf.id), 5);
+    tree.action(
+        TreeAction::SetQuery(TreeQuery {
+            text: "current".into(),
+            pattern: false,
+        }),
+        5,
+    );
+    tree.reset_revision(root.clone(), Revision(8)).unwrap();
+    let search = tree.pending_search().unwrap().clone();
+    tree.accept_search(
+        &search,
+        Revision(8),
+        vec![vec![root, directory, leaf.clone()]],
+    )
+    .unwrap();
+    tree.action(TreeAction::SetQuery(TreeQuery::default()), 5);
+    assert_eq!(tree.cursor(), leaf.id);
+}
