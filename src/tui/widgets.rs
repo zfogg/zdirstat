@@ -1830,8 +1830,31 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         summary.push(format!("Coverage: {}", entry.coverage.as_str()));
         let mut fields = Vec::new();
         let mut sizes = HashMap::new();
-        record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
-        record_size(&mut sizes, "App", entry.subtree_bytes.apparent);
+        record_size(
+            &mut sizes,
+            "Alloc",
+            if is_file {
+                entry.observed_bytes.allocated
+            } else {
+                entry.subtree_bytes.allocated
+            },
+        );
+        record_size(
+            &mut sizes,
+            "App",
+            if is_file {
+                entry.observed_bytes.apparent
+            } else {
+                entry.subtree_bytes.apparent
+            },
+        );
+        if is_file {
+            record_size(
+                &mut sizes,
+                "Attributed alloc",
+                entry.subtree_bytes.allocated,
+            );
+        }
         if selection.is_some()
             && listed.is_none()
             && !self.cached.as_ref().is_some_and(|(request, _, visible)| {
@@ -1859,7 +1882,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if !is_file && entry.observed_bytes != entry.subtree_bytes {
             record_size(&mut sizes, "Direct app", entry.observed_bytes.apparent);
             record_size(&mut sizes, "Direct alloc", entry.observed_bytes.allocated);
-
             field(
                 &mut fields,
                 "Direct app",
