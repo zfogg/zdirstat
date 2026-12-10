@@ -380,6 +380,9 @@ impl MixedReviewWorker {
             5 => "estimating reclaim",
             6 => "ready",
             7 => "capturing local root",
+            8 => "creating Docker mark store",
+            9 => "appending Docker marks",
+            10 => "freezing complete Docker store",
             _ => "starting",
         }
     }
@@ -1123,13 +1126,19 @@ async fn run_union(
         }
         MixedDockerInput::Frozen(_) => Err("Docker selection is incomplete".to_owned()),
         MixedDockerInput::Owned(objects) => (|| {
+            #[cfg(test)]
+            phase.store(8, std::sync::atomic::Ordering::Relaxed);
             let mut frozen = IndexedDockerMarks::new(&directory).map_err(|e| e.to_string())?;
             for batch in objects.chunks(128) {
                 if *cancelled.borrow() {
                     return Err("cancelled".into());
                 }
+                #[cfg(test)]
+                phase.store(9, std::sync::atomic::Ordering::Relaxed);
                 frozen.append(batch).map_err(|e| e.to_string())?;
             }
+            #[cfg(test)]
+            phase.store(10, std::sync::atomic::Ordering::Relaxed);
             frozen.freeze(expected_docker).map_err(|e| e.to_string())?;
             Ok(frozen)
         })(),
