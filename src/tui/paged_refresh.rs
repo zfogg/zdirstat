@@ -54,6 +54,7 @@ pub struct PagedRefresh {
     selection: Option<Identity>,
     group: Option<(TileId, Vec<EntryId>)>,
     group_members: Vec<Identity>,
+    fallback_pivot: Option<EntryId>,
     viewport: Viewport,
 }
 
@@ -111,8 +112,19 @@ impl PagedRefresh {
             selection,
             group: state.group().map(|(id, members)| (id, members.to_vec())),
             group_members,
+            fallback_pivot: None,
             viewport: state.viewport(),
         })
+    }
+
+    pub fn set_group_fallback_pivot(&mut self, selected: EntryId) {
+        if self
+            .group_members
+            .iter()
+            .any(|member| member.id == selected)
+        {
+            self.fallback_pivot = Some(selected);
+        }
     }
 
     /// Check that input or another update has not changed the displayed view
@@ -190,10 +202,12 @@ impl PagedRefresh {
             let pivot = self
                 .selection
                 .as_ref()
+                .map(|selected| selected.id)
+                .or(self.fallback_pivot)
                 .and_then(|selected| {
                     self.group_members
                         .iter()
-                        .position(|member| member.id == selected.id)
+                        .position(|member| member.id == selected)
                 })
                 .unwrap_or(0);
             let selection = self
