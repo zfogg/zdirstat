@@ -5251,6 +5251,22 @@ mod paged_host_races {
             assert!(map.types.is_none());
             assert_eq!(map.type_recovery.unresolved_count(), 1);
 
+            map.panels.toggle(crate::tui::panels::Pane::Types);
+            map.panels.set_focus(crate::tui::panels::Pane::Types);
+            for remote in [false, true] {
+                map.remote_types = remote;
+                map.remote_types_ready = false;
+                assert!(matches!(
+                    map.event(
+                        key(KeyCode::Char('U'), KeyModifiers::SHIFT),
+                        Rect::new(0, 0, 80, 24),
+                        2.0,
+                    )
+                    .unwrap(),
+                    Outcome::ClearUnresolvedTypeMarks
+                ));
+            }
+
             let mut fresh = crate::tui::types::TypePanel::new(index(2), ByteMetric::Apparent);
             map.type_recovery.restore_draft(&mut fresh);
             assert_eq!(map.type_recovery.unresolved_count(), 1);
@@ -5264,7 +5280,7 @@ mod paged_host_races {
                 ),
                 crate::tui::types::TypeIntent::ClearUnresolvedTypeMarks
             );
-            map.type_recovery.clear_unresolved(&mut fresh);
+            map.type_recovery.clear_unresolved(Some(&mut fresh));
             assert_eq!(map.type_recovery.unresolved_count(), 0);
             assert_eq!(fresh.marked_keys().count(), 0);
         }

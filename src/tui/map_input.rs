@@ -263,6 +263,12 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.panels.set_focus(Pane::Map);
                 self.reset_input();
             }
+            Action::ClearUnresolvedTypeMarks
+                if self.panels.focus() == Pane::Types
+                    && self.type_recovery.unresolved_count() > 0 =>
+            {
+                return Ok(Outcome::ClearUnresolvedTypeMarks);
+            }
             _ if self.panels.focus() == Pane::Types => {
                 if self.remote_types && !self.remote_types_ready {
                     return Ok(Outcome::Wait);
