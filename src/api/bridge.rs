@@ -1,0 +1,830 @@
+//! Bounded messages for a local indexer/server connection.
+//!
+//! This codec is not an authentication mechanism. The transport must restrict
+//! access to the owner of the index and authenticate its peer before using it.
+
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Write},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::{RefreshReply, RootRequest, StreamEvent};
+
+/// Admission boundary implemented by the indexer. Completion is sent only
+/// after the requested scan has finished its commit or failed.
+pub trait IndexerControl: Send + Sync + 'static {
+    fn roots(&self) -> Vec<std::path::PathBuf>;
+    fn refresh(&self, root: &std::path::Path) -> RefreshReply;
+    fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64>;
+}
+
+impl IndexerControl for crate::daemon::RefreshHandle {
+    fn roots(&self) -> Vec<std::path::PathBuf> {
+        self.roots()
+    }
+
+    fn refresh(&self, root: &std::path::Path) -> RefreshReply {
+        use crate::daemon::RefreshRequest;
+        match self.request_refresh(root) {
+            RefreshRequest::Queued => RefreshReply::Queued,
+            RefreshRequest::AlreadyPending => RefreshReply::AlreadyPending,
+            RefreshRequest::Fresh => RefreshReply::Fresh,
+            RefreshRequest::UnknownRoot | RefreshRequest::Stopping => RefreshReply::Busy,
+        }
+    }
+
+    fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64> {
+        self.force_refresh(root, completion)
+    }
+}
+
+pub mod endpoint;
+pub mod proxy;
+#[cfg(unix)]
+pub mod unix;
+#[cfg(windows)]
+pub mod windows;
+
+/// A sequence lets a slow bridge detect coalesced preview updates and
+/// invalidate any provisional state it can no longer track reliably.
+#[derive(Clone)]
+pub struct SequencedPreview {
+    pub sequence: u64,
+    pub preview: crate::daemon::Preview,
+}
+
+type PreviewState = (u64, tokio::sync::watch::Sender<Option<SequencedPreview>>);
+
+#[derive(Clone)]
+pub struct PreviewPublisher(std::sync::Arc<std::sync::Mutex<PreviewState>>);
+
+impl PreviewPublisher {
+    pub fn channel() -> (Self, tokio::sync::watch::Receiver<Option<SequencedPreview>>) {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        (
+            Self(std::sync::Arc::new(std::sync::Mutex::new((0, sender)))),
+            receiver,
+        )
+    }
+
+    pub fn publish(&self, preview: crate::daemon::Preview) {
+        let mut state = self.0.lock().expect("preview publisher lock");
+        state.0 = state.0.saturating_add(1);
+        state.1.send_replace(Some(SequencedPreview {
+            sequence: state.0,
+            preview,
+        }));
+    }
+}
+
+/// The same upper bound used for a public WebSocket message.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const PROTOCOL_VERSION: u8 = 1;
+const MAX_PENDING: usize = 64;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Tracks outstanding forced scans for one authenticated indexer connection.
+/// Replacing or losing the connection invalidates every pending request.
+#[derive(Default)]
+pub struct SessionFence {
+    instance: Option<String>,
+    pending: BTreeMap<u64, Option<u64>>,
+}
+
+impl SessionFence {
+    /// Returns request IDs that must be failed by the caller.
+    pub fn attach(&mut self, instance: String) -> io::Result<Vec<u64>> {
+        if instance.len() != 32 || !instance.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid bridge instance",
+            ));
+        }
+        let interrupted = self.disconnect();
+        self.instance = Some(instance);
+        Ok(interrupted)
+    }
+
+    pub fn disconnect(&mut self) -> Vec<u64> {
+        self.instance = None;
+        std::mem::take(&mut self.pending).into_keys().collect()
+    }
+
+    pub fn begin(&mut self, id: u64) -> io::Result<()> {
+        if self.instance.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "indexer bridge is disconnected",
+            ));
+        }
+        if self.pending.len() >= MAX_PENDING {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many bridge requests",
+            ));
+        }
+        if self.pending.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "duplicate bridge request ID",
+            ));
+        }
+        self.pending.insert(id, None);
+        Ok(())
+    }
+
+    pub fn admit(&mut self, id: u64, generation: u64) -> io::Result<()> {
+        if self
+            .pending
+            .values()
+            .any(|value| *value == Some(generation))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate bridge generation",
+            ));
+        }
+        let pending = self
+            .pending
+            .get_mut(&id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown bridge request"))?;
+        if pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bridge request already admitted",
+            ));
+        }
+        *pending = Some(generation);
+        Ok(())
+    }
+
+    pub fn accepts(&self, instance: &str, generation: u64) -> bool {
+        self.instance.as_deref() == Some(instance)
+            && self
+                .pending
+                .values()
+                .any(|value| *value == Some(generation))
+    }
+
+    /// Remove a request rejected before a generation was assigned.
+    pub fn reject(&mut self, id: u64) -> bool {
+        if self.pending.get(&id) != Some(&None) {
+            return false;
+        }
+        self.pending.remove(&id);
+        true
+    }
+
+    pub fn finish(&mut self, id: u64, instance: &str, generation: u64) -> bool {
+        if self.instance.as_deref() != Some(instance)
+            || self.pending.get(&id) != Some(&Some(generation))
+        {
+            return false;
+        }
+        self.pending.remove(&id);
+        true
+    }
+}
+
+/// Requests and their replies carry an ID so concurrent work cannot be
+/// confused with a later request after a connection is replaced.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Envelope<T> {
+    pub version: u8,
+    pub id: u64,
+    pub message: T,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Roots,
+    Refresh { root: RootRequest },
+    Force { root: RootRequest },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Response {
+    /// A fresh unpredictable value on each indexer start fences old tickets.
+    Hello {
+        instance: String,
+    },
+    Roots {
+        roots: Vec<RootRequest>,
+    },
+    Refresh {
+        reply: RefreshReply,
+    },
+    /// A generation is assigned only after the indexer accepts the request.
+    Force {
+        generation: Option<u64>,
+    },
+    Completed {
+        generation: u64,
+        error: Option<String>,
+    },
+    /// Preview events remain provisional; they do not advance the index.
+    Event {
+        event: Box<StreamEvent>,
+    },
+}
+
+struct Limited(Vec<u8>);
+
+impl Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_FRAME_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "local bridge frame too large",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write one complete length-prefixed frame, rejecting oversize data before
+/// writing any part of it to the connection.
+fn encode<T: Serialize>(id: u64, message: T) -> io::Result<Vec<u8>> {
+    let mut body = Limited(Vec::new());
+    serde_json::to_writer(
+        &mut body,
+        &Envelope {
+            version: PROTOCOL_VERSION,
+            id,
+            message,
+        },
+    )
+    .map_err(io::Error::other)?;
+    Ok(body.0)
+}
+
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, id: u64, message: T) -> io::Result<()> {
+    let body = encode(id, message)?;
+    writer.write_all(&(body.len() as u32).to_be_bytes())?;
+    writer.write_all(&body)
+}
+
+/// Read exactly one bounded frame. A malformed length, body or protocol
+/// version closes the connection instead of attempting to recover framing.
+pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Envelope<T>> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header)?;
+    let len = frame_length(header)?;
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    decode(&bytes)
+}
+
+fn frame_length(header: [u8; 4]) -> io::Result<usize> {
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid local bridge frame length",
+        ));
+    }
+    Ok(len)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<Envelope<T>> {
+    let frame: Envelope<T> = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    if frame.version != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported local bridge protocol version",
+        ));
+    }
+    Ok(frame)
+}
+
+/// Asynchronous equivalent for Unix sockets and Windows named pipes. Callers
+/// must put a deadline around this operation and close a cancelled connection.
+pub async fn write_frame_async<T: Serialize>(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: u64,
+    message: T,
+) -> io::Result<()> {
+    let body = encode(id, message)?;
+    writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    writer.write_all(&body).await
+}
+
+pub async fn read_frame_async<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Envelope<T>> {
+    read_limited_async(reader, MAX_FRAME_BYTES).await
+}
+
+async fn read_limited_async<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_bytes: usize,
+) -> io::Result<Envelope<T>> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).await?;
+    let len = frame_length(header)?;
+    if len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local bridge request too large",
+        ));
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).await?;
+    decode(&bytes)
+}
+
+/// Serve one already authenticated local connection. The reader queue and
+/// outstanding forced scans are bounded; a slow writer is disconnected.
+pub async fn serve_indexer<S>(
+    stream: S,
+    control: std::sync::Arc<dyn IndexerControl>,
+    instance: String,
+    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_indexer_with_progress(stream, control, instance, previews, None).await
+}
+
+pub async fn serve_indexer_with_progress<S>(
+    stream: S,
+    control: std::sync::Arc<dyn IndexerControl>,
+    instance: String,
+    mut previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    mut progress: Option<tokio::sync::watch::Receiver<Option<super::Progress>>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    use std::{collections::BTreeSet, time::Duration};
+
+    let mut validity = SessionFence::default();
+    validity.attach(instance.clone())?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (incoming, mut requests) =
+        tokio::sync::mpsc::channel::<io::Result<Envelope<Request>>>(MAX_PENDING);
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _read_task = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let result = read_limited_async::<Request>(&mut reader, MAX_REQUEST_BYTES).await;
+            let done = result.is_err();
+            if incoming.send(result).await.is_err() || done {
+                break;
+            }
+        }
+    }));
+    async fn send(
+        writer: &mut (impl AsyncWrite + Unpin),
+        id: u64,
+        message: Response,
+    ) -> io::Result<()> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_frame_async(writer, id, message),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local bridge writer timed out"))?
+    }
+    async {
+        send(&mut writer, 0, Response::Hello { instance: instance.clone() }).await?;
+        // A server may connect after a scan has already started. Deliver the
+        // current state immediately instead of waiting for another update.
+        previews.mark_changed();
+        if let Some(receiver) = &mut progress { receiver.mark_changed(); }
+        let mut active = BTreeSet::new();
+        let mut completions = FuturesUnordered::new();
+        let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
+        let mut last_sequence = None;
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some(request) = request else { return Ok(()); };
+                    let request = request?;
+                    if request.id == 0 || active.contains(&request.id) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid or duplicate bridge request ID"));
+                    }
+                    match request.message {
+                        Request::Roots => {
+                            let roots = control.roots().into_iter().map(|root| RootRequest { root }).collect();
+                            send(&mut writer, request.id, Response::Roots { roots }).await?;
+                        }
+                        Request::Refresh { root } => {
+                            send(&mut writer, request.id, Response::Refresh { reply: control.refresh(&root.root) }).await?;
+                        }
+                        Request::Force { root } => {
+                            if active.len() >= MAX_PENDING {
+                                send(&mut writer, request.id, Response::Force { generation: None }).await?;
+                                continue;
+                            }
+                            let (completion, completed) = tokio::sync::oneshot::channel();
+                            let generation = control.force(&root.root, completion);
+                            send(&mut writer, request.id, Response::Force { generation }).await?;
+                            if let Some(generation) = generation {
+                                active.insert(request.id);
+                                completions.push(async move { (request.id, generation, completed.await) });
+                            }
+                        }
+                    }
+                }
+                Some((id, generation, completed)) = completions.next(), if !completions.is_empty() => {
+                    active.remove(&id);
+                    let error = match completed {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error),
+                        Err(_) => Some("indexer stopped before refresh completed".into()),
+                    };
+                    send(&mut writer, id, Response::Completed { generation, error }).await?;
+                }
+                changed = async {
+                    match &mut progress {
+                        Some(receiver) => receiver.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() { progress = None; }
+                    else if let Some(root) = progress.as_mut().and_then(|receiver| receiver.borrow_and_update().clone()) {
+                        send(&mut writer, 0, Response::Event { event: Box::new(StreamEvent::Progress { roots: vec![root] }) }).await?;
+                    }
+                }
+                changed = previews.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    let update = previews.borrow_and_update().clone();
+                    if let Some(update) = &update {
+                        if last_sequence.is_some_and(|last: u64| last.checked_add(1) != Some(update.sequence)) {
+                            for (generation, (base, root)) in std::mem::take(&mut last_preview) {
+                                let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None };
+                                send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
+                            }
+                        }
+                        last_sequence = Some(update.sequence);
+                    }
+                    let preview = update.map(|update| update.preview);
+                    let new_generation = match &preview {
+                        Some(crate::daemon::Preview::Snapshot { generation, .. })
+                        | Some(crate::daemon::Preview::Failed { generation, .. }) => Some(*generation),
+                        _ => None,
+                    };
+                    if last_preview.len() == MAX_PENDING
+                        && new_generation.is_some_and(|generation| !last_preview.contains_key(&generation))
+                        && let Some((generation, (base, root))) = last_preview.pop_first()
+                    {
+                        let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None };
+                        send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
+                    }
+                    let event = match preview {
+                        Some(crate::daemon::Preview::Snapshot { generation, base, root, snapshot }) => {
+                            last_preview.insert(generation, (base, root.clone()));
+                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: Some(Box::new(super::SnapshotData::from_snapshot(snapshot, None, Vec::new()))), problem: None })
+                        }
+                        Some(crate::daemon::Preview::Failed { generation, base, root, message }) => {
+                            last_preview.insert(generation, (base, root.clone()));
+                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: Some(message) })
+                        }
+                        Some(crate::daemon::Preview::Clear { generation }) => {
+                            last_preview.remove(&generation).map(|(base, root)| StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None })
+                        }
+                        None => None,
+                    };
+                    if let Some(event) = event { send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?; }
+                }
+            }
+        }
+    }.await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeIndexer(std::sync::Mutex<Option<super::super::ReconcileCompletion>>);
+
+    impl IndexerControl for FakeIndexer {
+        fn roots(&self) -> Vec<std::path::PathBuf> {
+            vec!["/fixture".into()]
+        }
+        fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+            RefreshReply::Queued
+        }
+        fn force(
+            &self,
+            _: &std::path::Path,
+            completion: super::super::ReconcileCompletion,
+        ) -> Option<u64> {
+            *self.0.lock().unwrap() = Some(completion);
+            Some(9)
+        }
+    }
+
+    #[tokio::test]
+    async fn indexer_session_delivers_admission_then_completion() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(256);
+        let worker = tokio::spawn(serve_indexer(
+            server,
+            control.clone(),
+            "a".repeat(32),
+            receiver,
+        ));
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Hello { .. }
+        ));
+        write_frame_async(
+            &mut client,
+            1,
+            Request::Force {
+                root: RootRequest {
+                    root: "/fixture".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let response = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert_eq!(response.id, 1);
+        assert!(matches!(
+            response.message,
+            Response::Force {
+                generation: Some(9)
+            }
+        ));
+        control
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Ok(()))
+            .unwrap();
+        let response = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert_eq!(response.id, 1);
+        assert!(matches!(
+            response.message,
+            Response::Completed {
+                generation: 9,
+                error: None
+            }
+        ));
+        drop(previews);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_session_closes_the_connection() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (_previews, receiver) = tokio::sync::watch::channel(None);
+        let (mut client, server) = tokio::io::duplex(256);
+        let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Hello { .. }
+        ));
+        worker.abort();
+        let _ = worker.await;
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_async::<Response>(&mut client),
+        )
+        .await
+        .unwrap();
+        assert!(closed.is_err());
+    }
+
+    #[tokio::test]
+    async fn indexer_session_rejects_an_oversized_request_before_reading_its_body() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (_previews, receiver) = tokio::sync::watch::channel(None);
+        let (mut client, server) = tokio::io::duplex(256);
+        let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        client
+            .write_all(&((MAX_REQUEST_BYTES + 1) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let error = worker.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn indexer_session_forwards_preview_failure_as_provisional_event() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(1024);
+        let instance = "b".repeat(32);
+        let worker = tokio::spawn(serve_indexer(server, control, instance.clone(), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        previews.publish(crate::daemon::Preview::Failed {
+            generation: 13,
+            base: crate::index::Revision(4),
+            root: "/fixture".into(),
+            message: "scan failed".into(),
+        });
+        let event = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert_eq!(event.id, 0);
+        assert!(
+            matches!(event.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 13, ref instance, base: crate::index::Revision(4), snapshot: None, problem: Some(_), .. } if instance == &"b".repeat(32)))
+        );
+        drop(previews);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn indexer_session_forwards_progress() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (_previews, receiver) = PreviewPublisher::channel();
+        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let worker = tokio::spawn(serve_indexer_with_progress(
+            server,
+            control,
+            "e".repeat(32),
+            receiver,
+            Some(progress_receiver),
+        ));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        progress.send_replace(Some(super::super::Progress {
+            root: "/fixture".into(),
+            phase: super::super::RefreshPhase::Scanning,
+            observed: 7,
+            issues: 0,
+            message: None,
+        }));
+        let event = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 1 && roots[0].observed == 7))
+        );
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn indexer_session_clears_interleaved_generations_independently() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(1024);
+        let worker = tokio::spawn(serve_indexer(server, control, "c".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        for generation in [1, 2] {
+            previews.publish(crate::daemon::Preview::Failed {
+                generation,
+                base: crate::index::Revision(generation),
+                root: format!("/root-{generation}").into(),
+                message: "failed".into(),
+            });
+            let event = read_frame_async::<Response>(&mut client).await.unwrap();
+            assert!(matches!(event.message, Response::Event { .. }));
+        }
+        previews.publish(crate::daemon::Preview::Clear { generation: 1 });
+        let event = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(event.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 1, base: crate::index::Revision(1), snapshot: None, problem: None, .. }))
+        );
+        drop(previews);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn coalesced_preview_clear_invalidates_prior_generation() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let worker = tokio::spawn(serve_indexer(server, control, "d".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        previews.publish(crate::daemon::Preview::Failed {
+            generation: 1,
+            base: crate::index::Revision(1),
+            root: "/first".into(),
+            message: "first".into(),
+        });
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        previews.publish(crate::daemon::Preview::Clear { generation: 1 });
+        previews.publish(crate::daemon::Preview::Failed {
+            generation: 2,
+            base: crate::index::Revision(2),
+            root: "/second".into(),
+            message: "second".into(),
+        });
+        let reset = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(reset.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 1, snapshot: None, problem: None, .. }))
+        );
+        let next = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(next.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 2, problem: Some(_), .. }))
+        );
+        drop(previews);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn connection_replacement_invalidates_requests_and_old_generations() {
+        let mut fence = SessionFence::default();
+        let first = "1".repeat(32);
+        let second = "2".repeat(32);
+        assert!(fence.begin(1).is_err());
+        assert!(fence.attach(first.clone()).unwrap().is_empty());
+        fence.begin(1).unwrap();
+        fence.admit(1, 9).unwrap();
+        assert!(fence.accepts(&first, 9));
+        assert!(fence.admit(1, 10).is_err());
+        assert!(fence.accepts(&first, 9));
+        assert!(fence.attach("invalid".into()).is_err());
+        assert!(fence.accepts(&first, 9));
+        assert!(!fence.finish(1, &second, 9));
+        assert_eq!(fence.attach(second.clone()).unwrap(), vec![1]);
+        assert!(!fence.accepts(&first, 9));
+        fence.begin(2).unwrap();
+        fence.admit(2, 9).unwrap();
+        assert!(!fence.finish(2, &first, 9));
+        assert!(fence.finish(2, &second, 9));
+        assert!(!fence.finish(2, &second, 9));
+    }
+
+    #[test]
+    fn pending_requests_are_bounded_and_rejections_release_capacity() {
+        let mut fence = SessionFence::default();
+        fence.attach("a".repeat(32)).unwrap();
+        for id in 0..MAX_PENDING as u64 {
+            fence.begin(id).unwrap();
+        }
+        assert_eq!(
+            fence.begin(100).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(fence.reject(0));
+        assert!(!fence.reject(0));
+        fence.begin(100).unwrap();
+        fence.admit(100, 7).unwrap();
+        assert!(!fence.reject(100));
+        assert!(fence.accepts(&"a".repeat(32), 7));
+    }
+
+    #[test]
+    fn round_trip_and_reject_invalid_frames() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, 42, Request::Roots).unwrap();
+        let frame = read_frame::<Request>(&mut bytes.as_slice()).unwrap();
+        assert_eq!(frame.id, 42);
+        assert!(matches!(frame.message, Request::Roots));
+        assert!(read_frame::<Request>(&mut [0xff; 4].as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
+        assert!(read_frame::<Request>(&mut [0, 0, 0, 2, b'{'].as_slice()).is_err());
+        let invalid_version = br#"{"version":2,"id":1,"message":{"op":"roots"}}"#;
+        let mut bad_frame = (invalid_version.len() as u32).to_be_bytes().to_vec();
+        bad_frame.extend_from_slice(invalid_version);
+        assert!(read_frame::<Request>(&mut bad_frame.as_slice()).is_err());
+    }
+
+    #[test]
+    fn oversized_messages_never_write_a_partial_frame() {
+        let mut output = Vec::new();
+        let large = "x".repeat(MAX_FRAME_BYTES);
+        assert!(write_frame(&mut output, 1, large).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn async_frames_survive_fragmentation_and_preserve_order() {
+        let (mut sender, mut receiver) = tokio::io::duplex(8);
+        let writer = tokio::spawn(async move {
+            write_frame_async(&mut sender, 1, Request::Roots)
+                .await
+                .unwrap();
+            write_frame_async(&mut sender, 2, Request::Roots)
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            read_frame_async::<Request>(&mut receiver).await.unwrap().id,
+            1
+        );
+        assert_eq!(
+            read_frame_async::<Request>(&mut receiver).await.unwrap().id,
+            2
+        );
+        writer.await.unwrap();
+    }
+}

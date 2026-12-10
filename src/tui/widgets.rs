@@ -39,8 +39,8 @@ use crate::{
     },
     tui::{MapState, VisibleTiles},
     util::format::{
-        ByteUnits, SizeColor, display_path, format_byte_measure, format_local_timestamp,
-        format_pretty_bytes, size_color,
+        ByteUnits, SizeColor, abbreviate_home_path, display_home, display_path,
+        format_byte_measure, format_local_timestamp, format_pretty_bytes, size_color,
     },
 };
 
@@ -894,7 +894,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             "> "
         };
         let root = self.snapshot.entry(self.state.browse_root()).unwrap();
-        let root_path = display_path(self.snapshot.display_path(root), self.options.glyphs);
+        let root_path = tui_path(self.snapshot.display_path(root), self.options.glyphs);
         let (root_index, root_count) = self
             .indexed_roots
             .unwrap_or((self.root_index, self.local_roots.len()));
@@ -931,7 +931,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 buf,
                 row(area, header_row),
                 &prefix,
-                &display_path(
+                &tui_path(
                     self.snapshot.display_path(self.snapshot.root()),
                     self.options.glyphs,
                 ),
@@ -1639,7 +1639,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn selection_path(&self, entry: &Entry) -> String {
-        display_path(self.snapshot.display_path(entry), self.options.glyphs)
+        let path = self.snapshot.display_path(entry);
+        let scope = self.snapshot.entry(self.state.browse_root()).unwrap();
+        match path.strip_prefix(self.snapshot.display_path(scope)) {
+            Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
+            Ok(relative) => display_path(relative, self.options.glyphs),
+            Err(_) => tui_path(path, self.options.glyphs),
+        }
     }
 
     fn listed_entry(&self) -> Option<EntryId> {
@@ -2102,6 +2108,11 @@ fn draw_list(
             painted.open = Some((button, TileId::Entry(*id)));
         }
     }
+}
+
+fn tui_path(path: &std::path::Path, glyphs: super::Glyphs) -> String {
+    let path = abbreviate_home_path(path, display_home().as_deref());
+    display_path(&path, glyphs)
 }
 
 fn draw_details(

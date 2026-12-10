@@ -131,10 +131,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_eq!(app.state().root(), child_id);
     assert_eq!(app.state().browse_root(), nested_id);
     let rendering = screen(&mut app);
-    assert!(rendering[0].starts_with(&format!(
-        "Root {}",
-        display_path(&nested, app.options.glyphs)
-    )));
+    assert!(rendering[0].starts_with(&format!("Root {}", tui_path(&nested, app.options.glyphs))));
     assert_eq!(rendering[1].trim_end(), "> next");
     assert!(!rendering[2].contains("middle"));
     let updated = scanner
@@ -150,10 +147,9 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     app.select(TileId::Entry(child_id));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
     assert_eq!(app.state().root(), child_id);
-    assert!(screen(&mut app)[0].starts_with(&format!(
-        "Root {}",
-        display_path(&child, app.options.glyphs)
-    )));
+    assert!(
+        screen(&mut app)[0].starts_with(&format!("Root {}", tui_path(&child, app.options.glyphs)))
+    );
     let (_, first_history) = app.switch_root(second.clone(), None).unwrap();
     app.select(TileId::Entry(id(&second, &other.join("folder"))));
     key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
@@ -161,7 +157,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_ne!(app.state().root(), second.root().id);
     assert!(screen(&mut app)[0].starts_with(&format!(
         "Root {}",
-        display_path(&other.join("folder"), app.options.glyphs)
+        tui_path(&other.join("folder"), app.options.glyphs)
     )));
     app.switch_root(source.clone(), Some(first_history))
         .unwrap();
@@ -563,5 +559,5 @@ fn title_tracks_scanned_selection_and_elevation() {
     app.elevated = true;
     assert!(app.terminal_title().starts_with("(!) zdirstat ("));
     assert!(screen(&mut app)[0].contains(" (elevated privileges)"));
-    assert!(screen(&mut app)[1].contains(&display_path(temp.path(), app.options.glyphs)));
+    assert_eq!(screen(&mut app)[1].trim_end(), "> .");
 }

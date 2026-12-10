@@ -165,6 +165,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,6 +963,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.119",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -1194,6 +1201,21 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fast_ntfs"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce59d9cd98a8d97458c047931e0434ecef98f3334ceb30bbfbf2a5085c72f341"
+dependencies = [
+ "arrayvec",
+ "bitflags",
+ "derive_more",
+ "nt-string",
+ "thiserror",
+ "time",
+ "zerocopy",
+]
 
 [[package]]
 name = "fastrand"
@@ -2423,6 +2445,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "nt-string"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97eac41de714f55e8daa14e27a51d8a9c16c17f52191f45c9abfaef38bc68459"
+dependencies = [
+ "displaydoc",
+ "widestring",
+]
+
+[[package]]
+name = "ntfs-mft"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1378f68110f13e8a0a5c56f521721b5dded69bb263dd7551784d0c98335945f"
+dependencies = [
+ "bitflags",
+ "libc",
+ "log",
+ "rustc-hash",
+ "thiserror",
+ "windows",
+ "zerocopy",
+]
+
+[[package]]
+name = "ntfs-reader"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb34a1cf0c0b3156733287e619769b4c82a03a53497594217ab66cc68d483404"
+dependencies = [
+ "thiserror",
+ "time",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -4826,6 +4885,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "unicode-xid"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
 name = "universal-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5492,6 +5557,7 @@ dependencies = [
  "ctrlc",
  "dotenvy",
  "dunce",
+ "fast_ntfs",
  "filesize",
  "flate2",
  "font8x8",
@@ -5504,6 +5570,8 @@ dependencies = [
  "libc",
  "mime_guess2",
  "notify",
+ "ntfs-mft",
+ "ntfs-reader",
  "opentelemetry",
  "opentelemetry-proto",
  "percent-encoding",

@@ -132,9 +132,23 @@ impl Config {
             PathBuf::from("/etc")
         };
         let system = system_base.join("zdirstat").join(FILENAME);
-        let user = config_home
-            .as_ref()
-            .map(|path| path.join("zdirstat").join(FILENAME));
+        let mut candidates = Vec::new();
+        if cfg!(windows) {
+            if let Some(appdata) = env
+                .process("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                candidates.push(appdata.join("zdirstat").join(FILENAME));
+            }
+            if let Some(home) = &home {
+                candidates.push(home.join(".config").join("zdirstat").join(FILENAME));
+                candidates.push(home.join(".zdirstat").join(FILENAME));
+            }
+        } else if let Some(base) = &config_home {
+            candidates.push(base.join("zdirstat").join(FILENAME));
+        }
+        let user = select_user_config(&candidates)?;
         let legacy_user = config_home.map(|path| path.join("zwindirstat").join(FILENAME));
         Ok(Self {
             legacy_user,
@@ -377,10 +391,47 @@ impl Config {
     }
 }
 
+fn select_user_config(candidates: &[PathBuf]) -> Result<Option<PathBuf>, Error> {
+    for path in candidates {
+        if file_exists(path)? {
+            return Ok(Some(path.clone()));
+        }
+    }
+    Ok(candidates.first().cloned())
+}
+
 fn file_exists(path: &Path) -> Result<bool, Error> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(Error::at("inspect config location", path, error)),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::select_user_config;
+    use std::fs;
+
+    #[test]
+    fn existing_user_config_follows_priority_without_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let candidates: Vec<_> = ["appdata", "dotconfig", "dotdir"]
+            .into_iter()
+            .map(|name| root.path().join(name).join("config.toml"))
+            .collect();
+        assert_eq!(
+            select_user_config(&candidates).unwrap(),
+            Some(candidates[0].clone())
+        );
+        for index in (0..candidates.len()).rev() {
+            fs::create_dir_all(candidates[index].parent().unwrap()).unwrap();
+            fs::write(&candidates[index], format!("value = {index}\n")).unwrap();
+            assert_eq!(
+                select_user_config(&candidates).unwrap(),
+                Some(candidates[index].clone())
+            );
+        }
+        assert_eq!(fs::read_to_string(&candidates[2]).unwrap(), "value = 2\n");
     }
 }

@@ -88,7 +88,10 @@ pub(super) fn open(path: &Path) -> Result<Index, Error> {
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
     tx.commit()?;
-    Ok(Index { database })
+    Ok(Index {
+        database,
+        pinned: None,
+    })
 }
 
 fn migrate_v1(connection: &Connection) -> Result<(), Error> {
@@ -392,7 +395,12 @@ impl Record {
     }
 }
 
-fn record(id: i64, path: Vec<u8>, parent: Option<i64>, bytes: &[u8]) -> Result<Record, Error> {
+pub(super) fn record(
+    id: i64,
+    path: Vec<u8>,
+    parent: Option<i64>,
+    bytes: &[u8],
+) -> Result<Record, Error> {
     Ok(Record {
         id: EntryId(id as u64),
         path: NativePath(path),
@@ -453,21 +461,6 @@ pub(super) fn children(
         })
 }
 
-pub(super) fn aliases(
-    connection: &Connection,
-    root: &NativePath,
-    object: ObjectId,
-) -> Result<Vec<Record>, Error> {
-    ListAliases::builder()
-        .root(&root.0)
-        .object(Some(&bincode::serialize(&object)?))
-        .limit(i64::from(MAX_ENTRIES) + 1)
-        .build()
-        .map_bounded(connection, MAX_ENTRIES, |row| {
-            record(row.id, row.path, row.parent, &row.data)
-        })
-}
-
 pub(super) fn subtree(
     connection: &Connection,
     root: &NativePath,
@@ -481,55 +474,6 @@ pub(super) fn subtree(
         .map_bounded(connection, MAX_ENTRIES, |row| {
             record(row.id, row.path, row.parent, &row.data)
         })
-}
-
-pub(super) fn root_records(
-    connection: &Connection,
-    root: &NativePath,
-) -> Result<Vec<Record>, Error> {
-    ListRootEntries::builder()
-        .root(&root.0)
-        .limit(i64::from(MAX_ENTRIES) + 1)
-        .build()
-        .map_bounded(connection, MAX_ENTRIES, |row| {
-            record(row.id, row.path, row.parent, &row.data)
-        })
-}
-
-pub(super) fn previous_snapshot(
-    path: &Path,
-    records: &[Record],
-) -> Result<Option<Snapshot>, Error> {
-    let key = NativePath::new(path);
-    let Some(root) = records.iter().find(|record| record.path == key) else {
-        return Ok(None);
-    };
-    let entries = records
-        .iter()
-        .map(|record| {
-            let mut entry = record.clone().indexed()?.entry;
-            if entry.id == root.id {
-                entry.parent = None;
-            }
-            Ok(entry)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    // Only the prior entries and their root are used by the scanner.
-    let time = UNIX_EPOCH;
-    let times = SnapshotTimes {
-        started_at: time,
-        finished_at: time,
-        reference_at: time,
-    };
-    Snapshot::new(
-        root.id,
-        entries,
-        times,
-        ByteAttribution::OncePerObject,
-        Vec::new(),
-    )
-    .map(Some)
-    .map_err(Error::Snapshot)
 }
 
 pub(super) fn root_revision(connection: &Connection, root: &NativePath) -> Result<Revision, Error> {
@@ -624,6 +568,15 @@ pub(super) struct JournalRoot {
     pub root: NativePath,
     pub upsert: Vec<Record>,
     pub removed: Vec<EntryId>,
+    pub reference: Stamp,
+    pub scan: Option<Scan>,
+    pub subtree_scans: Vec<StoredSubtreeScan>,
+}
+
+pub(super) struct StagedJournalRoot {
+    pub root: NativePath,
+    pub upsert_count: usize,
+    pub removed_count: usize,
     pub reference: Stamp,
     pub scan: Option<Scan>,
     pub subtree_scans: Vec<StoredSubtreeScan>,

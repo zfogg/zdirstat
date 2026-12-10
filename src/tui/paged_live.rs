@@ -287,8 +287,12 @@ pub(super) struct GlobalPagedSearchBackend {
 }
 
 impl GlobalPagedSearchBackend {
-    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
-        let managed = crate::query::Managed::new(client.clone())?;
+    pub fn new(client: Client, existing: bool) -> Result<Self, crate::query::Error> {
+        let managed = if existing {
+            crate::query::Managed::existing(client.clone())?
+        } else {
+            crate::query::Managed::new(client.clone())?
+        };
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1317,11 +1321,31 @@ impl PagedFeed {
         Self::start_with_canonical(client, request, None, interval)
     }
 
+    #[cfg(test)]
     pub fn start_with_canonical(
         client: Client,
         request: DirectoryRequest,
         canonical: Option<PathBuf>,
         interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, true)
+    }
+
+    pub fn start_read_only(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, false)
+    }
+
+    fn start_mode(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+        request_refresh: bool,
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
         let fresh_root_generation = Arc::new(AtomicU64::new(0));
@@ -1355,7 +1379,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, worker_generation, worker_root_lock) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, worker_generation, worker_root_lock) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1619,6 +1643,7 @@ pub(super) async fn follow(
     proof_gate: &Arc<super::paged_proof::PagedProofGate>,
     canonical: Option<PathBuf>,
     interval: Duration,
+    request_refresh: bool,
     fresh_root_generation: Arc<AtomicU64>,
     fresh_root_lock: Arc<Mutex<()>>,
 ) {
@@ -1662,6 +1687,7 @@ pub(super) async fn follow(
             request.root = resolved.clone();
         }
         request.watermark = None;
+        let admission_root = canonical.as_ref().unwrap_or(&request.root).clone();
         view.refreshing = true;
         proof_gate.publish(&updates, view.clone());
         let saved = retained.take();
@@ -1708,6 +1734,19 @@ pub(super) async fn follow(
                 Some(Arc::new(frame))
             }
             Some(Err(error)) => {
+                // A configured root with no committed first page needs an
+                // initial scan before the normal follow loop can subscribe.
+                let first_scan = error.downcast_ref::<crate::api::Error>().is_some_and(|error| {
+                    matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
+                });
+                if first_scan
+                    && admitted_root.as_ref() != Some(&admission_root)
+                    && let Ok(
+                        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,
+                    ) = client.refresh(&admission_root).await
+                {
+                    admitted_root = Some(admission_root.clone());
+                }
                 mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
                 proof_gate.publish(&updates, view.clone());
@@ -1876,7 +1915,7 @@ pub(super) async fn follow(
             }
         };
         tokio::pin!(refresh);
-        let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
+        let mut admitted = !request_refresh || admitted_root.as_ref() == Some(&refresh_root);
         let mut dirty = view.frame.as_ref().is_none_or(|frame| {
             frame.request != *requests.borrow() || frame.page.watermark.0 < revision.0
         });
@@ -2017,6 +2056,8 @@ pub(super) async fn follow(
                         .find(|progress| progress.root == refresh_root);
                     proof_gate.publish(&updates, view.clone());
                 }
+                // Paged views and cleanup proofs consume committed revisions only.
+                Ok(StreamEvent::Preview { .. }) => {}
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
                     #[cfg(test)]
                     proof_gate.set_test_phase(7);
