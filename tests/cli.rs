@@ -263,6 +263,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path())
             .args(args)
             .output()
             .unwrap();
