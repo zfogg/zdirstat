@@ -1,8 +1,9 @@
 use crate::{
     loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker},
     scan::{
-        NativeSnapshotProvider, ScanEvent,
-        progressive::{IncrementalSnapshotSource, ProgressiveSnapshot},
+        ScanEvent,
+        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
+        progressive::{LoadingEvent, LoadingScan},
     },
     snapshot::{
         ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
@@ -77,7 +78,7 @@ impl LocalScanFeed {
         Ok(Arc::new(placeholder))
     }
 
-    pub fn start(root: PathBuf) -> io::Result<Self> {
+    pub fn start(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
         let tracker = Arc::new(LoadingTracker::new(LoadingKind::Files));
         let initial = LocalScanView {
             snapshot: None,
@@ -93,32 +94,153 @@ impl LocalScanFeed {
             .name("zdirstat-local-scan".into())
             .spawn(move || {
                 let mut state = updates.borrow().clone();
+                let initial = Self::placeholder(&root).ok();
+                let scan = LoadingScan::start(root, ntfs_mft, 4096);
                 let mut preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
                 let mut next = Instant::now();
+                let mut generation = 0;
+                let mut found = 0u64;
+                let mut sized = 0u64;
+                let mut discovery_finished = false;
                 let mut denied = None;
-                let result = NativeSnapshotProvider.scan(&root, None, |event| {
+                loop {
                     if cancelled.load(Ordering::Acquire) {
-                        return ControlFlow::Break(());
+                        scan.cancel();
+                        return;
                     }
-                    if let ScanEvent::Observed(observation) = &event
-                        && observation.kind == EntryKind::File
-                    {
-                        tracker.advance(1);
-                    }
-                    if let ScanEvent::Issue(issue) = &event
-                        && issue.kind == io::ErrorKind::PermissionDenied
-                    {
-                        denied = Some(format!(
-                            "Permission denied while scanning {:?}: {}",
-                            issue.path, issue.message
-                        ));
-                        return ControlFlow::Break(());
-                    }
-                    if let Some(builder) = &mut preview
+                    let event = match scan.try_recv() {
+                        Ok(event) => event,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            state.active = false;
+                            state.problem = Some("scan worker stopped before completion".into());
+                            updates.send_replace(state);
+                            return;
+                        }
+                    };
+                    let borrowed = match &event {
+                        LoadingEvent::Reset {
+                            generation: next_generation,
+                        } => {
+                            generation = *next_generation;
+                            found = 0;
+                            sized = 0;
+                            discovery_finished = false;
+                            preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                            state.snapshot = initial.clone();
+                            state.problem = None;
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: 0,
+                                total: None,
+                            };
+                            None
+                        }
+                        LoadingEvent::Started { .. } => {
+                            state.progress.kind = LoadingKind::Files;
+                            None
+                        }
+                        LoadingEvent::Records {
+                            completed, total, ..
+                        } => {
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Mft,
+                                completed: *completed,
+                                total: *total,
+                            };
+                            None
+                        }
+                        LoadingEvent::FileFound {
+                            generation: current,
+                        } if *current == generation => {
+                            found += 1;
+                            None
+                        }
+                        LoadingEvent::DiscoveryFinished {
+                            generation: current,
+                        } if *current == generation => {
+                            discovery_finished = true;
+                            None
+                        }
+                        LoadingEvent::Observation {
+                            generation: current,
+                            observation,
+                        } if *current == generation => {
+                            if observation.kind == EntryKind::File {
+                                sized += 1;
+                            }
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: sized,
+                                total: discovery_finished.then_some(found),
+                            };
+                            Some(ScanEvent::Observed(observation))
+                        }
+                        LoadingEvent::Issue {
+                            generation: current,
+                            issue,
+                        } if *current == generation => {
+                            if issue.kind == io::ErrorKind::PermissionDenied {
+                                denied = Some(format!(
+                                    "Permission denied while scanning {:?}: {}",
+                                    issue.path, issue.message
+                                ));
+                                scan.cancel();
+                            }
+                            Some(ScanEvent::Issue(issue))
+                        }
+                        LoadingEvent::DirectoryFinished {
+                            generation: current,
+                            path,
+                            coverage,
+                        } if *current == generation => Some(ScanEvent::DirectoryFinished {
+                            path,
+                            coverage: *coverage,
+                        }),
+                        LoadingEvent::Finished {
+                            generation: current,
+                            ..
+                        } if *current == generation => None,
+                        _ => None,
+                    };
+                    if let Some(event) = borrowed
+                        && let Some(builder) = &mut preview
                         && let Err(error) = builder.accept(event)
                     {
                         state.problem = Some(error.to_string());
                         preview = None;
+                    }
+                    if let LoadingEvent::Finished {
+                        generation: current,
+                        result,
+                    } = event
+                        && current == generation
+                    {
+                        state.active = false;
+                        state.progress = LoadingProgress {
+                            kind: LoadingKind::Files,
+                            completed: sized,
+                            total: Some(found.max(sized)),
+                        };
+                        match (denied, result) {
+                            (Some(error), _) => state.problem = Some(error),
+                            (None, Ok(snapshot)) => {
+                                state.snapshot = Some(Arc::new(snapshot));
+                                state.problem = None;
+                            }
+                            (None, Err(error)) => state.problem = Some(error.to_string()),
+                        }
+                        updates.send_replace(state);
+                        return;
+                    }
+                    if denied.is_some() {
+                        state.active = false;
+                        state.problem = denied;
+                        updates.send_replace(state);
+                        return;
                     }
                     if Instant::now() >= next {
                         if let Some(builder) = &mut preview {
@@ -131,27 +253,10 @@ impl LocalScanFeed {
                                 }
                             }
                         }
-                        state.progress = tracker.progress();
                         updates.send_replace(state.clone());
                         next = Instant::now() + PREVIEW_INTERVAL;
                     }
-                    ControlFlow::Continue(())
-                });
-                if cancelled.load(Ordering::Acquire) {
-                    return;
                 }
-                state.active = false;
-                tracker.finish();
-                state.progress = tracker.progress();
-                match (denied, result) {
-                    (Some(error), _) => state.problem = Some(error),
-                    (None, Ok(snapshot)) => {
-                        state.snapshot = Some(Arc::new(snapshot));
-                        state.problem = None;
-                    }
-                    (None, Err(error)) => state.problem = Some(error.to_string()),
-                }
-                updates.send_replace(state);
             })?;
         Ok(Self { view, stop })
     }

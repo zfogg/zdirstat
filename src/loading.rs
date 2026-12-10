@@ -4,7 +4,7 @@ use std::{
     io::{self, IsTerminal, Write},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -36,6 +36,25 @@ pub struct LoadingProgress {
     pub total: Option<u64>,
 }
 
+/// Render one bounded animation frame for CLI and TUI progress surfaces.
+pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> String {
+    let icons = if unicode {
+        ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"]
+    } else {
+        [">...", "> ..", ". >.", ".. >"]
+    };
+    let total = progress
+        .total
+        .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    format!(
+        "{} {}/{}  {}",
+        progress.kind.label(),
+        progress.completed,
+        total,
+        icons[frame % icons.len()]
+    )
+}
+
 /// Implemented by every producer that can report work in progress.
 pub trait LoadingSource: Send + Sync {
     fn progress(&self) -> LoadingProgress;
@@ -58,14 +77,14 @@ pub trait SnapshotSource: Send {
 
 /// A small, lock-free progress source shared with a worker thread.
 pub struct LoadingTracker {
-    kind: LoadingKind,
+    kind: AtomicU8,
     completed: AtomicU64,
     total: AtomicU64,
 }
 impl LoadingTracker {
     pub fn new(kind: LoadingKind) -> Self {
         Self {
-            kind,
+            kind: AtomicU8::new(kind as u8),
             completed: AtomicU64::new(0),
             total: AtomicU64::new(u64::MAX),
         }
@@ -77,6 +96,12 @@ impl LoadingTracker {
         self.completed.store(0, Ordering::Relaxed);
         self.total.store(u64::MAX, Ordering::Relaxed);
     }
+    pub fn update(&self, kind: LoadingKind, completed: u64, total: Option<u64>) {
+        self.kind.store(kind as u8, Ordering::Relaxed);
+        self.completed.store(completed, Ordering::Relaxed);
+        self.total
+            .store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
     pub fn finish(&self) {
         self.total
             .store(self.completed.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -86,7 +111,12 @@ impl LoadingSource for LoadingTracker {
     fn progress(&self) -> LoadingProgress {
         let total = self.total.load(Ordering::Relaxed);
         LoadingProgress {
-            kind: self.kind,
+            kind: match self.kind.load(Ordering::Relaxed) {
+                1 => LoadingKind::Mft,
+                2 => LoadingKind::LocalIndex,
+                3 => LoadingKind::RemoteIndex,
+                _ => LoadingKind::Files,
+            },
             completed: self.completed.load(Ordering::Relaxed),
             total: (total != u64::MAX).then_some(total),
         }
@@ -126,23 +156,9 @@ impl TerminalLoading {
                             view = source.progress();
                         }
                         if now.duration_since(start) >= Duration::from_millis(150) {
-                            let icons = if unicode {
-                                ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"]
-                            } else {
-                                [">...", "> ..", ". >.", ".. >"]
-                            };
-                            let total = view
-                                .total
-                                .map_or_else(|| "?".into(), |total| total.to_string());
                             let mut stderr = io::stderr().lock();
-                            let _ = write!(
-                                stderr,
-                                "\r\x1b[2K{} {}/{}  {}",
-                                view.kind.label(),
-                                view.completed,
-                                total,
-                                icons[frame % icons.len()]
-                            );
+                            let _ =
+                                write!(stderr, "\r\x1b[2K{}", progress_line(view, frame, unicode));
                             let _ = stderr.flush();
                             shown = true;
                             frame += 1;
@@ -195,5 +211,30 @@ mod tests {
         );
         tracker.finish();
         assert_eq!(tracker.progress().total, Some(3));
+    }
+
+    #[test]
+    fn animation_shows_the_phase_and_progress_in_both_glyph_modes() {
+        let progress = LoadingProgress {
+            kind: LoadingKind::Mft,
+            completed: 12,
+            total: Some(100),
+        };
+        let first = progress_line(progress, 0, true);
+        let second = progress_line(progress, 1, true);
+        assert!(first.contains("Scanning MFT 12/100"));
+        assert_ne!(first, second);
+        assert!(progress_line(progress, 0, false).is_ascii());
+        assert!(
+            progress_line(
+                LoadingProgress {
+                    total: None,
+                    ..progress
+                },
+                0,
+                false
+            )
+            .contains("12/?")
+        );
     }
 }

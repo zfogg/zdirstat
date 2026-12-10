@@ -18,7 +18,7 @@ use std::{
 
 use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{CreateKind, MetadataKind, ModifyKind},
+    event::{CreateKind, MetadataKind, ModifyKind, RemoveKind},
 };
 
 use crate::{
@@ -30,6 +30,8 @@ use crate::{
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
+#[cfg(windows)]
+mod ntfs_journal;
 pub mod service;
 use service::RunResult;
 
@@ -52,6 +54,8 @@ static ACTIVE: InFlight = InFlight::new("zdirstat.daemon.active", "{job}");
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub roots: Vec<PathBuf>,
+    /// Prefer NTFS MFT scans and the USN journal where available.
+    pub ntfs_mft: bool,
     pub reconcile_interval: Duration,
     pub observations_per_second: NonZeroU32,
     /// The daemon's own state (journal, logs, and control files) should not
@@ -63,6 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            ntfs_mft: cfg!(windows),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
             state_directory: None,
@@ -101,6 +106,7 @@ struct RootState {
     queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
     request_parent: Option<Context>,
+    on_demand: bool,
 }
 
 struct ReconcileRequest {
@@ -177,7 +183,17 @@ pub struct RefreshHandle(Arc<Shared>);
 
 impl RefreshHandle {
     pub fn new(mut roots: Vec<PathBuf>) -> io::Result<Self> {
-        for root in &mut roots {
+        Self::new_with_mode(&mut roots, false)
+    }
+
+    /// Keep foreground API path spelling and defer a new root's first scan
+    /// until a client asks for it. Subsequent changes are watched normally.
+    pub fn new_on_demand(mut roots: Vec<PathBuf>) -> io::Result<Self> {
+        Self::new_with_mode(&mut roots, true)
+    }
+
+    fn new_with_mode(roots: &mut Vec<PathBuf>, on_demand: bool) -> io::Result<Self> {
+        for root in roots.iter_mut() {
             if !root.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -186,7 +202,12 @@ impl RefreshHandle {
             }
             // Keep the recorded path of an offline/removable root. Existing
             // roots are resolved once so watches and the index agree on identity.
-            match dunce::canonicalize(&*root) {
+            let resolved = if on_demand {
+                std::fs::canonicalize(&*root)
+            } else {
+                dunce::canonicalize(&*root)
+            };
+            match resolved {
                 Ok(resolved) if resolved.is_dir() => *root = resolved,
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -204,19 +225,24 @@ impl RefreshHandle {
             *root = root.components().collect();
         }
         let now = Instant::now();
-        let roots = roots
+        let roots = std::mem::take(roots)
             .into_iter()
             .map(|root| {
                 let state = RootState {
                     pending: BTreeSet::new(),
                     retries: BTreeMap::new(),
                     ready_at: now,
-                    reconcile_at: now,
+                    reconcile_at: if on_demand {
+                        now + Duration::from_secs(365 * 24 * 3600)
+                    } else {
+                        now
+                    },
                     active: false,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
                     request_parent: None,
+                    on_demand,
                 };
                 (root, state)
             })
@@ -242,13 +268,21 @@ impl RefreshHandle {
         };
         if state.active
             || state.queued_reconcile.is_some()
-            || state.last_completed.is_none()
+            || (state.last_completed.is_none() && !state.on_demand)
             || !state.retries.is_empty()
             || !state.pending.is_empty()
         {
             return RefreshRequest::AlreadyPending;
         }
         let now = Instant::now();
+        if state.on_demand {
+            state.enqueue(root, root.to_path_buf(), now);
+            state.ready_at = now;
+            state.request_parent = telemetry::enabled().then(Context::current);
+            drop(states);
+            self.0.wake();
+            return RefreshRequest::Queued;
+        }
         if state.reconcile_at > now {
             return RefreshRequest::Fresh;
         }
@@ -335,6 +369,9 @@ impl Runtime {
                     .completed_scan(root)
                     .map_err(io::Error::other)?
                     .map(|scan| scan.times.finished_at);
+                if state.on_demand && state.last_completed.is_some() {
+                    state.reconcile_at = Instant::now();
+                }
             }
         }
         drop(read);
@@ -365,11 +402,19 @@ impl Drop for Runtime {
 
 struct RootWatch {
     path: PathBuf,
-    current: Option<(Option<ObjectId>, RecommendedWatcher)>,
+    current: Option<(Option<ObjectId>, WatchBackend)>,
     overflow: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     reported_error: bool,
     initialized: bool,
+}
+
+enum WatchBackend {
+    Notify {
+        _watcher: RecommendedWatcher,
+    },
+    #[cfg(windows)]
+    Journal(Box<ntfs_journal::JournalWatch>),
 }
 
 impl RootWatch {
@@ -379,6 +424,7 @@ impl RootWatch {
         root_id: usize,
         shared: &Arc<Shared>,
         state_directory: Option<&Path>,
+        ntfs_mft: bool,
     ) {
         let identity = resolved_root(&self.path)
             .and_then(|()| observe_file(&self.path))
@@ -404,43 +450,61 @@ impl RootWatch {
             let overflow = Arc::clone(&self.overflow);
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
-            let watch = notify::recommended_watcher(move |event: notify::Result<Event>| {
-                match event {
-                    Ok(mut event) if !event.need_rescan() => {
-                        if matches!(
-                            event.kind,
-                            EventKind::Access(_)
-                                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
-                        ) {
-                            return;
-                        }
-                        if let Some(directory) = &state_directory
-                            && !event.paths.is_empty()
-                        {
-                            event.paths.retain(|path| !path.starts_with(directory));
-                            if event.paths.is_empty() {
-                                return;
+            #[cfg(windows)]
+            let journal = ntfs_mft
+                .then(|| ntfs_journal::JournalWatch::open(&self.path))
+                .transpose()
+                .ok()
+                .flatten()
+                .map(|journal| WatchBackend::Journal(Box::new(journal)));
+            #[cfg(not(windows))]
+            let journal: Option<WatchBackend> = None;
+            #[cfg(not(windows))]
+            let _ = ntfs_mft;
+            let watch = journal.map_or_else(
+                || {
+                    notify::recommended_watcher(move |event: notify::Result<Event>| {
+                        match event {
+                            Ok(mut event) if !event.need_rescan() => {
+                                if matches!(
+                                    event.kind,
+                                    EventKind::Access(_)
+                                        | EventKind::Modify(ModifyKind::Metadata(
+                                            MetadataKind::AccessTime
+                                        ))
+                                ) {
+                                    return;
+                                }
+                                if let Some(directory) = &state_directory
+                                    && !event.paths.is_empty()
+                                {
+                                    event.paths.retain(|path| !path.starts_with(directory));
+                                    if event.paths.is_empty() {
+                                        return;
+                                    }
+                                }
+                                if matches!(
+                                    sender.try_send((root_id, event)),
+                                    Err(TrySendError::Full(_))
+                                ) {
+                                    dropped.fetch_add(1, Ordering::Relaxed);
+                                    overflow.store(true, Ordering::Release);
+                                }
+                            }
+                            _ => {
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                                overflow.store(true, Ordering::Release);
                             }
                         }
-                        if matches!(
-                            sender.try_send((root_id, event)),
-                            Err(TrySendError::Full(_))
-                        ) {
-                            dropped.fetch_add(1, Ordering::Relaxed);
-                            overflow.store(true, Ordering::Release);
-                        }
-                    }
-                    _ => {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                        overflow.store(true, Ordering::Release);
-                    }
-                }
-                shared.wake();
-            })
-            .and_then(|mut watcher| {
-                watcher.watch(&self.path, RecursiveMode::Recursive)?;
-                Ok(watcher)
-            });
+                        shared.wake();
+                    })
+                    .and_then(|mut watcher| {
+                        watcher.watch(&self.path, RecursiveMode::Recursive)?;
+                        Ok(WatchBackend::Notify { _watcher: watcher })
+                    })
+                },
+                Ok,
+            );
             match watch {
                 Ok(watcher) => {
                     self.current = Some((identity, watcher));
@@ -458,6 +522,42 @@ impl RootWatch {
         }
         if initialized {
             self.enqueue(shared, self.path.clone(), Instant::now());
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_journal(
+        &mut self,
+        sender: &SyncSender<(usize, Event)>,
+        root_id: usize,
+        shared: &Shared,
+        state_directory: Option<&Path>,
+    ) {
+        let Some((_, WatchBackend::Journal(journal))) = &mut self.current else {
+            return;
+        };
+        let result = journal.poll(|event| {
+            if !event.paths.iter().any(|path| path.starts_with(&self.path)) {
+                return;
+            }
+            if state_directory
+                .is_some_and(|directory| event.paths.iter().all(|path| path.starts_with(directory)))
+            {
+                return;
+            }
+            if matches!(
+                sender.try_send((root_id, event)),
+                Err(TrySendError::Full(_))
+            ) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.overflow.store(true, Ordering::Release);
+            }
+            shared.wake();
+        });
+        if result.is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.overflow.store(true, Ordering::Release);
+            shared.wake();
         }
     }
 
@@ -522,7 +622,9 @@ impl RootWatch {
             // identity before deciding whether to scan the parent.
             if matches!(
                 event.kind,
-                EventKind::Modify(_) | EventKind::Create(CreateKind::File)
+                EventKind::Modify(_)
+                    | EventKind::Create(CreateKind::File)
+                    | EventKind::Remove(RemoveKind::File | RemoveKind::Folder)
             ) {
                 self.enqueue(shared, path, now);
                 continue;
@@ -634,10 +736,20 @@ fn work(
             let now = Instant::now();
             if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
                 for (id, watch) in watches.iter_mut().enumerate() {
-                    watch.check(&sender, id, shared, settings.state_directory.as_deref());
+                    watch.check(
+                        &sender,
+                        id,
+                        shared,
+                        settings.state_directory.as_deref(),
+                        settings.ntfs_mft,
+                    );
                 }
                 sample_state(shared, now);
                 watch_at = now + WATCH_CHECK;
+            }
+            #[cfg(windows)]
+            for (id, watch) in watches.iter_mut().enumerate() {
+                watch.poll_journal(&sender, id, shared, settings.state_directory.as_deref());
             }
             apply_events(index, &events, &watches, shared);
             for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed]
@@ -670,7 +782,7 @@ fn work(
                         &mut status,
                         &mut retries,
                         progress,
-                        inspect_root,
+                        (inspect_root, settings.ntfs_mft),
                     );
                     shared.wake();
                     ScanOutcome {
@@ -922,8 +1034,9 @@ fn refresh(
     status: &mut Progress,
     retries: &mut BTreeSet<PathBuf>,
     report: &impl Fn(Progress),
-    inspect: impl Fn(&Path) -> io::Result<Option<ObjectId>>,
+    options: (impl Fn(&Path) -> io::Result<Option<ObjectId>>, bool),
 ) -> Result<Update, Error> {
+    let (inspect, ntfs_mft) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let previous_object = previous.as_ref().and_then(|entry| entry.entry.object);
@@ -957,7 +1070,7 @@ fn refresh(
         Err(error) => return Err(error.into()),
     };
     if current == previous_object
-        && let Some(update) = refresh_existing_file(&read, status, pacer, shared)?
+        && let Some(update) = refresh_file_change(&read, status, pacer, shared)?
     {
         return Ok(update);
     }
@@ -981,7 +1094,7 @@ fn refresh(
     let mut last_report = Instant::now();
     let root = status.root.clone();
     let mut changed = false;
-    let update = index.prepare_scan(&root, subtree, 1, |event| {
+    let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
         }
@@ -1027,7 +1140,7 @@ fn refresh(
     update
 }
 
-fn refresh_existing_file(
+fn refresh_file_change(
     read: &Read,
     status: &mut Progress,
     pacer: &Pacer,
@@ -1036,17 +1149,28 @@ fn refresh_existing_file(
     if status.path == status.root {
         return Ok(None);
     }
-    let Some(entry) = read.by_path(&status.root, &status.path)? else {
-        return Ok(None);
+    let previous = read.by_path(&status.root, &status.path)?;
+    let anchor = match &previous {
+        Some(entry) if !entry.entry.stale && entry.entry.object.is_some() => entry.entry.id,
+        None => {
+            let Some(parent) = status.path.parent() else {
+                return Ok(None);
+            };
+            let Some(parent) = read.by_path(&status.root, parent)? else {
+                return Ok(None);
+            };
+            if parent.entry.kind != EntryKind::Directory || parent.entry.stale {
+                return Ok(None);
+            }
+            parent.entry.id
+        }
+        _ => return Ok(None),
     };
-    if entry.entry.kind != EntryKind::File || entry.entry.stale || entry.entry.object.is_none() {
-        return Ok(None);
-    }
-    let ancestry = read.ancestry(&status.root, entry.entry.id)?;
+    let ancestry = read.ancestry(&status.root, anchor)?;
     let stable_ancestors = || {
         ancestry
             .iter()
-            .skip(1)
+            .skip(usize::from(previous.is_some()))
             .rev()
             .all(|ancestor| !ancestor.entry.stale && check_directory(&ancestor.entry).is_ok())
     };
@@ -1056,12 +1180,28 @@ fn refresh_existing_file(
     if pacer.wait(shared).is_break() || shared.stopping() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into());
     }
-    let Ok((observation, issues)) = observe_file(&status.path) else {
-        return Ok(None);
+    let (observation, issues) = match observe_file(&status.path) {
+        Ok(result) => result,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && previous.is_some()
+                && stable_ancestors() =>
+        {
+            status.observed = 1;
+            return Ok(Some(Update::changes(
+                status.root.clone(),
+                read.root_revision(&status.root)?,
+                vec![Change::Remove {
+                    path: status.path.clone(),
+                    at: SystemTime::now(),
+                }],
+            )));
+        }
+        Err(_) => return Ok(None),
     };
     if !issues.is_empty()
         || observation.kind != EntryKind::File
-        || observation.object != entry.entry.object
+        || observation.object.is_none()
         || !stable_ancestors()
     {
         return Ok(None);
@@ -1090,7 +1230,7 @@ fn inspect_root(root: &Path) -> io::Result<Option<ObjectId>> {
 }
 
 fn resolved_root(root: &Path) -> io::Result<()> {
-    if dunce::canonicalize(root)? != root {
+    if dunce::canonicalize(root)? != dunce::simplified(root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "configured root no longer resolves to its indexed path",
@@ -1322,6 +1462,57 @@ mod tests {
     }
 
     #[test]
+    fn file_create_and_delete_update_the_index_without_scanning_siblings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let file = root.join("new.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: file.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+        };
+        let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
+        let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
+            .unwrap()
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(&file).unwrap();
+        let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
+            .unwrap()
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn restart_preserves_offline_volume_then_reconciles_the_returning_volume() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("mount");
@@ -1363,12 +1554,15 @@ mod tests {
             &mut status,
             &mut retries,
             &|_| {},
-            |_| {
-                Ok(Some(ObjectId {
-                    volume: mounted.volume ^ 1,
-                    file: mounted.file,
-                }))
-            },
+            (
+                |_| {
+                    Ok(Some(ObjectId {
+                        volume: mounted.volume ^ 1,
+                        file: mounted.file,
+                    }))
+                },
+                false,
+            ),
         )
         .unwrap();
         assert!(
@@ -1395,7 +1589,7 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            inspect_root,
+            (inspect_root, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
@@ -1423,7 +1617,7 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            inspect_root,
+            (inspect_root, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();

@@ -1,0 +1,31 @@
+# Foreground scan pipeline
+
+The foreground scanner enumerates directories on a discovery pool and sends paths to a separate metadata pool. Directory work is prioritized in bounded bursts so discovery can descend while file sizing continues. The queued path storage is bounded to approximately 1 GiB and the results channel is bounded separately. Discovery pauses when the queue fills; sizing continues draining it. Directory identity is checked before observations are published and again at completion. A replaced directory discards its provisional subtree. The indexed staging scan retains its existing disk-backed traversal.
+
+Progress shows regular files sized over regular files found so far. The denominator can grow while directories are still being searched; the bar is not an estimate of the proportion of the whole filesystem already scanned. Once traversal finishes, the label changes to preparing the map while snapshot accounting runs. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
+
+## Dust comparison
+
+[Dust v1.2.8](https://github.com/bootandy/dust/tree/v1.2.8) is a binary rather than a reusable scanner library. Its walker uses parallel `std::fs::read_dir` tasks and its Windows fast path avoids opening normal files. Dust's source documents that the shortcut does not retain real file IDs and can count hard links more than once. zdirstat uses the same parallel traversal building blocks but retains its handle-based identity, link count, allocation, sparse/compressed-file, and partial-error observations. See [issue #2](https://github.com/zfogg/zdirstat/issues/2).
+
+On Windows 10.0.26300, NTFS, Ryzen 7 5800X (8 cores / 16 logical processors), a disposable warm-cache tree contained 80 subdirectories and 20,000 seven-byte regular files. Three samples per scanner were interleaved; the rg samples were collected separately. Times include CLI startup and output to a redirected sink:
+
+| Program                                            | Seconds             | Median |
+| -------------------------------------------------- | ------------------- | ------ |
+| Dust 1.2.8, `-P -s -n 1`                           | 0.463, 0.536, 0.435 | 0.463  |
+| Previous zdirstat release, `--metric apparent`     | 2.636, 3.122, 2.164 | 2.636  |
+| Parallel zdirstat release, `--metric apparent`     | 2.895, 1.931, 1.105 | 1.931  |
+| `rg --files --hidden --no-ignore` (discovery only) | 2.346, 1.211, 2.094 | 2.094  |
+
+The samples varied substantially while Windows tests and a Linux build were also running; they are not cold-cache measurements or a full-drive benchmark. An independent filesystem sum and zdirstat both reported 140,000 apparent file bytes. Dust reported 8,016,608 bytes, which includes 7,876,608 apparent bytes for the 81 directory entries. This fixture contains no hard links, sparse files, inaccessible paths, or compressed files; those semantics are verified by scanner tests rather than the timing comparison.
+
+## NTFS MFT comparison
+
+On WSL2 Linux 6.18, an AMD Ryzen 7 5800X with 16 visible CPUs and 31 GiB RAM scanned a warm, disposable 64 MiB NTFS image mounted through ntfs-3g 2021.8.22. The test root held 20 directories and 5,000 files of 1,024 bytes each; it had no sparse or compressed files. Four interleaved optimized runs of `scan_compare` measured the snapshot provider only, without rendering:
+
+| Provider         | Seconds                        | Median |
+| ---------------- | ------------------------------ | ------ |
+| Parallel MFT     | 0.0307, 0.0302, 0.0273, 0.0245 | 0.0288 |
+| Native traversal | 0.2044, 0.1419, 0.1390, 0.1248 | 0.1405 |
+
+Both produced 5,021 entries, 5,120,000 apparent bytes, 20,480,000 allocated bytes, and complete coverage. Four warm end-to-end CLI runs including map rendering had medians of 1.0991 seconds for MFT and 1.2898 seconds for native traversal. Dust 1.2.7 with `--apparent-size --depth 0` took a median 0.2733 seconds, but outputs a ranked summary and counts directory bytes, so its time and total are a traversal reference, not an equivalent map comparison. These are warm small-image measurements, not cold or full-volume results. Reproduce the scan-only comparison with `cargo run --release --locked --example scan_compare -- PATH` and a readable NTFS backing device.

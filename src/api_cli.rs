@@ -32,6 +32,7 @@ const FIRST_SCAN_IDLE: Duration = Duration::from_secs(60);
 pub(super) fn command() -> Command {
     Command::new("server")
         .about("Serve committed index snapshots and updates in the foreground")
+        .arg(crate::scan_method_arg(true))
         .args([
             Arg::new("address")
                 .long("address")
@@ -205,6 +206,7 @@ pub(super) fn server(
     let worker = if let Some(handle) = handle {
         let settings = zdirstat::daemon::Settings {
             roots,
+            ntfs_mft: crate::use_mft(matches),
             state_directory: Some(dunce::canonicalize(&data_dir)?),
             ..Default::default()
         };

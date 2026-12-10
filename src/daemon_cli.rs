@@ -32,6 +32,7 @@ fn path_arg(name: &'static str, help: &'static str) -> Arg {
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
+        .arg(crate::scan_method_arg(false))
         .arg(path_arg("config", "Managed TOML file"))
         .arg(path_arg("log-dir", "Directory for per-process service logs").hide(true))
         .arg(Arg::new("config-sha256").long("config-sha256").hide(true))
@@ -84,6 +85,7 @@ struct FileConfig {
 #[serde(default, deny_unknown_fields)]
 struct RefreshConfig {
     roots: Vec<PathBuf>,
+    ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
 }
@@ -169,6 +171,7 @@ impl FileConfig {
         };
         Ok(Settings {
             roots: self.daemon.roots.clone(),
+            ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
             reconcile_interval: self
                 .daemon
@@ -283,17 +286,28 @@ fn home() -> Result<PathBuf, RunError> {
 
 fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
     if cfg!(windows) {
-        let folder = if system {
-            "ProgramFiles"
+        if config {
+            let appdata = PathBuf::from(env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
+                .join("zdirstat");
+            let profile = home()?;
+            let candidates = [
+                appdata,
+                profile.join(".config/zdirstat"),
+                profile.join(".zdirstat"),
+            ];
+            return Ok(candidates
+                .iter()
+                .find(|path| path.join("config.toml").is_file())
+                .unwrap_or(&candidates[0])
+                .clone());
+        }
+        let directory = if system {
+            PathBuf::from(env::var_os("WINDIR").ok_or("WINDIR is unavailable")?)
+                .join("System32/config/systemprofile/AppData/Local")
         } else {
-            "LOCALAPPDATA"
+            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
         };
-        let directory =
-            PathBuf::from(env::var_os(folder).ok_or_else(|| format!("{folder} is unavailable"))?);
-        return Ok(directory
-            .join("zdirstat-service")
-            .join("zdirstat")
-            .join(if config { "config" } else { "state" }));
+        return Ok(directory.join("zdirstat"));
     }
     if cfg!(target_os = "macos") {
         let directory = if system {
@@ -333,9 +347,13 @@ async fn serve(
     data_dir: &Path,
     label: &str,
     config_hash: Option<&str>,
+    ntfs_mft: Option<bool>,
 ) -> RunResult {
     let config = FileConfig::read_checked(config_path, config_hash)?;
-    let settings = config.refresh_settings(config_path, data_dir)?;
+    let mut settings = config.refresh_settings(config_path, data_dir)?;
+    if let Some(ntfs_mft) = ntfs_mft {
+        settings.ntfs_mft = ntfs_mft;
+    }
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
     config.api.client()?;
@@ -476,6 +494,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
+    let ntfs_mft = matches
+        .get_one::<String>("scan-method")
+        .map(|value| value == "mft");
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
@@ -487,6 +508,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             &data,
             &label,
             config_hash.as_deref(),
+            ntfs_mft,
         ));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");

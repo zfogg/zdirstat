@@ -1,235 +1,227 @@
-//! Bounded provisional snapshots for a scan that is still in progress.
-use super::{Node, Observation, ScanEvent, account, assign_ids};
-use crate::snapshot::{
-    ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, ScanIssue,
-    Snapshot, SnapshotTimes,
-};
+//! Owned, bounded scan events for an interactive loading adapter.
+//!
+//! Record progress describes the volume MFT, while file counts describe the
+//! requested root. Consumers must discard provisional state on a new generation.
 use std::{
-    collections::HashMap,
     io,
-    path::{Path, PathBuf},
-    time::SystemTime,
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
-/// A scan source accepts observations and exposes an explicitly partial snapshot.
-pub trait IncrementalSnapshotSource {
-    fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<()>;
-    fn snapshot(&mut self) -> io::Result<Option<Snapshot>>;
+use super::{NativeSnapshotProvider, Observation, ScanEvent};
+use crate::snapshot::{Coverage, ScanIssue, Snapshot};
+
+#[derive(Debug)]
+pub enum LoadingEvent {
+    Reset {
+        generation: u64,
+    },
+    Started {
+        generation: u64,
+        root: PathBuf,
+    },
+    Records {
+        generation: u64,
+        completed: u64,
+        total: Option<u64>,
+        verifying: bool,
+    },
+    FileFound {
+        generation: u64,
+    },
+    DiscoveryFinished {
+        generation: u64,
+    },
+    Observation {
+        generation: u64,
+        observation: Observation,
+    },
+    Issue {
+        generation: u64,
+        issue: ScanIssue,
+    },
+    DirectoryFinished {
+        generation: u64,
+        path: PathBuf,
+        coverage: Coverage,
+    },
+    Provider {
+        generation: u64,
+        name: &'static str,
+    },
+    Finished {
+        generation: u64,
+        result: io::Result<Snapshot>,
+    },
 }
 
-/// Provisional data is bounded independently of the underlying scan.
-pub struct ProgressiveSnapshot {
-    nodes: Vec<Node>,
-    paths: HashMap<PathBuf, usize>,
-    issues: Vec<ScanIssue>,
-    previous: Option<Snapshot>,
-    started: SystemTime,
-    limit: usize,
+/// Owns one worker and a fixed-capacity event queue. Dropping it cancels the scan.
+pub struct LoadingScan {
+    receiver: Receiver<LoadingEvent>,
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
-impl ProgressiveSnapshot {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            nodes: Vec::new(),
-            paths: HashMap::new(),
-            issues: Vec::new(),
-            previous: None,
-            started: SystemTime::now(),
-            limit,
+
+fn send(
+    sender: &SyncSender<LoadingEvent>,
+    cancelled: &AtomicBool,
+    mut event: LoadingEvent,
+) -> bool {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        match sender.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(value)) => {
+                event = value;
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
-    fn add(&mut self, observation: &Observation) -> io::Result<()> {
-        if self.paths.contains_key(&observation.path) {
-            return Ok(());
-        }
-        if self.nodes.len() >= self.limit {
-            return Err(io::Error::other(
-                "live scan preview exceeded its entry limit",
-            ));
-        }
-        let parent = if self.nodes.is_empty() {
-            None
-        } else {
-            Some(
-                *self
-                    .paths
-                    .get(observation.path.parent().unwrap_or(Path::new("")))
-                    .ok_or_else(|| {
-                        io::Error::other("scan observation arrived before its parent")
-                    })?,
-            )
-        };
-        let entry = Entry {
-            id: EntryId(0),
-            parent: None,
-            path: observation.path.clone(),
-            kind: observation.kind,
-            object: observation.object,
-            observed_bytes: observation.bytes,
-            subtree_bytes: ByteSizes {
-                apparent: Bytes::Unknown,
-                allocated: Bytes::Unknown,
-            },
-            descendants: Counts::default(),
-            observed_at: Some(observation.observed_at),
-            modified_at: observation.modified_at,
-            created_at: observation.created_at,
-            coverage: if observation.kind == EntryKind::Directory {
-                Coverage::Unobserved
+}
+
+impl LoadingScan {
+    pub fn start(root: PathBuf, ntfs_mft: bool, capacity: usize) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(capacity.max(1));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            let mut generation = 0;
+            let mut visit = |event: ScanEvent<'_>| {
+                let event = match event {
+                    ScanEvent::Fallback => {
+                        generation += 1;
+                        Some(LoadingEvent::Reset { generation })
+                    }
+                    ScanEvent::Started(root) => Some(LoadingEvent::Started {
+                        generation,
+                        root: root.to_owned(),
+                    }),
+                    ScanEvent::MftProgress {
+                        processed,
+                        total,
+                        verifying,
+                    } => Some(LoadingEvent::Records {
+                        generation,
+                        completed: processed,
+                        total: Some(total),
+                        verifying,
+                    }),
+                    ScanEvent::FileFound => Some(LoadingEvent::FileFound { generation }),
+                    ScanEvent::DiscoveryFinished => {
+                        Some(LoadingEvent::DiscoveryFinished { generation })
+                    }
+                    ScanEvent::Observed(observation) => Some(LoadingEvent::Observation {
+                        generation,
+                        observation: observation.clone(),
+                    }),
+                    ScanEvent::Issue(issue) => Some(LoadingEvent::Issue {
+                        generation,
+                        issue: issue.clone(),
+                    }),
+                    ScanEvent::DirectoryFinished { path, coverage } => {
+                        Some(LoadingEvent::DirectoryFinished {
+                            generation,
+                            path: path.to_owned(),
+                            coverage,
+                        })
+                    }
+                    ScanEvent::Provider(name) => Some(LoadingEvent::Provider { generation, name }),
+                    ScanEvent::TraversalFinished => None,
+                };
+                if worker_cancelled.load(Ordering::Relaxed)
+                    || event.is_some_and(|event| !send(&sender, &worker_cancelled, event))
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            };
+            let result = if ntfs_mft {
+                NativeSnapshotProvider.scan_with_ntfs(&root, None, &mut visit)
             } else {
-                Coverage::Complete
-            },
-            stale: false,
-        };
-        self.paths.insert(entry.path.clone(), self.nodes.len());
-        self.nodes.push(Node {
-            entry,
-            links: observation.links,
-            parent,
-            retain_missing: false,
+                NativeSnapshotProvider.scan(&root, None, &mut visit)
+            };
+            let _ = send(
+                &sender,
+                &worker_cancelled,
+                LoadingEvent::Finished { generation, result },
+            );
         });
-        Ok(())
-    }
-    fn invalidate_children(&mut self, path: &Path) {
-        let mut nodes = Vec::with_capacity(self.nodes.len());
-        let mut paths = HashMap::with_capacity(self.paths.len());
-        for mut node in self.nodes.drain(..) {
-            if node.entry.path != path && node.entry.path.starts_with(path) {
-                continue;
-            }
-            node.parent = node
-                .entry
-                .path
-                .parent()
-                .and_then(|parent| paths.get(parent).copied());
-            paths.insert(node.entry.path.clone(), nodes.len());
-            nodes.push(node);
+        Self {
+            receiver,
+            cancelled,
+            worker: Some(worker),
         }
-        self.nodes = nodes;
-        self.paths = paths;
+    }
+
+    pub fn try_recv(&self) -> Result<LoadingEvent, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
-impl IncrementalSnapshotSource for ProgressiveSnapshot {
-    fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<()> {
-        match event {
-            ScanEvent::Started(_) => {}
-            ScanEvent::Observed(observation) => self.add(observation)?,
-            ScanEvent::Issue(issue) => self.issues.push(issue.clone()),
-            ScanEvent::DirectoryFinished { path, coverage } => {
-                if coverage == Coverage::Unobserved {
-                    self.invalidate_children(path);
-                }
-                if let Some(index) = self.paths.get(path) {
-                    self.nodes[*index].entry.coverage = coverage;
-                }
-            }
+
+impl Drop for LoadingScan {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        Ok(())
-    }
-    fn snapshot(&mut self) -> io::Result<Option<Snapshot>> {
-        if self.nodes.is_empty() {
-            return Ok(None);
-        }
-        let mut nodes = self.nodes.clone();
-        assign_ids(&mut nodes, self.previous.as_ref())?;
-        account(&mut nodes);
-        let now = SystemTime::now();
-        let snapshot = Snapshot::new(
-            nodes[0].entry.id,
-            nodes.into_iter().map(|node| node.entry),
-            SnapshotTimes {
-                started_at: self.started,
-                finished_at: now,
-                reference_at: self.started,
-            },
-            ByteAttribution::OncePerObject,
-            self.issues.clone(),
-        )
-        .map_err(io::Error::other)?;
-        self.previous = Some(snapshot.clone());
-        Ok(Some(snapshot))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::EntryKind;
 
-    fn observation(path: PathBuf, kind: EntryKind) -> Observation {
-        Observation {
-            path,
-            kind,
-            object: None,
-            links: None,
-            bytes: ByteSizes {
-                apparent: Bytes::Known(7),
-                allocated: Bytes::Known(8),
-            },
-            observed_at: SystemTime::now(),
-            modified_at: None,
-            created_at: None,
+    #[test]
+    fn bounded_native_stream_reports_files_and_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"abc").unwrap();
+        let scan = LoadingScan::start(dir.path().to_owned(), false, 1);
+        let mut found = 0;
+        let mut sized = 0;
+        let mut discovery = false;
+        loop {
+            let event = scan.receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+            match event {
+                LoadingEvent::FileFound { .. } => found += 1,
+                LoadingEvent::Observation { observation, .. }
+                    if observation.kind == EntryKind::File =>
+                {
+                    sized += 1
+                }
+                LoadingEvent::DiscoveryFinished { .. } => discovery = true,
+                LoadingEvent::Finished { result, .. } => {
+                    result.unwrap();
+                    break;
+                }
+                _ => {}
+            }
         }
+        assert_eq!((found, sized, discovery), (1, 1, true));
     }
 
     #[test]
-    fn snapshots_grow_with_stable_ids_and_partial_accounting() {
-        let root = PathBuf::from(if cfg!(windows) {
-            r"C:\fixture"
-        } else {
-            "/fixture"
-        });
-        let file = root.join("one");
-        let mut source = ProgressiveSnapshot::new(10);
-        source
-            .accept(ScanEvent::Observed(&observation(
-                root.clone(),
-                EntryKind::Directory,
-            )))
-            .unwrap();
-        let first = source.snapshot().unwrap().unwrap();
-        source
-            .accept(ScanEvent::Observed(&observation(
-                file.clone(),
-                EntryKind::File,
-            )))
-            .unwrap();
-        let second = source.snapshot().unwrap().unwrap();
-        assert_eq!(first.root().id, second.root().id);
-        assert_eq!(second.root().descendants.files, 1);
-        assert!(matches!(
-            second.root().subtree_bytes.apparent,
-            Bytes::Partial(7)
-        ));
-        assert!(second.entries().any(|entry| entry.path == file));
-        source
-            .accept(ScanEvent::DirectoryFinished {
-                path: &root,
-                coverage: Coverage::Unobserved,
-            })
-            .unwrap();
-        assert_eq!(source.snapshot().unwrap().unwrap().entries().len(), 1);
-    }
-
-    #[test]
-    fn preview_limit_is_reported_without_growing_unbounded() {
-        let root = PathBuf::from(if cfg!(windows) {
-            r"C:\fixture"
-        } else {
-            "/fixture"
-        });
-        let mut source = ProgressiveSnapshot::new(1);
-        source
-            .accept(ScanEvent::Observed(&observation(
-                root.clone(),
-                EntryKind::Directory,
-            )))
-            .unwrap();
-        let error = source
-            .accept(ScanEvent::Observed(&observation(
-                root.join("overflow"),
-                EntryKind::File,
-            )))
-            .unwrap_err();
-        assert!(error.to_string().contains("limit"));
-        assert_eq!(source.snapshot().unwrap().unwrap().entries().len(), 1);
+    fn dropping_a_full_stream_cancels_without_waiting_for_a_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..30 {
+            std::fs::write(dir.path().join(i.to_string()), b"x").unwrap();
+        }
+        let scan = LoadingScan::start(dir.path().to_owned(), false, 1);
+        std::thread::sleep(Duration::from_millis(50));
+        drop(scan);
     }
 }

@@ -41,6 +41,26 @@ mod process_log;
 mod query_cli;
 mod service_cli;
 
+fn scan_method_arg(default: bool) -> Arg {
+    let arg = Arg::new("scan-method")
+        .long("scan-method")
+        .value_name("METHOD")
+        .action(ArgAction::Set)
+        .value_parser(PossibleValuesParser::new(["walk", "mft"]))
+        .help("Scan by filesystem walk or NTFS MFT");
+    if default {
+        arg.default_value(if cfg!(windows) { "mft" } else { "walk" })
+    } else {
+        arg
+    }
+}
+
+fn use_mft(matches: &ArgMatches) -> bool {
+    matches
+        .get_one::<String>("scan-method")
+        .is_some_and(|value| value == "mft")
+}
+
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
         Arg::new(id)
@@ -170,6 +190,7 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
+        .arg(scan_method_arg(true))
         .args(api_cli::indexed_args())
         .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
         .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
@@ -808,6 +829,7 @@ fn dispatch(
             tui::run_local_scanning(
                 root,
                 None,
+                use_mft(options),
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,
@@ -828,6 +850,7 @@ fn dispatch(
             tui::run_local_scanning(
                 root,
                 Some(database),
+                use_mft(options),
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,
@@ -884,11 +907,37 @@ fn dispatch(
                 .map(|snapshot| (snapshot, None))
         })
     } else {
-        local_input::open_with_progress(root, |observation| {
-            if observation.kind == zdirstat::snapshot::EntryKind::File {
-                progress.advance(1);
-            }
-        })
+        let mut found = 0u64;
+        let mut sized = 0u64;
+        let mut discovered = false;
+        local_input::open_with_progress(
+            root,
+            |event| {
+                use zdirstat::{loading::LoadingKind, scan::ScanEvent, snapshot::EntryKind};
+                match event {
+                    ScanEvent::MftProgress {
+                        processed, total, ..
+                    } => progress.update(LoadingKind::Mft, *processed, Some(*total)),
+                    ScanEvent::Started(_) => {
+                        progress.update(LoadingKind::Files, sized, discovered.then_some(found))
+                    }
+                    ScanEvent::FileFound => found += 1,
+                    ScanEvent::DiscoveryFinished => discovered = true,
+                    ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
+                        sized += 1;
+                        progress.update(LoadingKind::Files, sized, discovered.then_some(found));
+                    }
+                    ScanEvent::Fallback => {
+                        found = 0;
+                        sized = 0;
+                        discovered = false;
+                        progress.update(LoadingKind::Files, 0, None);
+                    }
+                    _ => {}
+                }
+            },
+            use_mft(options),
+        )
         .map(|snapshot| (snapshot, None))
     };
     progress.finish();

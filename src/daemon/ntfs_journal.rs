@@ -1,0 +1,405 @@
+//! Windows NTFS USN journal watcher. Errors require a full reconciliation.
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+
+use notify::{
+    Event, EventKind,
+    event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
+};
+use ntfs_reader::{Journal, JournalOptions, Reason, Volume};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+};
+
+const MAX_RENAMES: usize = 4096;
+const MAX_PAGES: usize = 4;
+
+pub(super) struct JournalWatch {
+    journal: Journal,
+    device: PathBuf,
+    mount: PathBuf,
+    root: PathBuf,
+    events: Events,
+}
+
+#[derive(Default)]
+struct Events {
+    old_names: HashMap<u128, PathBuf>,
+}
+
+impl Events {
+    fn outside_scope(&self, root: &Path, path: Option<&Path>, reason: Reason, id: u128) -> bool {
+        path.is_some_and(|path| !path.starts_with(root))
+            && !(reason.contains(Reason::RENAME_NEW_NAME) && self.old_names.contains_key(&id))
+    }
+
+    fn relevant(reason: Reason) -> bool {
+        reason.bits() & !Reason::CLOSE.bits() != 0
+    }
+
+    fn translate(
+        &mut self,
+        reason: Reason,
+        id: u128,
+        attributes: u32,
+        path: Option<PathBuf>,
+    ) -> io::Result<Option<Event>> {
+        let changed = Reason::DATA_OVERWRITE
+            | Reason::DATA_EXTEND
+            | Reason::DATA_TRUNCATION
+            | Reason::BASIC_INFO_CHANGE
+            | Reason::HARD_LINK_CHANGE
+            | Reason::REPARSE_POINT_CHANGE
+            | Reason::COMPRESSION_CHANGE
+            | Reason::STREAM_CHANGE
+            | Reason::NAMED_DATA_EXTEND
+            | Reason::NAMED_DATA_TRUNCATION
+            | Reason::NAMED_DATA_OVERWRITE;
+        let relevant = Reason::FILE_DELETE
+            | Reason::FILE_CREATE
+            | Reason::RENAME_OLD_NAME
+            | Reason::RENAME_NEW_NAME
+            | changed
+            | Reason::SECURITY_CHANGE
+            | Reason::EA_CHANGE
+            | Reason::ENCRYPTION_CHANGE
+            | Reason::OBJECT_ID_CHANGE
+            | Reason::INTEGRITY_CHANGE
+            | Reason::INDEXABLE_CHANGE
+            | Reason::DESIRED_STORAGE_CLASS_CHANGE;
+        if !reason.intersects(relevant) {
+            return if Self::relevant(reason) {
+                Err(io::Error::other("unsupported journal change reason"))
+            } else {
+                Ok(None)
+            };
+        }
+        if reason.bits() & !(relevant | Reason::CLOSE).bits() != 0 {
+            return Err(io::Error::other("unsupported journal change reason"));
+        }
+        let path = path.ok_or_else(|| io::Error::other("cannot resolve journal entry"))?;
+        if reason.contains(Reason::FILE_DELETE) {
+            let kind = if attributes & 0x10 != 0 {
+                RemoveKind::Folder
+            } else {
+                RemoveKind::File
+            };
+            Ok(Some(Event::new(EventKind::Remove(kind)).add_path(path)))
+        } else if reason.contains(Reason::RENAME_OLD_NAME)
+            && reason.contains(Reason::RENAME_NEW_NAME)
+        {
+            Err(io::Error::other("ambiguous journal rename"))
+        } else if reason.contains(Reason::RENAME_OLD_NAME) {
+            if self.old_names.len() >= MAX_RENAMES {
+                return Err(io::Error::other("journal rename history overflow"));
+            }
+            self.old_names.insert(id, path);
+            Ok(None)
+        } else if reason.contains(Reason::RENAME_NEW_NAME) {
+            let old = self
+                .old_names
+                .remove(&id)
+                .ok_or_else(|| io::Error::other("unpaired journal rename"))?;
+            Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                    .add_path(old)
+                    .add_path(path),
+            ))
+        } else if reason.contains(Reason::FILE_CREATE) {
+            let kind = if attributes & 0x10 != 0 {
+                CreateKind::Folder
+            } else {
+                CreateKind::File
+            };
+            Ok(Some(Event::new(EventKind::Create(kind)).add_path(path)))
+        } else if reason.intersects(Reason::HARD_LINK_CHANGE | Reason::REPARSE_POINT_CHANGE) {
+            // A journal record does not enumerate every hard-link path or the
+            // descendants hidden by a changed reparse point.
+            Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path),
+            ))
+        } else {
+            Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path),
+            ))
+        }
+    }
+}
+
+impl JournalWatch {
+    pub(super) fn open(root: &Path) -> io::Result<Self> {
+        let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+        let mut mount = vec![0u16; 32768];
+        // SAFETY: both buffers are valid and the input is NUL terminated.
+        if unsafe { GetVolumePathNameW(path.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mount_end = mount
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(mount.len());
+        let mount_path = match_root_spelling(
+            root,
+            &PathBuf::from(OsString::from_wide(&mount[..mount_end])),
+        );
+        let mut guid = vec![0u16; 64];
+        // SAFETY: mount remains NUL terminated and guid is writable.
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(mount.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let end = guid
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(guid.len());
+        let end = if end > 0 && guid[end - 1] == u16::from(b'\\') {
+            end - 1
+        } else {
+            end
+        };
+        let device = PathBuf::from(OsString::from_wide(&guid[..end]));
+        let volume = Volume::new(&device).map_err(io::Error::other)?;
+        let journal = Journal::new(volume, JournalOptions::default()).map_err(io::Error::other)?;
+        Ok(Self {
+            journal,
+            device,
+            mount: mount_path,
+            root: root.to_owned(),
+            events: Events::default(),
+        })
+    }
+
+    fn path(&self, record: &ntfs_reader::UsnRecord) -> Option<PathBuf> {
+        let path = self.journal.resolve_path(record)?;
+        // The crate may fall back to the file's current path after its parent
+        // disappeared; a deleted or moved object can then have a different name.
+        if path.file_name() != Some(record.name.as_os_str()) {
+            return None;
+        }
+        map_volume_path(&self.device, &self.mount, &path)
+    }
+
+    /// Visits up to four pages without blocking; unresolved changes request a rescan.
+    pub(super) fn poll(&mut self, mut visit: impl FnMut(Event)) -> io::Result<()> {
+        for _ in 0..MAX_PAGES {
+            let page = self
+                .journal
+                .read_sized(64 * 1024)
+                .map_err(io::Error::other)?;
+            for record in &page.records {
+                let reason = record.reason;
+                if !Events::relevant(reason) {
+                    continue;
+                }
+                let path = self.path(record);
+                if self.events.outside_scope(
+                    &self.root,
+                    path.as_deref(),
+                    reason,
+                    record.file_id.as_u128(),
+                ) {
+                    continue;
+                }
+                if reason.contains(Reason::RENAME_NEW_NAME) {
+                    // The crate matcher returns the old leaf name; our state also
+                    // retains its old parent, needed for directory moves.
+                    let _old_name = self.journal.match_rename(record);
+                }
+                if let Some(event) = self.events.translate(
+                    reason,
+                    record.file_id.as_u128(),
+                    record.file_attributes,
+                    path,
+                )? {
+                    visit(event);
+                }
+            }
+            if page.caught_up {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_volume_path(device: &Path, mount: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(device).ok()?;
+    // A GUID device is a prefix without a trailing root separator. Strip the
+    // resulting RootDir before joining, or a mounted folder would be lost.
+    let relative = relative.strip_prefix(Path::new(r"\")).unwrap_or(relative);
+    if !relative
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(mount.join(relative))
+}
+
+fn match_root_spelling(root: &Path, mount: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let verbatim = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)));
+    let ordinary = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)));
+    match (
+        verbatim(root),
+        ordinary(root),
+        verbatim(mount),
+        ordinary(mount),
+    ) {
+        (true, _, _, true) => {
+            let wide: Vec<_> = OsString::from(r"\\?\")
+                .encode_wide()
+                .chain(mount.as_os_str().encode_wide())
+                .collect();
+            PathBuf::from(OsString::from_wide(&wide))
+        }
+        (_, true, true, _) => dunce::simplified(mount).to_owned(),
+        _ => mount.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_guid_paths_into_mounted_folders() {
+        let device = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}");
+        let path = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file");
+        assert_eq!(
+            map_volume_path(device, Path::new(r"C:\mounted"), path),
+            Some(PathBuf::from(r"C:\mounted\dir\file"))
+        );
+        assert_eq!(
+            map_volume_path(device, Path::new(r"C:\"), path),
+            Some(PathBuf::from(r"C:\dir\file"))
+        );
+    }
+
+    #[test]
+    fn matches_verbatim_root_spelling() {
+        assert_eq!(
+            match_root_spelling(Path::new(r"\\?\C:\root"), Path::new(r"C:\mount\")),
+            PathBuf::from(r"\\?\C:\mount\")
+        );
+        assert_eq!(
+            match_root_spelling(Path::new(r"C:\root"), Path::new(r"\\?\C:\mount\")),
+            PathBuf::from(r"C:\mount\")
+        );
+    }
+
+    #[test]
+    fn delete_wins_over_create_and_rename_pairs_keep_both_paths() {
+        let mut events = Events::default();
+        let old = PathBuf::from(r"C:\old\file");
+        let new = PathBuf::from(r"C:\new\file");
+        let deleted = events
+            .translate(
+                Reason::FILE_CREATE | Reason::FILE_DELETE,
+                1,
+                0,
+                Some(old.clone()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(deleted.kind, EventKind::Remove(RemoveKind::File)));
+        assert!(
+            events
+                .translate(Reason::RENAME_OLD_NAME, 1, 0, Some(old.clone()))
+                .unwrap()
+                .is_none()
+        );
+        let moved = events
+            .translate(Reason::RENAME_NEW_NAME, 1, 0, Some(new.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.paths, vec![old, new]);
+        assert!(
+            events
+                .translate(
+                    Reason::RENAME_NEW_NAME,
+                    1,
+                    0,
+                    Some(PathBuf::from(r"C:\missing"))
+                )
+                .is_err()
+        );
+        assert!(events.translate(Reason::DATA_EXTEND, 1, 0, None).is_err());
+        assert!(
+            events
+                .translate(Reason::TRANSACTED_CHANGE, 1, 0, None)
+                .is_err()
+        );
+        assert!(
+            events
+                .translate(Reason::CLOSE, 1, 0, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unrelated_renames_are_skipped_but_moves_across_the_root_are_not() {
+        let root = Path::new(r"C:\watched");
+        let inside = PathBuf::from(r"C:\watched\file");
+        let outside = PathBuf::from(r"C:\other\file");
+        let mut events = Events::default();
+        assert!(events.outside_scope(root, Some(&outside), Reason::RENAME_NEW_NAME, 1));
+        assert!(!events.outside_scope(root, Some(&inside), Reason::RENAME_NEW_NAME, 1));
+        assert!(!events.outside_scope(root, None, Reason::RENAME_NEW_NAME, 1));
+        events
+            .translate(Reason::RENAME_OLD_NAME, 1, 0, Some(inside))
+            .unwrap();
+        assert!(!events.outside_scope(root, Some(&outside), Reason::RENAME_NEW_NAME, 1));
+    }
+
+    #[test]
+    #[ignore = "requires an Administrator token and an active NTFS USN journal"]
+    fn reads_live_create_rename_and_delete() {
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let mut journal = JournalWatch::open(&root).unwrap();
+        let old = root.join("old.txt");
+        let new = root.join("new.txt");
+        let mut observed = Vec::new();
+        let mut wait_for = |journal: &mut JournalWatch, predicate: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                journal.poll(|event| observed.push(event)).unwrap();
+                if observed.iter().any(predicate) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "journal event did not arrive: {observed:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        std::fs::write(&old, b"hello").unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(event.kind, EventKind::Create(_)) && event.paths.contains(&old)
+        });
+        std::fs::rename(&old, &new).unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+            ) && event.paths == [old.clone(), new.clone()]
+        });
+        std::fs::remove_file(&new).unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(event.kind, EventKind::Remove(_)) && event.paths.contains(&new)
+        });
+    }
+}

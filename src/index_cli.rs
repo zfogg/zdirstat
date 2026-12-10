@@ -9,6 +9,7 @@ use zdirstat::{
 
 pub fn command() -> Command {
     Command::new("index")
+        .arg(crate::scan_method_arg(true))
         .about("Run the filesystem indexer without the API server")
         .arg(
             Arg::new("root")
@@ -96,6 +97,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let roots = vec![root.clone()];
     let settings = Settings {
         roots: roots.clone(),
+        ntfs_mft: crate::use_mft(matches),
         state_directory: Some(data.clone()),
         ..Settings::default()
     };

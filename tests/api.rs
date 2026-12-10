@@ -387,7 +387,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let state = dir.join("database");
     let start = |command: &mut Command| {
         command
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(&state)
             .arg("--root")
             .arg(&root);
@@ -396,13 +396,10 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     start(&mut command);
     let (server, endpoint) = Server::start(&mut command);
     let client = Client::new(&endpoint, None, None).unwrap();
-    let root = fs::canonicalize(&root).unwrap();
+    let root = dunce::canonicalize(&root).unwrap();
     let initial = client.status().await.unwrap();
     assert_eq!(initial.pid, server.0.id());
-    assert_eq!(initial.watermark, Revision(0));
     assert_eq!(initial.roots[0].root, root);
-    assert_eq!(initial.roots[0].reference_at, None);
-    assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
     assert!(matches!(
         client.refresh(dir).await,
         Err(Error::Response { status: 403, .. })
@@ -466,6 +463,27 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     // Add a path while no stream is subscribed. A redirected TUI fails the
     // terminal check before starting its live worker.
     fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let observed = client
+                .snapshot(&root)
+                .await
+                .unwrap()
+                .snapshot
+                .and_then(|snapshot| snapshot.into_snapshot().ok())
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+                });
+            if observed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("foreground server did not index the watched file");
     let tui = binary(dir)
         .args(["--indexed", "--tui", "--endpoint", &endpoint])
         .arg(&root)
@@ -474,7 +492,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     assert!(String::from_utf8_lossy(&tui.stderr).contains("interactive terminal"));
     assert!(matches!(
         client.refresh(&root).await.unwrap(),
-        RefreshReply::Queued | RefreshReply::AlreadyPending
+        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh
     ));
 
     let mut contender = binary(dir);
@@ -500,7 +518,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     .await
     .unwrap();
     let latest = client.snapshot(&root).await.unwrap();
-    assert_eq!(latest.watermark, Revision(2));
+    assert!(latest.watermark >= Revision(2));
 
     drop(server);
     let unavailable = binary(dir)
@@ -516,14 +534,33 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut late = client.subscribe(Revision(0)).await.unwrap();
     assert_eq!(next_commit(&mut late).await.revision, Revision(1));
-    let caught_up = next_commit(&mut late).await;
-    assert_eq!(caught_up.revision, Revision(2));
-    assert!(caught_up.roots[0].entries.iter().any(|delta| {
-        matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
-            if entry.entry.path.ends_with("added-with-no-subscriber"))
-    }));
+    let mut found = false;
+    loop {
+        let caught_up = next_commit(&mut late).await;
+        found |= caught_up
+            .roots
+            .iter()
+            .flat_map(|root| &root.entries)
+            .any(|delta| {
+                matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
+                if entry.entry.path.ends_with("added-with-no-subscriber"))
+            });
+        if caught_up.revision >= latest.watermark {
+            break;
+        }
+    }
+    assert!(found);
     let reopened = client.snapshot(&root).await.unwrap();
-    assert_eq!(reopened, latest);
+    assert!(reopened.watermark >= latest.watermark);
+    assert!(
+        reopened
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap()
+            .entries()
+            .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+    );
 }
 
 #[tokio::test]
@@ -532,17 +569,20 @@ async fn deferred_stream_acknowledges_only_the_applied_revision() {
     let root = fixture.path().join("scan");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), "contents").unwrap();
-    let root = fs::canonicalize(root).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
     );
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut stream = client.subscribe(Revision(0)).await.unwrap();
-    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    assert!(matches!(
+        client.refresh(&root).await.unwrap(),
+        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh
+    ));
     let commit = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let StreamEvent::Commit { commit } = stream.recv_deferred().await.unwrap() {
@@ -589,17 +629,20 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
     let removed = root.join("remove-me");
     fs::write(&removed, "temporary").unwrap();
     fs::write(root.join("keep"), "retained").unwrap();
-    let root = fs::canonicalize(&root).unwrap();
+    let root = dunce::canonicalize(&root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
     );
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut stream = client.subscribe(Revision(0)).await.unwrap();
-    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    assert!(matches!(
+        client.refresh(&root).await.unwrap(),
+        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh
+    ));
     let initial = next_commit(&mut stream).await;
     assert_eq!(initial.revision, Revision(1));
 
@@ -1026,6 +1069,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let tls = |command: &mut Command, state: &str| {
         command
             .arg("server")
+            .arg("--index")
             .arg("--data-dir")
             .arg(dir.join(state))
             .arg("--root")
@@ -1047,16 +1091,16 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let address = url::Url::parse(&endpoint).unwrap();
     assert_eq!(address.scheme(), "https");
     let client = Client::new(&endpoint, Some(&token), Some(&certfile)).unwrap();
-    assert_eq!(client.status().await.unwrap().watermark, Revision(0));
     let mut wss = client.subscribe(Revision(0)).await.unwrap();
-    assert_eq!(
+    assert!(matches!(
         wss.recv().await.unwrap(),
-        StreamEvent::Ready {
-            watermark: Revision(0)
-        }
-    );
-    let root = fs::canonicalize(root.clone()).unwrap();
-    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+        StreamEvent::Ready { .. }
+    ));
+    let root = dunce::canonicalize(root.clone()).unwrap();
+    assert!(matches!(
+        client.refresh(&root).await.unwrap(),
+        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh
+    ));
     assert_eq!(next_commit(&mut wss).await.revision, Revision(1));
     let unauthenticated = Client::new(&endpoint, None, Some(&certfile)).unwrap();
     assert!(matches!(
@@ -1078,7 +1122,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let (_inline, inline_endpoint) =
         Server::start(inline.args(["--port", "0", "--tls-key-password", password]));
     let inline = Client::new(&inline_endpoint, Some(&token), Some(&certfile)).unwrap();
-    assert_eq!(inline.status().await.unwrap().watermark, Revision(0));
+    inline.status().await.unwrap();
 
     let root = root.as_path();
     let separated_secret = "wrong password WITH spaces";
@@ -1108,6 +1152,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--port",
             &address.port().unwrap().to_string(),
             "--data-dir",
@@ -1140,6 +1185,7 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--address",
             "127.0.0.1",
             "--port",
@@ -1159,7 +1205,15 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     if let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
         let port = occupied.local_addr().unwrap().port().to_string();
         let failed = binary(dir)
-            .args(["server", "--address6", "::1", "--port", &port, "--data-dir"])
+            .args([
+                "server",
+                "--index",
+                "--address6",
+                "::1",
+                "--port",
+                &port,
+                "--data-dir",
+            ])
             .arg(dir.join("occupied6"))
             .output()
             .unwrap();

@@ -19,26 +19,36 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, |_| {})
+    open_with_ntfs(requested, cfg!(windows))
+}
+
+pub(super) fn open_with_ntfs(requested: &Path, ntfs_mft: bool) -> Result<Snapshot, FrameError> {
+    open_input(requested, open_supported_archive, |_| {}, ntfs_mft)
 }
 
 pub(super) fn open_with_progress(
     requested: &Path,
-    observe: impl FnMut(&Observation),
+    observe: impl FnMut(&ScanEvent<'_>),
+    ntfs_mft: bool,
 ) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, observe)
+    open_input(requested, open_supported_archive, observe, ntfs_mft)
 }
 
 pub(super) fn open_observed(
     requested: &Path,
-    observe: impl FnMut(&Observation),
+    mut observe: impl FnMut(&Observation),
 ) -> Result<Snapshot, FrameError> {
     open_input(
         requested,
         |path| {
             Err(format!("open {path:?}: cleanup candidates require a filesystem directory").into())
         },
-        observe,
+        |event| {
+            if let ScanEvent::Observed(observation) = event {
+                observe(observation);
+            }
+        },
+        cfg!(windows),
     )
 }
 
@@ -55,7 +65,8 @@ fn open_supported_archive(path: &Path) -> Result<Option<Snapshot>, FrameError> {
 fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
-    mut observe: impl FnMut(&Observation),
+    mut observe: impl FnMut(&ScanEvent<'_>),
+    ntfs_mft: bool,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -66,14 +77,17 @@ fn open_input(
         let volume_root = platform::is_volume_root(&path, &metadata)
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
         check_root_access(&path, volume_root, platform::is_elevated)?;
-        strict_directory_scan(&path, |on_event| {
-            NativeSnapshotProvider.scan(&path, None, |event| {
-                // The strict reader owns permission failures and cancellation.
-                if let ScanEvent::Observed(observation) = &event {
-                    observe(observation);
-                }
+        directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
+            let mut visit = |event: ScanEvent<'_>| {
+                // The foreground reader owns permission failures and cancellation.
+                observe(&event);
                 on_event(event)
-            })
+            };
+            if ntfs_mft {
+                NativeSnapshotProvider.scan_with_ntfs(&path, None, &mut visit)
+            } else {
+                NativeSnapshotProvider.scan(&path, None, &mut visit)
+            }
         })
     } else if metadata.is_file() {
         open_archive(&path)?.ok_or_else(|| {
@@ -134,14 +148,16 @@ fn check_root_access(
     Ok(())
 }
 
-fn strict_directory_scan(
+fn directory_scan(
     path: &Path,
+    allow_partial: bool,
     scan: impl FnOnce(&mut dyn FnMut(ScanEvent<'_>) -> ControlFlow<()>) -> io::Result<Snapshot>,
 ) -> Result<Snapshot, FrameError> {
     let mut denied = None;
     let result = scan(&mut |event| {
         if let ScanEvent::Issue(issue) = event
             && issue.kind == io::ErrorKind::PermissionDenied
+            && (!allow_partial || issue.path == path)
         {
             denied = Some(issue.clone());
             return ControlFlow::Break(());
@@ -185,7 +201,7 @@ mod tests {
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {})
+        open_input(requested, open_archive, |_| {}, false)
     }
 
     #[test]
@@ -246,7 +262,7 @@ mod tests {
             path: inaccessible,
             message: "native metadata was denied".into(),
         };
-        let error = strict_directory_scan(path, |observe| {
+        let error = directory_scan(path, false, |observe| {
             assert_eq!(observe(ScanEvent::Issue(&other)), ControlFlow::Continue(()));
             assert_eq!(observe(ScanEvent::Issue(&denied)), ControlFlow::Break(()));
             Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
@@ -257,6 +273,112 @@ mod tests {
             error.contains("denied metadata") && error.contains(&denied.message),
             "{error}"
         );
+    }
+
+    #[test]
+    fn partial_scan_keeps_the_snapshot_after_a_descendant_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = NativeSnapshotProvider
+            .scan(temp.path(), None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let issue = ScanIssue {
+            path: temp.path().join("blocked"),
+            kind: io::ErrorKind::PermissionDenied,
+            message: "access denied".into(),
+        };
+        let result = directory_scan(temp.path(), true, |observe| {
+            assert_eq!(observe(ScanEvent::Issue(&issue)), ControlFlow::Continue(()));
+            Ok(snapshot)
+        })
+        .unwrap();
+        assert_eq!(result.root().kind, EntryKind::Directory);
+    }
+
+    #[test]
+    fn partial_scan_still_fails_when_the_root_is_denied() {
+        let path = Path::new("root");
+        let issue = ScanIssue {
+            path: path.to_owned(),
+            kind: io::ErrorKind::PermissionDenied,
+            message: "root denied".into(),
+        };
+        let error = directory_scan(path, true, |observe| {
+            assert_eq!(observe(ScanEvent::Issue(&issue)), ControlFlow::Break(()));
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("root denied"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_scan_retains_accessible_entries_when_a_real_acl_blocks_a_subtree() {
+        use std::process::Command;
+        use zdirstat::snapshot::Coverage;
+
+        let privileges = Command::new("whoami").arg("/priv").output().unwrap();
+        assert!(privileges.status.success());
+        if String::from_utf8_lossy(&privileges.stdout).contains("SeBackupPrivilege") {
+            eprintln!("backup privilege can bypass this ACL; partial-coverage test skipped");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let blocked = root.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("inaccessible"), b"hidden").unwrap();
+        fs::write(root.join("visible"), b"visible").unwrap();
+        let identity = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        assert!(identity.status.success());
+        let identity = String::from_utf8_lossy(&identity.stdout);
+        let sid = format!(
+            "*{}",
+            identity.split('"').find(|s| s.starts_with("S-1-")).unwrap()
+        );
+        let deny = format!("{sid}:(RD)");
+        let applied = Command::new("icacls")
+            .arg(&blocked)
+            .args(["/deny", &deny])
+            .output()
+            .unwrap();
+        assert!(applied.status.success(), "{applied:?}");
+        let result = std::panic::catch_unwind(|| {
+            assert_eq!(
+                fs::read_dir(&blocked).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let snapshot = directory_scan(&root, true, |on_event| {
+                NativeSnapshotProvider.scan(&root, None, on_event)
+            })
+            .unwrap();
+            assert_eq!(snapshot.root().coverage, Coverage::Partial);
+            assert!(
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == root.join("visible"))
+            );
+            assert!(
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == blocked && entry.coverage == Coverage::Unobserved)
+            );
+            assert!(snapshot.issues().iter().any(
+                |issue| issue.path == blocked && issue.kind == io::ErrorKind::PermissionDenied
+            ));
+        });
+        let removed = Command::new("icacls")
+            .arg(&blocked)
+            .args(["/remove:d", &sid])
+            .output()
+            .unwrap();
+        assert!(removed.status.success(), "{removed:?}");
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[cfg(windows)]

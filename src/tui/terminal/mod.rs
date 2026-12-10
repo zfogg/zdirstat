@@ -1694,6 +1694,7 @@ pub fn run_local_appearance(
 pub fn run_local_scanning(
     root: PathBuf,
     database: Option<PathBuf>,
+    ntfs_mft: bool,
     mut options: Options,
     mut renderer: impl FrameSource,
     config: Config,
@@ -1726,7 +1727,7 @@ pub fn run_local_scanning(
             let local = database.is_none();
             let feed = match database {
                 Some(database) => LocalScanFeed::start_index(root, database)?,
-                None => LocalScanFeed::start(root)?,
+                None => LocalScanFeed::start(root, ntfs_mft)?,
             };
             let workspace = Workspace {
                 local,
@@ -5575,9 +5576,7 @@ where
                             let text = if let Some(problem) = &scan.problem {
                                 format!("Scan: {problem}")
                             } else {
-                                let icons = if options.glyphs == crate::map::Glyphs::Utf8 { ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"] } else { [">...", "> ..", ". >.", ".. >"] };
-                                let total = scan.progress.total.map_or_else(|| "?".to_owned(), |n| n.to_string());
-                                format!("{} {}/{}  {}", scan.progress.kind.label(), scan.progress.completed, total, icons[scan_frame % icons.len()])
+                                crate::loading::progress_line(scan.progress, scan_frame, options.glyphs == crate::map::Glyphs::Utf8)
                             };
                             frame.render_widget(Paragraph::new(text), row);
                         }

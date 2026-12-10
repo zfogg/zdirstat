@@ -2488,6 +2488,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntfs-mft"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1378f68110f13e8a0a5c56f521721b5dded69bb263dd7551784d0c98335945f"
+dependencies = [
+ "bitflags",
+ "libc",
+ "log",
+ "rustc-hash",
+ "thiserror",
+ "windows",
+ "zerocopy",
+]
+
+[[package]]
+name = "ntfs-reader"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb34a1cf0c0b3156733287e619769b4c82a03a53497594217ab66cc68d483404"
+dependencies = [
+ "thiserror",
+ "time",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5670,6 +5697,8 @@ dependencies = [
  "libc",
  "mime_guess2",
  "notify",
+ "ntfs-mft",
+ "ntfs-reader",
  "opentelemetry",
  "opentelemetry-proto",
  "percent-encoding",

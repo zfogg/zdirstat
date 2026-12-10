@@ -77,4 +77,23 @@ mod tests {
         gate.changed();
         assert!(gate.take_ready(start + Duration::from_secs(2)));
     }
+
+    #[test]
+    fn fast_input_respects_independent_render_and_materialization_limits() {
+        let start = Instant::now();
+        let mut render = TimedGate::new(Duration::from_millis(50), start);
+        let mut materialize = TimedGate::new(Duration::from_millis(500), start);
+        let (mut frames, mut batches) = (0, 0);
+        for tick in 0..120 {
+            let now = start + Duration::from_nanos(tick * 1_000_000_000 / 120);
+            render.changed();
+            materialize.changed();
+            frames += usize::from(render.take_ready(now));
+            batches += usize::from(materialize.take_ready(now));
+        }
+        assert!(frames <= 20, "rendered {frames} frames in one second");
+        assert_eq!(batches, 2);
+        assert!(render.take_ready(start + Duration::from_secs(1)));
+        assert!(materialize.take_ready(start + Duration::from_secs(1)));
+    }
 }

@@ -28,6 +28,7 @@ pub fn command() -> Command {
             )
     };
     let install = scope(Command::new("install").about("Install the managed index and API"))
+        .arg(crate::scan_method_arg(false))
         .arg(boolean("start").default_value("true").help("Start after installation"))
         .arg(Arg::new("root").long("root").value_parser(PathBufValueParser::new())
             .help("Directory to index (defaults to the filesystem root for system scope, or home for user scope)"));
@@ -125,6 +126,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         let mut roots = toml_edit::Array::new();
         roots.push(root);
         document["daemon"]["roots"] = toml_edit::value(roots);
+        if let Some(method) = options.get_one::<String>("scan-method") {
+            document["daemon"]["ntfs_mft"] = toml_edit::value(method == "mft");
+        }
         document["api"]["port"] = toml_edit::value(8118);
         write!(file, "{document}")?;
         file.flush()?;
