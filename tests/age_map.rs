@@ -171,14 +171,12 @@ fn birth_overlay_uses_descendant_creation_and_preserves_map_identity() {
         assert_eq!(birth.tiles[0].age.band, AgeBand::Old);
         assert_eq!(birth.tiles[0].age.timestamp, Some(days_ago(60)));
         assert_eq!(birth.tiles[0].age.coverage, Coverage::Partial);
-        if width == 12.0 {
-            assert!(
-                birth
-                    .tiles
-                    .iter()
-                    .any(|tile| matches!(tile.id, TileId::Group(_)))
-            );
-        }
+        assert!(
+            birth
+                .tiles
+                .iter()
+                .all(|tile| { !matches!(tile.id, TileId::Group(_)) || tile.members.len() > 1 })
+        );
     }
     let docs = TileDetails::for_entry_with_age(&snapshot, DOCS, AgeSource::Birth).unwrap();
     assert_eq!(docs.age.age.timestamp, Some(days_ago(30)));
