@@ -10,7 +10,7 @@ use {
         appearance::{QueryCache, known_osc_terminal},
         tui::terminal_input,
     },
-    std::io::Write,
+    std::{collections::VecDeque, io::Write},
 };
 
 /// The map and its Config route share this one reader for the full session.
@@ -19,6 +19,10 @@ pub(super) struct MapInput {
     reader: Option<terminal_input::Reader>,
     #[cfg(unix)]
     cache: Option<QueryCache>,
+    #[cfg(unix)]
+    handoff_events: VecDeque<Event>,
+    #[cfg(unix)]
+    handoff_theme: Option<Theme>,
     #[cfg(test)]
     events: Option<std::sync::mpsc::Receiver<Event>>,
 }
@@ -30,6 +34,10 @@ impl MapInput {
             reader: Some(terminal_input::Reader::new()?),
             #[cfg(unix)]
             cache: _automatic.then(|| QueryCache::new(known_osc_terminal())),
+            #[cfg(unix)]
+            handoff_events: VecDeque::new(),
+            #[cfg(unix)]
+            handoff_theme: None,
             #[cfg(test)]
             events: None,
         })
@@ -42,6 +50,10 @@ impl MapInput {
             reader: None,
             #[cfg(unix)]
             cache: None,
+            #[cfg(unix)]
+            handoff_events: VecDeque::new(),
+            #[cfg(unix)]
+            handoff_theme: None,
             events: Some(events),
         }
     }
@@ -77,6 +89,12 @@ impl MapInput {
         }
         #[cfg(unix)]
         {
+            if let Some(theme) = self.handoff_theme.take() {
+                return Ok((None, Some(theme)));
+            }
+            if let Some(event) = self.handoff_events.pop_front() {
+                return Ok((Some(event), None));
+            }
             if let Some(cache) = &mut self.cache {
                 cache.expire(Instant::now());
             }
@@ -113,21 +131,79 @@ impl MapInput {
         }
     }
 
-    pub(super) fn finish(&mut self) -> io::Result<()> {
+    pub(super) fn before_handoff(&mut self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Some(deadline) = self.cache.as_ref().and_then(QueryCache::pending) {
-            while Instant::now() < deadline {
-                if matches!(
+        if let Some(cache) = &mut self.cache {
+            drain_handoff(
+                cache,
+                &mut self.handoff_events,
+                &mut self.handoff_theme,
+                |deadline| {
                     self.reader
                         .as_mut()
                         .expect("terminal reader")
-                        .read(Some(deadline))?,
-                    Some(terminal_input::Input::Background(_)) | None
-                ) {
-                    break;
-                }
-            }
+                        .read(Some(deadline))
+                },
+            )?;
         }
         Ok(())
+    }
+
+    pub(super) fn finish(&mut self) -> io::Result<()> {
+        self.before_handoff()
+    }
+}
+
+#[cfg(unix)]
+fn drain_handoff(
+    cache: &mut QueryCache,
+    events: &mut VecDeque<Event>,
+    theme: &mut Option<Theme>,
+    mut read: impl FnMut(Instant) -> io::Result<Option<terminal_input::Input>>,
+) -> io::Result<()> {
+    if let Some(deadline) = cache.pending() {
+        while Instant::now() < deadline {
+            match read(deadline)? {
+                Some(terminal_input::Input::User(event)) => {
+                    events.extend(terminal_input::map_event(event));
+                }
+                Some(terminal_input::Input::Background(color)) => {
+                    *theme = cache.reply(Instant::now(), &color);
+                    break;
+                }
+                None => break,
+            }
+        }
+        cache.expire(Instant::now());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_preserves_user_input_and_applies_pending_theme() {
+        let mut cache = QueryCache::new(true);
+        cache.started(Instant::now());
+        let mut input = VecDeque::from([
+            terminal_input::Input::User(termina::Event::Paste("queued input".into())),
+            terminal_input::Input::Background(terminal_colorsaurus::Color::rgb(
+                65535, 65535, 65535,
+            )),
+        ]);
+        let mut events = VecDeque::new();
+        let mut theme = None;
+        drain_handoff(&mut cache, &mut events, &mut theme, |_| {
+            Ok(input.pop_front())
+        })
+        .unwrap();
+        assert_eq!(
+            events.pop_front(),
+            Some(Event::Paste("queued input".into()))
+        );
+        assert_eq!(theme, Some(Theme::Light));
+        assert!(cache.pending().is_none());
     }
 }

@@ -2278,17 +2278,15 @@ fn begin_untrusted_reset<R: FrameSource>(
 ) {
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
+        workspace.trusted_cleanup_roots.clear();
+        workspace.local_file_root = None;
+        workspace.local = false;
         if let Some(feed) = &workspace.paged {
             feed.invalidate_interest();
         }
         workspace.mark_evidence.clear();
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
-        // Launch-time native authority cannot prove continuity across a gap.
-        // A same-looking root after the reset must require a new launch assertion.
-        workspace.trusted_cleanup_roots.clear();
-        workspace.local_file_root = None;
-        workspace.local = false;
         workspace.page_history = super::PagedHistory::default();
         workspace.history_changes.clear();
         workspace.maps.clear();
@@ -6474,12 +6472,8 @@ where
                         dirty = true;
                         continue;
                     }
-                    if let Some(mut active) = reader.take() {
-                        active.finish()?;
-                    }
-                    let edited = workspace.edit(map, session, options.mouse);
-                    *reader = Some(MapInput::new(session.automatic)?);
-                    edited?;
+                    reader.as_mut().expect("reader active").before_handoff()?;
+                    workspace.edit(map, session, options.mouse)?;
                     terminal.clear()?;
                     map.reset_input();
                     let size = terminal.size()?;

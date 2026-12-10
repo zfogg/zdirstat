@@ -2904,11 +2904,46 @@ mod paged_host_races {
         let mut map = Some(map);
         let mut live = LiveView::default();
         let mut dirty = false;
+        // Frame publication precedes installation of the terminal interest. Wait
+        // for the stream's Ready event and matching interest before releasing the
+        // first commit; otherwise the fixture can race the approval handshake.
+        let gate = workspace.paged.as_ref().unwrap().proof_gate.clone();
+        if time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = feed_view.borrow_and_update().clone();
+                let current_token = workspace.paged.as_ref().unwrap().interest_token();
+                if view.connected
+                    && view.observed == Some(Revision(1))
+                    && current_token.is_some()
+                    && view.interest_ready == current_token
+                {
+                    break;
+                }
+                feed_view.changed().await.unwrap();
+            }
+        })
+        .await
+        .is_err()
+        {
+            let view = feed_view.borrow().clone();
+            panic!(
+                "initial interest not ready: phase={}, observed={:?}, connected={}, ready={:?}, current={:?}, problem={:?}",
+                gate.test_phase(),
+                view.observed,
+                view.connected,
+                view.interest_ready,
+                workspace.paged.as_ref().unwrap().interest_token(),
+                view.problem
+            );
+        }
         start.send(true).unwrap();
         let ack2 = time::timeout(Duration::from_secs(10), received.recv())
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap_or_else(|_| {
+                let view = feed_view.borrow().clone();
+                panic!("ACK 2 timed out: phase={}, observed={:?}, connected={}, ready={:?}, problem={:?}, identity_changes={:?}", gate.test_phase(), view.observed, view.connected, view.interest_ready, view.problem, view.identity_changes);
+            })
+            .expect("stream closed before ACK 2");
         let applied2 = feed_view.borrow().clone();
         assert_eq!(applied2.observed, Some(Revision(2)));
         assert!(
@@ -6430,6 +6465,7 @@ mod paged_host_races {
     fn history_gap_discards_saved_pages_before_ack_with_or_without_map() {
         use crate::tui::paged_projection::IdentityChange;
         for has_map in [false, true] {
+            let local_root = tempfile::tempdir().unwrap();
             let old = snapshot(true);
             let initial = frame(&old, EntryId(1), 1);
             let (feed, requests, _) = PagedFeed::fixture(request(EntryId(2)));
@@ -6437,6 +6473,11 @@ mod paged_host_races {
                 paged: Some(feed),
                 paged_view: view(initial.clone()),
                 displayed_page: Some(initial.clone()),
+                local: true,
+                local_file_root: Some(local_root.path().to_path_buf()),
+                trusted_cleanup_roots: vec![
+                    crate::cleanup::NativeCleanupRoot::capture(local_root.path()).unwrap(),
+                ],
                 ..Workspace::default()
             };
             let mut prior = app(old.clone());
@@ -6519,6 +6560,9 @@ mod paged_host_races {
                 Err(crate::tui::HistoryError::Empty)
             );
             assert!(workspace.displayed_page.is_none());
+            assert!(!workspace.local);
+            assert!(workspace.local_file_root.is_none());
+            assert!(workspace.trusted_cleanup_roots.is_empty());
             assert!(workspace.page_loading);
             assert!(live.snapshot.is_none());
             assert!(live.revision.is_none());

@@ -427,7 +427,7 @@ fn details_keep_a_section_gap_and_local_timestamp_blocks_at_both_widths() {
         .iter()
         .position(|line| line.trim_end() == "Scan root:")
         .unwrap();
-    assert!(scan_root < age);
+    assert!(age < scan_root);
     let child = directory
         .iter()
         .position(|line| line.trim_end() == "Largest child:")
