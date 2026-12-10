@@ -600,19 +600,21 @@ async fn indexed_cleanup_executes_the_frozen_union_and_pages_results() {
     };
     let mut view = IndexedCleanupReview::from_plan(&review, all_links, 0).unwrap();
     let review_id = view.review_id();
-    let target_row = IndexedReviewRow::target(
-        review.evidence().targets_page(None, 1).unwrap().remove(0),
-        "Selected folder and Types".into(),
-    )
-    .unwrap();
+    let mut reviewed = review.evidence().inventory_page(None, 128).unwrap();
+    reviewed.retain(|item| item.indexed.entry.kind != zdirstat::snapshot::EntryKind::Directory);
+    reviewed.sort_by(|a, b| a.indexed.entry.path.cmp(&b.indexed.entry.path));
+    assert_eq!(reviewed.len(), 2);
     view.set_page(IndexedPage {
         review_id,
         request_id: 0,
         revision: summary.watermark,
         kind: IndexedPageKind::Targets,
         offset: 0,
-        total: 1,
-        rows: vec![target_row],
+        total: 2,
+        rows: reviewed
+            .into_iter()
+            .map(|item| IndexedReviewRow::reviewed_member(item, 0))
+            .collect(),
         has_previous: false,
         has_next: false,
     })

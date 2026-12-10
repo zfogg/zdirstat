@@ -722,8 +722,11 @@ pub(super) async fn tree_directory(
     let sort = match request.sort {
         TreeSort::Name => DirectorySort::Name,
         TreeSort::Size => DirectorySort::Size,
+        TreeSort::SizeAscending => DirectorySort::SizeAscending,
         TreeSort::Modified => DirectorySort::Modified,
+        TreeSort::ModifiedAscending => DirectorySort::ModifiedAscending,
         TreeSort::Created => DirectorySort::Created,
+        TreeSort::CreatedAscending => DirectorySort::CreatedAscending,
     };
     let page = client
         .sorted_directory(&SortedDirectoryRequest {

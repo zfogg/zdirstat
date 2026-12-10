@@ -232,13 +232,20 @@ pub fn escape_label(name: &OsStr, glyphs: Glyphs) -> String {
     output
 }
 
-fn shorten(label: &str, columns: usize) -> String {
+fn shorten(label: &str, columns: usize, glyphs: Glyphs) -> String {
     let width: usize = label.graphemes(true).map(UnicodeWidthStr::width).sum();
     if width <= columns {
         return label.to_owned();
     }
-    if columns < 2 {
+    if columns == 0 {
         return String::new();
+    }
+    if columns == 1 {
+        return match glyphs {
+            Glyphs::Utf8 => "…",
+            Glyphs::Ascii => "~",
+        }
+        .into();
     }
     let mut output = String::new();
     let mut remaining = columns - 1;
@@ -250,9 +257,10 @@ fn shorten(label: &str, columns: usize) -> String {
         remaining -= width;
         output.push_str(grapheme);
     }
-    if !output.is_empty() {
-        output.push('~');
-    }
+    output.push(match glyphs {
+        Glyphs::Utf8 => '…',
+        Glyphs::Ascii => '~',
+    });
     output
 }
 
@@ -273,6 +281,8 @@ fn metric_name(metric: ByteMetric) -> &'static str {
 pub struct TerminalCell {
     pub tile: Option<TileId>,
     pub symbol: Cow<'static, str>,
+    /// Size band for numeric glyphs only; units and partial markers remain unstyled.
+    pub size_color: Option<crate::util::format::SizeColor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +354,7 @@ impl TerminalText {
         let blank = TerminalCell {
             tile: None,
             symbol: Cow::Borrowed(" "),
+            size_color: None,
         };
         let mut rows = vec![vec![blank; usize::from(clip.width())]; usize::from(clip.height())];
         let tiles: HashMap<_, _> = layout.tiles.iter().map(|tile| (tile.id, tile)).collect();
@@ -383,6 +394,7 @@ impl TerminalText {
                         TerminalCell {
                             tile: Some(tile.id),
                             symbol: Cow::Borrowed(symbol),
+                            size_color: None,
                         };
                 }
             }
@@ -409,13 +421,8 @@ impl TerminalText {
             } else {
                 bytes_label(tile.weight)
             };
-            let size_with_age = format!("{size} {}", self.glyphs.age(tile.age.band));
-            let size = if UnicodeWidthStr::width(size_with_age.as_str()) <= width {
-                size_with_age
-            } else {
-                shorten(&size, width)
-            };
-            let labels = [(shorten(&name, width), 1), (size, 2)];
+            let size = shorten(&size, width, self.glyphs);
+            let labels = [(shorten(&name, width, self.glyphs), 1), (size, 2)];
             for (label, offset) in labels {
                 if offset >= rect.height() - 1 || label.is_empty() {
                     continue;
@@ -434,6 +441,9 @@ impl TerminalText {
                     let width = grapheme.width();
                     if width > 0 {
                         row[column].symbol = Cow::Owned(grapheme.to_owned());
+                        if offset == 2 && grapheme.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                            row[column].size_color = crate::util::format::size_color(tile.weight);
+                        }
                         for cell in &mut row[column + 1..column + width] {
                             cell.symbol = Cow::Borrowed("");
                         }
@@ -454,9 +464,14 @@ impl TerminalText {
         clip: CellRect,
         requested: ByteMetric,
     ) -> String {
-        self.render_styled(snapshot, layout, frame, clip, requested, |_| {
-            anstyle::Style::new()
-        })
+        self.render_styled(
+            snapshot,
+            layout,
+            frame,
+            clip,
+            requested,
+            (|_| anstyle::Style::new(), |_| anstyle::Style::new()),
+        )
     }
 
     /// Terminal text with optional ANSI styles from the shared semantic palette.
@@ -467,8 +482,12 @@ impl TerminalText {
         frame: &TerminalFrame,
         clip: CellRect,
         requested: ByteMetric,
-        style: impl Fn(StyleRole) -> anstyle::Style,
+        styles: (
+            impl Fn(StyleRole) -> anstyle::Style,
+            impl Fn(crate::util::format::SizeColor) -> anstyle::Style,
+        ),
     ) -> String {
+        let (style, size_style) = styles;
         let mut output = String::new();
         let root = snapshot.entry(layout.root);
         if let Some(root) = root {
@@ -480,15 +499,29 @@ impl TerminalText {
             )
             .unwrap();
             let sizes = root.subtree_bytes;
-            writeln!(output, "Allocated: {}", bytes_label(sizes.allocated)).unwrap();
-            writeln!(output, "Apparent: {}", bytes_label(sizes.apparent)).unwrap();
+            for (label, value) in [("Allocated", sizes.allocated), ("Apparent", sizes.apparent)] {
+                let text = bytes_label(value);
+                if let Some(color) = crate::util::format::size_color(value) {
+                    let split = text
+                        .find(|c: char| !c.is_ascii_digit() && c != '.')
+                        .unwrap_or(text.len());
+                    let ink = size_style(color);
+                    writeln!(
+                        output,
+                        "{label}: {ink}{}{ink:#}{}",
+                        &text[..split],
+                        &text[split..]
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(output, "{label}: {text}").unwrap();
+                }
+            }
             if let Some(archive) = snapshot.archive() {
-                writeln!(
-                    output,
-                    "Container file length: {} B",
-                    archive.container_bytes()
-                )
-                .unwrap();
+                let number = archive.container_bytes();
+                let color = crate::util::format::size_color(Bytes::Known(number)).unwrap();
+                let ink = size_style(color);
+                writeln!(output, "Container file length: {ink}{number}{ink:#} B",).unwrap();
             }
             writeln!(output, "Coverage: {}", root.coverage.as_str()).unwrap();
             let unknown = layout.entries_without_bytes(snapshot).count();
@@ -548,10 +581,18 @@ impl TerminalText {
             for row in self.paint(snapshot, layout, frame, clip) {
                 let mut active = anstyle::Style::new();
                 for cell in row {
-                    let next = cell
+                    let mut next = cell
                         .tile
                         .and_then(|id| styles.get(&id).copied())
                         .unwrap_or_default();
+                    if let Some(color) = cell.size_color {
+                        let number = size_style(color);
+                        if number.get_fg_color().is_some() {
+                            next = next
+                                .fg_color(number.get_fg_color())
+                                .bg_color(number.get_bg_color());
+                        }
+                    }
                     if active != next {
                         write!(output, "{active:#}{next}").unwrap();
                         active = next;
@@ -581,5 +622,17 @@ impl TerminalText {
             writeln!(output, "Age evidence coverage: {}", coverage.as_str()).unwrap();
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+
+    #[test]
+    fn map_shortening_uses_the_selected_glyph_mode() {
+        assert_eq!(shorten("wide-name", 5, Glyphs::Utf8), "wide…");
+        assert_eq!(shorten("wide-name", 5, Glyphs::Ascii), "wide~");
+        assert_eq!(shorten("界界界", 5, Glyphs::Utf8), "界界…");
     }
 }

@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     query::{Error, Query, View, matcher::Matcher},
-    snapshot::{ByteMetric, Bytes, Entry, EntryId, EntryKind, Snapshot},
+    snapshot::{ByteMetric, Entry, EntryId, EntryKind, Snapshot},
 };
 
 use super::panels::{CleanupMode, MarkTarget, PaneIntent};
@@ -27,26 +27,47 @@ pub enum TreeSort {
     Name,
     #[default]
     Size,
+    SizeAscending,
     Modified,
+    ModifiedAscending,
     Created,
+    CreatedAscending,
 }
 
 impl TreeSort {
     pub fn next(self) -> Self {
         match self {
-            Self::Size => Self::Name,
-            Self::Name => Self::Modified,
-            Self::Modified => Self::Created,
-            Self::Created => Self::Size,
+            Self::Name | Self::CreatedAscending => Self::Size,
+            Self::Size => Self::SizeAscending,
+            Self::SizeAscending => Self::Modified,
+            Self::Modified => Self::ModifiedAscending,
+            Self::ModifiedAscending => Self::Created,
+            Self::Created => Self::CreatedAscending,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
-            Self::Size => "Size",
-            Self::Modified => "Modified",
-            Self::Created => "Created",
+            Self::Size => "Size-",
+            Self::SizeAscending => "Size+",
+            Self::Modified => "Modified-",
+            Self::ModifiedAscending => "Modified+",
+            Self::Created => "Created-",
+            Self::CreatedAscending => "Created+",
+        }
+    }
+
+    pub fn order(self) -> Option<crate::util::sort::SortOrder> {
+        use crate::util::sort::SortOrder as S;
+        match self {
+            Self::Name => None,
+            Self::Size => Some(S::SizeLargest),
+            Self::SizeAscending => Some(S::SizeSmallest),
+            Self::Modified => Some(S::ModifiedNewest),
+            Self::ModifiedAscending => Some(S::ModifiedOldest),
+            Self::Created => Some(S::CreatedNewest),
+            Self::CreatedAscending => Some(S::CreatedOldest),
         }
     }
 }
@@ -579,13 +600,9 @@ fn walk(
             .filter(|child| included(child.id))
             .collect();
         children.sort_unstable_by(|left, right| {
-            let order = match sort {
-                TreeSort::Name => std::cmp::Ordering::Equal,
-                TreeSort::Size => measured(right.subtree_bytes.get(metric))
-                    .cmp(&measured(left.subtree_bytes.get(metric))),
-                TreeSort::Modified => right.modified_at.cmp(&left.modified_at),
-                TreeSort::Created => right.created_at.cmp(&left.created_at),
-            };
+            let order = sort.order().map_or(std::cmp::Ordering::Equal, |order| {
+                crate::util::sort::compare(*left, *right, order, metric)
+            });
             order
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.id.cmp(&right.id))
@@ -593,11 +610,4 @@ fn walk(
         stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
     }
     rows
-}
-
-fn measured(bytes: Bytes) -> Option<u64> {
-    match bytes {
-        Bytes::Known(bytes) | Bytes::Partial(bytes) => Some(bytes),
-        Bytes::Unknown => None,
-    }
 }
