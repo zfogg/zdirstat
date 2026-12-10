@@ -29,7 +29,7 @@ use super::{
     FrameSource, MapApp, Outcome,
     cleanup_job::CleanupJob,
     cleanup_review::{CleanupReview, ReviewEvent},
-    input::{Action, Context, LineEditor},
+    input::{Action, Context, KeyboardShortcutTextColorized, LineEditor},
     panels::{CleanupMode, MarkTarget, Pane, PaneIntent},
     tree::{TreeAction, TreeQuery, TreeState, TreeWidget, from_action, record_mark_state},
     widgets::MapSnapshot,
@@ -553,7 +553,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                 Activity::Execute => "Applying reviewed cleanup and rescanning...",
             };
             Clear.render(area, buf);
-            Paragraph::new(label)
+            Paragraph::new(label.colorize_shortcuts(&self.input, Context::Tree, focus))
                 .style(style)
                 .wrap(Wrap { trim: false })
                 .render(area, buf);
@@ -573,10 +573,22 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.tree.message.unwrap_or_default().to_owned(),
             ];
             Clear.render(area, buf);
-            Paragraph::new(lines.join("\n"))
-                .style(style)
-                .wrap(Wrap { trim: false })
-                .render(area, buf);
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        if index == 2 {
+                            line.colorize_shortcuts(&self.input, Context::Tree, focus)
+                        } else {
+                            ratatui::text::Line::raw(line)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .style(style)
+            .wrap(Wrap { trim: false })
+            .render(area, buf);
         } else if let Some(review) = &mut self.tree.review {
             review.draw(area, buf, style, self.options.glyphs);
         } else if let Some(message) = self.tree.message {

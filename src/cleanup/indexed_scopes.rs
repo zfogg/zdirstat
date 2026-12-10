@@ -162,6 +162,11 @@ async fn normalize_indexed_scopes_inner(
             target
                 .marks
                 .append_with_reasons(&target.root.path, revision, &batch)?;
+            for mark in &page {
+                if let Some(order) = scope.marks.review_order(&mark.path)? {
+                    target.marks.set_review_order(&mark.path, order)?;
+                }
+            }
             offset += page.len() as u64;
         }
     }
@@ -228,6 +233,12 @@ mod tests {
                     }],
                 )
                 .unwrap();
+            marks
+                .set_review_order(
+                    &inner.join("file"),
+                    if reason == "outer reason" { 11 } else { 3 },
+                )
+                .unwrap();
             scopes.push(IndexedScopeMarks {
                 root: root_entry,
                 marks,
@@ -255,6 +266,13 @@ mod tests {
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0].root.path, outer);
         assert_eq!(normalized[0].marks.len(), 1);
+        assert_eq!(
+            normalized[0]
+                .marks
+                .review_order(&inner.join("file"))
+                .unwrap(),
+            Some(3)
+        );
         assert_eq!(
             normalized[0].marks.reasons(&inner.join("file")).unwrap(),
             vec!["inner reason", "outer reason"]
