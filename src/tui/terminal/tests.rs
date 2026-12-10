@@ -2353,7 +2353,7 @@ mod paged_host_races {
         };
         let roots = vec![a.clone(), b.clone()];
         let mut selection = CleanupSelection::default();
-        if injection < 3 || injection >= 7 {
+        if !(3..7).contains(&injection) {
             selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
                 "sha256:multi-root-fixture",
             ));

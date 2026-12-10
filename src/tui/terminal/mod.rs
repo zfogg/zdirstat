@@ -181,18 +181,21 @@ struct Workspace {
         std::sync::mpsc::Receiver<()>,
     )>,
     #[cfg(test)]
-    before_multi_handoff: Option<(
-        std::sync::mpsc::SyncSender<(
-            tokio::sync::watch::Sender<PagedView>,
-            Arc<super::paged_proof::PagedProofGate>,
-        )>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
+    before_multi_handoff: Option<TestMultiHandoff>,
     #[cfg(test)]
     multi_handoff_blocked: bool,
     #[cfg(test)]
     multi_union_starts: usize,
 }
+
+#[cfg(test)]
+type TestMultiHandoff = (
+    std::sync::mpsc::SyncSender<(
+        tokio::sync::watch::Sender<PagedView>,
+        Arc<super::paged_proof::PagedProofGate>,
+    )>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
