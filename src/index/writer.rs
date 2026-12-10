@@ -371,11 +371,44 @@ static REVISION: Level = Level::new("zdirstat.index.revision", "{revision}");
 
 type CommitResult = Result<(Option<Commit>, Vec<super::RejectedUpdate>), Error>;
 
+struct Committed {
+    revision: Revision,
+    full: Option<Commit>,
+}
+
+type InternalCommitResult = Result<(Option<Committed>, Vec<super::RejectedUpdate>), Error>;
+
 pub(super) fn commit<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> CommitResult {
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, true)?;
+    let commit = committed
+        .map(|value| {
+            value
+                .full
+                .ok_or(Error::Invalid("full commit was not materialized"))
+        })
+        .transpose()?;
+    Ok((commit, rejected))
+}
+
+pub(super) fn commit_revision<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, false)?;
+    Ok((committed.map(|value| value.revision), rejected))
+}
+
+fn commit_inner<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    materialize: bool,
+) -> InternalCommitResult {
     measured("sqlite.commit", || {
         let mut connection = connect(database, true, false)?;
         queries::batch(
@@ -385,13 +418,14 @@ pub(super) fn commit<'a>(
         )?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !telemetry::enabled() {
-            return commit_transaction(tx, updates, isolate_rejections);
+            return commit_transaction(tx, updates, isolate_rejections, materialize);
         }
         let mut count = 0;
         let result = commit_transaction(
             tx,
             updates.into_iter().inspect(|_| count += 1),
             isolate_rejections,
+            materialize,
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -434,7 +468,8 @@ fn commit_transaction<'a>(
     tx: Transaction<'_>,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
-) -> CommitResult {
+    materialize: bool,
+) -> InternalCommitResult {
     queries::batch(
         &tx,
         "CreateCommitBefore",
@@ -518,13 +553,17 @@ fn commit_transaction<'a>(
             .execute(&tx)?;
     }
     super::replay::write_staged(&tx, next, &journal)?;
-    let journal = journal
-        .into_iter()
-        .map(|root| materialize_staged_root(&tx, root))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let result = commit_record(revision, journal)?;
+    let full = if materialize {
+        let journal = journal
+            .into_iter()
+            .map(|root| materialize_staged_root(&tx, root))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Some(commit_record(revision, journal)?)
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok((Some(result), rejected))
+    Ok((Some(Committed { revision, full }), rejected))
 }
 
 fn prepare_update<'a>(

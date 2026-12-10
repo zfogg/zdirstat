@@ -899,6 +899,29 @@ fn same_root_updates_keep_the_first_preimage_across_a_batch() {
 }
 
 #[test]
+fn revision_only_commit_keeps_the_full_durable_journal() {
+    let f = Fixture::new();
+    let update = f.update(vec![f.directory(""), f.file("file", 7, 10, 11, 1)]);
+    let revision = f.index.commit_revision(&[update]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let commits = read.commits_after(Revision(0), 4).unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].revision, revision);
+    assert!(commits[0].roots.iter().flat_map(|root| &root.entries).any(|entry| {
+        matches!(entry, EntryDelta::Upsert(value) if value.entry.path == f.root.join("file"))
+    }));
+    assert_eq!(
+        read.by_path(&f.root, &f.root)
+            .unwrap()
+            .unwrap()
+            .entry
+            .subtree_bytes
+            .apparent,
+        Bytes::Known(10)
+    );
+}
+
+#[test]
 fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
     let f = Fixture::new();
     let mut changes = vec![f.directory(""), f.directory("a"), f.directory("a/sub")];

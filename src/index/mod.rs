@@ -624,6 +624,18 @@ impl Index {
         )
         .map(|(commit, _)| commit)
     }
+
+    /// Apply a transaction and return its revision without materializing the
+    /// complete journal delta. The durable journal remains available to paged
+    /// replay consumers after the transaction commits.
+    pub fn commit_revision(&self, updates: &[Update]) -> Result<Option<Revision>, Error> {
+        writer::commit_revision(
+            &self.database,
+            updates.iter().map(|update| (0, update)),
+            false,
+        )
+        .map(|(revision, _)| revision)
+    }
 }
 
 /// A pinned database read transaction and its global watermark.

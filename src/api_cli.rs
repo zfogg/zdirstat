@@ -551,7 +551,7 @@ pub(super) fn open_local_refreshed(
         }
         std::ops::ControlFlow::Continue(())
     })?;
-    index.commit(&[update])?;
+    index.commit_revision(&[update])?;
     let snapshot = index
         .read()?
         .snapshot(&root)?
