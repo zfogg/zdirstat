@@ -3352,10 +3352,17 @@ fn page_input_blocked<R: FrameSource>(
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
+        if matches!(event, Event::Key(key)
+            if matches!(key.code, crossterm::event::KeyCode::F(3) | crossterm::event::KeyCode::Tab | crossterm::event::KeyCode::BackTab)
+                && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
         if map.panels.focus() == super::panels::Pane::Types
             && map.type_recovery.unresolved_count() > 0
             && matches!(event, Event::Key(key)
-                if key.code == crossterm::event::KeyCode::Char('U')
+                if (key.code == crossterm::event::KeyCode::Char('U')
+                    || key.code == crossterm::event::KeyCode::Char('u') && key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT))
                     && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
         {
             return false;

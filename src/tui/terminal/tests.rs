@@ -5119,6 +5119,21 @@ mod paged_host_races {
                 map.event(edit, Rect::new(0, 0, 80, 24), 2.0).unwrap();
                 assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draftx");
                 map.tree.editor = None;
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::F(3), KeyModifiers::NONE)
+                ));
+                map.panels.toggle(crate::tui::panels::Pane::Types);
+                map.panels.set_focus(crate::tui::panels::Pane::Types);
+                for code in ['U', 'u'] {
+                    assert!(!page_input_blocked(
+                        Some(&workspace),
+                        Some(map),
+                        &key(KeyCode::Char(code), KeyModifiers::SHIFT)
+                    ));
+                }
+                map.panels.set_focus(crate::tui::panels::Pane::Map);
                 workspace.page_loading = false; // The gap itself must gate actions.
                 for event in [
                     key(KeyCode::Delete, KeyModifiers::NONE),
