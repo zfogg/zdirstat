@@ -98,6 +98,7 @@ struct ScanProgress {
     sized: u64,
     finding: bool,
     mft_progress: Option<(u64, u64, bool)>,
+    used_mft: bool,
     last_draw: Instant,
     width: usize,
 }
@@ -110,6 +111,7 @@ impl ScanProgress {
             sized: 0,
             finding: true,
             mft_progress: None,
+            used_mft: false,
             last_draw: Instant::now(),
             width: 0,
         };
@@ -128,6 +130,7 @@ impl ScanProgress {
                 verifying,
             } => self.mft_progress = Some((*processed, *total, *verifying)),
             ScanEvent::Started(_) => self.mft_progress = None,
+            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
             ScanEvent::FileFound => self.found += 1,
             ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
                 self.sized += 1
@@ -181,6 +184,9 @@ impl Drop for ScanProgress {
         if self.enabled {
             let mut stderr = io::stderr().lock();
             let _ = write!(stderr, "\r{}\r", " ".repeat(self.width));
+            if self.used_mft {
+                let _ = writeln!(stderr, "Scanned using NTFS MFT");
+            }
             let _ = stderr.flush();
         }
     }

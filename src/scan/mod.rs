@@ -59,6 +59,8 @@ pub struct Observation {
 #[derive(Debug)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
+    /// A provider successfully completed its scan.
+    Provider(&'static str),
     /// Raw MFT record slots processed; these are not file counts.
     MftProgress {
         processed: u64,
@@ -127,7 +129,11 @@ impl NativeSnapshotProvider {
             Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
                 self.scan(root, previous, on_event)
             }
-            result => result.map(|tree| tree.snapshot),
+            Ok(tree) => {
+                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
+                Ok(tree.snapshot)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -168,7 +174,11 @@ impl NativeSnapshotProvider {
                     staging_directory,
                     on_event,
                 ),
-            result => result,
+            Ok(tree) => {
+                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
+                Ok(tree)
+            }
+            Err(error) => Err(error),
         }
     }
 

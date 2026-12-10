@@ -84,9 +84,24 @@ fn scans_mounted_ntfs_directory_from_records() {
     let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
     let root = mount.join("sample");
     let mut used_mft = false;
+    let mut found = 0;
+    let mut sized = 0;
     let snapshot = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
             used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            match event {
+                zdirstat::scan::ScanEvent::FileFound => found += 1,
+                zdirstat::scan::ScanEvent::Observed(observation)
+                    if observation.kind == zdirstat::snapshot::EntryKind::File =>
+                {
+                    assert_eq!(
+                        found, 2,
+                        "all scoped file paths should be discovered before sizing"
+                    );
+                    sized += 1;
+                }
+                _ => {}
+            }
             std::ops::ControlFlow::Continue(())
         })
         .unwrap();
@@ -94,6 +109,7 @@ fn scans_mounted_ntfs_directory_from_records() {
         used_mft,
         "the scan unexpectedly fell back to filesystem traversal"
     );
+    assert_eq!((sized, found), (2, 2));
     let first = snapshot
         .entries()
         .find(|entry| entry.path == root.join("hello.txt"))

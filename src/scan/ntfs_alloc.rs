@@ -189,4 +189,19 @@ mod tests {
         bad_total[56 + 64] ^= 1;
         assert_eq!(physical_allocation(&bad_total, 7, 20480, 4096), None);
     }
+
+    #[test]
+    fn rejects_bad_runs_and_missing_attribute_terminator() {
+        let valid = fixture();
+        assert_eq!(physical_allocation(&valid[..300], 7, 20480, 4096), None);
+        let mut oversized_run = valid.clone();
+        oversized_run[56 + 72] = 0x19;
+        assert_eq!(physical_allocation(&oversized_run, 7, 20480, 4096), None);
+        let mut negative_lcn = valid.clone();
+        negative_lcn[56 + 74] = 0xff;
+        assert_eq!(physical_allocation(&negative_lcn, 7, 20480, 4096), None);
+        let mut no_end = valid;
+        no_end[144..148].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(physical_allocation(&no_end, 7, 20480, 4096), None);
+    }
 }

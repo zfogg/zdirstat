@@ -23,6 +23,7 @@ pub(super) struct JournalWatch {
     journal: Journal,
     device: PathBuf,
     mount: PathBuf,
+    root: PathBuf,
     events: Events,
 }
 
@@ -64,9 +65,17 @@ impl Events {
             | Reason::ENCRYPTION_CHANGE
             | Reason::OBJECT_ID_CHANGE
             | Reason::INTEGRITY_CHANGE
+            | Reason::INDEXABLE_CHANGE
             | Reason::DESIRED_STORAGE_CLASS_CHANGE;
         if !reason.intersects(relevant) {
-            return Ok(None);
+            return if Self::relevant(reason) {
+                Err(io::Error::other("unsupported journal change reason"))
+            } else {
+                Ok(None)
+            };
+        }
+        if reason.bits() & !(relevant | Reason::CLOSE).bits() != 0 {
+            return Err(io::Error::other("unsupported journal change reason"));
         }
         let path = path.ok_or_else(|| io::Error::other("cannot resolve journal entry"))?;
         if reason.contains(Reason::FILE_DELETE) {
@@ -130,7 +139,10 @@ impl JournalWatch {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(mount.len());
-        let mount_path = PathBuf::from(OsString::from_wide(&mount[..mount_end]));
+        let mount_path = match_root_spelling(
+            root,
+            &PathBuf::from(OsString::from_wide(&mount[..mount_end])),
+        );
         let mut guid = vec![0u16; 64];
         // SAFETY: mount remains NUL terminated and guid is writable.
         if unsafe {
@@ -155,6 +167,7 @@ impl JournalWatch {
             journal,
             device,
             mount: mount_path,
+            root: root.to_owned(),
             events: Events::default(),
         })
     }
@@ -166,8 +179,7 @@ impl JournalWatch {
         if path.file_name() != Some(record.name.as_os_str()) {
             return None;
         }
-        let relative = path.strip_prefix(&self.device).ok()?;
-        Some(self.mount.join(relative))
+        map_volume_path(&self.device, &self.mount, &path)
     }
 
     /// Visits up to four pages without blocking; unresolved changes request a rescan.
@@ -183,6 +195,13 @@ impl JournalWatch {
                     continue;
                 }
                 let path = self.path(record);
+                if path
+                    .as_ref()
+                    .is_some_and(|path| !path.starts_with(&self.root))
+                    && !reason.intersects(Reason::RENAME_OLD_NAME | Reason::RENAME_NEW_NAME)
+                {
+                    continue;
+                }
                 if reason.contains(Reason::RENAME_NEW_NAME) {
                     // The crate matcher returns the old leaf name; our state also
                     // retains its old parent, needed for directory moves.
@@ -205,9 +224,71 @@ impl JournalWatch {
     }
 }
 
+fn map_volume_path(device: &Path, mount: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(device).ok()?;
+    // A GUID device is a prefix without a trailing root separator. Strip the
+    // resulting RootDir before joining, or a mounted folder would be lost.
+    let relative = relative.strip_prefix(Path::new(r"\")).unwrap_or(relative);
+    if !relative
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(mount.join(relative))
+}
+
+fn match_root_spelling(root: &Path, mount: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let verbatim = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)));
+    let ordinary = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)));
+    match (
+        verbatim(root),
+        ordinary(root),
+        verbatim(mount),
+        ordinary(mount),
+    ) {
+        (true, _, _, true) => {
+            let wide: Vec<_> = OsString::from(r"\\?\")
+                .encode_wide()
+                .chain(mount.as_os_str().encode_wide())
+                .collect();
+            PathBuf::from(OsString::from_wide(&wide))
+        }
+        (_, true, true, _) => dunce::simplified(mount).to_owned(),
+        _ => mount.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_guid_paths_into_mounted_folders() {
+        let device = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}");
+        let path = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file");
+        assert_eq!(
+            map_volume_path(device, Path::new(r"C:\mounted"), path),
+            Some(PathBuf::from(r"C:\mounted\dir\file"))
+        );
+        assert_eq!(
+            map_volume_path(device, Path::new(r"C:\"), path),
+            Some(PathBuf::from(r"C:\dir\file"))
+        );
+    }
+
+    #[test]
+    fn matches_verbatim_root_spelling() {
+        assert_eq!(
+            match_root_spelling(Path::new(r"\\?\C:\root"), Path::new(r"C:\mount\")),
+            PathBuf::from(r"\\?\C:\mount\")
+        );
+        assert_eq!(
+            match_root_spelling(Path::new(r"C:\root"), Path::new(r"\\?\C:\mount\")),
+            PathBuf::from(r"C:\mount\")
+        );
+    }
 
     #[test]
     fn delete_wins_over_create_and_rename_pairs_keep_both_paths() {
@@ -246,6 +327,11 @@ mod tests {
                 .is_err()
         );
         assert!(events.translate(Reason::DATA_EXTEND, 1, 0, None).is_err());
+        assert!(
+            events
+                .translate(Reason::TRANSACTED_CHANGE, 1, 0, None)
+                .is_err()
+        );
         assert!(
             events
                 .translate(Reason::CLOSE, 1, 0, None)

@@ -77,21 +77,23 @@ fn object_id(entry: &RawMftEntry, volume: u64) -> ObjectId {
     ObjectId { volume, file }
 }
 
+fn entry_kind(entry: &RawMftEntry) -> EntryKind {
+    if entry.is_reparse_point && (entry.is_directory || entry.reparse_tag == Some(0xA000_000C)) {
+        EntryKind::Symlink
+    } else if entry.is_directory {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    }
+}
+
 fn observation(
     path: &Path,
     entry: &RawMftEntry,
     evidence: &ntfs::MftEvidence,
     volume: u64,
 ) -> Observation {
-    let kind = if entry.is_reparse_point
-        && (entry.is_directory || entry.reparse_tag == Some(0xA000_000C))
-    {
-        EntryKind::Symlink
-    } else if entry.is_directory {
-        EntryKind::Directory
-    } else {
-        EntryKind::File
-    };
+    let kind = entry_kind(entry);
     let data = evidence.metadata.map(|metadata| metadata.unnamed_data);
     let size =
         if evidence.changed_or_unreadable || (entry.is_reparse_point && kind == EntryKind::File) {
@@ -243,6 +245,17 @@ pub(super) fn scan(
     scan.emit(ScanEvent::Started(&root));
     scan.add(None, root_observation, root_issues);
     for path in paths.iter().skip(1) {
+        if entry_kind(&records.entries[path.record_index]) == EntryKind::File {
+            scan.emit(ScanEvent::FileFound);
+        }
+        if scan.cancelled {
+            break;
+        }
+    }
+    for path in paths.iter().skip(1) {
+        if scan.cancelled {
+            break;
+        }
         let entry = &records.entries[path.record_index];
         let observed = observation(
             &path.path,
@@ -250,9 +263,6 @@ pub(super) fn scan(
             &evidence[path.record_index],
             root_object.volume,
         );
-        if observed.kind == EntryKind::File {
-            scan.emit(ScanEvent::FileFound);
-        }
         scan.add(path.parent, observed, Vec::new());
         if scan.cancelled {
             break;
@@ -281,6 +291,12 @@ pub(super) fn scan(
         );
     }
     scan.emit(ScanEvent::TraversalFinished);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
     let direct: HashMap<_, _> = scan
         .nodes
         .iter()
