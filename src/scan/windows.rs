@@ -369,15 +369,16 @@ pub(super) fn details(path: &Path, metadata: &fs::Metadata) -> io::Result<Detail
     match standard {
         Ok(info) => {
             details.links = Some(info.number_of_links.into());
-            if metadata.is_file() && !details.reparse {
-                let allocation =
-                    if metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_OR_COMPRESSED == 0 {
-                        Ok(info.allocation_size)
-                    } else {
-                        // SAFETY: FILE_COMPRESSION_INFO writes exactly a FileCompressionInfo.
-                        unsafe { query::<FileCompressionInfo>(&file, FILE_COMPRESSION_INFO) }
-                            .map(|info| info.compressed_file_size)
-                    };
+            if (metadata.is_file() || metadata.is_dir()) && !details.reparse {
+                let allocation = if metadata.is_dir()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_OR_COMPRESSED == 0
+                {
+                    Ok(info.allocation_size)
+                } else {
+                    // SAFETY: FILE_COMPRESSION_INFO writes exactly a FileCompressionInfo.
+                    unsafe { query::<FileCompressionInfo>(&file, FILE_COMPRESSION_INFO) }
+                        .map(|info| info.compressed_file_size)
+                };
                 match allocation {
                     Ok(bytes) => {
                         details.allocated =

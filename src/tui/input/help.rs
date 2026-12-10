@@ -7,7 +7,10 @@ use ratatui::{
     widgets::{Clear, Paragraph, Widget},
 };
 
-use super::{Action, Context, Direction, Group, Input, Shortcut, TOGGLE_HELP, normalize};
+use super::{
+    Action, Context, Direction, Group, Input, KeyboardShortcutTextColorized, Shortcut, TOGGLE_HELP,
+    normalize,
+};
 use crate::tui::Outcome;
 use crate::{operation_metrics::Count, telemetry::KeyValue};
 
@@ -148,7 +151,9 @@ impl ShortcutHelp {
         } else {
             format!("{toggle}/{close} Close help")
         };
-        Paragraph::new(hint).style(panel).render(footer, buf);
+        Paragraph::new(hint.colorize_shortcuts(input, Context::Help, key_style))
+            .style(panel)
+            .render(footer, buf);
     }
 }
 
@@ -247,22 +252,30 @@ fn table(
     ];
     let label_width = width.saturating_sub(header.len()).max(1);
     for row in rows {
-        let mut start = Span::styled(prefix(row.key, row.vim), key_style);
+        let mut start = vec![
+            Span::styled(row.key.to_owned(), key_style),
+            Span::raw(" ".repeat(key_width.saturating_sub(row.key.len()) + 2)),
+        ];
+        if vim {
+            start.push(Span::styled(row.vim.to_owned(), key_style));
+            start.push(Span::raw(
+                " ".repeat(vim_width.saturating_sub(row.vim.len()) + 2),
+            ));
+        }
         let mut label = String::new();
         for word in row.label.split_whitespace() {
             if !label.is_empty() && label.len() + 1 + word.len() > label_width {
-                lines.push(Line::from(vec![
-                    start,
-                    Span::raw(std::mem::take(&mut label)),
-                ]));
-                start = Span::raw(" ".repeat(header.len()));
+                start.push(Span::raw(std::mem::take(&mut label)));
+                lines.push(Line::from(std::mem::take(&mut start)));
+                start.push(Span::raw(" ".repeat(header.len())));
             }
             if !label.is_empty() {
                 label.push(' ');
             }
             label.push_str(word);
         }
-        lines.push(Line::from(vec![start, Span::raw(label)]));
+        start.push(Span::raw(label));
+        lines.push(Line::from(start));
     }
     lines
 }

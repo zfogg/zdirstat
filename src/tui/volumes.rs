@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
     Direction, FrameError, Outcome,
-    input::{Action, Context, Input, ShortcutHelp},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     terminal::run_volume,
 };
 
@@ -138,7 +138,7 @@ impl VolumeView {
         );
         if show_title {
             frame.render_widget(
-                Paragraph::new("Volumes and disk images").style(palette.ratatui(StyleRole::Focus)),
+                Paragraph::new("Volumes and disk images").style(palette.shortcut_ratatui()),
                 ratatui::layout::Rect { height: 1, ..area },
             );
         }
@@ -162,7 +162,12 @@ impl VolumeView {
                 hint.push_str(&paging);
             }
             frame.render_widget(
-                Paragraph::new(hint).style(palette.ratatui(StyleRole::Focus)),
+                Paragraph::new(hint.colorize_shortcuts(
+                    &self.input,
+                    Context::Volumes,
+                    palette.shortcut_ratatui(),
+                ))
+                .style(palette.ratatui(StyleRole::Panel)),
                 ratatui::layout::Rect {
                     y: area.bottom() - 1,
                     height: 1,
@@ -170,7 +175,7 @@ impl VolumeView {
                 },
             );
         }
-        self.help.set_key_style(palette.ratatui(StyleRole::Focus));
+        self.help.set_key_style(palette.shortcut_ratatui());
         self.help.draw(
             area,
             frame.buffer_mut(),
