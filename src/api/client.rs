@@ -96,6 +96,7 @@ type Socket = Box<dyn Transport>;
 #[derive(Clone)]
 pub struct Client {
     identity: Arc<()>,
+    in_process: Option<super::Api>,
     authority: Authority,
     host: String,
     port: u16,
@@ -104,6 +105,14 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connect to an API in this process without opening a network socket.
+    pub fn in_process(api: super::Api) -> Self {
+        let mut client = Self::new("http://127.0.0.1:8118", None, None)
+            .expect("the built-in loopback origin is valid");
+        client.in_process = Some(api);
+        client
+    }
+
     pub fn new(
         endpoint: &str,
         token_file: Option<&Path>,
@@ -149,6 +158,7 @@ impl Client {
         let tls = secure.then(|| build_tls(ca_file)).transpose()?;
         Ok(Self {
             identity: Arc::new(()),
+            in_process: None,
             authority,
             host,
             port,
@@ -622,6 +632,12 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<Socket, Error> {
+        if let Some(api) = &self.in_process {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let routes = api.routes(None);
+            tokio::spawn(super::listener::serve_connection(server, routes));
+            return Ok(Box::new(client));
+        }
         let stream = timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((self.host.as_str(), self.port)),

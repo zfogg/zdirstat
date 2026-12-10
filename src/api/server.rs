@@ -2381,6 +2381,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn in_process_client_supports_requests_and_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        client.status().await.unwrap();
+        let mut stream = client.subscribe(Revision(0)).await.unwrap();
+        api.stop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.recv().await.is_ok() {}
+        })
+        .await
+        .expect("in-process stream should stop before the index is removed");
+    }
+
     #[test]
     fn preview_reset_is_generation_fenced_and_does_not_commit() {
         use crate::snapshot::LocalSnapshotProvider;
