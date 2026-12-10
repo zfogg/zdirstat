@@ -314,19 +314,15 @@ pub fn read_records(
     .map_err(ntfs_mft::MftError::Io)
 }
 
-/// Like [`read_records`], allowing cancellation and bounding retained record data.
-pub fn read_records_cancellable(
+/// Visit bounded windows of rich records without retaining a whole volume.
+pub(crate) fn visit_record_batches(
     mft: &RawMft<'_>,
     workers: NonZeroUsize,
     mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
-) -> io::Result<MftRecords> {
-    const MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
+    mut visit: impl FnMut(Vec<RawMftEntry>) -> io::Result<()>,
+) -> io::Result<()> {
     let total = mft.record_count();
-    let mut entries = Vec::new();
-    let mut retained = 0usize;
-    // The library's ordered parallel executor can buffer completed chunks
-    // behind a slow earlier chunk in an unbounded channel. Limit each scan to
-    // a finite record window so pending batches cannot grow with the volume.
+    // Limit the ordered parallel executor's pending results to one window.
     const WINDOW_RECORDS: u64 = 16 * 1024;
     let mut start = 0;
     while start < total {
@@ -351,41 +347,7 @@ pub fn read_records_cancellable(
                         "NTFS scan cancelled",
                     ));
                 }
-                for entry in &batch.entries {
-                    let names = entry.file_name.as_utf16().len()
-                        + entry
-                            .links
-                            .iter()
-                            .map(|link| link.file_name.as_utf16().len())
-                            .sum::<usize>()
-                        + entry
-                            .alternate_data_streams
-                            .iter()
-                            .map(|stream| stream.name.as_utf16().len())
-                            .sum::<usize>();
-                    let bytes = std::mem::size_of::<RawMftEntry>()
-                        .saturating_add(
-                            entry
-                                .links
-                                .len()
-                                .saturating_mul(std::mem::size_of::<ntfs_mft::RawMftLink>()),
-                        )
-                        .saturating_add(
-                            entry
-                                .alternate_data_streams
-                                .len()
-                                .saturating_mul(std::mem::size_of::<ntfs_mft::AdsInfo>()),
-                        )
-                        .saturating_add(names.saturating_mul(2));
-                    retained = retained.saturating_add(bytes);
-                    if retained > MAX_RECORD_BYTES {
-                        return Err(io::Error::other(
-                            "NTFS MFT records exceed the 1 GiB scan limit",
-                        ));
-                    }
-                }
-                entries.extend(batch.entries);
-                Ok(())
+                visit(batch.entries)
             })
             .map_err(|error| match error {
                 ntfs_mft::ScanError::Scanner(error) => io::Error::other(error),
@@ -393,6 +355,56 @@ pub fn read_records_cancellable(
             })?;
         start = end;
     }
+    Ok(())
+}
+
+/// Like [`read_records`], allowing cancellation and bounding retained record data.
+pub fn read_records_cancellable(
+    mft: &RawMft<'_>,
+    workers: NonZeroUsize,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<MftRecords> {
+    const MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
+    let total = mft.record_count();
+    let mut entries = Vec::new();
+    let mut retained = 0usize;
+    visit_record_batches(mft, workers, &mut progress, |batch| {
+        for entry in &batch {
+            let names = entry.file_name.as_utf16().len()
+                + entry
+                    .links
+                    .iter()
+                    .map(|link| link.file_name.as_utf16().len())
+                    .sum::<usize>()
+                + entry
+                    .alternate_data_streams
+                    .iter()
+                    .map(|stream| stream.name.as_utf16().len())
+                    .sum::<usize>();
+            let bytes = std::mem::size_of::<RawMftEntry>()
+                .saturating_add(
+                    entry
+                        .links
+                        .len()
+                        .saturating_mul(std::mem::size_of::<ntfs_mft::RawMftLink>()),
+                )
+                .saturating_add(
+                    entry
+                        .alternate_data_streams
+                        .len()
+                        .saturating_mul(std::mem::size_of::<ntfs_mft::AdsInfo>()),
+                )
+                .saturating_add(names.saturating_mul(2));
+            retained = retained.saturating_add(bytes);
+            if retained > MAX_RECORD_BYTES {
+                return Err(io::Error::other(
+                    "NTFS MFT records exceed the 1 GiB scan limit",
+                ));
+            }
+        }
+        entries.extend(batch);
+        Ok(())
+    })?;
 
     let bitmap_bytes = usize::try_from(total.div_ceil(8))
         .map_err(|_| io::Error::other("NTFS record bitmap is too large"))?;

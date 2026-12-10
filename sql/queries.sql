@@ -697,3 +697,24 @@ INSERT OR IGNORE INTO candidate_stage_issues(path) VALUES (:path);
 
 -- name: FindCandidateStageIssue :one
 SELECT path FROM candidate_stage_issues WHERE path = :path;
+
+-- name: MftInsertRecord :exec
+INSERT INTO mft_records(number,reference,directory,reparse,observation) VALUES (:number,:reference,:directory,:reparse,:observation);
+-- name: MftInsertLink :exec
+INSERT OR IGNORE INTO mft_links(parent,record,name) VALUES (:parent,:record,:name);
+-- name: MftGetRecord :one
+SELECT reference,directory,reparse,observation FROM mft_records WHERE number = :number;
+-- name: MftHasRecord :one
+SELECT number FROM mft_records WHERE number = :number;
+-- name: MftInsertPath :exec
+INSERT INTO mft_paths(position,record,path,parent) VALUES (:position,:record,:path,:parent);
+-- name: MftNextPath :one
+SELECT position,record,path,parent FROM mft_paths WHERE expanded = 0 ORDER BY position LIMIT 1;
+-- name: MftFinishPath :exec
+UPDATE mft_paths SET expanded = 1 WHERE position = :position;
+-- name: MftVisitDirectory :exec
+INSERT INTO mft_seen_dirs(reference) VALUES (:reference);
+-- name: MftPageLinks :many
+SELECT record,name FROM mft_links WHERE parent = :parent AND (record > :after_record OR (record = :after_record AND name > :after_name)) ORDER BY record,name LIMIT :limit;
+-- name: MftPagePaths :many
+SELECT position,record,path,parent FROM mft_paths WHERE position > :after ORDER BY position LIMIT :limit;

@@ -8,6 +8,7 @@ mod replay;
 pub(crate) use replay::SemanticCursor;
 
 pub use replay::{SemanticEvent, SemanticSubtree};
+pub(crate) mod mft_staging;
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
@@ -30,7 +31,7 @@ use std::{
 };
 
 use crate::{
-    scan::{NativeSnapshotProvider, Observation, PriorSnapshot, ScanEvent},
+    scan::{NativeSnapshotProvider, Observation, ScanEvent},
     snapshot::{Coverage, Entry, EntryId, ScanIssue, Snapshot},
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
@@ -479,7 +480,6 @@ impl Index {
         let root = storage::normalized(root)?;
         let read = self.read()?;
         let expected = read.root_revision(&root)?;
-        let key = storage::NativePath::new(&root);
         let (path, parent, ancestors) = if let Some(id) = subtree {
             let mut ancestry = read.ancestry(&root, id)?.into_iter();
             let entry = ancestry
@@ -498,169 +498,47 @@ impl Index {
         };
         drop(read);
 
-        if !ntfs_mft {
-            let staging = self
-                .database
-                .parent()
-                .ok_or(Error::Invalid("index has no staging directory"))?;
-            let mut issues = 0_u32;
-            let mut limit_error = None;
-            let staged = NativeSnapshotProvider.scan_walk_staged(
-                &path,
-                &ancestors,
-                worker_limit,
-                staging,
-                |event| {
-                    match &event {
-                        ScanEvent::Issue(_) => {
-                            if issues == storage::MAX_SCAN_ISSUES {
-                                limit_error = Some(Error::limit(
-                                    "indexed scan",
-                                    storage::MAX_SCAN_ISSUES,
-                                    "issues",
-                                ));
-                                return ControlFlow::Break(());
-                            }
-                            issues += 1;
-                        }
-                        _ => {}
-                    }
-                    progress(event)
-                },
-            );
-            if let Some(error) = limit_error {
-                return Err(error);
-            }
-            let staged = staged?;
-            let read = self.read()?;
-            let refresh = writer::Refresh::prepare_staged(
-                staged, &read, &root, &path, subtree, parent, staging,
-            )?;
-            return Ok(Update {
-                root,
-                expected,
-                changes: writer::Changes::Refresh(Box::new(refresh)),
-            });
-        }
-
-        let mut records = Vec::new();
-        let mut prior_error = None;
-        let mut load_prior = || -> io::Result<Option<Snapshot>> {
-            let load = || -> Result<Vec<storage::Record>, Error> {
-                let read = self.read()?;
-                match subtree {
-                    Some(id) => storage::subtree(&read.connection, &key, id),
-                    None => storage::root_records(&read.connection, &key),
-                }
-            };
-            let result = load().and_then(|loaded| {
-                records = loaded;
-                storage::previous_snapshot(&path, &records)
-            });
-            result.map_err(|error| {
-                prior_error = Some(error);
-                io::Error::other("read previous index data")
-            })
-        };
-        let mut observed = 0;
-        let mut issues = 0;
-        let mut scan_bytes = 0usize;
-        let mut limit_error = None;
         let staging = self
             .database
             .parent()
             .ok_or(Error::Invalid("index has no staging directory"))?;
-        let mut visit = |event: ScanEvent<'_>| {
-            scan_bytes += match &event {
-                ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
-                ScanEvent::Issue(issue) => issue.path.as_os_str().len() + issue.message.len(),
-                _ => 0,
-            };
-            if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-                limit_error = Some(Error::limit(
-                    "indexed scan",
-                    storage::MAX_MATERIALIZED_BYTES,
-                    "path and issue bytes",
-                ));
-                return ControlFlow::Break(());
-            }
-            match &event {
-                ScanEvent::Observed(_) => {
-                    if observed == storage::MAX_ENTRIES {
-                        limit_error = Some(Error::limit(
-                            "indexed scan",
-                            storage::MAX_ENTRIES,
-                            "entries",
-                        ));
-                        return ControlFlow::Break(());
-                    }
-                    observed += 1;
-                }
-                ScanEvent::Issue(_) => {
-                    if issues == storage::MAX_SCAN_ISSUES {
-                        limit_error = Some(Error::limit(
-                            "indexed scan",
-                            storage::MAX_SCAN_ISSUES,
-                            "issues",
-                        ));
-                        return ControlFlow::Break(());
-                    }
-                    issues += 1;
-                }
-                _ => {}
-            }
-            progress(event)
-        };
-        let next = NativeSnapshotProvider.scan_index_with_ntfs(
+        let mut issues = 0_u32;
+        let mut limit_error = None;
+        let staged = NativeSnapshotProvider.scan_index_staged(
             &path,
-            PriorSnapshot::Deferred(&mut load_prior),
             &ancestors,
             worker_limit,
-            Some(staging),
-            &mut visit,
+            ntfs_mft,
+            staging,
+            |event| {
+                match &event {
+                    ScanEvent::Issue(_) => {
+                        if issues == storage::MAX_SCAN_ISSUES {
+                            limit_error = Some(Error::limit(
+                                "indexed scan",
+                                storage::MAX_SCAN_ISSUES,
+                                "issues",
+                            ));
+                            return ControlFlow::Break(());
+                        }
+                        issues += 1;
+                    }
+                    _ => {}
+                }
+                progress(event)
+            },
         );
         if let Some(error) = limit_error {
             return Err(error);
         }
-        if let Some(error) = prior_error {
-            return Err(error);
-        }
-        let tree = next?;
-        let next = tree.snapshot;
-        if next.entries().len() > storage::MAX_ENTRIES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                storage::MAX_ENTRIES,
-                "entries",
-            ));
-        }
-        let retained_bytes = next
-            .entries()
-            .map(|entry| entry.path.as_os_str().len())
-            .sum::<usize>()
-            + next
-                .issues()
-                .iter()
-                .map(|issue| issue.path.as_os_str().len() + issue.message.len())
-                .sum::<usize>();
-        if retained_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                storage::MAX_MATERIALIZED_BYTES,
-                "path and issue bytes",
-            ));
-        }
+        let staged = staged?;
+        let read = self.read()?;
+        let refresh =
+            writer::Refresh::prepare_staged(staged, &read, &root, &path, subtree, parent, staging)?;
         Ok(Update {
             root,
             expected,
-            changes: writer::Changes::Refresh(Box::new(writer::Refresh::prepare(
-                records,
-                &next,
-                &tree.observations,
-                subtree,
-                parent,
-                staging,
-            )?)),
+            changes: writer::Changes::Refresh(Box::new(refresh)),
         })
     }
 
@@ -755,6 +633,114 @@ mod staged_scan_tests {
             read.by_path(&root, &root.join("d000/f0000"))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_mft_falls_back_to_walk_for_non_ntfs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut fallback = false;
+        let update = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                fallback |= matches!(event, ScanEvent::Fallback);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(fallback);
+        index.commit_revision(&[update]).unwrap().unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("file"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_mft_indexes_real_ntfs_hardlinks_and_cancels() {
+        let mount =
+            PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").expect("NTFS test mount"));
+        let root = std::fs::canonicalize(mount.join("sample")).unwrap();
+        let transient = root.join("codex-staged-mft-stale.tmp");
+        fs::write(&transient, b"stale").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut used_mft = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                if let ScanEvent::Observed(item) = &event {
+                    eprintln!("observed {:?} {:?}", item.path, item.kind);
+                }
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "indexed scan fell back from MFT");
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let first = read
+            .by_path(&root, &root.join("hello.txt"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        let second = read
+            .by_path(&root, &root.join("sub/hardlink.txt"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(first.object, second.object);
+        assert_eq!(
+            first.observed_bytes.apparent,
+            crate::snapshot::Bytes::Known(5)
+        );
+        assert_eq!(
+            read.by_path(&root, &root).unwrap().unwrap().entry.coverage,
+            Coverage::Partial
+        );
+        drop(read);
+        let interrupted = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                if matches!(
+                    event,
+                    ScanEvent::MftProgress {
+                        verifying: true,
+                        ..
+                    }
+                ) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(interrupted, Error::Scan(ref error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        fs::remove_file(&transient).unwrap();
+        let update = index
+            .prepare_scan_mode(&root, None, 2, true, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap().unwrap();
+        let retained = index
+            .read()
+            .unwrap()
+            .by_path(&root, &transient)
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(
+            retained.stale,
+            "unfenced MFT scan must retain missing prior entries as stale"
         );
     }
 

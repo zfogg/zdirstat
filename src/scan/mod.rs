@@ -38,6 +38,9 @@ static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
 
+pub(crate) const UNFENCED_NTFS_ISSUE: &str =
+    "NTFS scan is provisional: journal continuity was not verified";
+
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;
 const ZERO: ByteSizes = ByteSizes {
@@ -46,7 +49,7 @@ const ZERO: ByteSizes = ByteSizes {
 };
 
 /// A direct observation before snapshot-wide hard-link attribution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Observation {
     pub path: PathBuf,
     pub kind: EntryKind,
@@ -129,6 +132,46 @@ impl LocalSnapshotProvider for NativeSnapshotProvider {
 }
 
 impl NativeSnapshotProvider {
+    pub(crate) fn scan_index_staged(
+        &self,
+        root: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        prefer_mft: bool,
+        staging_directory: &Path,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<StagedScan> {
+        if prefer_mft && ancestors.is_empty() {
+            let mut emitted = false;
+            let result =
+                ntfs_provider::scan_staged(root, worker_limit, staging_directory, |event| {
+                    emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+                    on_event(event)
+                });
+            match result {
+                Ok(scan) => {
+                    if on_event(ScanEvent::Provider("ntfs-mft")).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "filesystem scan cancelled",
+                        ));
+                    }
+                    return Ok(scan);
+                }
+                Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                    if on_event(ScanEvent::Fallback).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "filesystem scan cancelled",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.scan_walk_staged(root, ancestors, worker_limit, staging_directory, on_event)
+    }
+
     pub(crate) fn scan_walk_staged(
         &self,
         root: &Path,
