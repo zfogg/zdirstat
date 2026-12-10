@@ -721,6 +721,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
     }
 
+    #[cfg(test)]
+    pub(super) fn visible_tiles_diagnostic(&self) -> String {
+        format!(
+            "{:?}",
+            self.cached.as_ref().map(|(_, frame, visible)| {
+                frame
+                    .cells
+                    .tiles()
+                    .iter()
+                    .map(|tile| (tile.id, tile.rect, visible.rect(tile.id)))
+                    .collect::<Vec<_>>()
+            })
+        )
+    }
+
     pub(super) fn map_pane(&self, area: Rect) -> Rect {
         self.regions(area).map
     }
