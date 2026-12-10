@@ -704,10 +704,11 @@ async fn candidate_session_start(
             if read.watermark() != request.watermark {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             match index::candidate_stage::CandidateStage::new(
                 &directory,
                 &read,
-                request.root,
+                root,
                 request.rules.into(),
                 &|| stop.load(Ordering::Relaxed),
             ) {
@@ -944,16 +945,15 @@ async fn type_session_start(
             if read.watermark() != request.watermark {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             let browse = read
-                .entry(&request.root, request.browse_id)?
+                .entry(&root, request.browse_id)?
                 .filter(|row| row.entry.kind == crate::snapshot::EntryKind::Directory)
                 .ok_or(Failure::MissingDirectory)?;
-            let reference = read
-                .root_reference(&request.root)?
-                .ok_or(Failure::MissingRoot)?;
+            let reference = read.root_reference(&root)?.ok_or(Failure::MissingRoot)?;
             Ok(index::type_stage::TypeStage::new(
                 &directory,
-                request.root,
+                root,
                 browse,
                 request.watermark,
                 reference,
@@ -1064,9 +1064,10 @@ async fn selection_start(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             Ok(index::selection::SelectionStage::new(
                 &directory,
-                request.root,
+                root,
                 request.root_identity,
                 request.watermark,
             )?)
@@ -1219,7 +1220,7 @@ async fn scoped_search(
     State(api): State<Api>,
     request: Result<Json<super::ScopedSearchRequest>, JsonRejection>,
 ) -> Result<Json<super::ScopedSearchPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
         return Err(Failure::BadRequest);
     }
@@ -1230,6 +1231,7 @@ async fn scoped_search(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             Ok(super::scoped_search::search(&read, request, &|| {
                 stop.load(Ordering::Relaxed)
             }))
@@ -1252,7 +1254,7 @@ async fn sorted_directory(
     State(api): State<Api>,
     request: Result<Json<super::SortedDirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::SortedDirectoryPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.after.is_some() && request.before.is_some())
         || (request.last && (request.after.is_some() || request.before.is_some()))
@@ -1264,6 +1266,7 @@ async fn sorted_directory(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             super::sorted_directory::sorted_directory(&read, &request)?
                 .ok_or(Failure::MissingDirectory)
         })
@@ -1275,7 +1278,7 @@ async fn type_summary(
     State(api): State<Api>,
     request: Result<Json<super::TypeSummaryRequest>, JsonRejection>,
 ) -> Result<Json<super::TypeSummary>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
         return Err(Failure::BadRequest);
     }
@@ -1284,6 +1287,7 @@ async fn type_summary(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             super::type_summary::summary(&read, &request)?.ok_or(Failure::MissingDirectory)
         })
         .await?,
@@ -1294,7 +1298,7 @@ async fn type_members(
     State(api): State<Api>,
     request: Result<Json<super::TypeMembersRequest>, JsonRejection>,
 ) -> Result<Json<super::TypeMembers>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || request.keys.is_empty()
         || request.keys.len() > MAX_QUERY_PAGE as usize
@@ -1305,6 +1309,12 @@ async fn type_members(
         api.read(move |read| {
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
+            }
+            request.root = indexed_root(&read, &request.root)?;
+            if let Some(after) = &request.after
+                && let Some(canonical) = report::scope_in_root(after, &request.root)
+            {
+                request.after = Some(canonical);
             }
             super::type_summary::members(&read, &request)?.ok_or(Failure::MissingDirectory)
         })
@@ -1589,13 +1599,17 @@ async fn query(
             if watermark.is_some_and(|value| value != read.watermark()) {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &root)?;
             if read.root_revision(&root)? == Revision(0) {
                 return Err(Failure::MissingRoot);
             }
             let mut next = None;
             let entries = match query {
                 Query::Entry { id } => read.entry(&root, id)?.into_iter().collect(),
-                Query::ByPath { path } => read.by_path(&root, &path)?.into_iter().collect(),
+                Query::ByPath { path } => {
+                    let path = report::scope_in_root(&path, &root).unwrap_or(path);
+                    read.by_path(&root, &path)?.into_iter().collect()
+                }
                 Query::Ancestry { id } => read.ancestry(&root, id)?,
                 Query::Page {
                     after,
@@ -1858,6 +1872,24 @@ async fn reconcile(
         Err(_) => ReconcileReply::StillRunning,
     };
     Ok(Json(reply))
+}
+
+// Resolve only equivalent spellings already present in the pinned index. Do
+// not use filesystem canonicalization here: it can cross a link or a mount
+// and would turn an API spelling convenience into broader access to a root.
+fn indexed_root(read: &Read, requested: &std::path::Path) -> Result<PathBuf, Failure> {
+    let roots = read.roots()?;
+    if let Some(exact) = roots.iter().find(|root| root.as_path() == requested) {
+        return Ok(exact.clone());
+    }
+    let mut equivalent = roots
+        .iter()
+        .filter(|root| dunce::simplified(root) == dunce::simplified(requested));
+    let root = equivalent.next().ok_or(Failure::MissingRoot)?;
+    if equivalent.next().is_some() {
+        return Err(Failure::BadRequest);
+    }
+    Ok(root.clone())
 }
 
 fn matching_root(roots: &[PathBuf], requested: &std::path::Path) -> Option<PathBuf> {

@@ -1634,6 +1634,130 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
     server.abort();
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn indexed_endpoints_accept_equivalent_windows_root_spelling_without_widening_scope() {
+    use zdirstat::{
+        api::{
+            DirectorySort, QueryRequest, ScopedSearchRequest, SortedDirectoryRequest,
+            TypeSessionStart, TypeSummaryRequest,
+        },
+        snapshot::ByteMetric,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.txt"), b"data").unwrap();
+    let alias = dunce::simplified(&root).to_path_buf();
+    assert_ne!(root, alias);
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let browse_id = snapshot.root().id;
+    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let query = |root: PathBuf, path: PathBuf| QueryRequest {
+        root,
+        watermark: Some(Revision(1)),
+        query: Query::ByPath { path },
+    };
+    assert_eq!(
+        client
+            .query(&query(alias.clone(), alias.join("file.txt")))
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert!(matches!(
+        client
+            .query(&query(
+                alias.parent().unwrap().to_path_buf(),
+                alias.join("file.txt")
+            ))
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    let sorted = SortedDirectoryRequest {
+        root: alias.clone(),
+        directory: browse_id,
+        watermark: Revision(1),
+        sort: DirectorySort::Name,
+        metric: ByteMetric::Apparent,
+        after: None,
+        before: None,
+        last: false,
+        limit: 10,
+    };
+    assert_eq!(
+        client
+            .sorted_directory(&sorted)
+            .await
+            .unwrap()
+            .children
+            .len(),
+        1
+    );
+    let summary = TypeSummaryRequest {
+        root: alias.clone(),
+        browse_id,
+        watermark: Revision(1),
+        after: None,
+        limit: 10,
+    };
+    assert!(
+        !client
+            .type_summary(&summary)
+            .await
+            .unwrap()
+            .cohorts
+            .is_empty()
+    );
+    let session = client
+        .type_session_start(&TypeSessionStart {
+            root: alias.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .type_session_close(&zdirstat::api::TypeSessionRef {
+            session: session.session,
+        })
+        .await
+        .unwrap();
+    let scoped = ScopedSearchRequest {
+        root: alias,
+        browse_id,
+        watermark: Revision(1),
+        cursor: None,
+        limit: 10,
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "file".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+    };
+    assert_eq!(client.scoped_search(&scoped).await.unwrap().hits.len(), 1);
+    server.abort();
+}
+
 #[tokio::test]
 async fn scoped_search_stays_in_requested_root_and_browse_directory() {
     use zdirstat::{api::ScopedSearchRequest, snapshot::ByteMetric};
