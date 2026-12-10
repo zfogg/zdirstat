@@ -47,6 +47,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RESPONSE: usize = 512 * 1024 * 1024;
 const MAX_SEMANTIC_RESPONSE: usize = 1024 * 1024;
+const MAX_DIRECT_MFT_RESPONSE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -102,6 +103,101 @@ pub struct Client {
     port: u16,
     tls: Option<TlsConnector>,
     token: Option<HeaderValue>,
+}
+
+/// Incremental direct-MFT directory paging. Every continuation is tied to the
+/// instance returned by the first page; callers can render each page without
+/// retaining the entire directory in memory.
+pub struct DirectDirectoryPager {
+    root: std::path::PathBuf,
+    directory: Option<crate::snapshot::EntryId>,
+    instance: Option<String>,
+    cursor: Option<String>,
+    limit: u32,
+    done: bool,
+}
+
+/// A directory identity is valid only for the reported service instance.
+#[derive(Debug, Clone)]
+pub struct DirectDirectoryHandle {
+    pub root: std::path::PathBuf,
+    pub path: std::path::PathBuf,
+    pub instance: String,
+    pub id: crate::snapshot::EntryId,
+}
+
+impl DirectDirectoryPager {
+    pub fn new(
+        root: std::path::PathBuf,
+        directory: Option<crate::snapshot::EntryId>,
+        instance: Option<String>,
+        limit: u32,
+    ) -> Result<Self, Error> {
+        if !root.is_absolute()
+            || !(1..=super::MAX_QUERY_PAGE).contains(&limit)
+            || (directory.is_some() && instance.is_none())
+            || instance.as_ref().is_some_and(|value| {
+                value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            return Err(Error::Protocol(
+                "invalid direct MFT paging parameters".into(),
+            ));
+        }
+        Ok(Self {
+            root,
+            directory,
+            instance,
+            cursor: None,
+            limit,
+            done: false,
+        })
+    }
+
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+
+    pub async fn next_page(
+        &mut self,
+        client: &Client,
+    ) -> Result<Option<super::direct_mft::QueryPage>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        let response = client
+            .direct_mft_directory(&super::direct_mft::DirectDirectoryRequest {
+                root: self.root.clone(),
+                instance: self.instance.clone(),
+                directory: self.directory,
+                cursor: self.cursor.clone(),
+                limit: self.limit,
+            })
+            .await?;
+        if !response.provisional
+            || response.instance.len() != 32
+            || !response
+                .instance
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self
+                .instance
+                .as_ref()
+                .is_some_and(|instance| instance != &response.instance)
+            || response.page.entries.len() > self.limit as usize
+            || response.page.next.as_ref().is_some_and(|next| {
+                next.len() != 48
+                    || !next.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || self.cursor.as_ref() == Some(next)
+            })
+        {
+            return Err(Error::Protocol("invalid or stale direct MFT page".into()));
+        }
+        self.instance = Some(response.instance);
+        self.cursor = response.page.next.clone();
+        self.done = self.cursor.is_none();
+        Ok(Some(response.page))
+    }
 }
 
 impl Client {
@@ -172,6 +268,144 @@ impl Client {
             .await
     }
 
+    /// List direct-MFT scopes registered by this service process.
+    pub async fn direct_mft_roots(&self) -> Result<Vec<super::direct_mft::DirectRoot>, Error> {
+        let roots: Vec<super::direct_mft::DirectRoot> = self
+            .request(Method::GET, "/v2/mft/roots", Bytes::new(), false)
+            .await?;
+        if roots.len() > super::direct_mft::MAX_DIRECT_ROOTS
+            || roots.iter().any(|root| {
+                !root.root.is_absolute()
+                    || root.root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
+                    || root
+                        .root
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                    || !root.provisional
+                    || root.instance.len() != 32
+                    || !root.instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            return Err(Error::Protocol(
+                "invalid direct MFT root advertisement".into(),
+            ));
+        }
+        Ok(roots)
+    }
+
+    /// Resolve a native path within a registered direct-MFT root without
+    /// consulting the client's filesystem. Each directory page is bounded;
+    /// `max_pages` bounds the whole operation and returns an explicit error
+    /// if the caller's work budget is exhausted.
+    pub async fn resolve_direct_mft_directory(
+        &self,
+        path: &Path,
+        max_pages: usize,
+    ) -> Result<Option<DirectDirectoryHandle>, Error> {
+        use std::path::Component;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            || !(1..=1_000_000).contains(&max_pages)
+        {
+            return Err(Error::Protocol(
+                "invalid direct MFT path or work budget".into(),
+            ));
+        }
+        let mut selected: Option<(super::direct_mft::DirectRoot, std::path::PathBuf, usize)> = None;
+        for root in self.direct_mft_roots().await? {
+            if !root.root.is_absolute()
+                || root
+                    .root
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+            {
+                return Err(Error::Protocol(
+                    "invalid direct MFT root advertisement".into(),
+                ));
+            }
+            let Some(mapped) = crate::query::scope_in_root(path, &root.root) else {
+                continue;
+            };
+            if !root.provisional
+                || root.instance.len() != 32
+                || !root.instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(Error::Protocol(
+                    "invalid direct MFT root advertisement".into(),
+                ));
+            }
+            let depth = root.root.components().count();
+            if let Some((previous, _, previous_depth)) = &selected {
+                if *previous_depth > depth {
+                    continue;
+                }
+                if *previous_depth == depth && previous.root != root.root {
+                    return Err(Error::Protocol("ambiguous direct MFT roots".into()));
+                }
+            }
+            selected = Some((root, mapped, depth));
+        }
+        let Some((root, mapped, _)) = selected else {
+            return Ok(None);
+        };
+        let relative = mapped
+            .strip_prefix(&root.root)
+            .map_err(|_| Error::Protocol("invalid direct MFT scope".into()))?;
+        let mut current = root.root.clone();
+        let mut id = crate::snapshot::EntryId(1);
+        let mut remaining_pages = max_pages;
+        for part in relative.components() {
+            let Component::Normal(name) = part else {
+                return Err(Error::Protocol("invalid direct MFT path component".into()));
+            };
+            current.push(name);
+            let mut pager = DirectDirectoryPager::new(
+                root.root.clone(),
+                Some(id),
+                Some(root.instance.clone()),
+                256,
+            )?;
+            let mut found = None;
+            loop {
+                if remaining_pages == 0 {
+                    return Err(Error::Protocol(
+                        "direct MFT path lookup exceeded its page budget".into(),
+                    ));
+                }
+                remaining_pages -= 1;
+                let Some(page) = pager.next_page(self).await? else {
+                    break;
+                };
+                for entry in page.entries {
+                    if entry.entry.path == current {
+                        if entry.entry.kind != crate::snapshot::EntryKind::Directory
+                            || found.replace(entry.entry.id).is_some()
+                        {
+                            return Err(Error::Protocol(
+                                "direct MFT path is ambiguous or not a directory".into(),
+                            ));
+                        }
+                    }
+                }
+                if pager.done {
+                    break;
+                }
+            }
+            let Some(next) = found else {
+                return Ok(None);
+            };
+            id = next;
+        }
+        Ok(Some(DirectDirectoryHandle {
+            root: root.root,
+            path: current,
+            instance: root.instance,
+            id,
+        }))
+    }
+
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.identity, &other.identity)
     }
@@ -195,6 +429,14 @@ impl Client {
         request: &super::DirectoryRequest,
     ) -> Result<super::DirectoryPage, Error> {
         self.post("/v1/directory", request, false).await
+    }
+
+    /// Read a provisional direct-MFT directory page with an opaque cursor.
+    pub async fn direct_mft_directory(
+        &self,
+        request: &super::direct_mft::DirectDirectoryRequest,
+    ) -> Result<super::direct_mft::DirectDirectoryReply, Error> {
+        self.post("/v2/mft/directory", request, false).await
     }
 
     pub async fn commit_chunk(
@@ -733,6 +975,7 @@ impl Client {
                 let status = response.status();
                 let response_limit = match path {
                     "/v1/semantic-replay" | "/v2/semantic-replay" => MAX_SEMANTIC_RESPONSE,
+                    "/v2/mft/roots" | "/v2/mft/directory" => MAX_DIRECT_MFT_RESPONSE,
                     _ => MAX_RESPONSE,
                 };
                 let bytes = Limited::new(response.into_body(), response_limit)

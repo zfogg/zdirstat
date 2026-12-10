@@ -75,6 +75,7 @@ pub struct Api {
 
 struct Shared {
     index: Index,
+    direct: Mutex<BTreeMap<PathBuf, DirectBackend>>,
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
@@ -95,6 +96,12 @@ struct Shared {
     reconcile_wait: Duration,
     #[cfg(test)]
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
+}
+
+#[derive(Clone)]
+struct DirectBackend {
+    instance: String,
+    sender: super::direct_mft::DirectRequestSender,
 }
 
 struct PreviewFrame {
@@ -125,6 +132,7 @@ impl Api {
         Ok(Self {
             inner: Arc::new(Shared {
                 index,
+                direct: Mutex::new(BTreeMap::new()),
                 refresh,
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
@@ -147,6 +155,71 @@ impl Api {
                 search_probe: std::sync::Mutex::default(),
             }),
         })
+    }
+
+    /// Register one already-verified direct-MFT worker for its configured root.
+    /// Each registration gets a fresh instance ID so old client IDs and
+    /// continuations cannot silently refer to a replacement worker.
+    pub fn attach_direct(
+        &self,
+        root: PathBuf,
+        sender: super::direct_mft::DirectRequestSender,
+    ) -> io::Result<String> {
+        if !root.is_absolute()
+            || root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct MFT root must be absolute and within the size limit",
+            ));
+        }
+        let mut instance = [0u8; 16];
+        super::listener::tls_provider()
+            .secure_random
+            .fill(&mut instance)
+            .map_err(|_| io::Error::other("could not initialize direct MFT instance"))?;
+        let instance = hex::encode(instance);
+        let mut roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        if roots.contains_key(&root) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "direct MFT root already registered",
+            ));
+        }
+        if roots.len() >= super::direct_mft::MAX_DIRECT_ROOTS {
+            return Err(io::Error::other("direct MFT root limit reached"));
+        }
+        roots.insert(
+            root,
+            DirectBackend {
+                instance: instance.clone(),
+                sender,
+            },
+        );
+        Ok(instance)
+    }
+
+    /// Stop a failed or obsolete worker before registering a fresh generation.
+    pub fn detach_direct(&self, root: &std::path::Path) -> io::Result<bool> {
+        let removed = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?
+            .remove(root);
+        if let Some(backend) = removed {
+            backend.sender.shutdown();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Advance the delivery gate from the IndexWriter publication callback.
@@ -331,6 +404,11 @@ impl Api {
 
     pub(super) fn stop(&self) {
         self.inner.shutdown.send_replace(true);
+        if let Ok(roots) = self.inner.direct.lock() {
+            for backend in roots.values() {
+                backend.sender.shutdown();
+            }
+        }
     }
 
     pub(super) fn stopped(&self) -> bool {
@@ -347,6 +425,8 @@ impl Api {
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
             .route("/v1/directory", post(directory_page))
+            .route("/v2/mft/roots", get(direct_roots))
+            .route("/v2/mft/directory", post(direct_directory_page))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
             .route(
@@ -516,6 +596,10 @@ pub(super) enum Failure {
     IndexLimit(String),
     #[error("index read failed")]
     Internal,
+    #[error("direct MFT worker is busy")]
+    DirectBusy,
+    #[error("direct MFT worker is unavailable")]
+    DirectUnavailable,
 }
 
 impl From<index::Error> for Failure {
@@ -566,6 +650,8 @@ impl IntoResponse for Failure {
             Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
             Self::IndexLimit(_) => (StatusCode::UNPROCESSABLE_ENTITY, "index_limit"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "index_read_failed"),
+            Self::DirectBusy => (StatusCode::TOO_MANY_REQUESTS, "direct_mft_busy"),
+            Self::DirectUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "direct_mft_unavailable"),
         };
         (
             status,
@@ -1406,6 +1492,81 @@ async fn type_members(
         })
         .await?,
     ))
+}
+
+async fn direct_roots(
+    State(api): State<Api>,
+) -> Result<Json<Vec<super::direct_mft::DirectRoot>>, Failure> {
+    let roots = api.inner.direct.lock().map_err(|_| Failure::Internal)?;
+    Ok(Json(
+        roots
+            .iter()
+            .map(|(root, backend)| super::direct_mft::DirectRoot {
+                root: root.clone(),
+                instance: backend.instance.clone(),
+                provisional: true,
+            })
+            .collect(),
+    ))
+}
+
+async fn direct_directory_page(
+    State(api): State<Api>,
+    request: Result<Json<super::direct_mft::DirectDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::direct_mft::DirectDirectoryReply>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.instance.is_none() && (request.directory.is_some() || request.cursor.is_some()))
+    {
+        return Err(Failure::BadRequest);
+    }
+    let backend = api
+        .inner
+        .direct
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&request.root)
+        .cloned()
+        .ok_or(Failure::MissingRoot)?;
+    if request
+        .instance
+        .as_ref()
+        .is_some_and(|instance| instance != &backend.instance)
+    {
+        return Err(Failure::Changed);
+    }
+    let page = backend
+        .sender
+        .page(
+            request.directory.map_or(1, |id| id.0),
+            request.cursor,
+            4096,
+            request.limit as usize,
+        )
+        .await
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput => Failure::BadRequest,
+            io::ErrorKind::InvalidData => Failure::Changed,
+            io::ErrorKind::NotFound => Failure::MissingDirectory,
+            io::ErrorKind::PermissionDenied => Failure::RefreshScope,
+            io::ErrorKind::WouldBlock => Failure::DirectBusy,
+            _ => Failure::DirectUnavailable,
+        })?;
+    let current = api
+        .inner
+        .direct
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&request.root)
+        .is_some_and(|current| current.instance == backend.instance);
+    if !current {
+        return Err(Failure::Changed);
+    }
+    Ok(Json(super::direct_mft::DirectDirectoryReply {
+        instance: backend.instance,
+        provisional: true,
+        page,
+    }))
 }
 
 async fn directory_page(
@@ -2387,6 +2548,152 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[tokio::test]
+    async fn direct_directory_requires_the_current_instance_and_configured_root() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::ops::ControlFlow;
+        struct Fake(PathBuf);
+        impl DirectQuery for Fake {
+            fn page(
+                &mut self,
+                id: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                assert_eq!(id, 1);
+                let child = direct_mft::ObservedLink {
+                    id: 2,
+                    parent_id: 1,
+                    link: direct_mft::LinkIdentity {
+                        parent: 1,
+                        reference: 2,
+                        name: "child".into(),
+                    },
+                    observation: crate::scan::Observation {
+                        path: self.0.join("child"),
+                        kind: crate::snapshot::EntryKind::Directory,
+                        object: None,
+                        links: None,
+                        bytes: crate::snapshot::ByteSizes {
+                            apparent: crate::snapshot::Bytes::Unknown,
+                            allocated: crate::snapshot::Bytes::Unknown,
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    },
+                }
+                .into_provisional_indexed();
+                Ok(QueryPage {
+                    entries: vec![child],
+                    next: None,
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let worker_root = root.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(&mut Fake(worker_root), requests);
+            Ok(())
+        })
+        .unwrap();
+        assert!(api.attach_direct(root.join(".."), sender.clone()).is_err());
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        let request = |instance, directory| super::super::direct_mft::DirectDirectoryRequest {
+            root: root.clone(),
+            instance,
+            directory,
+            cursor: None,
+            limit: 10,
+        };
+        let response = direct_directory_page(State(api.clone()), Ok(Json(request(None, None))))
+            .await
+            .unwrap()
+            .0;
+        assert!(response.provisional);
+        assert_eq!(response.instance, instance);
+        let client = crate::api::Client::in_process(api.clone());
+        let roots = client.direct_mft_roots().await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].root, root);
+        assert_eq!(roots[0].instance, instance);
+        assert!(roots[0].provisional);
+        let response = client
+            .direct_mft_directory(&request(None, None))
+            .await
+            .unwrap();
+        assert!(response.provisional);
+        assert_eq!(response.instance, instance);
+        let mut pager =
+            crate::api::DirectDirectoryPager::new(root.clone(), None, None, 10).unwrap();
+        assert!(pager.next_page(&client).await.unwrap().is_some());
+        assert_eq!(pager.instance(), Some(instance.as_str()));
+        assert!(pager.next_page(&client).await.unwrap().is_none());
+        let resolved = client
+            .resolve_direct_mft_directory(&root, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, crate::snapshot::EntryId(1));
+        assert_eq!(resolved.instance, instance);
+        let child = client
+            .resolve_direct_mft_directory(&root.join("child"), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.id, crate::snapshot::EntryId(2));
+        assert!(
+            client
+                .resolve_direct_mft_directory(&root.join("missing"), 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut missing = request(None, None);
+        missing.root = temp.path().join("other-root");
+        assert!(matches!(
+            direct_directory_page(State(api.clone()), Ok(Json(missing))).await,
+            Err(Failure::MissingRoot)
+        ));
+        assert!(matches!(
+            direct_directory_page(
+                State(api.clone()),
+                Ok(Json(request(None, Some(crate::snapshot::EntryId(1)))))
+            )
+            .await,
+            Err(Failure::BadRequest)
+        ));
+        assert!(matches!(
+            direct_directory_page(
+                State(api.clone()),
+                Ok(Json(request(Some("wrong".into()), None)))
+            )
+            .await,
+            Err(Failure::Changed)
+        ));
+        api.stop();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::flow::InputFlowThrottle;
 use crate::scan::direct_mft::{self, Child, Cursor, RecordSource};
 
 const MAX_RECORDS: usize = 65_536;
@@ -25,6 +26,8 @@ const MAX_NAME_BYTES: usize = 4_096;
 const MAX_IDENTITIES: usize = 250_000;
 const MAX_IDENTITY_NAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_PATH_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_DIRECT_ROOTS: usize = 256;
+pub(crate) const MAX_DIRECT_ROOT_BYTES: usize = 32 * 1024;
 
 fn valid_name(name: &std::ffi::OsStr) -> bool {
     let mut components = std::path::Path::new(name).components();
@@ -1531,24 +1534,28 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                         "MFT directory type changed",
                     ));
                 }
-                let child_id = identities.intern(&self.checkpoint, link.clone())?;
-                if child.directory {
+                let child_id = if child.directory {
                     match self.frontier.lookup_reference(child.reference)? {
-                        Some(existing) if existing.id == child_id && existing.path == item.path => {
-                        }
+                        Some(existing) if existing.path == item.path => existing.id,
                         Some(_) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "MFT directory identity changed",
                             ));
                         }
-                        None => directories.push(DirectoryNode {
-                            reference: child.reference,
-                            id: child_id,
-                            path: item.path.clone(),
-                        }),
+                        None => {
+                            let child_id = identities.intern(&self.checkpoint, link.clone())?;
+                            directories.push(DirectoryNode {
+                                reference: child.reference,
+                                id: child_id,
+                                path: item.path.clone(),
+                            });
+                            child_id
+                        }
                     }
-                }
+                } else {
+                    identities.intern(&self.checkpoint, link.clone())?
+                };
                 entries.push(ObservedLink {
                     id: child_id,
                     parent_id: id,
@@ -1695,29 +1702,34 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     name: child.name,
                 };
                 let item = observation(source, &self.checkpoint, &parent.path, &link)?;
-                let id = identities.intern(&self.checkpoint, link.clone())?;
                 if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "MFT directory type changed",
                     ));
                 }
-                if child.directory {
+                let id = if child.directory {
                     match self.frontier.lookup_reference(child.reference)? {
-                        Some(existing) if existing.id == id && existing.path == item.path => {}
+                        Some(existing) if existing.path == item.path => existing.id,
                         Some(_) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "MFT directory identity changed",
                             ));
                         }
-                        None => directories.push(DirectoryNode {
-                            reference: child.reference,
-                            id,
-                            path: item.path.clone(),
-                        }),
+                        None => {
+                            let id = identities.intern(&self.checkpoint, link.clone())?;
+                            directories.push(DirectoryNode {
+                                reference: child.reference,
+                                id,
+                                path: item.path.clone(),
+                            });
+                            id
+                        }
                     }
-                }
+                } else {
+                    identities.intern(&self.checkpoint, link.clone())?
+                };
                 observations.push(ObservedLink {
                     id,
                     parent_id: parent.id,
@@ -1762,12 +1774,41 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     identities: IdentityCache,
     totals: ProvisionalTotals,
     cursors: CursorStore<S::Position>,
+    update_gate: crate::flow::TimedGate,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct QueryPage {
     pub entries: Vec<crate::index::IndexedEntry>,
     pub next: Option<String>,
+}
+
+/// The direct-MFT API uses opaque cursors and explicitly provisional results.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectDirectoryRequest {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: PathBuf,
+    pub instance: Option<String>,
+    pub directory: Option<crate::snapshot::EntryId>,
+    pub cursor: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DirectDirectoryReply {
+    pub instance: String,
+    pub provisional: bool,
+    pub page: QueryPage,
+}
+
+/// A configured process-local direct-MFT query scope.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DirectRoot {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: PathBuf,
+    pub instance: String,
+    pub provisional: bool,
 }
 
 /// A direct query source may live on its own worker thread; raw volume handles
@@ -1807,6 +1848,11 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 "MFT changed while opening query session",
             ));
         }
+        let mut update_gate = crate::flow::TimedGate::new(
+            std::time::Duration::from_millis(500),
+            std::time::Instant::now(),
+        );
+        update_gate.changed();
         Ok(Self {
             traversal: Traversal::new(checkpoint.clone(), root, frontier)?,
             identities: IdentityCache::new(
@@ -1816,6 +1862,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             )?,
             totals: ProvisionalTotals::new(checkpoint.clone(), max_directories)?,
             cursors: CursorStore::new(checkpoint, 1024)?,
+            update_gate,
             source,
         })
     }
@@ -1827,23 +1874,23 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-        self.traversal
-            .next_batch_with_totals(
-                &self.source,
-                &mut self.identities,
-                &mut self.totals,
-                max_work,
-                max_children,
-                cancelled,
-            )
-            .map(|batch| {
-                batch.map(|entries| {
-                    entries
-                        .into_iter()
-                        .map(ObservedLink::into_provisional_indexed)
-                        .collect()
-                })
-            })
+        let batch = self.traversal.next_batch_with_totals(
+            &self.source,
+            &mut self.identities,
+            &mut self.totals,
+            max_work,
+            max_children,
+            cancelled,
+        )?;
+        if batch.as_ref().is_some_and(|entries| !entries.is_empty()) {
+            self.update_gate.changed();
+        }
+        Ok(batch.map(|entries| {
+            entries
+                .into_iter()
+                .map(ObservedLink::into_provisional_indexed)
+                .collect()
+        }))
     }
 
     /// Read one page for a discovered directory using an opaque continuation.
@@ -1891,7 +1938,34 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     }
 
     pub fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
-        self.totals.drain_updates(&self.source, limit)
+        self.take_directory_updates_at(limit, std::time::Instant::now())
+    }
+
+    fn take_directory_updates_at(
+        &mut self,
+        limit: usize,
+        now: std::time::Instant,
+    ) -> io::Result<Vec<DirectoryProgress>> {
+        if !(1..=MAX_CHILDREN).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT aggregate update limit",
+            ));
+        }
+        if self.totals.failed || self.source.checkpoint()? != self.traversal.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT aggregate is stale",
+            ));
+        }
+        if !self.update_gate.take_ready(now) {
+            return Ok(Vec::new());
+        }
+        let updates = self.totals.drain_updates(&self.source, limit)?;
+        if !self.totals.pending.is_empty() {
+            self.update_gate.changed();
+        }
+        Ok(updates)
     }
 }
 
@@ -1958,10 +2032,30 @@ pub enum DirectRequest {
 /// Construct a bounded channel for one direct-query worker. Queue saturation
 /// is reported to callers by `try_send` rather than accumulating requests.
 #[derive(Clone)]
-pub struct DirectRequestSender(std::sync::mpsc::SyncSender<DirectRequest>);
+pub struct DirectRequestSender {
+    sender: std::sync::mpsc::SyncSender<DirectRequest>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub struct DirectRequests {
+    receiver: std::sync::mpsc::Receiver<DirectRequest>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DirectRequests {
+    pub fn try_recv(&self) -> Result<DirectRequest, std::sync::mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
 
 impl DirectRequestSender {
     pub fn try_send(&self, request: DirectRequest) -> io::Result<()> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct MFT worker stopped",
+            ));
+        }
         let valid = match &request {
             DirectRequest::Page {
                 directory_id,
@@ -1991,7 +2085,7 @@ impl DirectRequestSender {
                 "invalid direct MFT request",
             ));
         }
-        self.0.try_send(request).map_err(|error| match error {
+        self.sender.try_send(request).map_err(|error| match error {
             std::sync::mpsc::TrySendError::Full(_) => io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "direct MFT request queue is full",
@@ -2000,6 +2094,11 @@ impl DirectRequestSender {
                 io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT worker stopped")
             }
         })
+    }
+
+    pub fn shutdown(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub async fn page(
@@ -2076,10 +2175,7 @@ async fn wait_direct_reply<T>(receiver: DirectReplyReceiver<T>) -> io::Result<T>
 
 pub fn direct_request_channel(
     capacity: usize,
-) -> io::Result<(
-    DirectRequestSender,
-    std::sync::mpsc::Receiver<DirectRequest>,
-)> {
+) -> io::Result<(DirectRequestSender, DirectRequests)> {
     if !(1..=64).contains(&capacity) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2087,7 +2183,30 @@ pub fn direct_request_channel(
         ));
     }
     let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
-    Ok((DirectRequestSender(sender), receiver))
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Ok((
+        DirectRequestSender {
+            sender,
+            stopped: stopped.clone(),
+        },
+        DirectRequests { receiver, stopped },
+    ))
+}
+
+/// Start the worker factory on its owning thread. The factory opens the
+/// volume and calls `serve_direct_requests` while its borrowed readers live.
+pub fn spawn_direct_worker<F>(
+    capacity: usize,
+    factory: F,
+) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)>
+where
+    F: FnOnce(DirectRequests) -> io::Result<()> + Send + 'static,
+{
+    let (sender, requests) = direct_request_channel(capacity)?;
+    let thread = std::thread::Builder::new()
+        .name("zdirstat-direct-mft".into())
+        .spawn(move || factory(requests))?;
+    Ok((sender, thread))
 }
 
 pub type DirectReplySender<T> = tokio::sync::oneshot::Sender<io::Result<T>>;
@@ -2101,12 +2220,20 @@ pub fn direct_reply_channel<T>() -> (DirectReplySender<T>, DirectReplyReceiver<T
 
 /// Run on the thread that opened the MFT handles. Dropped callers cannot
 /// block this loop, and scans observe the request's cancellation flag.
-pub fn serve_direct_requests(
-    query: &mut dyn DirectQuery,
-    requests: std::sync::mpsc::Receiver<DirectRequest>,
-) {
+pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectRequests) {
     use std::sync::atomic::Ordering;
-    for request in requests {
+    while !requests.stopped.load(Ordering::Acquire) {
+        let request = match requests
+            .receiver
+            .recv_timeout(std::time::Duration::from_millis(100))
+        {
+            Ok(request) => request,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if requests.stopped.load(Ordering::Acquire) {
+            break;
+        }
         match request {
             DirectRequest::Page {
                 directory_id,
@@ -2125,7 +2252,9 @@ pub fn serve_direct_requests(
                         max_work,
                         max_children,
                         &mut || {
-                            if cancelled.load(Ordering::Acquire) {
+                            if cancelled.load(Ordering::Acquire)
+                                || requests.stopped.load(Ordering::Acquire)
+                            {
                                 ControlFlow::Break(())
                             } else {
                                 ControlFlow::Continue(())
@@ -2145,7 +2274,9 @@ pub fn serve_direct_requests(
                     Err(io::Error::from(io::ErrorKind::Interrupted))
                 } else {
                     query.scan_next(max_work, max_children, &mut || {
-                        if cancelled.load(Ordering::Acquire) {
+                        if cancelled.load(Ordering::Acquire)
+                            || requests.stopped.load(Ordering::Acquire)
+                        {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -2807,6 +2938,102 @@ mod tests {
     }
 
     #[test]
+    fn directory_identity_survives_file_identity_cache_eviction() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        struct Pages;
+        impl DirectorySource for Pages {
+            type Position = u64;
+            fn page(
+                &self,
+                _: u64,
+                position: Option<&u64>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<u64>> {
+                if position.is_none() {
+                    Ok(SourcePage {
+                        children: vec![Child {
+                            reference: 2,
+                            directory: true,
+                            name: "dir".into(),
+                        }],
+                        next: Some(1),
+                    })
+                } else {
+                    Ok(SourcePage {
+                        children: vec![Child {
+                            reference: 3,
+                            directory: false,
+                            name: "file".into(),
+                        }],
+                        next: None,
+                    })
+                }
+            }
+        }
+        let checkpoint = source().checkpoint().unwrap();
+        let pinned = checkpoint.clone();
+        let source = WithMetadata::new(
+            Guarded::new(Pages, move || Ok(pinned.clone()), |_, _| Ok(())),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: if link.reference == 2 {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(1),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut identities = IdentityCache::new(checkpoint.clone(), 1, 64).unwrap();
+        let mut traversal = Traversal::new(
+            checkpoint,
+            DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        let first = traversal
+            .observed_directory_page(&source, &mut identities, 1, None, 1, 1, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let directory_id = first.entries[0].id;
+        traversal
+            .observed_directory_page(
+                &source,
+                &mut identities,
+                1,
+                first.next.as_ref(),
+                1,
+                1,
+                || ControlFlow::Continue(()),
+            )
+            .unwrap();
+        let again = traversal
+            .observed_directory_page(&source, &mut identities, 1, None, 1, 1, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(again.entries[0].id, directory_id);
+    }
+
+    #[test]
     fn provisional_totals_propagate_nested_single_link_bytes() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind};
         let source = source();
@@ -2893,12 +3120,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(batch[0].entry.id, first.entries[0].entry.id);
-        let updates = session.take_directory_updates(1).unwrap();
+        let start = std::time::Instant::now();
+        session.update_gate =
+            crate::flow::TimedGate::new(std::time::Duration::from_millis(500), start);
+        session.update_gate.changed();
+        let updates = session.take_directory_updates_at(1, start).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].id.0, 1);
         assert_eq!(updates[0].descendants.files, 1);
         assert_eq!(updates[0].subtree_bytes.apparent, Bytes::Partial(7));
         assert!(session.take_directory_updates(1).unwrap().is_empty());
+        session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            session
+                .take_directory_updates_at(1, start + std::time::Duration::from_millis(499))
+                .unwrap()
+                .is_empty()
+        );
+        let updates = session
+            .take_directory_updates_at(1, start + std::time::Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(updates[0].descendants.files, 2);
+        assert_eq!(updates[0].subtree_bytes.apparent, Bytes::Partial(14));
         assert_eq!(
             session.lookup(batch[0].entry.id.0).unwrap().bytes.apparent,
             Bytes::Known(7)
@@ -2960,7 +3206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_worker_serves_async_pages_and_stops_on_disconnect() {
+    async fn direct_worker_serves_async_pages_and_stops_with_live_handles() {
         struct Stub;
         impl DirectQuery for Stub {
             fn page(
@@ -3002,7 +3248,12 @@ mod tests {
             sender.lookup(1).await.unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        drop(sender);
+        let retained = sender.clone();
+        sender.shutdown();
+        assert_eq!(
+            retained.page(1, None, 1, 1).await.err().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
         worker.join().unwrap();
     }
 }

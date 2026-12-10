@@ -38,7 +38,7 @@ pub use candidate_sessions::{
     CandidateRankToken, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
-pub use client::{Client, Error, Subscription};
+pub use client::{Client, DirectDirectoryHandle, DirectDirectoryPager, Error, Subscription};
 pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
