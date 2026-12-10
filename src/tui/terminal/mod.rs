@@ -73,6 +73,14 @@ mod type_marks;
 mod type_replay;
 
 #[cfg(test)]
+#[derive(Default)]
+struct TestSummaryJob {
+    rejected: AtomicBool,
+    closed: std::sync::atomic::AtomicUsize,
+}
+#[cfg(test)]
+type TestHostStageProbe = Arc<dyn Fn(bool, Arc<TestSummaryJob>) + Send + Sync>;
+#[cfg(test)]
 type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
 #[cfg(test)]
 type TestDockerRemove =
@@ -126,6 +134,14 @@ struct Workspace {
     review_attempts: usize,
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    summary_result_probe: Option<Arc<dyn Fn(Arc<TestSummaryJob>) + Send + Sync>>,
+    #[cfg(test)]
+    summary_stage_probe: Option<TestHostStageProbe>,
+    #[cfg(test)]
+    test_hold_summary_start: Arc<AtomicBool>,
     #[cfg(test)]
     multi_execution_probe: Option<TestExecutionProbe>,
     #[cfg(test)]
@@ -240,6 +256,7 @@ struct LoopObservation {
     review_targets: Option<u64>,
     selection_counts: Option<String>,
     selection_apparent: Option<String>,
+    summary_active: bool,
     types_ready: bool,
     type_mark_feed_ready: bool,
     type_pending: bool,
@@ -462,6 +479,20 @@ fn has_prior_type_marks<R: FrameSource>(map: &MapApp<'_, R>) -> bool {
             .is_some_and(super::types::TypePanel::has_noncurrent_mark)
 }
 
+fn start_ranked_worker(
+    client: Client,
+    #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
+) -> io::Result<crate::file_type::RankedTypeWorker> {
+    #[cfg(test)]
+    {
+        crate::file_type::RankedTypeWorker::start_tracked(client, running)
+    }
+    #[cfg(not(test))]
+    {
+        crate::file_type::RankedTypeWorker::start(client)
+    }
+}
+
 fn start_selection_proof<R: FrameSource>(
     workspace: &mut Workspace,
     map: &MapApp<'_, R>,
@@ -545,6 +576,18 @@ fn start_selection_proof<R: FrameSource>(
         Duration::from_secs(30),
         #[cfg(test)]
         workspace.selection_jobs_running.clone(),
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_result_probe.clone()
+        } else {
+            None
+        },
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_stage_probe.clone()
+        } else {
+            None
+        },
     )
 }
 
@@ -1002,6 +1045,10 @@ impl Workspace {
         {
             self.review_attempts += 1;
         }
+        // Summary proofs are read-only and can restart after the modal.
+        // Cancel them before cleanup proof feeds start; teardown is asynchronous.
+        self.summary_job = None;
+        map.pending_remote_selection(&self.selection, self.type_marks.len());
         if self.interest_blocked {
             self.file_message =
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
@@ -1097,7 +1144,11 @@ impl Workspace {
         }
         let worker = match &mut self.type_worker {
             Some(worker) => worker,
-            slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+            slot @ None => slot.insert(start_ranked_worker(
+                client,
+                #[cfg(test)]
+                self.ranked_jobs_running.clone(),
+            )?),
         };
         let generation = worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
             directory: std::env::temp_dir(),
@@ -1318,7 +1369,11 @@ impl Workspace {
         let types_generation = if let Some(types) = types {
             let type_worker = match &mut self.type_worker {
                 Some(worker) => worker,
-                slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+                slot @ None => slot.insert(start_ranked_worker(
+                    client,
+                    #[cfg(test)]
+                    self.ranked_jobs_running.clone(),
+                )?),
             };
             Some(
                 type_worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
@@ -3746,6 +3801,7 @@ where
                     .is_ok(),
                 capture_open: workspace.indexed_capture.is_some()
                     || workspace.multi_capture.is_some(),
+
                 capture_phase: workspace.multi_capture.as_ref().map(|capture| format!(
                     "source_pending={} source_phase={:?} current_type_pending={} retained_type_pending={}",
                     capture.worker.is_some() && capture.proven_scopes.is_none(),
@@ -3755,6 +3811,7 @@ where
                 )).or_else(|| workspace.indexed_capture.as_ref().map(|_| "single capture".to_owned())),
                 review_source_admission_busy: workspace.proof_admission.is_busy(),
                 summary_source_admission_busy: workspace.summary_source_admission.is_busy(),
+
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
@@ -3765,6 +3822,7 @@ where
                     .and_then(|modal| modal.host.terminal_test_target_count()),
                 selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
                 selection_apparent: app.as_ref().and_then(MapApp::selection_test_apparent),
+                summary_active: workspace.summary_job.is_some(),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
                 type_mark_feed_ready: workspace
                     .displayed_page
@@ -4482,9 +4540,11 @@ where
                         };
                         let worker = match &mut workspace.type_worker {
                             Some(worker) => worker,
-                            slot @ None => {
-                                slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
-                            }
+                            slot @ None => slot.insert(start_ranked_worker(
+                                client,
+                                #[cfg(test)]
+                                workspace.ranked_jobs_running.clone(),
+                            )?),
                         };
                         let generation = if !current && same_scope {
                             if let Some(preferred) = navigation.preferred.clone() {
@@ -4529,6 +4589,10 @@ where
                         browse_object: browse.object,
                     });
             let ready = !workspace.flags_changed
+                && workspace.indexed_capture.is_none()
+                && workspace.multi_capture.is_none()
+                && workspace.indexed_review.is_none()
+                && workspace.review.is_none()
                 && workspace.gap_barrier.is_none()
                 && !workspace.page_loading
                 && workspace.source_jump.is_none()
@@ -4543,6 +4607,8 @@ where
                             multi_feed_ready(feed, &feed.view.borrow(), fence.revision, frame)
                         })
                 });
+            #[cfg(test)]
+            let ready = ready && !workspace.test_hold_summary_start.load(Ordering::Acquire);
             let stale = workspace.summary_job.as_ref().is_some_and(|job| {
                 !has_marks
                     || !ready

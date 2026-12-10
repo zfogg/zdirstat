@@ -80,8 +80,37 @@ pub struct RankedTypeWorker {
     join: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+struct TestWorkerCount(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl Drop for TestWorkerCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl RankedTypeWorker {
     pub fn start(client: Client) -> io::Result<Self> {
+        Self::start_inner(
+            client,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn start_tracked(
+        client: Client,
+        running: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> io::Result<Self> {
+        running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self::start_inner(client, Some(TestWorkerCount(running)))
+    }
+
+    fn start_inner(
+        client: Client,
+        #[cfg(test)] running: Option<TestWorkerCount>,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -90,7 +119,11 @@ impl RankedTypeWorker {
         let output = result.clone();
         let join = thread::Builder::new()
             .name("zdirstat-ranked-types".into())
-            .spawn(move || runtime.block_on(run(client, updates, output)))?;
+            .spawn(move || {
+                #[cfg(test)]
+                let _running = running;
+                runtime.block_on(run(client, updates, output))
+            })?;
         Ok(Self {
             commands,
             result,
