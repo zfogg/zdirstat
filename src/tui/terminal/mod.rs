@@ -5656,6 +5656,34 @@ where
             .is_some_and(|workspace| workspace.degraded_source.is_some())
         {
             use crossterm::event::KeyCode;
+            if matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &app)
+                && !map.help.is_open()
+                && map.context() == Context::Map
+            {
+                let selected = map.active_entry().map(|entry| entry.path.clone());
+                if let Some(path) = selected.filter(|path| {
+                    workspace.selection.filesystem().iter().any(|mark| {
+                        mark.path() == path && mark.source_root() == map.snapshot.root().path
+                    })
+                }) {
+                    workspace
+                        .selection
+                        .unflag(&crate::cleanup::CleanupTarget::Filesystem(path.clone()));
+                    workspace.mark_evidence.remove(&path);
+                    workspace.quarantined_marks.remove(&path);
+                    if workspace.selection.filesystem().is_empty() {
+                        workspace.quarantine_all_marks = false;
+                    }
+                    workspace.flags_changed = true;
+                    workspace.file_message = Some("Removed the selected mark".into());
+                } else {
+                    workspace.file_message =
+                        Some("Only existing visible marks can be removed in this view".into());
+                }
+                dirty = true;
+                continue;
+            }
             let draft = config_open
                 || workspace
                     .as_ref()
