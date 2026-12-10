@@ -106,6 +106,7 @@ struct FinishState {
     last_page: Option<SelectionFinishPage>,
 }
 struct InventoryState {
+    summary: Option<bool>,
     expected: Option<EntryId>,
     last_request: Option<(Option<EntryId>, u32)>,
     last_page: Option<InventoryPage>,
@@ -151,6 +152,7 @@ impl SelectionStage {
             identities_resolved: None,
             finish: FinishState::default(),
             inventory: InventoryState {
+                summary: None,
                 expected: None,
                 last_request: None,
                 last_page: None,
@@ -332,6 +334,29 @@ impl SelectionStage {
         limit: u32,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<InventoryPage, InventoryError> {
+        self.inventory_impl(read, after, limit, cancelled, false)
+    }
+
+    /// Bounded selection accounting traversal; unlike cleanup inventory this
+    /// retains partial/stale observations and non-file entries.
+    pub fn summary_inventory_with(
+        &mut self,
+        read: &Read,
+        after: Option<EntryId>,
+        limit: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<InventoryPage, InventoryError> {
+        self.inventory_impl(read, after, limit, cancelled, true)
+    }
+
+    fn inventory_impl(
+        &mut self,
+        read: &Read,
+        after: Option<EntryId>,
+        limit: u32,
+        cancelled: &dyn Fn() -> bool,
+        summary: bool,
+    ) -> Result<InventoryPage, InventoryError> {
         if cancelled() {
             return Err(InventoryError::Cancelled);
         }
@@ -344,6 +369,10 @@ impl SelectionStage {
         if limit == 0 || limit > 512 {
             return Err(Error::Invalid("invalid inventory page size").into());
         }
+        if self.inventory.summary.is_some_and(|mode| mode != summary) {
+            return Err(Error::Invalid("selection inventory mode changed").into());
+        }
+        self.inventory.summary = Some(summary);
         if self.inventory.last_request == Some((after, limit)) {
             return Ok(self
                 .inventory
@@ -377,11 +406,10 @@ impl SelectionStage {
             scanned += 1;
             scan_after = Some(indexed.entry.id);
             let mut selected = None;
-            for path in indexed
-                .entry
-                .path
-                .ancestors()
-                .take_while(|path| *path != self.root && path.starts_with(&self.root))
+            for path in
+                indexed.entry.path.ancestors().take_while(|path| {
+                    (summary || *path != self.root) && path.starts_with(&self.root)
+                })
             {
                 if cancelled() {
                     return Err(InventoryError::Cancelled);
@@ -397,16 +425,27 @@ impl SelectionStage {
                 .by_path(&self.root, &owner_path)?
                 .ok_or(InventoryError::Incomplete("selected entry is missing"))?;
             let entry = &indexed.entry;
-            if entry.stale
-                || entry.coverage != Coverage::Complete
-                || !matches!(entry.kind, EntryKind::File | EntryKind::Directory)
-                || entry
-                    .object
-                    .is_none_or(|object| object.volume != root_object.volume)
+            if !summary
+                && (entry.stale
+                    || entry.coverage != Coverage::Complete
+                    || !matches!(entry.kind, EntryKind::File | EntryKind::Directory)
+                    || entry
+                        .object
+                        .is_none_or(|object| object.volume != root_object.volume))
             {
                 return Err(InventoryError::Incomplete(
                     "selected subtree has incomplete or unsafe evidence",
                 ));
+            }
+            if summary {
+                entries.push(InventoryEntry {
+                    owner: owner.entry.id,
+                    indexed,
+                });
+                if entries.len() == limit as usize {
+                    break;
+                }
+                continue;
             }
             let ancestry = read.ancestry(&self.root, entry.id)?;
             if ancestry

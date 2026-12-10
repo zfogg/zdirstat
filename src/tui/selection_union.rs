@@ -1,0 +1,621 @@
+//! Revision-pinned disk-backed accounting for an explicit multi-root selection.
+#![allow(dead_code, reason = "Awaiting host integration and acceptance")]
+use crate::{
+    api::{
+        Client, SelectionAppend, SelectionInventoryRequest, SelectionPageRequest, SelectionStart,
+    },
+    cleanup::{IndexedMarks, IndexedScopeMarks, normalize_indexed_scopes},
+    index::selection::SelectionResult,
+    snapshot::{ByteSizes, Bytes, EntryKind},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{io, path::Path};
+
+fn merge_charge(a: Bytes, b: Bytes) -> Bytes {
+    match (a, b) {
+        (Bytes::Known(x), Bytes::Known(y)) if x != 0 && y != 0 && x != y => {
+            Bytes::Partial(x.max(y))
+        }
+        (Bytes::Known(x), Bytes::Known(y)) => Bytes::Known(x.max(y)),
+        (Bytes::Unknown, Bytes::Unknown) => Bytes::Unknown,
+        (Bytes::Unknown, Bytes::Known(0)) | (Bytes::Known(0), Bytes::Unknown) => Bytes::Unknown,
+        (Bytes::Unknown, Bytes::Known(x) | Bytes::Partial(x))
+        | (Bytes::Known(x) | Bytes::Partial(x), Bytes::Unknown) => Bytes::Partial(x),
+        (Bytes::Partial(x), Bytes::Known(y) | Bytes::Partial(y))
+        | (Bytes::Known(x), Bytes::Partial(y)) => Bytes::Partial(x.max(y)),
+    }
+}
+fn merge_sizes(a: ByteSizes, b: ByteSizes) -> ByteSizes {
+    ByteSizes {
+        apparent: merge_charge(a.apparent, b.apparent),
+        allocated: merge_charge(a.allocated, b.allocated),
+    }
+}
+fn other(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+async fn request<T, E: std::fmt::Display>(
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> io::Result<T> {
+    if *cancel.borrow() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => Err(io::ErrorKind::Interrupted.into()),
+        result = operation => result.map_err(other),
+    }
+}
+
+async fn resolve_scope(
+    client: &Client,
+    directory: &Path,
+    scope: IndexedScopeMarks,
+    revision: crate::index::Revision,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> io::Result<(Option<IndexedScopeMarks>, u64)> {
+    let session = client
+        .selection_start(&SelectionStart {
+            root: scope.root.path.clone(),
+            root_identity: scope.root.object,
+            watermark: revision,
+        })
+        .await
+        .map_err(other)?;
+    let result: io::Result<(Option<IndexedScopeMarks>, u64)> = async {
+        let mut offset = 0;
+        loop {
+            let page = scope.marks.page(offset, 128)?;
+            if page.is_empty() {
+                break;
+            }
+            let reply = request(
+                cancel,
+                client.selection_append(&SelectionAppend {
+                    session: session.session.clone(),
+                    offset,
+                    marks: page.clone(),
+                }),
+            )
+            .await?;
+            offset += page.len() as u64;
+            if reply.next != offset {
+                return Err(other("inconsistent selection append"));
+            }
+        }
+        let mut finish = 0;
+        let summary = loop {
+            let page = request(
+                cancel,
+                client.selection_finish_page(&SelectionPageRequest {
+                    session: session.session.clone(),
+                    offset: finish,
+                    limit: 128,
+                }),
+            )
+            .await?;
+            if page.watermark != revision {
+                return Err(other("selection watermark changed"));
+            }
+            match (page.next, page.result) {
+                (None, Some(summary)) => break summary,
+                (Some(next), None) if next > finish && next <= scope.marks.len() => finish = next,
+                _ => return Err(other("invalid selection finish")),
+            }
+        };
+        if summary.watermark != revision || summary.marks != scope.marks.len() {
+            return Err(other("inconsistent selection summary"));
+        }
+        if summary.unresolved == 0 {
+            return Ok((Some(scope), 0));
+        }
+        let mut valid = IndexedMarks::new(directory, &scope.root.path, revision)?;
+        let mut cursor = 0;
+        loop {
+            let page = request(
+                cancel,
+                client.selection_page(&SelectionPageRequest {
+                    session: session.session.clone(),
+                    offset: cursor,
+                    limit: 1,
+                }),
+            )
+            .await?;
+            if page.watermark != revision || page.members.len() != 1 {
+                return Err(other("invalid resolved selection page"));
+            }
+            for member in page.members {
+                if member.indexed.is_some() {
+                    valid.append(&scope.root.path, revision, &[member.mark])?;
+                }
+            }
+            match page.next {
+                Some(next) if next == cursor + 1 && next < scope.marks.len() => cursor = next,
+                None if cursor + 1 == scope.marks.len() => break,
+                _ => return Err(other("invalid resolved selection cursor")),
+            }
+        }
+        if valid.len() + summary.unresolved != scope.marks.len() {
+            return Err(other("inconsistent unresolved selection"));
+        }
+        Ok((
+            (!valid.is_empty()).then_some(IndexedScopeMarks {
+                root: scope.root,
+                marks: valid,
+            }),
+            summary.unresolved,
+        ))
+    }
+    .await;
+    let close = client.selection_close(&session).await.map_err(other);
+    match (result, close) {
+        (Ok(result), Ok(_)) => Ok(result),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(close)) => Err(other(format!("{error}; selection close: {close}"))),
+    }
+}
+
+/// Input stores are frozen at one watermark; cancellation is cooperative and
+/// every opened remote stage is closed before this future returns.
+pub(super) async fn summarize(
+    client: &Client,
+    directory: &Path,
+    scopes: Vec<IndexedScopeMarks>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> io::Result<SelectionResult> {
+    let revision = scopes
+        .first()
+        .ok_or_else(|| other("no marked scopes"))?
+        .marks
+        .watermark();
+    if scopes.len() > 16
+        || scopes.iter().any(|scope| {
+            scope.marks.watermark() != revision
+                || scope.marks.root() != scope.root.path
+                || scope.marks.is_empty()
+        })
+    {
+        return Err(other("invalid or excessive selection scopes"));
+    }
+    let mut counts = [0u64; 3];
+    for scope in &scopes {
+        let mut offset = 0;
+        loop {
+            if *cancel.borrow() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let page = scope.marks.page(offset, 128)?;
+            if page.is_empty() {
+                break;
+            }
+            for mark in &page {
+                let index = match mark.kind {
+                    EntryKind::File => 0,
+                    EntryKind::Directory => 1,
+                    _ => 2,
+                };
+                counts[index] = counts[index]
+                    .checked_add(1)
+                    .ok_or_else(|| other("too many marks"))?;
+            }
+            offset += page.len() as u64;
+        }
+    }
+    let total = counts
+        .iter()
+        .try_fold(0u64, |sum, count| sum.checked_add(*count))
+        .ok_or_else(|| other("too many marks"))?;
+    if total > crate::tui::paged_projection::MAX_TRACKED as u64 {
+        return Err(other("too many marks"));
+    }
+    let mut resolved = Vec::new();
+    let mut unresolved = 0u64;
+    for scope in scopes {
+        let (scope, missing) = resolve_scope(client, directory, scope, revision, cancel).await?;
+        unresolved = unresolved
+            .checked_add(missing)
+            .ok_or_else(|| other("too many unresolved marks"))?;
+        if let Some(scope) = scope {
+            resolved.push(scope);
+        }
+    }
+    if resolved.is_empty() {
+        return Ok(SelectionResult {
+            watermark: revision,
+            marks: total,
+            files: counts[0],
+            directories: counts[1],
+            other: counts[2],
+            unresolved,
+            sizes: ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            },
+            identities_resolved: false,
+        });
+    }
+    let scopes = normalize_indexed_scopes(directory, client, resolved, cancel)
+        .await
+        .map_err(other)?;
+    let file = tempfile::Builder::new()
+        .prefix("zdirstat-summary-")
+        .suffix(".sqlite")
+        .tempfile_in(directory)?
+        .into_temp_path();
+    let db = Connection::open(&file).map_err(other)?;
+    db.execute_batch("CREATE TABLE objects (id BLOB PRIMARY KEY, sizes BLOB NOT NULL)")
+        .map_err(other)?;
+    let mut partial_apparent = false;
+    let mut partial_allocated = false;
+    let mut unknown_apparent = false;
+    let mut unknown_allocated = false;
+    let mut known_apparent = false;
+    let mut known_allocated = false;
+    for scope in scopes {
+        if *cancel.borrow() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let session = client
+            .selection_start(&SelectionStart {
+                root: scope.root.path.clone(),
+                root_identity: scope.root.object,
+                watermark: revision,
+            })
+            .await
+            .map_err(other)?;
+        let result: io::Result<()> = async {
+            let mut offset = 0;
+            loop {
+                if *cancel.borrow() { return Err(io::ErrorKind::Interrupted.into()); }
+                let page = scope.marks.page(offset, 128)?;
+                if page.is_empty() { break; }
+                let next = request(cancel, client.selection_append(&SelectionAppend { session: session.session.clone(), offset, marks: page.clone() })).await?;
+                offset += page.len() as u64;
+                if next.next != offset { return Err(other("inconsistent selection append")); }
+            }
+            let mut finish = 0;
+            let summary = loop {
+                if *cancel.borrow() { return Err(io::ErrorKind::Interrupted.into()); }
+                let page = request(cancel, client.selection_finish_page(&SelectionPageRequest { session: session.session.clone(), offset: finish, limit: 128 })).await?;
+                if page.watermark != revision { return Err(other("selection watermark changed")); }
+                match (page.next, page.result) { (None, Some(result)) => break result, (Some(next), None) if next > finish && next <= scope.marks.len() => finish = next, _ => return Err(other("invalid selection finish")) }
+            };
+            if summary.watermark != revision || summary.marks != scope.marks.len() || !summary.identities_resolved { return Err(other("selection identities are unresolved or inconsistent")); }
+            partial_apparent |= matches!(summary.sizes.apparent, Bytes::Partial(_));
+            partial_allocated |= matches!(summary.sizes.allocated, Bytes::Partial(_));
+            unknown_apparent |= matches!(summary.sizes.apparent, Bytes::Unknown);
+            unknown_allocated |= matches!(summary.sizes.allocated, Bytes::Unknown);
+            known_apparent |= !matches!(summary.sizes.apparent, Bytes::Unknown);
+            known_allocated |= !matches!(summary.sizes.allocated, Bytes::Unknown);
+            let mut after = None;
+            loop {
+                if *cancel.borrow() { return Err(io::ErrorKind::Interrupted.into()); }
+                let page = request(cancel, client.selection_summary_inventory(&SelectionInventoryRequest { session: session.session.clone(), after, limit: 128 })).await?;
+                if page.watermark != revision { return Err(other("inventory watermark changed")); }
+                for item in page.entries {
+                    let entry = item.indexed.entry;
+                    if entry.kind != EntryKind::File { continue; }
+                    let mut key = Vec::new();
+                    if let Some(object) = entry.object {
+                        key.push(1);
+                        key.extend(bincode::serialize(&object).map_err(other)?);
+                    } else {
+                        key.push(0);
+                        key.extend(crate::index::NativePath::new(&entry.path).0);
+                    }
+                    let previous: Option<Vec<u8>> = db.query_row("SELECT sizes FROM objects WHERE id=?1", [&key], |row| row.get(0)).optional().map_err(other)?;
+                    let mut sizes = entry.subtree_bytes;
+                    if entry.stale || entry.coverage != crate::snapshot::Coverage::Complete { sizes = crate::accounting::incomplete(sizes); }
+                    if let Some(previous) = previous { sizes = merge_sizes(bincode::deserialize(&previous).map_err(other)?, sizes); }
+                    let encoded = bincode::serialize(&sizes).map_err(other)?;
+                    db.execute("INSERT INTO objects(id,sizes) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET sizes=excluded.sizes", params![key,encoded]).map_err(other)?;
+                }
+                match (page.next, page.complete) { (None,true) => break, (Some(next),false) if after.is_none_or(|previous| next > previous) => after=Some(next), _ => return Err(other("invalid inventory cursor")) }
+            }
+            Ok(())
+        }.await;
+        let close = client.selection_close(&session).await.map_err(other);
+        match (result, close) {
+            (Err(error), Err(close)) => {
+                return Err(other(format!("{error}; selection close: {close}")));
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+            (Ok(()), Ok(_)) => {}
+        }
+    }
+    let mut statement = db.prepare("SELECT sizes FROM objects").map_err(other)?;
+    let mut rows = statement.query([]).map_err(other)?;
+    let mut totals = ByteSizes {
+        apparent: Bytes::Known(0),
+        allocated: Bytes::Known(0),
+    };
+    while let Some(row) = rows.next().map_err(other)? {
+        if *cancel.borrow() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let encoded: Vec<u8> = row.get(0).map_err(other)?;
+        let sizes: ByteSizes = bincode::deserialize(&encoded).map_err(other)?;
+        totals.apparent = crate::accounting::sum(totals.apparent, sizes.apparent);
+        totals.allocated = crate::accounting::sum(totals.allocated, sizes.allocated);
+    }
+    if unknown_apparent {
+        totals.apparent = if known_apparent {
+            crate::accounting::sum(totals.apparent, Bytes::Unknown)
+        } else {
+            Bytes::Unknown
+        };
+    }
+    if unknown_allocated {
+        totals.allocated = if known_allocated {
+            crate::accounting::sum(totals.allocated, Bytes::Unknown)
+        } else {
+            Bytes::Unknown
+        };
+    }
+    if unresolved > 0 {
+        totals = crate::accounting::incomplete(totals);
+    }
+    if partial_apparent && let Bytes::Known(n) = totals.apparent {
+        totals.apparent = Bytes::Partial(n);
+    }
+    if partial_allocated && let Bytes::Known(n) = totals.allocated {
+        totals.allocated = Bytes::Partial(n);
+    }
+    Ok(SelectionResult {
+        watermark: revision,
+        marks: total,
+        files: counts[0],
+        directories: counts[1],
+        other: counts[2],
+        unresolved,
+        sizes: totals,
+        identities_resolved: unresolved == 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::{Api, ListenerConfig, Refresh, RefreshReply},
+        cleanup::IndexedMarks,
+        index::{Index, selection::SelectionMark},
+    };
+    use std::{fs, ops::ControlFlow, path::PathBuf, sync::Arc};
+    struct Fresh(Vec<PathBuf>);
+    impl Refresh for Fresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            self.0.clone()
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+    #[test]
+    fn charged_alias_merge_preserves_unknown_and_detects_disagreement() {
+        assert_eq!(
+            merge_charge(Bytes::Known(0), Bytes::Known(10)),
+            Bytes::Known(10)
+        );
+        assert_eq!(
+            merge_charge(Bytes::Known(10), Bytes::Known(10)),
+            Bytes::Known(10)
+        );
+        assert_eq!(
+            merge_charge(Bytes::Known(10), Bytes::Known(12)),
+            Bytes::Partial(12)
+        );
+        assert_eq!(
+            merge_charge(Bytes::Unknown, Bytes::Known(0)),
+            Bytes::Unknown
+        );
+        assert_eq!(
+            merge_charge(Bytes::Unknown, Bytes::Known(10)),
+            Bytes::Partial(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_request_stops_on_cancellation() {
+        let (stop, mut cancel) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            request(&mut cancel, std::future::pending::<Result<(), io::Error>>()).await
+        });
+        stop.send_replace(true);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[tokio::test]
+    async fn union_deduplicates_nested_roots_and_cross_root_hardlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let nested = a.join("nested");
+        let b = temp.path().join("b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(nested.join("file"), b"0123456789").unwrap();
+        fs::hard_link(nested.join("file"), b.join("alias")).unwrap();
+        // This earlier alias is charged within root A but is outside the selected directory.
+        fs::hard_link(nested.join("file"), a.join("aaa")).unwrap();
+        let a = fs::canonicalize(a).unwrap();
+        let nested = fs::canonicalize(nested).unwrap();
+        let b = fs::canonicalize(b).unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = [&a, &nested, &b]
+            .into_iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let mut scopes = Vec::new();
+        for (root, path) in [
+            (&a, nested.clone()),
+            (&nested, nested.join("file")),
+            (&b, b.join("alias")),
+        ] {
+            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+            let entry = read.by_path(root, &path).unwrap().unwrap().entry;
+            let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
+            marks
+                .append(
+                    root,
+                    revision,
+                    &[SelectionMark {
+                        path: entry.path,
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                )
+                .unwrap();
+            scopes.push(IndexedScopeMarks {
+                root: root_entry,
+                marks,
+            });
+        }
+        let root_entry = read.by_path(&a, &a).unwrap().unwrap().entry;
+        let selected_entry = read.by_path(&a, &nested).unwrap().unwrap().entry;
+        let mut alias_marks = IndexedMarks::new(temp.path(), &a, revision).unwrap();
+        alias_marks
+            .append(
+                &a,
+                revision,
+                &[SelectionMark {
+                    path: selected_entry.path.clone(),
+                    object: selected_entry.object,
+                    kind: selected_entry.kind,
+                    created: selected_entry.created_at,
+                }],
+            )
+            .unwrap();
+        let alias_scope = IndexedScopeMarks {
+            root: root_entry.clone(),
+            marks: alias_marks,
+        };
+        let mut mixed_marks = IndexedMarks::new(temp.path(), &a, revision).unwrap();
+        mixed_marks
+            .append(
+                &a,
+                revision,
+                &[
+                    SelectionMark {
+                        path: selected_entry.path.clone(),
+                        object: selected_entry.object,
+                        kind: selected_entry.kind,
+                        created: selected_entry.created_at,
+                    },
+                    SelectionMark {
+                        path: a.join("missing"),
+                        object: root_entry.object,
+                        kind: EntryKind::File,
+                        created: None,
+                    },
+                ],
+            )
+            .unwrap();
+        let mixed_scope = IndexedScopeMarks {
+            root: root_entry.clone(),
+            marks: mixed_marks,
+        };
+        let mut missing_marks = IndexedMarks::new(temp.path(), &a, revision).unwrap();
+        missing_marks
+            .append(
+                &a,
+                revision,
+                &[SelectionMark {
+                    path: a.join("missing"),
+                    object: root_entry.object,
+                    kind: EntryKind::File,
+                    created: None,
+                }],
+            )
+            .unwrap();
+        let missing_scope = IndexedScopeMarks {
+            root: root_entry.clone(),
+            marks: missing_marks,
+        };
+        drop(read);
+        let api = Api::new(index, Arc::new(Fresh(vec![a.clone(), nested, b]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let (_send, mut cancel) = tokio::sync::watch::channel(false);
+        let result = summarize(&client, temp.path(), scopes, &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!((result.marks, result.files, result.directories), (3, 2, 1));
+        assert_eq!(result.sizes.apparent, Bytes::Known(10));
+        assert!(matches!(result.sizes.allocated, Bytes::Known(_)));
+        let single = summarize(&client, temp.path(), vec![alias_scope], &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            single.sizes.apparent,
+            Bytes::Known(0),
+            "the charged alias lies outside the selected directory"
+        );
+        let mixed = summarize(&client, temp.path(), vec![mixed_scope], &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!((mixed.marks, mixed.unresolved), (2, 1));
+        assert!(!mixed.identities_resolved);
+        assert_eq!(mixed.sizes.apparent, Bytes::Partial(0));
+        let missing = summarize(&client, temp.path(), vec![missing_scope], &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!((missing.marks, missing.unresolved), (1, 1));
+        assert_eq!(missing.sizes.apparent, Bytes::Unknown);
+        // Summary traversal cannot be switched into cleanup inventory on the
+        // same server-side session, even for the same cursor.
+        let session = client
+            .selection_start(&SelectionStart {
+                root: a,
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 0,
+                marks: vec![SelectionMark {
+                    path: selected_entry.path,
+                    object: selected_entry.object,
+                    kind: selected_entry.kind,
+                    created: selected_entry.created_at,
+                }],
+            })
+            .await
+            .unwrap();
+        client
+            .selection_finish_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset: 0,
+                limit: 128,
+            })
+            .await
+            .unwrap();
+        let request = SelectionInventoryRequest {
+            session: session.session.clone(),
+            after: None,
+            limit: 128,
+        };
+        client.selection_summary_inventory(&request).await.unwrap();
+        assert!(client.selection_inventory(&request).await.is_err());
+        client.selection_close(&session).await.unwrap();
+        server.abort();
+    }
+}
