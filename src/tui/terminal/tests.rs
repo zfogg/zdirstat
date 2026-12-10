@@ -2308,21 +2308,21 @@ mod paged_host_races {
 
     fn wait_summary_barrier<T>(
         receiver: &mpsc::Receiver<T>,
-        observations: &mpsc::Receiver<LoopObservation>,
+        observations: &std::sync::Mutex<Option<LoopObservation>>,
         label: &str,
     ) -> T {
         let deadline = Instant::now() + Duration::from_secs(25);
-        let mut last = None;
         loop {
+            let last = observations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
             match receiver.try_recv() {
                 Ok(value) => return value,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     panic!("{label}: channel disconnected; last {last:?}")
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
-            }
-            while let Ok(state) = observations.try_recv() {
-                last = Some(state);
             }
             assert!(Instant::now() < deadline, "{label}: timeout; last {last:?}");
             std::thread::sleep(Duration::from_millis(5));
@@ -2446,6 +2446,8 @@ mod paged_host_races {
         let handoff = (injection == 1 || injection == 2).then_some((handoff_entered, release_wait));
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
+        let observer_last = Arc::new(std::sync::Mutex::new(None));
+        let ui_observer_last = Arc::clone(&observer_last);
         let (finished, done) = std::sync::mpsc::channel();
         let (execution_entered, execution_wait) = std::sync::mpsc::sync_channel(1);
         let (execution_release, execution_continue) = std::sync::mpsc::sync_channel(1);
@@ -2586,6 +2588,7 @@ mod paged_host_races {
                 before_summary_install: before_summary,
                 after_summary_install: after_summary,
                 observer: Some(observations),
+                observer_last: ui_observer_last,
                 ..Workspace::default()
             };
             let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
@@ -2809,7 +2812,7 @@ mod paged_host_races {
         });
         if injection == 14 {
             let job_rejected =
-                wait_summary_barrier(&stage_wait, &output, "summary did not open a stage");
+                wait_summary_barrier(&stage_wait, &observer_last, "summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Delete, KeyModifiers::NONE))
@@ -2862,7 +2865,7 @@ mod paged_host_races {
         }
         if injection == 13 {
             let job_rejected =
-                wait_summary_barrier(&stage_wait, &output, "summary did not open a stage");
+                wait_summary_barrier(&stage_wait, &observer_last, "summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Char('['), KeyModifiers::NONE))
