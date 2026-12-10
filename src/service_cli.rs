@@ -138,7 +138,11 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         .suffix(if cfg!(windows) { ".ps1" } else { ".sh" })
         .tempfile()?;
     #[cfg(windows)]
-    let source = include_str!("../scripts/service.ps1");
+    let source = concat!(
+        include_str!("../service/windows/permissions.ps1"),
+        "\n",
+        include_str!("../service/windows/service.ps1"),
+    );
     #[cfg(not(windows))]
     let source = include_str!("../scripts/service.sh");
     script.write_all(source.as_bytes())?;
