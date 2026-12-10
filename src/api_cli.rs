@@ -4,6 +4,7 @@ use std::{
     fs, io,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -17,10 +18,11 @@ use zeroize::Zeroizing;
 
 use zdirstat::{
     api::{
-        self, Api, Client, ClientOverrides, Foreground, ListenerConfig, RefreshPhase, RefreshReply,
+        self, Api, Client, ClientOverrides, ListenerConfig, RefreshPhase, RefreshReply,
         StreamEvent, TlsFiles, TlsPassword, WriterLease,
     },
     config::Config,
+    daemon::{RefreshHandle, Runtime as WatchRuntime, Settings as WatchSettings},
     index::{Index, Revision},
     snapshot::Snapshot,
     tui::FrameError,
@@ -33,6 +35,7 @@ const FIRST_SCAN_IDLE: Duration = Duration::from_secs(60);
 pub(super) fn command() -> Command {
     Command::new("server")
         .about("Serve committed index snapshots and updates in the foreground")
+        .arg(crate::ntfs_flag(true))
         .args([
             Arg::new("address")
                 .long("address")
@@ -174,22 +177,53 @@ pub(super) fn server(
     let _lease = WriterLease::acquire(&data_dir)
         .map_err(|error| format!("open writer data directory {data_dir:?}: {error}"))?;
     let index = Index::open(data_dir.join("index.sqlite3"))?;
-    let (foreground, worker) = Foreground::new(roots);
-    let api = Api::new(index.clone(), foreground.clone())?;
+    let refresh = RefreshHandle::new_on_demand(roots.clone())?;
+    let api = Api::new(
+        index.clone(),
+        Arc::new(crate::daemon_cli::ManagedRefresh(refresh.clone())),
+    )?;
+    let settings = WatchSettings {
+        roots,
+        ntfs_mft: matches
+            .get_one::<String>("scan-method")
+            .is_some_and(|v| v == "mft"),
+        state_directory: Some(dunce::canonicalize(&data_dir)?),
+        ..WatchSettings::default()
+    };
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
-        let worker = thread::Builder::new()
-            .name("zdirstat-refresh".into())
-            .spawn(move || worker.run(index, api))?;
+        let commit_api = api.clone();
+        let progress_api = api.clone();
+        let worker = WatchRuntime::start(
+            index,
+            settings,
+            refresh,
+            move |commits| Ok(commit_api.publish(commits)?),
+            move |progress| {
+                let phase = if progress.committing {
+                    RefreshPhase::Committing
+                } else if progress.active {
+                    RefreshPhase::Scanning
+                } else if progress.error.is_some() {
+                    RefreshPhase::Failed
+                } else {
+                    RefreshPhase::Complete
+                };
+                progress_api.progress(api::Progress {
+                    root: progress.root,
+                    phase,
+                    observed: progress.observed,
+                    issues: progress.issues,
+                    message: progress.error,
+                });
+            },
+        )?;
         for address in bound.addresses() {
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
-        foreground.stop();
-        worker
-            .join()
-            .map_err(|_| "foreground refresh worker panicked")?;
+        drop(worker);
         Ok(result?)
     })
 }

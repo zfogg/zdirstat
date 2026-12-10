@@ -21,6 +21,7 @@ installs preserve that config. The default configuration has no scan roots.
 roots = ["/absolute/path/to/scan"]
 reconcile_seconds = 900
 observations_per_second = 1000
+# ntfs_mft = true
 
 [api]
 port = 8118
@@ -40,6 +41,12 @@ such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
 accounting and revision. An unavailable root with an existing snapshot retains
 its last-known entries. Configuration, index state, and service identity are
 specific to the selected scope and instance.
+
+`ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
+also be overridden with `zdirstat daemon --scan-method walk|mft` or
+`zdirstat server --scan-method walk|mft`. The foreground server starts
+watching its roots and performs its first scan when a client requests one.
+On restart it reconciles any previously indexed roots to catch offline changes.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
@@ -146,11 +153,15 @@ policy. The script leaves sudo settings to the user.
 
 ## Resource and freshness behavior
 
-A coordinator collects native watcher hints into bounded queues and
+A coordinator collects watcher hints into bounded queues and
 coalesces them for 200 ms. A changed branch on one root can refresh while
 a full reconciliation is in progress on another. Events on the same root
-wait for its active traversal to finish. An existing file with the same filesystem object can refresh
-without scanning its siblings. Move notifications reconcile both affected
+wait for its active traversal to finish. File additions, changes and deletions
+can refresh without scanning siblings when their indexed ancestry is stable.
+On Windows, a readable NTFS volume with an active USN journal uses the journal;
+other volumes and unelevated processes use the native watcher. A journal gap,
+unresolvable event, or queue overflow schedules reconciliation.
+Move notifications reconcile both affected
 branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
 reconciliation. A full pass after startup catches offline changes. A
