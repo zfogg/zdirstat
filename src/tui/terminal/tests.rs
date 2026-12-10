@@ -1694,6 +1694,10 @@ mod paged_host_races {
                                     .unwrap();
                             }
                         };
+                        #[allow(
+                            deprecated,
+                            reason = "Use the shared ring provider in this test fixture"
+                        )]
                         let _ = rustls::crypto::ring::default_provider().install_default();
                         match reqwest::Client::new()
                             .request(method, format!("{base}{path}"))
