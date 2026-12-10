@@ -140,7 +140,10 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
         "Root {}",
         display_path(&nested, app.options.glyphs)
     )));
-    assert_eq!(rendering[1].trim_end(), "> next");
+    assert_eq!(
+        rendering[1].trim_end(),
+        format!("> {}", display_path(&child, app.options.glyphs))
+    );
     assert!(!rendering[2].contains("middle"));
     let updated = scanner
         .scan(&root, Some(&source), |_| ControlFlow::Continue(()))
