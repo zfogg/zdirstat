@@ -1733,9 +1733,7 @@ async fn refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    if !api.inner.refresh.roots().contains(&root) {
-        return Err(Failure::RefreshScope);
-    }
+    let root = matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
     let reply = request_refresh(&api, root);
     let code = match reply {
         RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,

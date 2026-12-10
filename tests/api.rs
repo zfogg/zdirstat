@@ -377,12 +377,11 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     for number in 0..250 {
         fs::write(root.join(format!("file-{number:04}")), b"test").unwrap();
     }
-    let root = dunce::canonicalize(root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
             .args([
                 "server",
-                "--index",
                 "--scan-method",
                 "walk",
                 "--port",
@@ -395,6 +394,7 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     );
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+    client.refresh(&root).await.unwrap();
     let mut frames = Vec::new();
     let revision = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
