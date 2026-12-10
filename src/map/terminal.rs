@@ -403,7 +403,7 @@ impl TerminalText {
                     escape_label(name, self.glyphs)
                 }),
                 TileId::Group(_) if readable_sizes => format!("Other ({})", tile.members.len()),
-                TileId::Group(_) => "Other items".to_owned(),
+                TileId::Group(_) => format!("Other items ({})", tile.members.len()),
             };
             let size = if readable_sizes {
                 crate::display::bytes(tile.weight)

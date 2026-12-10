@@ -178,7 +178,7 @@ fn shared_edges_and_grouping_hold_around_the_footprint_at_both_aspects() {
     let snapshot = adjacent_seed();
     for ratio in [1, 2] {
         let metrics = TerminalMetrics::from_viewport(40, 20, Some((400, 200 * ratio)));
-        for (columns, rows, grouped) in [(8, 2, true), (9, 2, false), (9, 5, false)] {
+        for (columns, rows) in [(8, 2), (9, 2), (9, 5)] {
             let layout = terminal_map(&snapshot, columns, rows, metrics);
             let frame = TerminalFrame::quantize(
                 &layout,
@@ -187,7 +187,7 @@ fn shared_edges_and_grouping_hold_around_the_footprint_at_both_aspects() {
             );
             let tiles = &layout.tiles[1..];
             assert_eq!(tiles.len(), 2);
-            assert_eq!(matches!(tiles[1].id, TileId::Group(_)), grouped);
+            assert_eq!(tiles[1].id, TileId::Entry(seed::OLD));
             let area =
                 |rectangle: LayoutRect| rectangle.width() * rectangle.height() / f64::from(ratio);
             assert_eq!(
@@ -746,5 +746,192 @@ fn invalid_utf8_preserves_each_filename_byte() {
     let name = OsStr::from_bytes(b"bad-\xc3\x28\xff");
     for glyphs in [Glyphs::Ascii, Glyphs::Utf8] {
         assert_eq!(escape_label(name, glyphs), "bad-\\xc3(\\xff");
+    }
+}
+
+#[test]
+fn single_remainder_keeps_its_entry_identity() {
+    let snapshot = adjacent_seed();
+    for (width, height) in [(8, 2), (9, 2), (80, 24)] {
+        let layout = terminal_map(&snapshot, width, height, TerminalMetrics::default());
+        assert!(
+            layout
+                .tiles
+                .iter()
+                .any(|tile| tile.id == TileId::Entry(seed::OLD))
+        );
+        assert!(
+            !layout
+                .tiles
+                .iter()
+                .any(|tile| matches!(tile.id, TileId::Group(_)))
+        );
+    }
+}
+
+#[test]
+fn deterministic_fuzz_renders_thousands_of_weighted_maps() {
+    let base = adjacent_seed();
+    let mut random = 0x71b9_4a2du64;
+    for case in 0..3000 {
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        let count = 2 + (next() % 30) as usize;
+        let mut entries = Vec::new();
+        let mut sum = 0;
+        for i in 0..count {
+            let mut file = base.entry(seed::RECENT).unwrap().clone();
+            let weight = 1 + next() % 10_000;
+            sum += weight;
+            file.id = EntryId(1000 + i as u64);
+            file.path = base.root().path.join(format!("file-{i}"));
+            file.subtree_bytes = ByteSizes {
+                apparent: Bytes::Known(weight),
+                allocated: Bytes::Known(weight),
+            };
+            file.observed_bytes = file.subtree_bytes;
+            entries.push(file);
+        }
+        let mut root = base.root().clone();
+        root.subtree_bytes = ByteSizes {
+            apparent: Bytes::Known(sum),
+            allocated: Bytes::Known(sum),
+        };
+        root.descendants = Counts {
+            files: count as u64,
+            directories: 0,
+        };
+        entries.insert(0, root);
+        let snapshot = Snapshot::new(
+            base.root().id,
+            entries,
+            base.times(),
+            base.attribution(),
+            Vec::new(),
+        )
+        .unwrap();
+        let width = 4 + (next() % 117) as u16;
+        let height = 2 + (next() % 39) as u16;
+        let metrics = TerminalMetrics::from_cell_aspect(if case % 2 == 0 { 1.0 } else { 2.0 });
+        let layout = terminal_map(&snapshot, width, height, metrics);
+        let frame =
+            TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip(width, height)));
+        let text = TerminalText {
+            glyphs: if case % 2 == 0 {
+                Glyphs::Ascii
+            } else {
+                Glyphs::Utf8
+            },
+        };
+        let rendered = text.render(
+            &snapshot,
+            &layout,
+            &frame,
+            clip(width, height),
+            ByteMetric::Allocated,
+        );
+        assert!(!rendered.is_empty(), "case {case}");
+        let accounted: u64 = layout
+            .tiles
+            .iter()
+            .skip(1)
+            .map(|tile| match tile.weight {
+                Bytes::Known(n) => n,
+                _ => panic!("case {case}"),
+            })
+            .sum();
+        assert_eq!(accounted, sum, "case {case}");
+    }
+}
+
+#[test]
+fn dominant_remainders_keep_nested_directory_named_and_openable() {
+    let base = seed::snapshot(Path::new("root"));
+    for small_count in [100u64, 200] {
+        let total = 100 + small_count * 30;
+        let sizes = ByteSizes {
+            apparent: Bytes::Known(total),
+            allocated: Bytes::Known(total),
+        };
+        let mut root = base.root().clone();
+        root.subtree_bytes = sizes;
+        let mut directory = base.entry(seed::DOCS).unwrap().clone();
+        directory.subtree_bytes = sizes;
+        directory.descendants = Counts {
+            files: small_count + 1,
+            directories: 0,
+        };
+        root.descendants = Counts {
+            files: small_count + 1,
+            directories: 1,
+        };
+        let mut entries = vec![root, directory.clone()];
+        for i in 0..=small_count {
+            let mut entry = base.entry(seed::RECENT).unwrap().clone();
+            entry.id = EntryId(1000 + i);
+            entry.path = directory.path.join(format!("file-{i}"));
+            let weight = if i == 0 { 100 } else { 30 };
+            entry.subtree_bytes = ByteSizes {
+                apparent: Bytes::Known(weight),
+                allocated: Bytes::Known(weight),
+            };
+            entry.observed_bytes = entry.subtree_bytes;
+            entries.push(entry);
+        }
+        let snapshot = Snapshot::new(
+            seed::ROOT,
+            entries,
+            base.times(),
+            base.attribution(),
+            Vec::new(),
+        )
+        .unwrap();
+        let metrics = TerminalMetrics::default();
+        let layout = terminal_map(&snapshot, 40, 12, metrics);
+        assert!(
+            layout
+                .tiles
+                .iter()
+                .any(|tile| tile.id == TileId::Entry(seed::DOCS))
+        );
+        assert!(
+            !layout
+                .tiles
+                .iter()
+                .any(|tile| matches!(tile.id, TileId::Group(group) if group.parent == seed::DOCS))
+        );
+        let opened = metrics
+            .treemap()
+            .layout(
+                &snapshot,
+                LayoutRequest {
+                    root: seed::DOCS,
+                    metric: ByteMetric::Allocated,
+                    bounds: metrics.bounds(40, 12),
+                },
+            )
+            .unwrap();
+        let group = opened
+            .tiles
+            .iter()
+            .find(|tile| matches!(tile.id, TileId::Group(_)))
+            .unwrap();
+        assert!(group.members.len() > 1);
+        let frame = TerminalFrame::quantize(&opened, metrics, TerminalViewport::new(clip(40, 12)));
+        let rendered = TerminalText {
+            glyphs: Glyphs::Ascii,
+        }
+        .render(
+            &snapshot,
+            &opened,
+            &frame,
+            clip(40, 12),
+            ByteMetric::Allocated,
+        );
+        assert!(rendered.contains("Other items ("), "{rendered}");
     }
 }
