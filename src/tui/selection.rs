@@ -137,7 +137,12 @@ impl SelectionSummary {
             String::new()
         };
         let groups = if self.type_groups > 0 {
-            format!(" | {} file types", self.type_groups)
+            let label = if self.type_groups == 1 {
+                "file type"
+            } else {
+                "file types"
+            };
+            format!(" | {} {label}", self.type_groups)
         } else {
             String::new()
         };

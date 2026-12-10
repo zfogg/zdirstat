@@ -1064,7 +1064,15 @@ mod paged_host_races {
                 && state.directory.as_ref() == Some(&root)
         });
         if mark_type != 0 {
-            wait(&|state| state.degraded && state.type_mark_revisions == vec![None]);
+            wait(&|state| {
+                state.degraded
+                    && state.type_mark_revisions == vec![None]
+                    && state
+                        .selection_counts
+                        .as_deref()
+                        .is_some_and(|counts| counts.contains("1 file type"))
+                    && state.selection_apparent.as_deref() == Some("Apparent unavailable")
+            });
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
             wait(&|state| state.unresolved_types_open);
             events
