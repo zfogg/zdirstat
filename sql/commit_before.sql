@@ -29,3 +29,10 @@ CREATE TEMP TABLE commit_subtree(
   entry INTEGER NOT NULL,
   PRIMARY KEY(root, entry)
 ) WITHOUT ROWID;
+CREATE TEMP TABLE commit_delta(
+  root BLOB NOT NULL,
+  kind INTEGER NOT NULL,
+  entry INTEGER NOT NULL,
+  data BLOB NOT NULL,
+  PRIMARY KEY(root, kind, entry)
+) WITHOUT ROWID;

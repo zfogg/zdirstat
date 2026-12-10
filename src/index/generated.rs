@@ -1154,6 +1154,203 @@ impl<'a> PageCommitSubtreeBuilder<'a, (&'a [u8], i64, i64)> {
         PageCommitSubtree { root, after, limit }
     }
 }
+pub struct InsertCommitDelta<'a> {
+    root: &'a [u8],
+    kind: i64,
+    entry: i64,
+    data: &'a [u8],
+}
+impl TypedQuery for InsertCommitDelta<'_> {
+    const NAME: &'static str = "InsertCommitDelta";
+    const SQL: &'static str =
+        r#"INSERT INTO commit_delta(root, kind, entry, data) VALUES (:root, :kind, :entry, :data)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":kind", &self.kind),
+            (":entry", &self.entry),
+            (":data", &self.data),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertCommitDelta<'_> {}
+impl<'a> InsertCommitDelta<'a> {
+    pub const fn builder() -> InsertCommitDeltaBuilder<'a, ((), (), (), ())> {
+        InsertCommitDeltaBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCommitDeltaBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Kind, Entry, Data> InsertCommitDeltaBuilder<'a, ((), Kind, Entry, Data)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> InsertCommitDeltaBuilder<'a, (&'a [u8], Kind, Entry, Data)> {
+        let ((), kind, entry, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Entry, Data> InsertCommitDeltaBuilder<'a, (Root, (), Entry, Data)> {
+    pub fn kind(self, kind: i64) -> InsertCommitDeltaBuilder<'a, (Root, i64, Entry, Data)> {
+        let (root, (), entry, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Data> InsertCommitDeltaBuilder<'a, (Root, Kind, (), Data)> {
+    pub fn entry(self, entry: i64) -> InsertCommitDeltaBuilder<'a, (Root, Kind, i64, Data)> {
+        let (root, kind, (), data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Entry> InsertCommitDeltaBuilder<'a, (Root, Kind, Entry, ())> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> InsertCommitDeltaBuilder<'a, (Root, Kind, Entry, &'a [u8])> {
+        let (root, kind, entry, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCommitDeltaBuilder<'a, (&'a [u8], i64, i64, &'a [u8])> {
+    pub fn build(self) -> InsertCommitDelta<'a> {
+        let (root, kind, entry, data) = self.fields;
+        InsertCommitDelta {
+            root,
+            kind,
+            entry,
+            data,
+        }
+    }
+}
+pub struct PageCommitDeltaRow {
+    pub entry: i64,
+    pub data: Vec<u8>,
+}
+impl PageCommitDeltaRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            entry: row.get(0)?,
+            data: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitDelta<'a> {
+    root: &'a [u8],
+    kind: i64,
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitDelta<'_> {
+    const NAME: &'static str = "PageCommitDelta";
+    const SQL: &'static str = r#"SELECT entry, data FROM commit_delta
+WHERE root = :root AND kind = :kind AND entry > :after
+ORDER BY entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":kind", &self.kind),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitDelta<'_> {
+    type Row = PageCommitDeltaRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitDeltaRow::from_row;
+}
+impl<'a> PageCommitDelta<'a> {
+    pub const fn builder() -> PageCommitDeltaBuilder<'a, ((), (), (), ())> {
+        PageCommitDeltaBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitDeltaBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Kind, After, Limit> PageCommitDeltaBuilder<'a, ((), Kind, After, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageCommitDeltaBuilder<'a, (&'a [u8], Kind, After, Limit)> {
+        let ((), kind, after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After, Limit> PageCommitDeltaBuilder<'a, (Root, (), After, Limit)> {
+    pub fn kind(self, kind: i64) -> PageCommitDeltaBuilder<'a, (Root, i64, After, Limit)> {
+        let (root, (), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Limit> PageCommitDeltaBuilder<'a, (Root, Kind, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitDeltaBuilder<'a, (Root, Kind, i64, Limit)> {
+        let (root, kind, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, After> PageCommitDeltaBuilder<'a, (Root, Kind, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitDeltaBuilder<'a, (Root, Kind, After, i64)> {
+        let (root, kind, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitDeltaBuilder<'a, (&'a [u8], i64, i64, i64)> {
+    pub fn build(self) -> PageCommitDelta<'a> {
+        let (root, kind, after, limit) = self.fields;
+        PageCommitDelta {
+            root,
+            kind,
+            after,
+            limit,
+        }
+    }
+}
 pub struct MigrationEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,

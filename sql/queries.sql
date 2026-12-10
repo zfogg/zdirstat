@@ -77,6 +77,14 @@ SELECT entry FROM commit_subtree
 WHERE root = :root AND entry > :after
 ORDER BY entry LIMIT :limit;
 
+-- name: InsertCommitDelta :exec
+INSERT INTO commit_delta(root, kind, entry, data) VALUES (:root, :kind, :entry, :data);
+
+-- name: PageCommitDelta :many
+SELECT entry, data FROM commit_delta
+WHERE root = :root AND kind = :kind AND entry > :after
+ORDER BY entry LIMIT :limit;
+
 -- name: MigrationEntries :many
 SELECT
   id,

@@ -619,6 +619,15 @@ pub(super) struct JournalRoot {
     pub subtree_scans: Vec<StoredSubtreeScan>,
 }
 
+pub(super) struct StagedJournalRoot {
+    pub root: NativePath,
+    pub upsert_count: usize,
+    pub removed_count: usize,
+    pub reference: Stamp,
+    pub scan: Option<Scan>,
+    pub subtree_scans: Vec<StoredSubtreeScan>,
+}
+
 #[derive(Deserialize)]
 struct JournalRootV1 {
     root: NativePath,

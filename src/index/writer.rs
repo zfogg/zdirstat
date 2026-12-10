@@ -517,7 +517,11 @@ fn commit_transaction<'a>(
             .build()
             .execute(&tx)?;
     }
-    super::replay::write(&tx, next, &journal)?;
+    super::replay::write_staged(&tx, next, &journal)?;
+    let journal = journal
+        .into_iter()
+        .map(|root| materialize_staged_root(&tx, root))
+        .collect::<Result<Vec<_>, Error>>()?;
     let result = commit_record(revision, journal)?;
     tx.commit()?;
     Ok((Some(result), rejected))
@@ -1235,9 +1239,9 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Option<JournalRoot>, Error> {
-        let mut upsert = Vec::new();
-        let mut removed = Vec::new();
+    fn finish(&mut self) -> Result<Option<StagedJournalRoot>, Error> {
+        let mut upsert_count = 0;
+        let mut removed_count = 0;
         let mut cursor = 0_i64;
         loop {
             let page = PageCommitEntries::builder()
@@ -1258,10 +1262,23 @@ impl<'a> Writer<'a> {
                 let before: Option<Record> = bincode::deserialize(&item.prior)?;
                 let after = by_id(self.db, &self.root, id)?;
                 if before != after {
-                    match after {
-                        Some(record) => upsert.push(record),
-                        None => removed.push(id),
-                    }
+                    let (kind, data) = match after {
+                        Some(record) => {
+                            upsert_count += 1;
+                            (1_i64, bincode::serialize(&record)?)
+                        }
+                        None => {
+                            removed_count += 1;
+                            (0_i64, Vec::new())
+                        }
+                    };
+                    InsertCommitDelta::builder()
+                        .root(&self.root.0)
+                        .kind(kind)
+                        .entry(item.entry)
+                        .data(&data)
+                        .build()
+                        .execute(self.db)?;
                 }
             }
         }
@@ -1279,17 +1296,17 @@ impl<'a> Writer<'a> {
                 subtree_scans.push(scan);
             }
         }
-        if upsert.is_empty()
-            && removed.is_empty()
+        if upsert_count == 0
+            && removed_count == 0
             && self.scan.is_none()
             && subtree_scans.is_empty()
         {
             return Ok(None);
         }
-        Ok(Some(JournalRoot {
+        Ok(Some(StagedJournalRoot {
             root: self.root.clone(),
-            upsert,
-            removed,
+            upsert_count,
+            removed_count,
             reference: self
                 .scan
                 .as_ref()
@@ -1300,6 +1317,51 @@ impl<'a> Writer<'a> {
             subtree_scans,
         }))
     }
+}
+
+fn materialize_staged_root(
+    connection: &Connection,
+    staged: StagedJournalRoot,
+) -> Result<JournalRoot, Error> {
+    let mut upsert = Vec::with_capacity(staged.upsert_count);
+    let mut removed = Vec::with_capacity(staged.removed_count);
+    for kind in [0_i64, 1_i64] {
+        let mut after = 0_i64;
+        loop {
+            let page = PageCommitDelta::builder()
+                .root(&staged.root.0)
+                .kind(kind)
+                .after(after)
+                .limit(512)
+                .build()
+                .map(connection, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                after = item.entry;
+                if kind == 0 {
+                    removed.push(EntryId(
+                        u64::try_from(item.entry)
+                            .map_err(|_| Error::Invalid("invalid removed entry ID"))?,
+                    ));
+                } else {
+                    upsert.push(bincode::deserialize(&item.data)?);
+                }
+            }
+        }
+    }
+    if upsert.len() != staged.upsert_count || removed.len() != staged.removed_count {
+        return Err(Error::Invalid("incomplete staged commit delta"));
+    }
+    Ok(JournalRoot {
+        root: staged.root,
+        upsert,
+        removed,
+        reference: staged.reference,
+        scan: staged.scan,
+        subtree_scans: staged.subtree_scans,
+    })
 }
 
 fn file_object(metadata: &Metadata) -> Option<ObjectId> {
