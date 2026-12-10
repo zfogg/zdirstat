@@ -96,25 +96,25 @@ fn help_lists_positional_commands_and_flags() {
         "--output-file",
         "--age",
         "--no-mouse",
-        "--ntfs-mft",
+        "--scan-method",
         "--vim-bindings[=<true|false>]",
     ] {
         assert!(help.contains(expected), "{help}");
     }
-    assert!(!help.contains("--scan"), "{help}");
+    assert!(!help.contains("--ntfs-mft"), "{help}");
 }
 
 #[test]
-fn ntfs_mft_flag_accepts_explicit_boolean_values() {
+fn scan_method_accepts_walk_and_mft() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("one.txt"), b"hello").unwrap();
-    for flag in ["--ntfs-mft", "--ntfs-mft=true", "--ntfs-mft=false"] {
+    for flag in ["--scan-method=walk", "--scan-method=mft"] {
         let result = zdirstat().arg(flag).arg(temp.path()).output().unwrap();
         assert_success(&result);
         assert!(String::from_utf8_lossy(&result.stdout).contains("Apparent: 5 B"));
     }
     let invalid = zdirstat()
-        .arg("--ntfs-mft=maybe")
+        .arg("--scan-method=stat")
         .arg(temp.path())
         .output()
         .unwrap();

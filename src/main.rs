@@ -38,17 +38,14 @@ mod local_input;
 mod query_cli;
 
 fn ntfs_flag(default: bool) -> Arg {
-    let arg = Arg::new("ntfs-mft")
-        .long("ntfs-mft")
-        .value_name("BOOL")
+    let arg = Arg::new("scan-method")
+        .long("scan-method")
+        .value_name("METHOD")
         .action(ArgAction::Set)
-        .value_parser(clap_builder::value_parser!(bool))
-        .num_args(0..=1)
-        .require_equals(true)
-        .default_missing_value("true")
-        .help("Prefer NTFS MFT scanning and journal watching when available");
+        .value_parser(PossibleValuesParser::new(["walk", "mft"]))
+        .help("Scan by filesystem walk or NTFS MFT");
     if default {
-        arg.default_value(if cfg!(windows) { "true" } else { "false" })
+        arg.default_value(if cfg!(windows) { "mft" } else { "walk" })
     } else {
         arg
     }
@@ -690,7 +687,12 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let mut snapshots = Vec::new();
             for path in roots {
-                let snapshot = local_input::open_with_ntfs(path, options.get_flag("ntfs-mft"))?;
+                let snapshot = local_input::open_with_ntfs(
+                    path,
+                    options
+                        .get_one::<String>("scan-method")
+                        .is_some_and(|v| v == "mft"),
+                )?;
                 report_scan(&snapshot, appearance);
                 let native = snapshot.display_path(snapshot.root());
                 if !snapshots
@@ -811,8 +813,13 @@ fn dispatch(
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
-        local_input::open_with_ntfs(root, options.get_flag("ntfs-mft"))
-            .map(|snapshot| (snapshot, None))
+        local_input::open_with_ntfs(
+            root,
+            options
+                .get_one::<String>("scan-method")
+                .is_some_and(|v| v == "mft"),
+        )
+        .map(|snapshot| (snapshot, None))
     };
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {

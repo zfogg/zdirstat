@@ -184,7 +184,9 @@ pub(super) fn server(
     )?;
     let settings = WatchSettings {
         roots,
-        ntfs_mft: matches.get_flag("ntfs-mft"),
+        ntfs_mft: matches
+            .get_one::<String>("scan-method")
+            .is_some_and(|v| v == "mft"),
         state_directory: Some(dunce::canonicalize(&data_dir)?),
         ..WatchSettings::default()
     };

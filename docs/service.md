@@ -43,8 +43,8 @@ its last-known entries. Configuration, index state, and service identity are
 specific to the selected scope and instance.
 
 `ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
-also be overridden with `zdirstat daemon --ntfs-mft[=true|false]` or
-`zdirstat server --ntfs-mft[=true|false]`. The foreground server starts
+also be overridden with `zdirstat daemon --scan-method walk|mft` or
+`zdirstat server --scan-method walk|mft`. The foreground server starts
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 

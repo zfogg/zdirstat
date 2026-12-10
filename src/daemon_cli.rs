@@ -464,7 +464,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
-    let ntfs_mft = matches.get_one::<bool>("ntfs-mft").copied();
+    let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
