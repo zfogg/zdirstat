@@ -4,6 +4,7 @@ pub mod direct_mft;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
+pub mod ntfs_index;
 mod ntfs_provider;
 mod parallel;
 pub mod preview;

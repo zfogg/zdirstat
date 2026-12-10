@@ -23,6 +23,112 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn directory_index_streams_scoped_sequence_verified_children() {
+    use std::{
+        io::{BufReader, ErrorKind},
+        ops::ControlFlow,
+    };
+    use zdirstat::scan::ntfs_index::{DirectoryIndex, Namespace, Visit};
+
+    let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let file = std::fs::File::open(image).unwrap();
+    let mut index = DirectoryIndex::new(BufReader::with_capacity(1024 * 1024, file)).unwrap();
+    let root = index.root_reference().unwrap();
+    let mut sample = None;
+    assert_eq!(
+        index
+            .visit_children(
+                root,
+                || false,
+                |child| {
+                    if child.name == "sample".encode_utf16().collect::<Vec<_>>()
+                        && child.namespace != Namespace::Dos
+                    {
+                        assert!(child.directory);
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    let sample = sample.expect("sample directory missing from NTFS index");
+    let mut names = Vec::new();
+    let mut hello = None;
+    let mut sub = None;
+    assert_eq!(
+        index
+            .visit_children(
+                sample,
+                || false,
+                |child| {
+                    if child.namespace != Namespace::Dos {
+                        let name = String::from_utf16(&child.name).unwrap();
+                        if name == "hello.txt" {
+                            hello = Some(child.reference);
+                        }
+                        if name == "sub" && child.directory {
+                            sub = Some(child.reference);
+                        }
+                        names.push(name);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert!(names.iter().any(|name| name == "sub"));
+    let mut hardlink = None;
+    assert_eq!(
+        index
+            .visit_children(
+                sub.unwrap(),
+                || false,
+                |child| {
+                    if child.name == "hardlink.txt".encode_utf16().collect::<Vec<_>>()
+                        && child.namespace != Namespace::Dos
+                    {
+                        hardlink = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    assert_eq!(hello, hardlink);
+    assert!(hello.is_some());
+    assert_eq!(
+        index
+            .visit_children(sample, || false, |_| ControlFlow::Break(()))
+            .unwrap(),
+        Visit::Stopped
+    );
+    assert_eq!(
+        index
+            .visit_children(sample, || true, |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+    assert_eq!(
+        index
+            .visit_children(
+                sample ^ (1u64 << 48),
+                || false,
+                |_| ControlFlow::Continue(())
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ZDIRSTAT_NON_NTFS_TEST_DIR on a non-NTFS filesystem"]
