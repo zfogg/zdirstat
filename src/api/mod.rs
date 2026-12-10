@@ -10,6 +10,7 @@ mod scoped_search;
 mod selection;
 mod server;
 mod sorted_directory;
+pub mod source;
 mod type_sessions;
 pub(crate) mod type_summary;
 pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};

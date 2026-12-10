@@ -755,11 +755,12 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let mut snapshots = Vec::new();
             for path in roots {
-                let snapshot = local_input::open_with_ntfs(
+                let snapshot = local_input::open_with_ntfs_and_glyphs(
                     path,
                     options
                         .get_one::<String>("scan-method")
                         .is_some_and(|v| v == "mft"),
+                    glyphs == Glyphs::Utf8,
                 )?;
                 report_scan(&snapshot, appearance);
                 let native = snapshot.display_path(snapshot.root());
@@ -1007,11 +1008,12 @@ fn dispatch(
             api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
                 .map(|snapshot| (snapshot, None))
         }
-        ScanMode::LocalScan => local_input::open_with_ntfs(
+        ScanMode::LocalScan => local_input::open_with_ntfs_and_glyphs(
             root,
             options
                 .get_one::<String>("scan-method")
                 .is_some_and(|v| v == "mft"),
+            glyphs == Glyphs::Utf8,
         )
         .map(|snapshot| (snapshot, None)),
     };

@@ -817,11 +817,19 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         let error = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            error.contains("permission denied")
-                && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
-            "{error}"
-        );
+        if args.is_empty() {
+            assert!(
+                error.contains("permission denied")
+                    && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+                "{error}"
+            );
+        } else {
+            // The TUI opens before starting its asynchronous scan; this child has no terminal.
+            assert!(
+                error.contains("requires an interactive terminal"),
+                "{error}"
+            );
+        }
     }
     let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
         .args(["cleanup", "--candidates"])
