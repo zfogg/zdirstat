@@ -55,6 +55,8 @@ png = "0.18.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 ratatui-core = "0.1"
 rawzip = "0.5.3"
+rayon = "1"
+regex = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",
@@ -67,6 +69,7 @@ russh = { version = "0.66.1", default-features = false, features = [
   "key-encryption",
   "hash-sha1",
 ] }
+rustc-hash = "2"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
@@ -119,9 +122,14 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
+winapi-util = "0.1"
+filesize = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = "1"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_IO"] }
