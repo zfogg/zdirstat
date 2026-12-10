@@ -18,7 +18,7 @@ use ratatui::{
 use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
     colors::Colors,
-    input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
+    input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
     selection::SelectionSummary,
     tree::{TreeSort, TreeWidget, entry_detail_fields},
@@ -984,16 +984,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
-            let key_style = if colors.theme == Theme::Monochrome {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(super::colors::help_accent(self.options.theme))
-                    .add_modifier(Modifier::BOLD)
-            };
             footer
-                .colorize_shortcuts(&self.input, context, key_style)
-                .style(colors.base)
+                .footer_hints(colors.base, colors.theme, area.width)
                 .render(row(area, area.height - 1), buf);
         }
         let metric = self.area_metric();
@@ -1291,9 +1283,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 colors.panel,
             );
             let target = row(details, offset + 2);
-            let line = summary.size(metric, false);
+            let line = summary.size(metric, false).replacen(' ', ": ", 1);
             text(buf, target, line.clone(), colors.panel);
             paint_selection_size(buf, target, &line, summary.bytes(metric), &size_ink);
+            if let Some((label, _)) = line.split_once(':') {
+                buf.set_style(
+                    Rect::new(
+                        target.x,
+                        target.y,
+                        (label.len() + 1).min(target.width as usize) as u16,
+                        1,
+                    ),
+                    accent_style(colors.panel, colors.theme),
+                );
+            }
             if let Some(unresolved) = unresolved {
                 text(buf, row(details, offset + 3), unresolved, colors.panel);
             }
@@ -1464,7 +1467,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             text(buf, row(regions.map, 0), message, colors.base);
         }
         if let Some(legend) = regions.legend {
-            text(buf, legend, map.age_legend.clone(), colors.base);
+            let (label, rest) = map
+                .age_legend
+                .split_once(':')
+                .unwrap_or((&map.age_legend, ""));
+            Line::from(vec![
+                Span::styled(format!("{label}:"), accent_style(colors.base, colors.theme)),
+                Span::raw(rest),
+            ])
+            .style(colors.base)
+            .render(legend, buf);
         }
         painted.cells = Some(map.cells.clone());
         painted.groups = map
@@ -1814,19 +1826,58 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             _ => None,
         }
         .unwrap_or_else(|| self.snapshot.entry(self.state.root()).unwrap());
-        let summary = vec![
-            format!("Alloc: {}", bytes(entry.subtree_bytes.allocated)),
-            format!("App: {}", bytes(entry.subtree_bytes.apparent)),
-            format!(
-                "Items: {} files, {} dirs",
-                entry.descendants.files, entry.descendants.directories,
-            ),
-            format!("Coverage: {}", entry.coverage.as_str()),
+        let is_file = entry.kind == EntryKind::File;
+        let sizes = if is_file {
+            entry.observed_bytes
+        } else {
+            entry.subtree_bytes
+        };
+        let mut summary = vec![
+            format!("Alloc: {}", bytes(sizes.allocated)),
+            format!("App: {}", bytes(sizes.apparent)),
         ];
+        if is_file {
+            summary.push("Items: 1 file".into());
+            if entry.observed_bytes != entry.subtree_bytes {
+                summary.push(format!(
+                    "Attributed alloc: {}",
+                    bytes(entry.subtree_bytes.allocated)
+                ));
+            }
+        } else if entry.kind == EntryKind::Directory {
+            summary.push(format!(
+                "Contents: {} files, {} dirs",
+                entry.descendants.files, entry.descendants.directories,
+            ));
+        }
+        summary.push(format!("Coverage: {}", entry.coverage.as_str()));
         let mut fields = Vec::new();
         let mut sizes = HashMap::new();
-        record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
-        record_size(&mut sizes, "App", entry.subtree_bytes.apparent);
+        record_size(
+            &mut sizes,
+            "Alloc",
+            if is_file {
+                entry.observed_bytes.allocated
+            } else {
+                entry.subtree_bytes.allocated
+            },
+        );
+        record_size(
+            &mut sizes,
+            "App",
+            if is_file {
+                entry.observed_bytes.apparent
+            } else {
+                entry.subtree_bytes.apparent
+            },
+        );
+        if is_file {
+            record_size(
+                &mut sizes,
+                "Attributed alloc",
+                entry.subtree_bytes.allocated,
+            );
+        }
         if selection.is_some()
             && listed.is_none()
             && !self.cached.as_ref().is_some_and(|(request, _, visible)| {
@@ -1851,7 +1902,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if let Some(details) = evidence {
             self.append_largest_child(&mut fields, details);
         }
-        if entry.observed_bytes != entry.subtree_bytes {
+        if !is_file && entry.observed_bytes != entry.subtree_bytes {
             record_size(&mut sizes, "Direct app", entry.observed_bytes.apparent);
             record_size(&mut sizes, "Direct alloc", entry.observed_bytes.allocated);
             field(
@@ -1933,6 +1984,44 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 ),
             );
         }
+    }
+}
+
+fn accent_style(base: Style, theme: Theme) -> Style {
+    match theme {
+        Theme::Monochrome => base,
+        Theme::Dark => base.fg(Color::Yellow),
+        Theme::Light => base.fg(Color::Rgb(132, 80, 28)),
+    }
+}
+
+trait FooterHints {
+    fn footer_hints(&self, base: Style, theme: Theme, width: u16) -> Line<'static>;
+}
+
+impl FooterHints for str {
+    fn footer_hints(&self, base: Style, theme: Theme, width: u16) -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut used = 0;
+        for (index, item) in self.split(" | ").enumerate() {
+            let needed = item.chars().count()
+                + usize::from(item.contains(' '))
+                + if index == 0 { 0 } else { 3 };
+            if used + needed > usize::from(width) {
+                break;
+            }
+            used += needed;
+            if index != 0 {
+                spans.push(Span::styled(" | ", base));
+            }
+            if let Some((key, action)) = item.rsplit_once(' ') {
+                spans.push(Span::styled(format!("{key}: "), base));
+                spans.push(Span::styled(action.to_owned(), accent_style(base, theme)));
+            } else {
+                spans.push(Span::styled(item.to_owned(), base));
+            }
+        }
+        Line::from(spans)
     }
 }
 
