@@ -4968,6 +4968,7 @@ mod paged_host_races {
     fn history_gap_discards_saved_pages_before_ack_with_or_without_map() {
         use crate::tui::paged_projection::IdentityChange;
         for has_map in [false, true] {
+            let local_root = tempfile::tempdir().unwrap();
             let old = snapshot(true);
             let initial = frame(&old, EntryId(1), 1);
             let (feed, requests, _) = PagedFeed::fixture(request(EntryId(2)));
@@ -4975,6 +4976,11 @@ mod paged_host_races {
                 paged: Some(feed),
                 paged_view: view(initial.clone()),
                 displayed_page: Some(initial.clone()),
+                local: true,
+                local_file_root: Some(local_root.path().to_path_buf()),
+                trusted_cleanup_roots: vec![
+                    crate::cleanup::NativeCleanupRoot::capture(local_root.path()).unwrap(),
+                ],
                 ..Workspace::default()
             };
             let mut prior = app(old.clone());
@@ -5057,6 +5063,9 @@ mod paged_host_races {
                 Err(crate::tui::HistoryError::Empty)
             );
             assert!(workspace.displayed_page.is_none());
+            assert!(!workspace.local);
+            assert!(workspace.local_file_root.is_none());
+            assert!(workspace.trusted_cleanup_roots.is_empty());
             assert!(workspace.page_loading);
             assert!(live.snapshot.is_none());
             assert!(live.revision.is_none());
