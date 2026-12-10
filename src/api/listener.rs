@@ -137,51 +137,6 @@ fn link_count(file: &File) -> io::Result<u64> {
     Ok(file.metadata()?.nlink())
 }
 
-#[cfg(test)]
-mod writer_lease_tests {
-    use super::*;
-
-    #[test]
-    fn shared_database_parent_excludes_other_writers_and_preserves_state_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join("first");
-        let second = temp.path().join("second");
-        let database = temp.path().join("db").join("index.sqlite3");
-        let (lease, canonical) = WriterLease::acquire_for_index(&first, &database).unwrap();
-        assert_eq!(canonical, dunce::canonicalize(&database).unwrap());
-        let index = crate::index::Index::open(&canonical).unwrap();
-        assert_eq!(
-            WriterLease::acquire(&first).err().unwrap().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        assert_eq!(
-            WriterLease::acquire_for_index(&second, &database)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
-        let independent = temp.path().join("other").join("index.sqlite3");
-        let (_other, _) = WriterLease::acquire_for_index(&second, &independent).unwrap();
-        drop(index);
-        drop(lease);
-    }
-
-    #[test]
-    fn hard_linked_databases_are_rejected_without_truncating_data() {
-        let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("index.sqlite3");
-        let alias = temp.path().join("alias.sqlite3");
-        fs::write(&database, b"keep me").unwrap();
-        fs::hard_link(&database, &alias).unwrap();
-        let error = WriterLease::acquire_for_index(&temp.path().join("state"), &database)
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(fs::read(alias).unwrap(), b"keep me");
-    }
-}
-
 #[cfg(windows)]
 fn link_count(file: &File) -> io::Result<u64> {
     use std::os::windows::io::AsRawHandle;
@@ -537,4 +492,49 @@ async fn serve_connection(
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes))
         .with_upgrades()
         .await;
+}
+
+#[cfg(test)]
+mod writer_lease_tests {
+    use super::*;
+
+    #[test]
+    fn shared_database_parent_excludes_other_writers_and_preserves_state_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let database = temp.path().join("db").join("index.sqlite3");
+        let (lease, canonical) = WriterLease::acquire_for_index(&first, &database).unwrap();
+        assert_eq!(canonical, dunce::canonicalize(&database).unwrap());
+        let index = crate::index::Index::open(&canonical).unwrap();
+        assert_eq!(
+            WriterLease::acquire(&first).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            WriterLease::acquire_for_index(&second, &database)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let independent = temp.path().join("other").join("index.sqlite3");
+        let (_other, _) = WriterLease::acquire_for_index(&second, &independent).unwrap();
+        drop(index);
+        drop(lease);
+    }
+
+    #[test]
+    fn hard_linked_databases_are_rejected_without_truncating_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let alias = temp.path().join("alias.sqlite3");
+        fs::write(&database, b"keep me").unwrap();
+        fs::hard_link(&database, &alias).unwrap();
+        let error = WriterLease::acquire_for_index(&temp.path().join("state"), &database)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(alias).unwrap(), b"keep me");
+    }
 }
