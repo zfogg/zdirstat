@@ -16,6 +16,7 @@ mod native_open;
 pub mod paged_interest;
 mod paged_live;
 pub mod paged_projection;
+mod paged_proof;
 pub mod paged_refresh;
 pub mod panels;
 mod renderer;

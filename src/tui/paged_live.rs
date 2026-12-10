@@ -990,10 +990,38 @@ pub(super) struct PagedView {
     /// The displayed interest generation for which ordered replay caught up.
     pub interest_ready: Option<InterestToken>,
     pub connected: bool,
+    /// Sticky epoch prevents a disconnect/reconnect from disappearing when
+    /// watch-channel views are coalesced.
+    pub connection_epoch: u64,
     pub refreshing: bool,
     pub problem: Option<String>,
     pub refresh_problem: Option<String>,
     pub progress: Option<Progress>,
+}
+
+/// A received revision/gap invalidates a fixed-revision cleanup proof before
+/// any staged I/O, reducer application, or later PagedView publication.
+pub(super) fn fence_received_event(
+    gate: &super::paged_proof::PagedProofGate,
+    event: &Result<StreamEvent, crate::api::Error>,
+) {
+    if matches!(
+        event,
+        Ok(StreamEvent::Ready { .. }
+            | StreamEvent::Commit { .. }
+            | StreamEvent::CommitPaged { .. }
+            | StreamEvent::Resnapshot { .. })
+            | Err(_)
+    ) {
+        gate.begin_transition();
+    }
+}
+
+fn mark_disconnected(view: &mut PagedView) {
+    if view.connected {
+        view.connection_epoch = view.connection_epoch.saturating_add(1);
+    }
+    view.connected = false;
 }
 
 fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
@@ -1014,7 +1042,7 @@ fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision,
     );
 }
 
-fn projection_reducer(
+pub(super) fn projection_reducer(
     frame: &PagedSnapshot,
 ) -> io::Result<super::paged_projection::PagedProjection> {
     let mut identities = frame.ancestors.clone();
@@ -1032,6 +1060,79 @@ fn projection_reducer(
         frame.page.children.clone(),
         identities,
     )
+}
+
+/// Build a same-page replacement from an already applied revision. Every
+/// auxiliary identity comes from the current reducer, never a fresh lookup.
+pub(super) fn rebase_same_page(
+    frame: &PagedSnapshot,
+    current: &super::paged_projection::PagedProjection,
+    interest: &InterestSnapshot,
+    view: &PagedView,
+    observed: Revision,
+    fence: &InterestFence,
+) -> Option<super::paged_projection::PagedProjection> {
+    if frame.page.watermark != observed
+        || current.revision() != observed
+        || frame.snapshot.root().path != interest.source
+        || frame.request != interest.page
+        || view.transition_revision.is_some()
+        || !view.identity_changes.is_empty()
+        || !fence.current(interest.token)
+    {
+        return None;
+    }
+    let postimages = if observed == interest.displayed {
+        &interest.entries
+    } else {
+        &view
+            .interest_evidence
+            .as_ref()
+            .filter(|(revision, _)| *revision == observed)?
+            .1
+    };
+    if postimages.len() != interest.entries.len()
+        || interest.entries.iter().any(|old| {
+            let mut matches = postimages.iter().filter(|entry| entry.id == old.id);
+            let Some(entry) = matches.next() else {
+                return true;
+            };
+            matches.next().is_some() || current.identity_entry(old.id) != Some(entry)
+        })
+    {
+        return None;
+    }
+    let mut candidate = projection_reducer(frame).ok()?;
+    candidate
+        .replace_identity_interests(observed, postimages.to_vec())
+        .ok()?;
+    fence.current(interest.token).then_some(candidate)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The rebase is fenced by all live page and interest inputs"
+)]
+pub(super) fn page_reducer(
+    frame: &PagedSnapshot,
+    current: &super::paged_projection::PagedProjection,
+    interest: &InterestSnapshot,
+    view: &PagedView,
+    observed: Revision,
+    fence: &InterestFence,
+    requests: &watch::Receiver<DirectoryRequest>,
+    interests: &watch::Receiver<Option<InterestSnapshot>>,
+) -> io::Result<(super::paged_projection::PagedProjection, bool)> {
+    if let Some(candidate) = rebase_same_page(frame, current, interest, view, observed, fence)
+        && !requests.has_changed().unwrap_or(true)
+        && !interests.has_changed().unwrap_or(true)
+        && *requests.borrow() == interest.page
+        && interests.borrow().as_ref() == Some(interest)
+        && fence.current(interest.token)
+    {
+        return Ok((candidate, true));
+    }
+    projection_reducer(frame).map(|candidate| (candidate, false))
 }
 
 fn remember_baseline(baselines: &mut VecDeque<Arc<PagedSnapshot>>, frame: Arc<PagedSnapshot>) {
@@ -1069,6 +1170,7 @@ pub(super) fn retain_offered_baseline(
 
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
+    pub(super) proof_gate: Arc<super::paged_proof::PagedProofGate>,
     request: watch::Sender<DirectoryRequest>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
@@ -1176,6 +1278,7 @@ impl PagedFeed {
         (
             Self {
                 view,
+                proof_gate: Arc::new(super::paged_proof::PagedProofGate::default()),
                 request,
                 identity_ack,
                 interest,
@@ -1214,6 +1317,8 @@ impl PagedFeed {
         let worker_fence = fence.clone();
         let (stage_sender, stages) = stage_channel();
         let (updates, view) = watch::channel(PagedView::default());
+        let proof_gate = Arc::new(super::paged_proof::PagedProofGate::default());
+        let worker_gate = Arc::clone(&proof_gate);
         #[cfg(test)]
         let test_updates = updates.clone();
         let (stop, mut stopped) = watch::channel(());
@@ -1222,12 +1327,17 @@ impl PagedFeed {
         let worker = thread::Builder::new()
             .name("zdirstat-paged-live".into())
             .spawn(move || {
+                struct InvalidateOnExit(Arc<super::paged_proof::PagedProofGate>);
+                impl Drop for InvalidateOnExit {
+                    fn drop(&mut self) { self.0.invalidate(); }
+                }
+                let _exit = InvalidateOnExit(Arc::clone(&worker_gate));
                 let operation = telemetry::operation_with_parent("tui.live.follow", &parent);
                 runtime.block_on(
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1236,6 +1346,7 @@ impl PagedFeed {
             })?;
         Ok(Self {
             view,
+            proof_gate,
             request,
             identity_ack,
             interest,
@@ -1255,11 +1366,13 @@ impl PagedFeed {
     }
 
     pub fn navigate(&self, request: DirectoryRequest) {
+        self.proof_gate.invalidate_if_armed();
         self.request.send_replace(request);
     }
 
     /// Drop unverified directory and page cursors after an irrecoverable gap.
     pub fn reset_to_root(&self) -> DirectoryRequest {
+        self.proof_gate.invalidate_if_armed();
         let mut request = self.request.borrow().clone();
         request.directory = None;
         request.after = None;
@@ -1270,6 +1383,7 @@ impl PagedFeed {
     }
 
     pub fn refresh(&self) {
+        self.proof_gate.invalidate_if_armed();
         self.request.send_modify(|_| {});
     }
 
@@ -1298,6 +1412,7 @@ impl PagedFeed {
         }) {
             return true;
         }
+        self.proof_gate.invalidate_if_armed();
         let Some(token) = self.fence.advance() else {
             return false;
         };
@@ -1322,6 +1437,7 @@ impl PagedFeed {
         unresolved_marks: usize,
         unresolved_quarantined: bool,
     ) -> Option<InterestToken> {
+        self.proof_gate.invalidate_if_armed();
         let token = self.fence.advance()?;
         let source = frame.snapshot.root().path.clone();
         let displayed = frame.page.watermark;
@@ -1357,6 +1473,7 @@ impl PagedFeed {
             .then(|| (interest, self.fence.clone()))
     }
     pub fn invalidate_interest(&self) {
+        self.proof_gate.invalidate_if_armed();
         if self.fence.advance().is_some() {
             self.interest.send_replace(None);
         }
@@ -1381,6 +1498,7 @@ impl PagedFeed {
 
 impl Drop for PagedFeed {
     fn drop(&mut self) {
+        self.proof_gate.invalidate();
         drop(self.stop.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -1393,9 +1511,10 @@ async fn unresolved_barrier(
     reducer: &mut super::paged_projection::PagedProjection,
     observed: Revision,
     updates: &watch::Sender<PagedView>,
+    proof_gate: &super::paged_proof::PagedProofGate,
     acknowledgements: &mut watch::Receiver<Option<(Revision, u64)>>,
 ) -> bool {
-    view.connected = false;
+    mark_disconnected(view);
     view.refreshing = true;
     view.interest_ready = None;
     view.problem =
@@ -1417,7 +1536,7 @@ async fn unresolved_barrier(
     }
     view.transition_revision = Some(observed);
     view.transition_epoch = view.transition_epoch.wrapping_add(1);
-    updates.send_replace(view.clone());
+    proof_gate.publish(updates, view.clone());
     loop {
         if acknowledgements.changed().await.is_err() {
             return false;
@@ -1444,6 +1563,7 @@ pub(super) async fn follow(
     fence: InterestFence,
     stages: StageSender,
     updates: watch::Sender<PagedView>,
+    proof_gate: &super::paged_proof::PagedProofGate,
     canonical: Option<PathBuf>,
     interval: Duration,
 ) {
@@ -1469,7 +1589,7 @@ pub(super) async fn follow(
         }
         request.watermark = None;
         view.refreshing = true;
-        updates.send_replace(view.clone());
+        proof_gate.publish(&updates, view.clone());
         let saved = retained.take();
         let result = if saved.is_none() {
             Some(tokio::select! {
@@ -1503,9 +1623,9 @@ pub(super) async fn follow(
                 Some(Arc::new(frame))
             }
             Some(Err(error)) => {
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
-                updates.send_replace(view.clone());
+                proof_gate.publish(&updates, view.clone());
                 tokio::select! {
                     changed = requests.changed() => if changed.is_err() { return; },
                     _ = time::sleep(Duration::from_millis(500)) => {}
@@ -1526,8 +1646,8 @@ pub(super) async fn follow(
                         view.problem = Some(format!(
                             "Could not initialize paged revision state: {error}"
                         ));
-                        view.connected = false;
-                        updates.send_replace(view.clone());
+                        mark_disconnected(&mut view);
+                        proof_gate.publish(&updates, view.clone());
                         time::sleep(Duration::from_millis(500)).await;
                         continue;
                     }
@@ -1536,10 +1656,10 @@ pub(super) async fn follow(
                 remember_baseline(&mut baselines, frame.clone());
                 view.frame = Some(frame);
                 view.observed = Some(revision);
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.refreshing = true;
                 view.problem = None;
-                updates.send_replace(view.clone());
+                proof_gate.publish(&updates, view.clone());
                 next_load = time::Instant::now() + interval;
                 (reducer, revision, refresh_root, baseline_request)
             };
@@ -1568,6 +1688,7 @@ pub(super) async fn follow(
                         &mut reducer,
                         revision,
                         &updates,
+                        proof_gate,
                         &mut acknowledgements,
                     )
                     .await
@@ -1587,7 +1708,7 @@ pub(super) async fn follow(
         };
         if reducer_interest.as_ref() != Some(&interest) {
             view.interest_ready = None;
-            updates.send_replace(view.clone());
+            proof_gate.publish(&updates, view.clone());
             let frame = baselines
                 .iter()
                 .find(|frame| {
@@ -1600,8 +1721,8 @@ pub(super) async fn follow(
                 Ok(next) => next,
                 Err(error) => {
                     view.problem = Some(format!("Cannot replay displayed identities: {error}"));
-                    view.connected = false;
-                    updates.send_replace(view.clone());
+                    mark_disconnected(&mut view);
+                    proof_gate.publish(&updates, view.clone());
                     if interests.changed().await.is_err() {
                         return;
                     }
@@ -1617,8 +1738,8 @@ pub(super) async fn follow(
                 reducer.replace_identity_interests(revision, interest.entries.clone())
         {
             view.problem = Some(format!("Cannot track displayed identities: {error}"));
-            view.connected = false;
-            updates.send_replace(view.clone());
+            mark_disconnected(&mut view);
+            proof_gate.publish(&updates, view.clone());
             retained = Some((reducer, revision, refresh_root, baseline_request));
             if interests.changed().await.is_err() {
                 return;
@@ -1629,9 +1750,9 @@ pub(super) async fn follow(
         let mut stream = match client.subscribe_semantic(revision).await {
             Ok(stream) => stream,
             Err(error) => {
-                view.connected = false;
+                mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
-                updates.send_replace(view.clone());
+                proof_gate.publish(&updates, view.clone());
                 retained = Some((reducer, revision, refresh_root, baseline_request));
                 time::sleep(Duration::from_millis(500)).await;
                 continue;
@@ -1676,8 +1797,8 @@ pub(super) async fn follow(
                         view.transition_revision = None;
                         if let Some(frame) = future_frame.take() {
                             if frame.page.watermark == observed {
-                                match projection_reducer(&frame) {
-                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = None; baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = true; }
+                                match page_reducer(&frame, &reducer, &interest, &view, observed, &fence, &requests, &interests) {
+                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = !preserved; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if frame.page.watermark.0 > observed.0 {
@@ -1685,7 +1806,7 @@ pub(super) async fn follow(
                             } else { dirty = true; }
                         }
                         update_catchup(&mut view, observed, replay_to, admitted);
-                        updates.send_replace(view.clone());
+                        proof_gate.publish(&updates, view.clone());
                         if restart_after_frame { if reconnect_after_frame { admitted_root = None; } break; }
                     }
                     continue;
@@ -1695,7 +1816,7 @@ pub(super) async fn follow(
                     if result.is_ok() { admitted_root = Some(refresh_root.clone()); }
                     view.refresh_problem = result.err().map(|error| error.to_string());
                     update_catchup(&mut view, observed, replay_to, admitted);
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                     continue;
                 }
                 changed = requests.changed() => {
@@ -1731,8 +1852,8 @@ pub(super) async fn follow(
                             let displayed = frame.page.watermark;
                             view.problem = None;
                             if displayed == observed && view.identity_changes.is_empty() {
-                                match projection_reducer(&frame) {
-                                    Ok(next) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = None; baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = true; }
+                                match page_reducer(&frame, &reducer, &interest, &view, observed, &fence, &requests, &interests) {
+                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = !preserved; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if displayed == observed {
@@ -1761,11 +1882,14 @@ pub(super) async fn follow(
                             next_load = time::Instant::now() + Duration::from_millis(500);
                         }
                     }
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                     if restart_after_frame { if reconnect_after_frame { admitted_root = None; } break; }
                     continue;
                 }
-                event = stream.recv_deferred() => event,
+                event = stream.recv_deferred() => {
+                    fence_received_event(proof_gate, &event);
+                    event
+                },
             };
             match event {
                 Ok(StreamEvent::Ready { watermark }) => {
@@ -1774,13 +1898,13 @@ pub(super) async fn follow(
                     view.interest_ready = (observed.0 >= watermark.0).then_some(interest.token);
                     update_catchup(&mut view, observed, replay_to, admitted);
                     view.problem = None;
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                 }
                 Ok(StreamEvent::Progress { roots }) => {
                     view.progress = roots
                         .into_iter()
                         .find(|progress| progress.root == refresh_root);
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                 }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
                     let staged = StagedRevision {
@@ -1845,10 +1969,10 @@ pub(super) async fn follow(
                             break;
                         }
                         admitted_root = None;
-                        view.connected = false;
+                        mark_disconnected(&mut view);
                         view.refreshing = true;
                         view.problem = Some(format!("Could not apply index revision: {error}"));
-                        updates.send_replace(view.clone());
+                        proof_gate.publish(&updates, view.clone());
                         if retryable && error.starts_with("API returned 400:") {
                             replay_failures = replay_failures.saturating_add(1);
                         }
@@ -1885,29 +2009,32 @@ pub(super) async fn follow(
                         view.transition_revision = Some(observed);
                         view.transition_epoch = view.transition_epoch.wrapping_add(1);
                     }
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                     if let Err(error) = stream.acknowledge(observed).await {
-                        view.connected = false;
+                        mark_disconnected(&mut view);
                         view.refreshing = true;
                         view.problem =
                             Some(format!("Could not acknowledge applied revision: {error}"));
-                        updates.send_replace(view.clone());
+                        proof_gate.publish(&updates, view.clone());
                         break;
                     }
                     if let Some(frame) = future_frame.take() {
                         if frame.page.watermark == observed && view.identity_changes.is_empty() {
-                            match projection_reducer(&frame) {
-                                Ok(next) => {
+                            match page_reducer(
+                                &frame, &reducer, &interest, &view, observed, &fence, &requests,
+                                &interests,
+                            ) {
+                                Ok((next, preserved)) => {
                                     let root = frame.snapshot.root().path.clone();
                                     reconnect_after_frame = root != refresh_root;
                                     refresh_root = root;
                                     reducer = next;
-                                    reducer_interest = None;
+                                    reducer_interest = preserved.then(|| interest.clone());
                                     baseline_request = frame.request.clone();
                                     let frame = Arc::new(frame);
                                     remember_baseline(&mut baselines, frame.clone());
                                     view.frame = Some(frame);
-                                    restart_after_frame = true;
+                                    restart_after_frame = !preserved;
                                 }
                                 Err(error) => {
                                     view.problem = Some(error.to_string());
@@ -1922,7 +2049,7 @@ pub(super) async fn follow(
                         .as_ref()
                         .is_none_or(|frame| frame.page.watermark.0 < observed.0);
                     update_catchup(&mut view, observed, replay_to, admitted);
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                     if restart_after_frame {
                         if reconnect_after_frame {
                             admitted_root = None;
@@ -1936,14 +2063,20 @@ pub(super) async fn follow(
                     break;
                 }
                 Err(error) => {
-                    view.connected = false;
+                    mark_disconnected(&mut view);
                     view.problem = Some(error.to_string());
-                    updates.send_replace(view.clone());
+                    proof_gate.publish(&updates, view.clone());
                     time::sleep(Duration::from_millis(500)).await;
                     break;
                 }
             }
         }
+        // Every exit from an established subscription invalidates monitors,
+        // including intentional interest changes and page/reducer restarts.
+        // Earlier error paths may have disconnected already; the helper does
+        // not increment twice for the same stream.
+        mark_disconnected(&mut view);
+        proof_gate.publish(&updates, view.clone());
         if let Some(task) = loading {
             task.abort();
         }
@@ -1975,6 +2108,7 @@ pub(super) async fn follow(
                 &mut reducer,
                 observed,
                 &updates,
+                proof_gate,
                 &mut acknowledgements,
             )
             .await
@@ -2134,6 +2268,53 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[test]
+    fn received_revision_invalidates_before_view_publication() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let initial = super::PagedView {
+            connected: true,
+            ..Default::default()
+        };
+        let (_updates, receiver) = tokio::sync::watch::channel(initial);
+        let gate = super::super::paged_proof::PagedProofGate::default();
+        assert!(gate.arm(&receiver, Arc::new(|view| view.connected)));
+        let valid = Arc::new(AtomicBool::new(true));
+        let signal = Arc::clone(&valid);
+        gate.attach(Arc::new(move || signal.store(false, Ordering::SeqCst)));
+        // No reducer, fetch, or PagedView update has happened at this point.
+        super::fence_received_event(
+            &gate,
+            &Ok(crate::api::StreamEvent::CommitPaged {
+                revision: crate::index::Revision(2),
+            }),
+        );
+        assert!(!valid.load(Ordering::SeqCst));
+        assert!(receiver.borrow().connected);
+        assert!(!gate.valid());
+    }
+
+    #[test]
+    fn disconnect_epoch_survives_coalescing_and_never_wraps() {
+        let mut view = super::PagedView::default();
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 0);
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 1);
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 1);
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, 2);
+        view.connection_epoch = u64::MAX;
+        view.connected = true;
+        super::mark_disconnected(&mut view);
+        assert_eq!(view.connection_epoch, u64::MAX);
+    }
 
     #[test]
     fn validates_fragment_offsets_limits_and_split_utf8() {

@@ -140,6 +140,16 @@ impl TypeRecovery {
         panel.unresolved_marks = self.unresolved_count();
     }
 
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.unresolved.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
+    }
+
     pub(super) fn unresolved_count(&self) -> usize {
         self.unresolved.values().map(BTreeSet::len).sum()
     }
@@ -254,6 +264,16 @@ impl TypePanel {
 
     pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.marks.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
     }
 
     pub(super) fn has_noncurrent_mark(&self) -> bool {
@@ -425,6 +445,18 @@ impl TypePanel {
         }
         self.follow_cursor(page);
         TypeIntent::HighlightType(self.selected().cloned())
+    }
+
+    /// Restore a mark set when the host cannot retain the required evidence.
+    pub(super) fn restore_marked_keys(&mut self, keys: &BTreeSet<TypeKey>) {
+        let scope = self.mark_scope();
+        if keys.is_empty() {
+            self.marks.remove(&scope);
+        } else {
+            self.marks.insert(scope, keys.clone());
+        }
+        self.mark_generation = self.mark_generation.wrapping_add(1);
+        self.record_group_state();
     }
 
     fn toggle_mark(&mut self) -> TypeIntent {

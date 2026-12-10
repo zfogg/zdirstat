@@ -63,7 +63,7 @@ impl VerifiedTypeScope {
 
 #[derive(Default)]
 pub(super) struct TypeScopeEvidence {
-    scopes: BTreeMap<(PathBuf, PathBuf), Scope>,
+    scopes: BTreeMap<(PathBuf, PathBuf, u64), Scope>,
 }
 
 /// A receipt bound to one dedicated feed and its exact offered baseline.
@@ -71,6 +71,83 @@ pub(super) struct TypeReplayFence {
     interest: InterestSnapshot,
     feed_fence: InterestFence,
     transition_epoch: u64,
+    connection_epoch: u64,
+    proven: std::sync::Mutex<Option<(Revision, Vec<Entry>)>>,
+}
+
+/// A cheap, read-only view of a dedicated proof feed. The feed owner must
+/// remain alive for this monitor to be meaningful.
+#[derive(Clone)]
+pub(super) struct TypeReplayMonitor {
+    view: tokio::sync::watch::Receiver<crate::tui::paged_live::PagedView>,
+    interest: InterestSnapshot,
+    fence: InterestFence,
+    transition_epoch: u64,
+    connection_epoch: u64,
+    target: Revision,
+    postimages: Option<Vec<Entry>>,
+}
+
+impl TypeReplayMonitor {
+    pub fn valid(&self) -> bool {
+        let view = self.view.borrow();
+        self.view.has_changed().is_ok() && self.valid_view(&view)
+    }
+
+    pub(super) fn valid_view(&self, view: &crate::tui::paged_live::PagedView) -> bool {
+        self.fence.current(self.interest.token)
+            && view.connected
+            && !view.refreshing
+            && view.problem.is_none()
+            && view.connection_epoch == self.connection_epoch
+            && view.connection_epoch != u64::MAX
+            && view.transition_epoch == self.transition_epoch
+            && view.transition_revision.is_none()
+            && view.identity_changes.is_empty()
+            && view.observed == Some(self.target)
+            && view.interest_ready == Some(self.interest.token)
+            && view.frame.as_ref().is_some_and(|frame| {
+                frame.page.watermark == self.target
+                    && frame.request == self.interest.page
+                    && frame.snapshot.root().path == self.interest.source
+            })
+            && (self.target == self.interest.displayed
+                || view
+                    .interest_evidence
+                    .as_ref()
+                    .is_some_and(|(revision, entries)| {
+                        *revision == self.target && self.postimages.as_ref() == Some(entries)
+                    }))
+    }
+}
+
+impl TypeReplayFence {
+    /// Construct only from the same feed instance that supplied the receipt.
+    pub fn monitor(&self, feed: &PagedFeed, target: Revision) -> io::Result<TypeReplayMonitor> {
+        let (interest, fence) = feed
+            .proof_interest()
+            .ok_or_else(|| io::Error::other("type proof interest is unavailable"))?;
+        if interest != self.interest || !fence.same_instance(&self.feed_fence) {
+            return Err(io::Error::other("type proof feed changed"));
+        }
+        let postimages = self
+            .proven
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(revision, _)| *revision == target)
+            .map(|(_, entries)| entries.clone())
+            .ok_or_else(|| io::Error::other("type proof has not been applied"))?;
+        Ok(TypeReplayMonitor {
+            view: feed.view.clone(),
+            interest,
+            fence,
+            transition_epoch: self.transition_epoch,
+            connection_epoch: self.connection_epoch,
+            target,
+            postimages: Some(postimages),
+        })
+    }
 }
 
 fn same_identity(old: &Entry, new: &Entry) -> bool {
@@ -89,14 +166,13 @@ fn same_identity(old: &Entry, new: &Entry) -> bool {
 impl TypeScopeEvidence {
     /// Explicit unmark works even for quarantined evidence and never reactivates it.
     pub fn unmark(&mut self, source: &Path, browse: &Path, key: &TypeKey) -> bool {
-        let scope_key = (source.to_owned(), browse.to_owned());
-        let Some(scope) = self.scopes.get_mut(&scope_key) else {
-            return false;
-        };
-        let removed = scope.keys.remove(key);
-        if scope.keys.is_empty() {
-            self.scopes.remove(&scope_key);
-        }
+        let mut removed = false;
+        self.scopes.retain(|(root, path, _), scope| {
+            if root == source && path == browse {
+                removed |= scope.keys.remove(key);
+            }
+            !scope.keys.is_empty()
+        });
         removed
     }
 
@@ -133,55 +209,60 @@ impl TypeScopeEvidence {
         {
             return Err(io::Error::other("invalid type scope evidence"));
         }
-        let key = (chain[0].path.clone(), chain.last().unwrap().path.clone());
-        if keys.is_empty() {
-            self.scopes.remove(&key);
-            return Ok(());
-        }
-        let other_keys: usize = self
-            .scopes
-            .iter()
-            .filter(|(scope, _)| **scope != key)
-            .map(|(_, scope)| scope.keys.len())
-            .sum();
-        if other_keys.saturating_add(keys.len()) > MAX_TRACKED {
-            return Err(io::Error::other("too many type marks"));
-        }
-        if let Some(old) = self.scopes.get_mut(&key) {
-            if old.unresolved
-                || old.revision != revision
-                || old.chain.len() != chain.len()
-                || !old
-                    .chain
-                    .iter()
-                    .zip(chain)
-                    .all(|(a, b)| same_identity(a, b))
-            {
-                return Err(io::Error::other("type scope is unresolved"));
+        let source = &chain[0].path;
+        let browse = &chain.last().unwrap().path;
+        let key = (source.clone(), browse.clone(), revision.0);
+        // The caller supplies the complete current key set. Keep each existing
+        // mark on its original baseline; only newly marked keys get this one.
+        let mut scopes = self.scopes.clone();
+        let mut existing = BTreeSet::new();
+        for ((root, path, _), scope) in &mut scopes {
+            if root == source && path == browse {
+                if scope.unresolved {
+                    return Err(io::Error::other("type scope is unresolved"));
+                }
+                scope.keys.retain(|item| keys.contains(item));
+                existing.extend(scope.keys.iter().cloned());
             }
-            old.keys = keys;
-            return Ok(());
         }
-        if self.scopes.len() >= MAX_TRACKED
-            || self
-                .scopes
+        scopes.retain(|_, scope| !scope.keys.is_empty());
+        let added: BTreeSet<_> = keys.difference(&existing).cloned().collect();
+        if !added.is_empty() {
+            if let Some(old) = scopes.get_mut(&key) {
+                if old.revision != revision
+                    || old.chain.len() != chain.len()
+                    || !old
+                        .chain
+                        .iter()
+                        .zip(chain)
+                        .all(|(a, b)| same_identity(a, b))
+                {
+                    return Err(io::Error::other("type scope is unresolved"));
+                }
+                old.keys.extend(added);
+            } else {
+                scopes.insert(
+                    key,
+                    Scope {
+                        chain: chain.to_vec(),
+                        revision,
+                        keys: added,
+                        unresolved: chain.iter().any(|entry| !same_identity(entry, entry)),
+                    },
+                );
+            }
+        }
+        if scopes.len() > MAX_TRACKED
+            || scopes
                 .values()
                 .map(|scope| scope.chain.len())
                 .sum::<usize>()
-                .saturating_add(chain.len())
                 > MAX_TRACKED
+            || scopes.values().map(|scope| scope.keys.len()).sum::<usize>() > MAX_TRACKED
         {
             return Err(io::Error::other("too many type scopes or marks"));
         }
-        self.scopes.insert(
-            key,
-            Scope {
-                chain: chain.to_vec(),
-                revision,
-                keys,
-                unresolved: chain.iter().any(|entry| !same_identity(entry, entry)),
-            },
-        );
+        self.scopes = scopes;
         Ok(())
     }
 
@@ -328,6 +409,8 @@ impl TypeScopeEvidence {
             interest,
             feed_fence,
             transition_epoch: view.transition_epoch,
+            connection_epoch: view.connection_epoch,
+            proven: std::sync::Mutex::new(None),
         })
     }
 
@@ -348,6 +431,8 @@ impl TypeScopeEvidence {
             *interest == receipt.interest && fence.same_instance(&receipt.feed_fence)
         });
         if !valid_interest
+            || view.connection_epoch != receipt.connection_epoch
+            || view.connection_epoch == u64::MAX
             || view.transition_epoch != receipt.transition_epoch
             || view.transition_revision.is_some()
             || !view.identity_changes.is_empty()
@@ -356,7 +441,10 @@ impl TypeScopeEvidence {
             self.quarantine_baseline(&source, from);
             return Err(io::Error::other("type replay continuity is unresolved"));
         }
-        if view.observed != Some(target)
+        if !view.connected
+            || view.refreshing
+            || view.problem.is_some()
+            || view.observed != Some(target)
             || !feed.interest_ready(&view)
             || !view.frame.as_ref().is_some_and(|frame| {
                 frame.page.watermark == target
@@ -384,16 +472,33 @@ impl TypeScopeEvidence {
                 })?
                 .1
         };
-        self.apply(&source, from, target, &[], postimages, true)
+        {
+            let proven = receipt
+                .proven
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if proven
+                .as_ref()
+                .is_some_and(|(revision, entries)| *revision != target || entries != postimages)
+            {
+                drop(proven);
+                self.quarantine_baseline(&source, from);
+                return Err(io::Error::other("type proof postimages changed"));
+            }
+        }
+        self.apply(&source, from, target, &[], postimages, true)?;
+        *receipt
+            .proven
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((target, postimages.clone()));
+        Ok(())
     }
 
     fn quarantine_baseline(&mut self, source: &Path, revision: Revision) {
-        for scope in self
-            .scopes
-            .values_mut()
-            .filter(|scope| scope.chain[0].path == source && scope.revision == revision)
-        {
-            scope.unresolved = true;
+        for ((root, _, baseline), scope) in &mut self.scopes {
+            if root == source && *baseline == revision.0 {
+                scope.unresolved = true;
+            }
         }
     }
 
@@ -421,7 +526,7 @@ impl TypeScopeEvidence {
         self.scopes
             .iter()
             .filter(|(_, scope)| scope.unresolved)
-            .map(|((source, browse), scope)| {
+            .map(|((source, browse, _), scope)| {
                 (
                     source.as_path(),
                     browse.as_path(),
@@ -522,6 +627,7 @@ mod tests {
             earliest_file_birth: None,
         };
         crate::tui::paged_live::PagedView {
+            connected: true,
             observed: Some(revision),
             frame: Some(Arc::new(PagedSnapshot {
                 snapshot,
@@ -539,6 +645,61 @@ mod tests {
             })),
             ..crate::tui::paged_live::PagedView::default()
         }
+    }
+
+    #[test]
+    fn same_scope_marks_keep_their_own_revision_and_gap_quarantines() {
+        let temp = tempfile::tempdir().unwrap();
+        let identities = chain(temp.path());
+        let source = &identities[0].path;
+        let browse = &identities[1].path;
+        let first = TypeKey::NoExtension;
+        let second = TypeKey::Extension("txt".into());
+        let mut store = TypeScopeEvidence::default();
+        store
+            .set_keys(&identities, Revision(4), BTreeSet::from([first.clone()]))
+            .unwrap();
+        store
+            .set_keys(
+                &identities,
+                Revision(5),
+                BTreeSet::from([first.clone(), second.clone()]),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .interests(source)
+                .iter()
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>(),
+            vec![Revision(4), Revision(5)]
+        );
+        store
+            .apply(source, Revision(4), Revision(6), &[], &identities, true)
+            .unwrap();
+        store
+            .apply(source, Revision(5), Revision(6), &[], &identities, true)
+            .unwrap();
+        let scopes = store.verified(Revision(6)).unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(
+            scopes
+                .iter()
+                .flat_map(|scope| scope.keys.iter().cloned())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([first.clone(), second.clone()])
+        );
+        store.quarantine(source);
+        assert!(
+            store
+                .set_keys(&identities, Revision(7), BTreeSet::new())
+                .is_err()
+        );
+        assert_eq!(store.unresolved_count(), 2);
+        assert!(store.verified(Revision(6)).is_err());
+        assert!(store.unmark(source, browse, &first));
+        assert!(store.unmark(source, browse, &second));
+        assert_eq!(store.unresolved_count(), 0);
     }
 
     #[test]
@@ -759,8 +920,46 @@ mod tests {
         latest.interest_ready = feed.interest_token();
         latest.interest_evidence = Some((Revision(4), identities.clone()));
         updates.send_replace(latest.clone());
+        // A connected view observed by the caller is not proof if the feed
+        // disconnects before the receipt reads its own snapshot.
+        let stale_connected_view = feed.view.borrow().clone();
+        assert!(stale_connected_view.connected);
+        let mut disconnected = latest.clone();
+        disconnected.connected = false;
+        updates.send_replace(disconnected);
+        assert_eq!(
+            store
+                .apply_replayed(&feed, &receipt, Revision(4))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        updates.send_replace(latest.clone());
         store.apply_replayed(&feed, &receipt, Revision(4)).unwrap();
-        assert_eq!(store.verified(Revision(4)).unwrap().len(), 1);
+        let monitor = receipt.monitor(&feed, Revision(4)).unwrap();
+        assert!(monitor.valid());
+        let mut changed_postimage = latest.clone();
+        changed_postimage.interest_evidence.as_mut().unwrap().1[0].stale = true;
+        updates.send_replace(changed_postimage);
+        assert!(!monitor.valid());
+        updates.send_replace(latest.clone());
+        assert!(monitor.valid());
+        let mut disconnected = latest.clone();
+        disconnected.connected = false;
+        updates.send_replace(disconnected);
+        assert!(!monitor.valid());
+        updates.send_replace(latest.clone());
+        assert!(monitor.valid());
+        // A disconnect and reconnect may be coalesced into one watch update.
+        // The epoch must make the old proof permanently invalid.
+        let mut reconnected = latest.clone();
+        reconnected.connection_epoch += 1;
+        updates.send_replace(reconnected);
+        assert!(!monitor.valid());
+        assert!(store.apply_replayed(&feed, &receipt, Revision(4)).is_err());
+        updates.send_replace(latest.clone());
+        assert_eq!(store.unresolved_count(), 1);
+        assert!(store.verified(Revision(4)).is_err());
 
         let mut store = TypeScopeEvidence::default();
         store
@@ -1018,6 +1217,7 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         let root = fs::canonicalize(root).unwrap();
         fs::write(root.join("docs").join("sample.txt"), b"one").unwrap();
+        fs::write(root.join("docs").join("sample.bin"), b"two").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let initial = db.commit(&[scan]).unwrap().unwrap().revision;
@@ -1121,8 +1321,116 @@ mod tests {
         })
         .await
         .unwrap();
-        store.apply_replayed(&feed, &receipt, target).unwrap();
-        let scope = store.verified(target).unwrap().pop().unwrap();
+        // A later mark in the same scope retains a second baseline. Keep
+        // both feeds alive and replay each through another real commit.
+        let read = db.read().unwrap();
+        let later = vec![
+            read.by_path(&root, &root).unwrap().unwrap().entry,
+            read.by_path(&root, &root.join("docs"))
+                .unwrap()
+                .unwrap()
+                .entry,
+        ];
+        drop(read);
+        store
+            .set_keys(
+                &later,
+                target,
+                BTreeSet::from([
+                    TypeKey::Extension("txt".into()),
+                    TypeKey::Extension("bin".into()),
+                ]),
+            )
+            .unwrap();
+        let mut second = PagedFeed::start(
+            client.clone(),
+            first.request.clone(),
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let second_frame = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = second.view.borrow_and_update().clone();
+                if let Some(frame) = view.frame {
+                    break frame;
+                }
+                second.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second_frame.page.watermark, target);
+        assert!(second.update_interest(
+            root.clone(),
+            target,
+            second_frame.request.clone(),
+            later.clone(),
+            0,
+            true
+        ));
+        let second_receipt = store.begin_replay(&second, &root, target).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                second.poll_stage();
+                if second.interest_ready(&second.view.borrow().clone()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::write(root.join("another.bin"), b"three").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let final_revision = commit.revision;
+        api.publish(&[commit]).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                feed.poll_stage();
+                second.poll_stage();
+                let a = feed.view.borrow().clone();
+                let b = second.view.borrow().clone();
+                let ready = |v: &crate::tui::paged_live::PagedView| {
+                    v.observed == Some(final_revision)
+                        && v.frame
+                            .as_ref()
+                            .is_some_and(|f| f.page.watermark == final_revision)
+                };
+                if ready(&a) && ready(&b) && feed.interest_ready(&a) && second.interest_ready(&b) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        store
+            .apply_replayed(&feed, &receipt, final_revision)
+            .unwrap();
+        store
+            .apply_replayed(&second, &second_receipt, final_revision)
+            .unwrap();
+        let scopes = store.verified(final_revision).unwrap();
+        assert_eq!(scopes.len(), 2);
+        let bin_scope = scopes
+            .iter()
+            .find(|scope| scope.keys.contains(&TypeKey::Extension("bin".into())))
+            .unwrap();
+        let (_cancel_bin, receiver_bin) = tokio::sync::watch::channel(false);
+        let bin = bin_scope
+            .capture(&client, temp.path().to_owned(), receiver_bin)
+            .await
+            .unwrap();
+        assert_eq!(
+            bin.marks.page(0, 128).unwrap()[0].path,
+            root.join("docs").join("sample.bin")
+        );
+        let scope = scopes
+            .into_iter()
+            .find(|scope| scope.keys.contains(&TypeKey::Extension("txt".into())))
+            .unwrap();
+        let target = final_revision;
         let (_cancel, receiver) = tokio::sync::watch::channel(false);
         let result = scope
             .capture(&client, temp.path().to_owned(), receiver)
