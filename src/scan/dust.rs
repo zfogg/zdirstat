@@ -3,6 +3,8 @@
 //! Copyright 2023 Andrew Boot, Apache-2.0; see third-party/dust/LICENSE.
 //! Modified only by extracting scanner definitions and prefixing their names
 //! with `dust_` and `Dust` for use in zdirstat.
+//! A mechanical extraction and formatting comparison confirms the copied
+//! function and type body matches that upstream commit after those renames.
 //!
 //! In a warm-cache Windows NTFS run over the 20,000-file fixture described in
 //! `docs/scan-performance.md`, five interleaved samples of the extracted
