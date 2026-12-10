@@ -33,6 +33,11 @@ struct Events {
 }
 
 impl Events {
+    fn outside_scope(&self, root: &Path, path: Option<&Path>, reason: Reason, id: u128) -> bool {
+        path.is_some_and(|path| !path.starts_with(root))
+            && !(reason.contains(Reason::RENAME_NEW_NAME) && self.old_names.contains_key(&id))
+    }
+
     fn relevant(reason: Reason) -> bool {
         reason.bits() & !Reason::CLOSE.bits() != 0
     }
@@ -195,18 +200,13 @@ impl JournalWatch {
                     continue;
                 }
                 let path = self.path(record);
-                if path
-                    .as_ref()
-                    .is_some_and(|path| !path.starts_with(&self.root))
-                {
-                    let tracked_move_out = reason.contains(Reason::RENAME_NEW_NAME)
-                        && self
-                            .events
-                            .old_names
-                            .contains_key(&record.file_id.as_u128());
-                    if !tracked_move_out {
-                        continue;
-                    }
+                if self.events.outside_scope(
+                    &self.root,
+                    path.as_deref(),
+                    reason,
+                    record.file_id.as_u128(),
+                ) {
+                    continue;
                 }
                 if reason.contains(Reason::RENAME_NEW_NAME) {
                     // The crate matcher returns the old leaf name; our state also
@@ -344,6 +344,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unrelated_renames_are_skipped_but_moves_across_the_root_are_not() {
+        let root = Path::new(r"C:\watched");
+        let inside = PathBuf::from(r"C:\watched\file");
+        let outside = PathBuf::from(r"C:\other\file");
+        let mut events = Events::default();
+        assert!(events.outside_scope(root, Some(&outside), Reason::RENAME_NEW_NAME, 1));
+        assert!(!events.outside_scope(root, Some(&inside), Reason::RENAME_NEW_NAME, 1));
+        assert!(!events.outside_scope(root, None, Reason::RENAME_NEW_NAME, 1));
+        events
+            .translate(Reason::RENAME_OLD_NAME, 1, 0, Some(inside))
+            .unwrap();
+        assert!(!events.outside_scope(root, Some(&outside), Reason::RENAME_NEW_NAME, 1));
     }
 
     #[test]
