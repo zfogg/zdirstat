@@ -962,8 +962,10 @@ fn stage_scoped(
                             let source = &pinned_volume;
                             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                             let source = &volume;
-                            extended_index =
-                                Some(DirectoryIndex::new(super::ntfs_volume::open(source)?)?);
+                            let index = DirectoryIndex::new(super::ntfs_volume::open(source)?)?;
+                            #[cfg(windows)]
+                            index.verify_volume_serial(root_object.volume)?;
+                            extended_index = Some(index);
                         }
                         let matched = matched
                             || extended_index

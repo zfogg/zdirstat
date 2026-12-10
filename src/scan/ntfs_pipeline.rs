@@ -167,7 +167,10 @@ pub(super) fn worker(
             discovered,
             &mut |job| {
                 if extended_index.is_none() {
-                    extended_index = Some(DirectoryIndex::new(super::ntfs_volume::open(&volume)?)?);
+                    let index = DirectoryIndex::new(super::ntfs_volume::open(&volume)?)?;
+                    #[cfg(windows)]
+                    index.verify_volume_serial(volume_id)?;
+                    extended_index = Some(index);
                 }
                 extended_index
                     .as_mut()
@@ -209,7 +212,17 @@ fn verify_reference(
     if job.child.namespace == Namespace::Dos {
         return Err(io::Error::other("DOS-only NTFS alias cannot be published"));
     }
-    let entry = inspector.read_reference(mft, job.child.reference)?;
+    let entry = inspector
+        .read_reference(mft, job.child.reference)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}: {:?} (reference {:#x})",
+                    job.path, job.child.reference
+                ),
+            )
+        })?;
     let name_matches = entry.links.iter().any(|link| {
         link.namespace != FileNameNamespace::Dos
             && link.parent_reference.get() == job.parent_reference
@@ -236,6 +249,15 @@ mod tests {
     fn mounted_pipeline_verifies_many_hard_links() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = tempfile::tempdir_in(&mount).unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let source =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        source.verify_volume_serial(source.volume_serial()).unwrap();
+        assert!(
+            source
+                .verify_volume_serial(source.volume_serial() ^ 1)
+                .is_err()
+        );
         let first = root.path().join("first");
         std::fs::write(&first, b"hello").unwrap();
         for number in 0..20 {

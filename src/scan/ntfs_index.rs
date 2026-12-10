@@ -96,6 +96,14 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         self.ntfs.serial_number()
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn verify_volume_serial(&self, expected: u64) -> io::Result<()> {
+        if self.volume_serial() != expected {
+            return Err(io::Error::other("NTFS extended-name volume changed"));
+        }
+        Ok(())
+    }
+
     pub fn root_reference(&mut self) -> io::Result<u64> {
         let root = self
             .ntfs
