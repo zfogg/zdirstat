@@ -3353,7 +3353,8 @@ fn page_input_blocked<R: FrameSource>(
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
         if matches!(event, Event::Key(key)
-            if matches!(key.code, crossterm::event::KeyCode::F(3) | crossterm::event::KeyCode::Tab | crossterm::event::KeyCode::BackTab)
+            if (matches!(key.code, crossterm::event::KeyCode::F(3) | crossterm::event::KeyCode::BackTab)
+                || key.code == crossterm::event::KeyCode::Tab && key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT))
                 && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
         {
             return false;
