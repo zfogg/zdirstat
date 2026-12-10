@@ -1,0 +1,20 @@
+# Reference system unit. The installer writes the effective absolute paths and
+# identity for each scope; see scripts/service.sh for the generated definition.
+[Unit]
+Description=zdirstat index and API service
+After=local-fs.target
+
+[Service]
+Type=exec
+User=root
+WorkingDirectory=/var/lib/zdirstat/zdirstat
+ExecStart=/usr/local/lib/zdirstat/zdirstat/zdirstat service --service-manager systemd --service-scope system --service-name zdirstat --config /etc/zdirstat/zdirstat/config.toml --data-dir /var/lib/zdirstat/zdirstat --log-dir /var/lib/zdirstat/zdirstat/logs
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=45s
+Nice=10
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -11,6 +11,8 @@ zdirstat is a Rust disk-usage explorer for terminals and SSH. It starts with a r
 
 ## Make commands
 
+Use `uv run scripts/conpty-screenshot.py` for all zdirstat screenshots. The Windows script runs the real command in ConPTY, supports scripted `--key` navigation and `--wait-for`/`--expect` assertions, and writes a PNG with `--output`. Inspect the resulting image before sharing it. See the script's `--help` for options.
+
 Run these commands from the repository root with GNU Make.
 
 | Command               | What it does                                                                                                                                                                          |

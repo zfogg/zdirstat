@@ -59,6 +59,30 @@ impl Shutdown {
     }
 }
 
+/// Route service output to a process-specific log for the lifetime of the service.
+pub fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        windows::redirect_logs(directory)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        fs::create_dir_all(directory)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join(format!("service.{}.log", std::process::id())))?;
+        // SAFETY: the file descriptor remains open while dup2 duplicates it.
+        if unsafe { libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) } < 0
+            || unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
 pub fn supervise(
     scm_name: Option<String>,
     run: impl FnOnce(Shutdown) -> RunResult + Send + 'static,
@@ -167,11 +191,4 @@ pub fn request_stop(directory: &Path) -> io::Result<()> {
         .truncate(false)
         .open(directory.join(format!("{}.stop", record.generation)))?;
     Ok(())
-}
-
-/// Redirect task and SCM run output into the state directory. Unix managers
-/// set up stdout and stderr in the installed unit.
-#[cfg(windows)]
-pub fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
-    windows::redirect_logs(directory)
 }
