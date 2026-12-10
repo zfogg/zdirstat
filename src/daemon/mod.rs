@@ -81,8 +81,8 @@ impl Default for Settings {
         Self {
             roots: Vec::new(),
             ntfs_mft: cfg!(windows),
-            reconcile_interval: Duration::from_secs(15 * 60),
-            observations_per_second: NonZeroU32::new(1000).unwrap(),
+            reconcile_interval: Duration::from_secs(10 * 60),
+            observations_per_second: NonZeroU32::new(1200).unwrap(),
             managed_service: false,
             fast_initial_scan: false,
             state_directory: None,
@@ -164,6 +164,8 @@ struct RootState {
     active_reconcile: Option<ReconcileCompletion>,
     request_parent: Option<Context>,
     on_demand: bool,
+    managed_change_gate: Option<Instant>,
+    managed_initial_pending: bool,
 }
 
 struct ReconcileRequest {
@@ -301,6 +303,8 @@ impl RefreshHandle {
                     active_reconcile: None,
                     request_parent: None,
                     on_demand,
+                    managed_change_gate: None,
+                    managed_initial_pending: false,
                 };
                 (root, state)
             })
@@ -460,6 +464,7 @@ impl Runtime {
         {
             let mut states = handle.0.roots.lock().unwrap();
             for (root, state) in &mut *states {
+                state.managed_initial_pending = settings.managed_service;
                 state.last_completed = read
                     .completed_scan(root)
                     .map_err(io::Error::other)?
@@ -796,8 +801,9 @@ impl Pacer {
         }
         let deadline = {
             let mut next = self.next.lock().unwrap();
-            *next = (*next).max(Instant::now()) + self.interval;
-            *next
+            let deadline = *next;
+            *next = (*next + self.interval).max(Instant::now());
+            deadline
         };
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             if shared.stopping() {
@@ -844,7 +850,7 @@ fn work(
     let initial_pacer = if settings.fast_initial_scan {
         Pacer::unlimited()
     } else {
-        Pacer::new(NonZeroU32::new(settings.observations_per_second.get().min(200)).unwrap())
+        Pacer::new(NonZeroU32::new(settings.observations_per_second.get().min(1200)).unwrap())
     };
     let mut watch_at = Instant::now();
     thread::scope(|scope| {
@@ -1083,11 +1089,32 @@ fn finish_scan(
         state.active = false;
         state.last_completed = status.last_completed;
         if status.path == status.root && state.queued_reconcile.is_none() {
-            state.reconcile_at = now + settings.reconcile_interval;
+            if settings.managed_service && status.error.is_none() {
+                state.managed_initial_pending = false;
+                // Process accumulated watcher changes immediately after the
+                // initial traversal, then start a new batch at most every ten minutes.
+                state.managed_change_gate = Some(if state.managed_change_gate.is_some() {
+                    now + Duration::from_secs(600)
+                } else {
+                    now
+                });
+                state.reconcile_at = now + Duration::from_secs(100 * 365 * 24 * 3600);
+            } else {
+                state.reconcile_at = now + settings.reconcile_interval;
+            }
+        } else if settings.managed_service
+            && state.managed_change_gate.is_some()
+            && state.pending.is_empty()
+        {
+            state.managed_change_gate = Some(now + Duration::from_secs(600));
         }
         let retry_at = now + settings.reconcile_interval.min(Duration::from_secs(30));
         for path in retries {
-            state.retry(&status.root, path, retry_at);
+            if state.managed_initial_pending && path == status.root {
+                state.reconcile_at = retry_at;
+            } else {
+                state.retry(&status.root, path, retry_at);
+            }
         }
         state.active_reconcile.take()
     };
@@ -1149,6 +1176,8 @@ fn take_job(
                 }
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
+                        && !state.managed_initial_pending
+                        && state.managed_change_gate.is_none_or(|at| at <= now)
                         && ((!state.pending.is_empty() && state.ready_at <= now)
                             || state.retries.values().any(|deadline| *deadline <= now))
                 }
@@ -1593,6 +1622,37 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_change_batch_waits_until_the_next_ten_minute_window() {
+        let temporary = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temporary.path().to_owned()]).unwrap();
+        let root = handle.roots().remove(0);
+        let now = Instant::now();
+        {
+            let mut roots = handle.0.roots.lock().unwrap();
+            let state = roots.get_mut(&root).unwrap();
+            state.enqueue(&root, root.join("changed"), now);
+            state.ready_at = now;
+            state.managed_initial_pending = true;
+        }
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed).is_none());
+        {
+            let mut roots = handle.0.roots.lock().unwrap();
+            let state = roots.get_mut(&root).unwrap();
+            state.managed_initial_pending = false;
+            state.managed_change_gate = Some(now + Duration::from_secs(600));
+        }
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed).is_none());
+        let (job, _, _) = take_job(
+            &handle.0,
+            None,
+            now + Duration::from_secs(600),
+            ScanClass::Changed,
+        )
+        .unwrap();
+        assert_eq!(job.path, root.join("changed"));
+    }
 
     #[test]
     fn ignores_only_index_files_and_state_directory() {

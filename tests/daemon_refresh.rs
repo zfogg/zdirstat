@@ -173,6 +173,44 @@ fn interrupted_managed_initial_scan_resumes() {
 }
 
 #[test]
+fn managed_scan_indexes_many_small_directories() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    for number in 0..20 {
+        let directory = root.join(number.to_string());
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("file"), b"x").unwrap();
+    }
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        managed_service: true,
+        fast_initial_scan: true,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let started = Instant::now();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |p| {
+            let _ = send.send(p);
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    eprintln!(
+        "20 directories and 20 files indexed in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(20)));
+    drop(runtime);
+}
+
+#[test]
 fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("scan me");

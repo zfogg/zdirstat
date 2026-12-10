@@ -17,13 +17,19 @@ Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
 Stop and uninstall preserve configuration and index data.
 
-The first full traversal of each root runs at up to 200 observations per
+The first full traversal of each root runs at up to 1,200 observations per
 second when launched by a service manager (or at the configured lower rate).
+This fixed ceiling was ballparked from a volume with about 5.45 million NTFS
+records and includes extra directory visits; it does not guarantee a scan
+duration, and different drives and workloads can be substantially slower.
 Progress is saved in the index and resumes after a restart; the service also
 checks for changes made while it was stopped before marking the first scan
 complete. Unreadable directories remain pending and are retried. Once the
 initial traversal is complete, watcher-driven updates and reconciliation run
-without the initial pacing. Use `service install --fast-initial-scan` for a new
+without the initial pacing. The service processes queued changes immediately
+after that traversal and then starts change batches no more often than once
+per ten minutes. A restart reconciles changes made while the watcher was down.
+Use `service install --fast-initial-scan` for a new
 installation, `service --fast-initial-scan` for a service invocation, or set
 `fast_initial_scan = true` in the installed `[daemon]` configuration to opt out.
 Foreground scans are not subject to the service-only initial limit.
@@ -49,8 +55,8 @@ installs preserve that config. The default configuration has no scan roots.
 roots = ["/absolute/path/to/scan"]
 # Optional; relative paths are resolved against this config file's directory.
 index_file = "/absolute/path/to/index.sqlite3"
-reconcile_seconds = 900
-observations_per_second = 1000
+reconcile_seconds = 600
+observations_per_second = 1200
 # fast_initial_scan = true
 # ntfs_mft = true
 

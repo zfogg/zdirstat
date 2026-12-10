@@ -100,8 +100,16 @@ pub(super) fn run(
         initial_pacer
     };
     let mut last_report = Instant::now();
+    let mut completed_changes = Vec::new();
+    let mut completed_paths: Vec<PathBuf> = Vec::new();
     loop {
-        let Some(directory) = checkpoint.next_directory()? else {
+        let Some(directory) = checkpoint.next_directory_excluding(&completed_paths)? else {
+            if !completed_changes.is_empty() {
+                commit(sender, root, &mut completed_changes, shared)?;
+                checkpoint.finish_directories(&completed_paths)?;
+                completed_paths.clear();
+                continue;
+            }
             if checkpoint.has_pending()? {
                 return Err(io::Error::other(
                     "some initial scan directories remain unreadable; they will be retried",
@@ -144,10 +152,24 @@ pub(super) fn run(
         if directory == root && root_object.is_some() && observation.object != root_object {
             return Err(io::Error::other("initial scan root identity changed").into());
         }
-        let mut changes = vec![Change::Put {
-            observation: observation.clone(),
-            coverage: Coverage::Unobserved,
-        }];
+        let already_pending = index
+            .read()?
+            .by_path(root, &directory)?
+            .is_some_and(|prior| {
+                prior.entry.kind == EntryKind::Directory
+                    && prior.entry.object.is_some()
+                    && prior.entry.object == observation.object
+                    && prior.direct_coverage == Coverage::Unobserved
+                    && !prior.entry.stale
+            });
+        let mut changes = if already_pending {
+            Vec::new()
+        } else {
+            vec![Change::Put {
+                observation: observation.clone(),
+                coverage: Coverage::Unobserved,
+            }]
+        };
         if directory == root {
             eprintln!("service initial scan: committing root {root:?}");
         }
@@ -155,6 +177,13 @@ pub(super) fn run(
         if directory == root {
             eprintln!("service initial scan: root committed {root:?}");
         }
+        let parent = index
+            .read()?
+            .by_path(root, &directory)?
+            .ok_or(Error::Invalid("initial scan parent disappeared"))?
+            .entry
+            .id;
+        let had_children = checkpoint.has_indexed_children(parent)?;
         let mut children = Vec::new();
         let mut seen = Vec::new();
         let mut failed = false;
@@ -168,7 +197,9 @@ pub(super) fn run(
                 continue;
             }
         };
-        checkpoint.begin_directory(&directory)?;
+        if had_children {
+            checkpoint.begin_directory(&directory)?;
+        }
         for entry in entries {
             if pacer.wait(shared).is_break() {
                 return Err(
@@ -204,7 +235,9 @@ pub(super) fn run(
                 failed = true;
                 status.issues += issues.len() as u64;
             }
-            seen.push(child.path.clone());
+            if had_children {
+                seen.push(child.path.clone());
+            }
             let directory_child = child.kind == EntryKind::Directory;
             let same_volume = root_object
                 .zip(child.object)
@@ -259,7 +292,14 @@ pub(super) fn run(
             }
         }
         drop(read);
-        commit(sender, root, &mut changes, shared)?;
+        // Leaves have no uncommitted child directories that must be available
+        // to the queue. Keep their file observations with the completion batch.
+        let pending_puts = if children.is_empty() && !failed {
+            std::mem::take(&mut changes)
+        } else {
+            commit(sender, root, &mut changes, shared)?;
+            Vec::new()
+        };
         checkpoint.enqueue_children(&directory, &children)?;
         checkpoint.record_seen(&directory, &seen)?;
         children.clear();
@@ -276,14 +316,11 @@ pub(super) fn run(
             checkpoint.defer_directory(&directory)?;
             continue;
         }
-        let parent = index
-            .read()?
-            .by_path(root, &directory)?
-            .ok_or(Error::Invalid("initial scan parent disappeared"))?
-            .entry
-            .id;
         let mut cursor = 0;
         loop {
+            if !had_children {
+                break;
+            }
             let missing = checkpoint.missing_children(&directory, parent, cursor, BATCH as u32)?;
             if missing.is_empty() {
                 break;
@@ -297,12 +334,17 @@ pub(super) fn run(
             }
             commit(sender, root, &mut changes, shared)?;
         }
-        changes.push(Change::Put {
+        completed_changes.extend(pending_puts);
+        completed_changes.push(Change::Put {
             observation: after,
             coverage: Coverage::Complete,
         });
-        commit(sender, root, &mut changes, shared)?;
-        checkpoint.finish_directory(&directory, &[])?;
+        completed_paths.push(directory);
+        if completed_changes.len() >= BATCH {
+            commit(sender, root, &mut completed_changes, shared)?;
+            checkpoint.finish_directories(&completed_paths)?;
+            completed_paths.clear();
+        }
     }
     let (current, errors) = observe_file(root)?;
     if !errors.is_empty() || current.object != root_object {
