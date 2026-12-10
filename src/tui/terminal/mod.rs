@@ -3352,6 +3352,14 @@ fn page_input_blocked<R: FrameSource>(
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
+        if map.panels.focus() == Pane::Types
+            && map.type_recovery.unresolved_count() > 0
+            && matches!(event, Event::Key(key)
+                if key.code == crossterm::event::KeyCode::Char('U')
+                    && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
         return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
     }
     if workspace.is_some_and(|workspace| {
@@ -6082,11 +6090,10 @@ where
                         .collect();
                     match workspace.type_marks.discard_recovered(&discarded, &live) {
                         Ok(()) => {
-                            if let Some(panel) = &mut map.types {
-                                map.type_recovery.clear_unresolved(panel);
-                            }
+                            map.type_recovery.clear_unresolved(map.types.as_mut());
                             workspace.summary_job = None;
                             workspace.summary_failed = None;
+                            workspace.summary_retry_at = None;
                             map.pending_remote_selection(
                                 &workspace.selection,
                                 workspace.type_marks.len(),
