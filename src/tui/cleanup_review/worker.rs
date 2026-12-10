@@ -122,6 +122,7 @@ pub struct UnstagedUnionWorkerConfig {
 }
 
 pub enum MixedWorkerReply {
+    Scanning,
     Ready(Box<IndexedCleanupReview>),
     Page(IndexedPage),
     Mode {
@@ -412,11 +413,15 @@ async fn run(
 ) {
     #[cfg(test)]
     phase.store(4, std::sync::atomic::Ordering::Relaxed);
-    let evidence = IndexedEvidence::from_session_cancellable(
+    let evidence = IndexedEvidence::from_session_cancellable_with_source_measurements(
         &config.directory,
         &config.client,
         &config.session,
         &config.summary,
+        config.local_root.is_none(),
+        || {
+            let _ = replies.send(MixedWorkerReply::Scanning);
+        },
         async {
             if !*cancelled.borrow() {
                 let _ = cancelled.changed().await;
@@ -461,13 +466,19 @@ async fn run(
         }
         *cancelled.borrow()
     };
+    if plan.as_ref().is_some_and(|plan| {
+        let scope = plan.filesystem();
+        scope.is_locally_verified() && scope.evidence().has_missing_allocations().unwrap_or(false)
+    }) {
+        let _ = replies.send(MixedWorkerReply::Scanning);
+    }
     #[cfg(test)]
     phase.store(5, std::sync::atomic::Ordering::Relaxed);
     let estimate = plan
         .as_ref()
         .and_then(|p| {
             p.filesystem()
-                .reclaim_estimate_cancellable(&is_cancelled)
+                .preview_estimate_with_limit(&is_cancelled, 15)
                 .ok()
         })
         .unwrap_or(Bytes::Unknown);
@@ -581,10 +592,8 @@ async fn run(
                 mode,
             } if id == review_id && plan.is_some() => {
                 let changed = plan.take().unwrap().with_mode(mode);
-                let estimate = changed
-                    .filesystem()
-                    .reclaim_estimate_cancellable(&is_cancelled)
-                    .unwrap_or(Bytes::Unknown);
+                // The selected objects and their allocation evidence are unchanged.
+                // Confirmation still revalidates the frozen manifest before mutation.
                 if *cancelled.borrow() {
                     break;
                 }
@@ -794,10 +803,14 @@ fn make_page(
                 } else {
                     reasons.join("; ")
                 };
-                rows.push(IndexedReviewRow::review(
-                    item,
-                    (!detail.is_empty() && detail != "Marked selection").then_some(detail),
-                ));
+                let allocation = item.allocated;
+                rows.push(
+                    IndexedReviewRow::review(
+                        item,
+                        (!detail.is_empty() && detail != "Marked selection").then_some(detail),
+                    )
+                    .with_allocation(allocation),
+                );
             }
             total
         }
@@ -816,10 +829,14 @@ fn make_page(
                     .map(|store| store.reasons(&item.indexed.entry.path))
                     .transpose()?
                     .unwrap_or_default();
-                rows.push(IndexedReviewRow::member(
-                    item,
-                    (!reasons.is_empty()).then(|| reasons.join("; ")),
-                ));
+                let allocation = evidence.display_allocation(&item)?;
+                rows.push(
+                    IndexedReviewRow::member(
+                        item,
+                        (!reasons.is_empty()).then(|| reasons.join("; ")),
+                    )
+                    .with_allocation(allocation),
+                );
             }
             evidence.target_member_count(owner)?
         }
@@ -945,6 +962,19 @@ fn make_page(
     ))
 }
 
+fn union_display_allocation(plan: &IndexedReviewUnion, item: &InventoryEntry) -> io::Result<Bytes> {
+    let scope = plan
+        .scopes()
+        .iter()
+        .find(|scope| {
+            scope
+                .source_root()
+                .is_some_and(|root| item.indexed.entry.path.starts_with(root))
+        })
+        .ok_or_else(|| io::Error::other("indexed review source root is unavailable"))?;
+    scope.evidence().display_allocation(item)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_union_page(
     plan: Option<&IndexedReviewUnion>,
@@ -1010,10 +1040,14 @@ fn make_union_page(
                 plan.review_inventory_page(reasons, sort, boundary, reverse, LIMIT)?;
             for item in items {
                 let text = reason(&item.item)?;
-                rows.push(IndexedReviewRow::review(
-                    item,
-                    (!text.is_empty() && text != "Marked selection").then_some(text),
-                ));
+                let allocation = item.allocated;
+                rows.push(
+                    IndexedReviewRow::review(
+                        item,
+                        (!text.is_empty() && text != "Marked selection").then_some(text),
+                    )
+                    .with_allocation(allocation),
+                );
             }
             total
         }
@@ -1021,7 +1055,8 @@ fn make_union_page(
             let plan = plan.ok_or_else(|| io::Error::other("review is unavailable"))?;
             for item in plan.target_members_page(owner, boundary, LIMIT, reverse)? {
                 let text = reason(&item)?;
-                rows.push(IndexedReviewRow::member(item, Some(text)));
+                let allocation = union_display_allocation(plan, &item)?;
+                rows.push(IndexedReviewRow::member(item, Some(text)).with_allocation(allocation));
             }
             plan.target_member_count(owner)?
         }
@@ -1356,7 +1391,7 @@ async fn run_union(
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => None,
-                result = IndexedEvidence::from_session(&directory, &client, &staged.session, &staged.summary) => Some(result),
+                result = IndexedEvidence::from_session_with_source_measurements(&directory, &client, &staged.session, &staged.summary, staged.local_root.is_none(), || { let _ = replies.send(MixedWorkerReply::Scanning); }) => Some(result),
             }
         };
         let evidence = match evidence {
@@ -1404,12 +1439,20 @@ async fn run_union(
     };
     let check = cancelled.clone();
     let is_cancelled = || *check.borrow();
+    if plan.as_ref().is_some_and(|plan| {
+        plan.scopes().iter().any(|scope| {
+            scope.is_locally_verified()
+                && scope.evidence().has_missing_allocations().unwrap_or(false)
+        })
+    }) {
+        let _ = replies.send(MixedWorkerReply::Scanning);
+    }
     #[cfg(test)]
     phase.store(5, std::sync::atomic::Ordering::Relaxed);
     let estimate = plan
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .reclaim_estimate_cancellable(&is_cancelled)
+        .reclaim_estimate_parallel(&is_cancelled)
         .unwrap_or(Bytes::Unknown);
     if *cancelled.borrow() {
         let error = close_union_sessions(&client, &mut sessions).await;
@@ -1520,9 +1563,7 @@ async fn run_union(
                 mode,
             } if id == review_id && plan.is_some() => {
                 let changed = plan.take().unwrap().with_mode(mode);
-                let estimate = changed
-                    .reclaim_estimate_cancellable(&is_cancelled)
-                    .unwrap_or(Bytes::Unknown);
+                // Mode changes do not change the selected objects or their sizes.
                 if *cancelled.borrow() {
                     break;
                 }
@@ -1837,6 +1878,9 @@ mod tests {
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(reply) = worker.try_reply().unwrap() {
+                if matches!(reply, MixedWorkerReply::Scanning) {
+                    continue;
+                }
                 return reply;
             }
             let current = progress();

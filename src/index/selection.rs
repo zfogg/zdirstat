@@ -125,6 +125,10 @@ pub struct SelectionStage {
     finish: FinishState,
 }
 impl SelectionStage {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(
         directory: &Path,
         root: PathBuf,

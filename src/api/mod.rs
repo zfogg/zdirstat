@@ -13,8 +13,8 @@ mod type_sessions;
 pub(crate) mod type_summary;
 pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
 pub use selection::{
-    SelectionAppend, SelectionInventoryRequest, SelectionOffset, SelectionPageRequest,
-    SelectionSession, SelectionStart,
+    SelectionAppend, SelectionInventoryRequest, SelectionMeasuredInventory, SelectionMeasurement,
+    SelectionOffset, SelectionPageRequest, SelectionSession, SelectionStart,
 };
 pub use sorted_directory::{DirectorySort, SortedDirectoryPage, SortedDirectoryRequest};
 pub use type_sessions::{
