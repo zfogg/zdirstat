@@ -1694,6 +1694,7 @@ mod paged_host_races {
                                     .unwrap();
                             }
                         };
+                        let _ = rustls::crypto::ring::default_provider().install_default();
                         match reqwest::Client::new()
                             .request(method, format!("{base}{path}"))
                             .header("content-type", "application/json")
