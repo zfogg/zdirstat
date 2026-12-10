@@ -161,6 +161,58 @@ mod paged_host_races {
         })
     }
 
+    #[test]
+    fn verified_type_mark_rejects_missing_ancestor_or_object() {
+        let root = std::path::Path::new("root");
+        let empty = std::collections::BTreeSet::new();
+        let selected = std::collections::BTreeSet::from([crate::file_type::TypeKey::NoExtension]);
+        let valid = frame(&snapshot(false), EntryId(2), 1);
+        let mut marks = super::super::type_marks::TypeMarks::default();
+        assert!(
+            marks
+                .update_verified(
+                    root,
+                    root.join("dir").as_path(),
+                    &empty,
+                    &selected,
+                    Some(&valid),
+                    EntryId(999)
+                )
+                .is_err()
+        );
+        let mut root_entry = entry(1, None, "root", EntryKind::Directory);
+        root_entry.object = None;
+        let dir = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let incomplete = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                vec![root_entry, dir],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let missing_object = frame(&incomplete, EntryId(2), 1);
+        assert!(
+            marks
+                .update_verified(
+                    root,
+                    root.join("dir").as_path(),
+                    &empty,
+                    &selected,
+                    Some(&missing_object),
+                    EntryId(2)
+                )
+                .is_err()
+        );
+        assert!(!marks.has_unresolved());
+    }
+
     fn view(frame: Arc<paged_live::PagedSnapshot>) -> PagedView {
         PagedView {
             frame: Some(frame),
@@ -2472,7 +2524,7 @@ mod paged_host_races {
                     && state
                         .message
                         .as_deref()
-                        .is_some_and(|message| message.contains("Index is catching up"))
+                        .is_some_and(|message| message.contains("Index evidence is unavailable"))
             });
             mark_blocked.store(false, Ordering::Release);
             events
