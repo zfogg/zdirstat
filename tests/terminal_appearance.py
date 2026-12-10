@@ -187,9 +187,9 @@ def config_route(exe, root, env):
         term.write(b"\x1bOS" + WHITE)
         term.until(b"Target")
         term.until(LIGHT)
-        footer_count = term.output.count(b"F4 Config")
+        footer_count = term.output.count(b"F4: Config")
         term.write(b"\x1b")
-        term.until(b"F4 Config", count=footer_count + 1)
+        term.until(b"F4: Config", count=footer_count + 1)
         term.write(b"q")
         assert term.finish().count(QUERY) == 1
 

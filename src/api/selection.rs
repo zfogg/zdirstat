@@ -104,3 +104,17 @@ pub struct SelectionInventoryRequest {
     pub after: Option<EntryId>,
     pub limit: u32,
 }
+
+/// Supplemental measurements; the accompanying inventory remains frozen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionMeasurement {
+    pub id: EntryId,
+    pub allocated: crate::snapshot::Bytes,
+    pub links: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionMeasuredInventory {
+    pub page: crate::index::selection::InventoryPage,
+    pub measurements: Vec<SelectionMeasurement>,
+}
