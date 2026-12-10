@@ -261,6 +261,7 @@ struct LoopObservation {
     review_open: bool,
     review_attempts: usize,
     page_loading: bool,
+    viewport_scale_bits: Option<u64>,
     search_open: bool,
     review_targets: Option<u64>,
     selection_counts: Option<String>,
@@ -3350,6 +3351,27 @@ fn page_input_blocked<R: FrameSource>(
         }
         return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
     }
+    if workspace.is_some_and(|workspace| {
+        workspace.page_loading
+            && matches!(
+                workspace.page_transition,
+                Some(PageTransition::Recover { .. })
+            )
+    }) && let Event::Key(key) = event
+    {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let zoom = matches!(key.code, KeyCode::Char('+' | '-' | '='))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let pan = matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+        ) && key.modifiers == KeyModifiers::SHIFT;
+        if zoom || pan {
+            return false;
+        }
+    }
     workspace.is_some_and(|workspace| workspace.page_loading)
         && app.is_some_and(|map| !map.help.is_open())
         && (matches!(event, Event::Key(key) if !matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')))
@@ -4043,6 +4065,7 @@ where
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
+                viewport_scale_bits: app.as_ref().map(|map| map.state.viewport().scale().to_bits()),
                 search_open: workspace.search_open,
                 review_targets: workspace
                     .indexed_review
