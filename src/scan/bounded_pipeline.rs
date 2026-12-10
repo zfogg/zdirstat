@@ -44,6 +44,15 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// generations before falling back after any emitted observations.
 type Processor<'a, J, O> = dyn FnMut(J, &AtomicBool) -> io::Result<O> + 'a;
 type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
+enum Message<O> {
+    Discovered,
+    Processed(usize, io::Result<O>),
+    Failed(io::Error),
+}
+pub(super) enum Event<O> {
+    Discovered,
+    Processed(O),
+}
 
 pub(super) fn run<J, O, D, F, P>(
     cancelled: &AtomicBool,
@@ -56,24 +65,25 @@ pub(super) fn run<J, O, D, F, P>(
 where
     J: Send,
     O: Send,
-    D: FnOnce(&mut dyn FnMut(J) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
+    D: FnOnce(&mut dyn FnMut(J, bool) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
     F: Fn(&mut Drive<'_, J, O>, &AtomicBool) -> io::Result<()> + Sync,
-    P: FnMut(O) -> ControlFlow<()>,
+    P: FnMut(Event<O>) -> ControlFlow<()>,
 {
     let capacity = capacity.max(1);
     let workers = workers.max(1);
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, J)>(capacity);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
-    let (results_tx, results_rx) = mpsc::sync_channel::<(Option<usize>, io::Result<O>)>(capacity);
+    let (results_tx, results_rx) = mpsc::sync_channel::<Message<O>>(capacity);
     let (credits_tx, credits_rx) = mpsc::sync_channel::<()>(capacity);
     for _ in 0..capacity {
         credits_tx.send(()).expect("credit receiver exists");
     }
     thread::scope(|scope| {
         let cancel = cancelled;
+        let discovery_events = results_tx.clone();
         let producer = scope.spawn(move || {
             let mut sequence = 0usize;
-            let mut submit = |job| {
+            let mut submit = |job, is_file| {
                 loop {
                     if cancel.load(Ordering::Acquire) {
                         return Err(interrupted());
@@ -83,6 +93,9 @@ where
                         Err(TryRecvError::Disconnected) => return Err(interrupted()),
                         Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
                     }
+                }
+                if is_file {
+                    send(&discovery_events, cancel, Message::Discovered)?;
                 }
                 send(&jobs_tx, cancel, (sequence, job))?;
                 sequence = sequence
@@ -115,7 +128,9 @@ where
                                     .unwrap_or_else(|_| {
                                         Err(io::Error::other("scan worker panicked"))
                                     });
-                                if send(&results, cancel, (Some(sequence), result)).is_err() {
+                                if send(&results, cancel, Message::Processed(sequence, result))
+                                    .is_err()
+                                {
                                     return Err(interrupted());
                                 }
                             }
@@ -129,7 +144,7 @@ where
                 }))
                 .unwrap_or_else(|_| Err(io::Error::other("scan worker initialization panicked")));
                 if let Err(error) = result {
-                    let _ = send(&results, cancel, (None, Err(error)));
+                    let _ = send(&results, cancel, Message::Failed(error));
                 }
             });
         }
@@ -143,24 +158,36 @@ where
                 outcome = Err(interrupted());
                 break;
             }
-            let (sequence, result) = match results_rx.recv_timeout(Duration::from_millis(10)) {
+            let message = match results_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let Some(sequence) = sequence else {
-                outcome = Err(result
-                    .err()
-                    .unwrap_or_else(|| io::Error::other("invalid worker initialization result")));
-                cancel.store(true, Ordering::Release);
-                break;
+            let (sequence, result) = match message {
+                Message::Discovered => {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        publish(Event::Discovered)
+                    })) {
+                        Ok(ControlFlow::Continue(())) => continue,
+                        Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
+                        Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
+                    }
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+                Message::Processed(sequence, result) => (sequence, result),
+                Message::Failed(error) => {
+                    outcome = Err(error);
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
             };
             pending.insert(sequence, result);
             while let Some(result) = pending.remove(&next) {
                 match result {
                     Ok(output) => {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            publish(output)
+                            publish(Event::Processed(output))
                         })) {
                             Ok(ControlFlow::Continue(())) => {}
                             Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
@@ -195,6 +222,32 @@ where
 mod tests {
     use super::*;
     #[test]
+    fn reports_discovery_per_file_path_before_verified_publication() {
+        let mut found = 0;
+        let mut sized = Vec::new();
+        run(
+            &AtomicBool::new(false),
+            2,
+            2,
+            |submit, _| {
+                submit("dir", false)?;
+                submit("link-a", true)?;
+                submit("link-b", true)
+            },
+            |drive, _| drive(&mut |path, _: &AtomicBool| Ok(path)),
+            |event| {
+                match event {
+                    Event::Discovered => found += 1,
+                    Event::Processed(path) => sized.push(path),
+                };
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        assert_eq!(found, 2);
+        assert_eq!(sized, ["dir", "link-a", "link-b"]);
+    }
+    #[test]
     fn preserves_discovery_order_with_out_of_order_workers() {
         let mut seen = Vec::new();
         run(
@@ -203,7 +256,7 @@ mod tests {
             3,
             |submit, _| {
                 for n in 0..20 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -216,7 +269,9 @@ mod tests {
                 })
             },
             |n| {
-                seen.push(n);
+                if let Event::Processed(n) = n {
+                    seen.push(n);
+                }
                 ControlFlow::Continue(())
             },
         )
@@ -231,7 +286,7 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -250,7 +305,7 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -264,7 +319,9 @@ mod tests {
                 })
             },
             |n| {
-                seen.push(n);
+                if let Event::Processed(n) = n {
+                    seen.push(n);
+                }
                 ControlFlow::Continue(())
             },
         );
@@ -280,7 +337,7 @@ mod tests {
             1,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -300,7 +357,7 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -318,7 +375,7 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n)?;
+                    submit(n, false)?;
                 }
                 Ok(())
             },
@@ -340,7 +397,7 @@ mod tests {
                 &cancelled,
                 1,
                 1,
-                |submit, _| submit(()),
+                |submit, _| submit((), false),
                 |drive, _| {
                     drive(&mut |(), stop: &AtomicBool| -> io::Result<()> {
                         while !stop.load(Ordering::Acquire) {
