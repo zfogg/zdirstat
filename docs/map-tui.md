@@ -4,6 +4,8 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 
 Details show a compact byte and coverage summary, followed by individual fields. Sizes use IEC units. Timestamps show local calendar time to the second and a relative age. **d** exposes fields that do not fit in the smaller pane.
 
+To inspect several local roots in one terminal, run `zdirstat --tui --root PATH --root OTHER_PATH`. **[** and **]** switch roots and restore each root’s selection and viewport. The active path is relative to its owning root, shown as **.** when the root itself is selected. The owner is displayed separately when several roots are open.
+
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |
@@ -14,6 +16,7 @@ Details show a compact byte and coverage summary, followed by individual fields.
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Previous map page         | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
 | Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
+| Next map page             | **Ctrl+]**                                          |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
 | Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |

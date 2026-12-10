@@ -914,19 +914,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let metric = self.area_metric();
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
             let current = self.snapshot.entry(self.state.root()).unwrap();
-            let times = self.snapshot.times();
-            timestamp(
-                &mut info.fields,
-                "Age reference",
-                Some(times.reference_at),
-                reference,
-            );
             field(&mut info.fields, "Scan root", root_path);
             field(&mut info.fields, "Selected path", path);
             field(
                 &mut info.fields,
                 "Directory coverage",
                 current.coverage.as_str(),
+            );
+            let times = self.snapshot.times();
+            timestamp(
+                &mut info.fields,
+                "Age reference",
+                Some(times.reference_at),
+                reference,
             );
             timestamp(
                 &mut info.fields,
