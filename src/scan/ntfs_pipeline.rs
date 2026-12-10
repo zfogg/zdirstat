@@ -23,6 +23,11 @@ pub(super) struct Job {
     pub child: Child,
 }
 
+pub(super) enum ScanOutput {
+    Observation(Observation),
+    Vanished(PathBuf, io::Error),
+}
+
 /// Drive a scoped scan after the caller has verified the root and source.
 /// `open_verified` must independently open and verify the same volume for
 /// every invocation. The caller emits the root before processed children and
@@ -45,7 +50,7 @@ pub(super) fn run_scoped<R, F, P>(
 where
     R: Read + Seek + Send,
     F: Fn() -> io::Result<Volume> + Sync,
-    P: FnMut(Event<Observation>) -> std::ops::ControlFlow<()>,
+    P: FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
 {
     bounded_pipeline::run(
         cancelled,
@@ -150,7 +155,7 @@ pub(super) fn discover<R: Read + Seek>(
 pub(super) fn worker(
     volume: Volume,
     volume_id: u64,
-    drive: &mut Drive<'_, Job, Observation>,
+    drive: &mut Drive<'_, Job, ScanOutput>,
 ) -> io::Result<()> {
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut inspector = MftInspector::new(&mft)?;
@@ -159,7 +164,9 @@ pub(super) fn worker(
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        verify_and_size(
+        let path = job.path.clone();
+        let directory = job.child.directory;
+        let result = verify_and_size(
             job,
             volume_id,
             &mft,
@@ -177,7 +184,15 @@ pub(super) fn worker(
                     .unwrap()
                     .verify_extended_name(job.parent_reference, &job.child)
             },
-        )
+        );
+        match result {
+            Ok(observation) => Ok(ScanOutput::Observation(observation)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !directory => {
+                discovered(false)?;
+                Ok(ScanOutput::Vanished(path, error))
+            }
+            Err(error) => Err(error),
+        }
     })
 }
 
@@ -306,6 +321,58 @@ mod tests {
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn vanished_file_becomes_an_issue_without_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let path = root.path().join("removed");
+        std::fs::write(&path, b"gone").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let parent = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut child = None;
+        index
+            .visit_children(
+                parent,
+                || false,
+                |entry| {
+                    child = Some(entry);
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let job = Job {
+            path: path.clone(),
+            parent_reference: parent,
+            child: child.unwrap(),
+        };
+        std::fs::remove_file(&path).unwrap();
+        let mut job = Some(job);
+        worker(volume, 0, &mut |process| {
+            let mut classified = None;
+            let result = process(
+                job.take().unwrap(),
+                &AtomicBool::new(false),
+                &mut |is_file| {
+                    classified = Some(is_file);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(classified, Some(false));
+            assert!(matches!(result, ScanOutput::Vanished(ref missing, _) if missing == &path));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
     fn stale_file_job_is_rejected_before_discovery() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
@@ -388,7 +455,10 @@ mod tests {
                 match event {
                     Event::Discovered => found += 1,
                     Event::DiscoveryFinished => {}
-                    Event::Processed(entry) => entries.push(entry),
+                    Event::Processed(ScanOutput::Observation(entry)) => entries.push(entry),
+                    Event::Processed(ScanOutput::Vanished(path, error)) => {
+                        panic!("unexpected missing {path:?}: {error}")
+                    }
                 }
                 ControlFlow::Continue(())
             },

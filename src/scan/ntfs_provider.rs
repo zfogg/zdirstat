@@ -281,7 +281,10 @@ where
             match event {
                 Event::Discovered => scan.emit(ScanEvent::FileFound),
                 Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
-                Event::Processed(observation) => {
+                Event::Processed(super::ntfs_pipeline::ScanOutput::Vanished(path, error)) => {
+                    scan.issue(&path, &error);
+                }
+                Event::Processed(super::ntfs_pipeline::ScanOutput::Observation(observation)) => {
                     let parent = observation
                         .path
                         .parent()
