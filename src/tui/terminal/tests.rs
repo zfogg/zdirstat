@@ -1422,19 +1422,22 @@ mod paged_host_races {
         let base = format!("http://{upstream_address}");
         let (trigger, gate) = tokio::sync::watch::channel(false);
         let streams = Arc::new(AtomicUsize::new(0));
+        let gap_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let routes = Router::new()
             .route(
                 "/v1/stream",
                 get({
                     let streams = Arc::clone(&streams);
+                    let gap_sent = Arc::clone(&gap_sent);
                     let db = db.clone();
                     move |ws: WebSocketUpgrade| {
                         let streams = Arc::clone(&streams);
+                        let gap_sent = Arc::clone(&gap_sent);
                         let db = db.clone();
                         let mut gate = gate.clone();
                         async move {
                             ws.on_upgrade(move |mut socket| async move {
-                                let first = streams.fetch_add(1, Ordering::SeqCst) == 0;
+                                let stream = streams.fetch_add(1, Ordering::SeqCst) + 1;
                                 let watermark = db.read().unwrap().watermark();
                                 let ready =
                                     serde_json::to_string(&StreamEvent::Ready { watermark })
@@ -1442,10 +1445,12 @@ mod paged_host_races {
                                 if socket.send(Message::Text(ready.into())).await.is_err() {
                                     return;
                                 }
-                                if first {
-                                    if gate.wait_for(|value| *value).await.is_err() {
-                                        return;
-                                    }
+                                if gate.wait_for(|value| *value).await.is_err() {
+                                    return;
+                                }
+                                if streams.load(Ordering::SeqCst) == stream
+                                    && !gap_sent.swap(true, Ordering::SeqCst)
+                                {
                                     let watermark = db.read().unwrap().watermark();
                                     let gap = serde_json::to_string(&StreamEvent::Resnapshot {
                                         watermark,
@@ -1586,7 +1591,7 @@ mod paged_host_races {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or_else(|error| {
-                        panic!("generic gap observation: {error}; last={last:?}")
+                        panic!("generic gap observation: {error}; streams={}, gap_sent={}, last={last:?}", streams.load(Ordering::SeqCst), gap_sent.load(Ordering::SeqCst))
                     });
                 if predicate(&state) {
                     break state;
@@ -1614,6 +1619,9 @@ mod paged_host_races {
             state.native_action_attempts == 2
                 && state.native_authorized_attempts == 2
                 && state.trusted_roots_count == 1
+                && state.paged_connected
+                && !state.paged_refreshing
+                && streams.load(Ordering::SeqCst) >= 2
         });
         let old_root = temp.path().join("old-root");
         fs::rename(&root, &old_root).unwrap();
