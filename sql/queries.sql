@@ -718,3 +718,8 @@ INSERT INTO mft_seen_dirs(reference) VALUES (:reference);
 SELECT record,name FROM mft_links WHERE parent = :parent AND (record > :after_record OR (record = :after_record AND name > :after_name)) ORDER BY record,name LIMIT :limit;
 -- name: MftPagePaths :many
 SELECT position,record,path,parent FROM mft_paths WHERE position > :after ORDER BY position LIMIT :limit;
+
+-- name: MftInsertExpectedLink :exec
+INSERT OR IGNORE INTO mft_expected_links(parent,record,name) VALUES (:parent,:record,:name);
+-- name: MftFindMissingExpectedLink :one
+SELECT e.record FROM mft_expected_links AS e JOIN mft_seen_dirs AS d ON d.reference=e.parent LEFT JOIN mft_links AS l ON l.parent=e.parent AND l.record=e.record AND l.name=e.name WHERE l.record IS NULL LIMIT 1;

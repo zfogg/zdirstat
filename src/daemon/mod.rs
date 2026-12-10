@@ -1392,7 +1392,7 @@ fn refresh(
         }
         if let ScanEvent::Issue(issue) = &event {
             status.issues += 1;
-            if !retries.contains(&root) {
+            if retryable_scan_issue(issue) && !retries.contains(&root) {
                 if retries.len() >= MAX_DIRTY_BRANCHES {
                     retries.clear();
                     retries.insert(root.clone());
@@ -1559,6 +1559,10 @@ fn inspect_root(root: &Path) -> io::Result<Option<ObjectId>> {
     Ok(entry.object)
 }
 
+fn retryable_scan_issue(issue: &crate::snapshot::ScanIssue) -> bool {
+    !(issue.kind == io::ErrorKind::Unsupported && issue.message == crate::scan::UNFENCED_NTFS_ISSUE)
+}
+
 fn resolved_root(root: &Path) -> io::Result<()> {
     if dunce::canonicalize(root)? != dunce::simplified(root) {
         return Err(io::Error::new(
@@ -1624,6 +1628,21 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unfenced_ntfs_issue_does_not_schedule_repeated_scans() {
+        let mut issue = crate::snapshot::ScanIssue {
+            path: std::path::PathBuf::from("root"),
+            kind: std::io::ErrorKind::Unsupported,
+            message: crate::scan::UNFENCED_NTFS_ISSUE.into(),
+        };
+        assert!(!super::retryable_scan_issue(&issue));
+        issue.message = "another unsupported condition".into();
+        assert!(super::retryable_scan_issue(&issue));
+        issue.kind = std::io::ErrorKind::PermissionDenied;
+        issue.message = crate::scan::UNFENCED_NTFS_ISSUE.into();
+        assert!(super::retryable_scan_issue(&issue));
+    }
+
     use super::*;
 
     #[test]

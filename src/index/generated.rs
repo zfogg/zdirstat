@@ -7818,3 +7818,103 @@ impl<'a> MftPagePathsBuilder<'a, (i64, i64)> {
         MftPagePaths { after, limit }
     }
 }
+pub struct MftInsertExpectedLink<'a> {
+    parent: i64,
+    record: i64,
+    name: &'a [u8],
+}
+impl TypedQuery for MftInsertExpectedLink<'_> {
+    const NAME: &'static str = "MftInsertExpectedLink";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO mft_expected_links(parent,record,name) VALUES (:parent,:record,:name)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":parent", &self.parent),
+            (":record", &self.record),
+            (":name", &self.name),
+        ];
+        params
+    }
+}
+impl WriteQuery for MftInsertExpectedLink<'_> {}
+impl<'a> MftInsertExpectedLink<'a> {
+    pub const fn builder() -> MftInsertExpectedLinkBuilder<'a, ((), (), ())> {
+        MftInsertExpectedLinkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftInsertExpectedLinkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Record, Name> MftInsertExpectedLinkBuilder<'a, ((), Record, Name)> {
+    pub fn parent(self, parent: i64) -> MftInsertExpectedLinkBuilder<'a, (i64, Record, Name)> {
+        let ((), record, name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Name> MftInsertExpectedLinkBuilder<'a, (Parent, (), Name)> {
+    pub fn record(self, record: i64) -> MftInsertExpectedLinkBuilder<'a, (Parent, i64, Name)> {
+        let (parent, (), name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Record> MftInsertExpectedLinkBuilder<'a, (Parent, Record, ())> {
+    pub fn name(
+        self,
+        name: &'a [u8],
+    ) -> MftInsertExpectedLinkBuilder<'a, (Parent, Record, &'a [u8])> {
+        let (parent, record, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftInsertExpectedLinkBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> MftInsertExpectedLink<'a> {
+        let (parent, record, name) = self.fields;
+        MftInsertExpectedLink {
+            parent,
+            record,
+            name,
+        }
+    }
+}
+pub struct MftFindMissingExpectedLinkRow {
+    pub record: i64,
+}
+impl MftFindMissingExpectedLinkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            record: row.get(0)?,
+        })
+    }
+}
+pub struct MftFindMissingExpectedLink;
+impl TypedQuery for MftFindMissingExpectedLink {
+    const NAME: &'static str = "MftFindMissingExpectedLink";
+    const SQL: &'static str = r#"SELECT e.record FROM mft_expected_links AS e JOIN mft_seen_dirs AS d ON d.reference=e.parent LEFT JOIN mft_links AS l ON l.parent=e.parent AND l.record=e.record AND l.name=e.name WHERE l.record IS NULL LIMIT 1"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
+        params
+    }
+}
+impl ReadQuery for MftFindMissingExpectedLink {
+    type Row = MftFindMissingExpectedLinkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        MftFindMissingExpectedLinkRow::from_row;
+}

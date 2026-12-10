@@ -26,7 +26,9 @@ fn zdirstat() -> Command {
 
 fn render(root: &Path) -> Command {
     let mut command = zdirstat();
-    command.arg(root);
+    // Rendering acceptance checks use the deterministic walk provider, even
+    // when the test process has permission to read a live NTFS volume.
+    command.arg("--scan-method=walk").arg(root);
     command
 }
 
@@ -124,7 +126,11 @@ fn scan_method_accepts_walk_and_mft() {
     for flag in ["--scan-method=walk", "--scan-method=mft"] {
         let result = zdirstat().arg(flag).arg(temp.path()).output().unwrap();
         assert_success(&result);
-        assert!(String::from_utf8_lossy(&result.stdout).contains("Apparent: 5 B"));
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|line| line.starts_with("Apparent:") && line.contains("5 B"))
+        );
     }
     let invalid = zdirstat()
         .arg("--scan-method=stat")
@@ -817,11 +823,19 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         let error = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            error.contains("permission denied")
-                && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
-            "{error}"
-        );
+        if args.is_empty() {
+            assert!(
+                error.contains("permission denied")
+                    && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+                "{error}"
+            );
+        } else {
+            // The TUI opens before starting its asynchronous scan; this child has no terminal.
+            assert!(
+                error.contains("requires an interactive terminal"),
+                "{error}"
+            );
+        }
     }
     let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
         .args(["cleanup", "--candidates"])

@@ -137,6 +137,26 @@ impl MftStage {
         Ok(())
     }
 
+    pub fn insert_expected_link(&self, parent: u64, record: u64, name: &[u16]) -> io::Result<()> {
+        let data = bincode::serialize(name).map_err(io::Error::other)?;
+        MftInsertExpectedLink::builder()
+            .parent(parent as i64)
+            .record(i64::try_from(record).map_err(io::Error::other)?)
+            .name(&data)
+            .build()
+            .execute(&self.connection)
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    pub fn has_missing_expected_link(&self) -> io::Result<bool> {
+        Ok(MftFindMissingExpectedLink
+            .optional(&self.connection)
+            .map_err(io::Error::other)?
+            .map(|row| row.record)
+            .is_some())
+    }
+
     pub fn has_record(&self, number: i64) -> io::Result<bool> {
         Ok(MftHasRecord::builder()
             .number(number)

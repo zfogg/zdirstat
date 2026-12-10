@@ -1,9 +1,8 @@
 use std::{
     env, fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 use zdirstat::{
@@ -25,7 +24,15 @@ pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
 }
 
 pub(super) fn open_with_ntfs(requested: &Path, ntfs_mft: bool) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, |_| {}, ntfs_mft)
+    open_with_ntfs_and_glyphs(requested, ntfs_mft, true)
+}
+
+pub(super) fn open_with_ntfs_and_glyphs(
+    requested: &Path,
+    ntfs_mft: bool,
+    unicode: bool,
+) -> Result<Snapshot, FrameError> {
+    open_input(requested, open_supported_archive, |_| {}, ntfs_mft, unicode)
 }
 
 pub(super) fn open_observed(
@@ -39,6 +46,7 @@ pub(super) fn open_observed(
         },
         observe,
         cfg!(windows),
+        true,
     )
 }
 
@@ -57,6 +65,7 @@ fn open_input(
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     mut observe: impl FnMut(&Observation),
     ntfs_mft: bool,
+    unicode: bool,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -67,7 +76,7 @@ fn open_input(
         let volume_root = platform::is_volume_root(&path, &metadata)
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
         check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
-        let mut progress = ScanProgress::new(io::stderr().is_terminal());
+        let mut progress = ScanProgress::new(io::stderr().is_terminal(), unicode);
         directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
             let mut visit = |event: ScanEvent<'_>| {
                 progress.observe(&event);
@@ -92,145 +101,74 @@ fn open_input(
     }
 }
 
-struct ScanProgress {
-    enabled: bool,
+pub(super) struct ScanProgress {
+    tracker: std::sync::Arc<zdirstat::loading::LoadingTracker>,
+    animation: Option<zdirstat::loading::TerminalLoading>,
     found: u64,
     sized: u64,
-    finding: bool,
-    mft_progress: Option<(u64, u64, bool)>,
     used_mft: bool,
-    last_draw: Instant,
-    width: usize,
+    enabled: bool,
 }
 
 impl ScanProgress {
-    fn new(enabled: bool) -> Self {
-        let mut progress = Self {
-            enabled,
+    pub(super) fn new(enabled: bool, unicode: bool) -> Self {
+        let tracker = std::sync::Arc::new(zdirstat::loading::LoadingTracker::new(
+            zdirstat::loading::LoadingKind::Files,
+        ));
+        let animation =
+            zdirstat::loading::TerminalLoading::start(tracker.clone(), enabled, unicode);
+        Self {
+            tracker,
+            animation: Some(animation),
             found: 0,
             sized: 0,
-            finding: true,
-            mft_progress: None,
             used_mft: false,
-            last_draw: Instant::now(),
-            width: 0,
-        };
-        progress.draw();
-        progress
+            enabled,
+        }
     }
 
-    fn observe(&mut self, event: &ScanEvent<'_>) {
-        if !self.enabled {
-            return;
-        }
+    pub(super) fn observe(&mut self, event: &ScanEvent<'_>) {
+        use zdirstat::loading::LoadingKind;
         match event {
             ScanEvent::MftProgress {
-                processed,
-                total,
-                verifying,
-            } => self.mft_progress = Some((*processed, *total, *verifying)),
-            ScanEvent::Started(_) => self.mft_progress = None,
-            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
-            ScanEvent::FileFound => self.found += 1,
-            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
-                self.sized += 1
+                processed, total, ..
+            } => self
+                .tracker
+                .update(LoadingKind::Mft, *processed, Some(*total)),
+            ScanEvent::Started(_) => {
+                self.tracker
+                    .update(LoadingKind::Files, self.sized, Some(self.found))
             }
-            ScanEvent::TraversalFinished => {
-                self.finding = false;
-                self.draw();
+            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
+            ScanEvent::FileFound => {
+                self.found += 1;
+                self.tracker
+                    .update(LoadingKind::Files, self.sized, Some(self.found));
+            }
+            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
+                self.sized += 1;
+                self.tracker.update(
+                    LoadingKind::Files,
+                    self.sized,
+                    Some(self.found.max(self.sized)),
+                );
+            }
+            ScanEvent::Fallback => {
+                self.found = 0;
+                self.sized = 0;
+                self.tracker.update(LoadingKind::Files, 0, Some(0));
             }
             _ => {}
         }
-        if self.last_draw.elapsed() >= Duration::from_millis(100) {
-            self.draw();
-        }
-    }
-
-    fn draw(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        let columns = crossterm::terminal::size().map_or(80, |(width, _)| width as usize);
-        let text = if let Some((processed, total, verifying)) = self.mft_progress {
-            let phase = if verifying {
-                "Checking MFT"
-            } else {
-                "Scanning MFT"
-            };
-            format!(
-                "{phase} {processed}/{total} records; {}/{} files sized",
-                self.sized, self.found
-            )
-        } else {
-            progress_line(
-                self.sized,
-                self.found,
-                columns.saturating_sub(1),
-                self.finding,
-            )
-        };
-        let text: String = text.chars().take(columns.saturating_sub(1)).collect();
-        let mut stderr = io::stderr().lock();
-        let padding = self.width.saturating_sub(text.len());
-        let _ = write!(stderr, "\r{text}{}", " ".repeat(padding));
-        let _ = stderr.flush();
-        self.width = text.len();
-        self.last_draw = Instant::now();
     }
 }
 
 impl Drop for ScanProgress {
     fn drop(&mut self) {
-        if self.enabled {
-            let mut stderr = io::stderr().lock();
-            let _ = write!(stderr, "\r{}\r", " ".repeat(self.width));
-            if self.used_mft {
-                let _ = writeln!(stderr, "Scanned using NTFS MFT");
-            }
-            let _ = stderr.flush();
+        drop(self.animation.take());
+        if self.enabled && self.used_mft && io::stderr().is_terminal() {
+            eprintln!("Scanned using NTFS MFT");
         }
-    }
-}
-
-fn progress_line(sized: u64, found: u64, width: usize, finding: bool) -> String {
-    let phase = if finding {
-        "finding more"
-    } else {
-        "preparing map"
-    };
-    let suffix = format!(" {sized}/{found} files sized ({phase})");
-    let prefix = "Scanning [";
-    let bar_width = width
-        .saturating_sub(prefix.len() + 1 + suffix.len())
-        .min(20);
-    if bar_width >= 3 {
-        let filled = if found == 0 {
-            0
-        } else {
-            ((sized.min(found) as u128 * bar_width as u128) / found as u128) as usize
-        };
-        return format!(
-            "{prefix}{}{}]{suffix}",
-            "#".repeat(filled),
-            "-".repeat(bar_width - filled)
-        );
-    }
-    let phase = if finding { "finding" } else { "preparing" };
-    let compact_suffix = format!(" {sized}/{found} {phase}");
-    let compact_width = width.saturating_sub(2 + compact_suffix.len()).min(20);
-    if compact_width >= 3 {
-        let filled = if found == 0 {
-            0
-        } else {
-            ((sized.min(found) as u128 * compact_width as u128) / found as u128) as usize
-        };
-        format!(
-            "[{}{}]{compact_suffix}",
-            "#".repeat(filled),
-            "-".repeat(compact_width - filled)
-        )
-    } else {
-        format!("{sized}/{found}")
     }
 }
 
@@ -242,6 +180,14 @@ pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
         return Ok(home.join(components.as_path()));
     }
     Ok(path.to_owned())
+}
+
+pub(super) fn is_elevated() -> io::Result<bool> {
+    zdirstat::util::elevation::is_elevated()
+}
+
+pub(super) fn is_filesystem_root(path: &Path) -> io::Result<bool> {
+    platform::is_volume_root(path, &fs::metadata(path)?)
 }
 
 pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError> {
@@ -335,22 +281,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_progress_labels_a_growing_denominator() {
+    fn scan_progress_keeps_record_and_file_counts_separate() {
+        use zdirstat::loading::{LoadingKind, LoadingSource};
+        let mut progress = ScanProgress::new(false, false);
+        progress.observe(&ScanEvent::MftProgress {
+            processed: 12,
+            total: 100,
+            verifying: false,
+        });
+        let records = progress.tracker.progress();
         assert_eq!(
-            progress_line(1, 4, 80, true),
-            "Scanning [#####---------------] 1/4 files sized (finding more)"
+            (records.kind, records.completed, records.total),
+            (LoadingKind::Mft, 12, Some(100))
         );
-        assert!(progress_line(0, 0, 80, true).contains("0/0 files sized (finding more)"));
-        assert!(progress_line(1, 4, 30, true).len() <= 30);
-        assert!(progress_line(1, 4, 30, true).starts_with('['));
-        assert!(progress_line(4, 4, 80, false).contains("preparing map"));
+        progress.observe(&ScanEvent::FileFound);
+        progress.observe(&ScanEvent::FileFound);
+        let files = progress.tracker.progress();
+        assert_eq!(
+            (files.kind, files.completed, files.total),
+            (LoadingKind::Files, 0, Some(2))
+        );
+        progress.observe(&ScanEvent::Fallback);
+        assert_eq!(progress.tracker.progress().total, Some(0));
     }
 
     fn open_with_archive(
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {}, false)
+        open_input(requested, open_archive, |_| {}, false, true)
     }
 
     #[test]

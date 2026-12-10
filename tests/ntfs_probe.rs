@@ -23,6 +23,242 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn directory_index_streams_scoped_sequence_verified_children() {
+    use std::{
+        io::{BufReader, ErrorKind},
+        ops::ControlFlow,
+    };
+    use zdirstat::scan::ntfs_index::{DirectoryIndex, Namespace, Visit};
+
+    let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let file = std::fs::File::open(image).unwrap();
+    let mut index = DirectoryIndex::new(BufReader::with_capacity(1024 * 1024, file)).unwrap();
+    let root = index.root_reference().unwrap();
+    let mut sample = None;
+    assert_eq!(
+        index
+            .visit_children(
+                root,
+                || false,
+                |child| {
+                    if child.name == "sample".encode_utf16().collect::<Vec<_>>()
+                        && child.namespace != Namespace::Dos
+                    {
+                        assert!(child.directory);
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    let sample = sample.expect("sample directory missing from NTFS index");
+    let mut names = Vec::new();
+    let mut hello = None;
+    let mut sub = None;
+    assert_eq!(
+        index
+            .visit_children(
+                sample,
+                || false,
+                |child| {
+                    if child.namespace != Namespace::Dos {
+                        let name = String::from_utf16(&child.name).unwrap();
+                        if name == "hello.txt" {
+                            hello = Some(child.reference);
+                        }
+                        if name == "sub" && child.directory {
+                            sub = Some(child.reference);
+                        }
+                        names.push(name);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert!(names.iter().any(|name| name == "sub"));
+    let mut hardlink = None;
+    assert_eq!(
+        index
+            .visit_children(
+                sub.unwrap(),
+                || false,
+                |child| {
+                    if child.name == "hardlink.txt".encode_utf16().collect::<Vec<_>>()
+                        && child.namespace != Namespace::Dos
+                    {
+                        hardlink = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                }
+            )
+            .unwrap(),
+        Visit::Complete
+    );
+    assert_eq!(hello, hardlink);
+    assert!(hello.is_some());
+    let mut paths = Vec::new();
+    index
+        .walk(
+            sample,
+            String::new(),
+            8,
+            || false,
+            |parent, child| {
+                if child.namespace == Namespace::Dos {
+                    return Ok(None);
+                }
+                let name = String::from_utf16(&child.name).unwrap();
+                let path = if parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                paths.push(path.clone());
+                Ok(child.directory.then_some(path))
+            },
+        )
+        .unwrap();
+    assert!(paths.iter().any(|path| path == "hello.txt"));
+    assert!(paths.iter().any(|path| path == "sub/hardlink.txt"));
+    let overflow = index
+        .walk(
+            root,
+            (),
+            1,
+            || false,
+            |_, child| Ok(child.directory.then_some(())),
+        )
+        .unwrap_err();
+    assert!(overflow.to_string().contains("queue limit"));
+    assert_eq!(
+        index
+            .walk(sample, (), 0, || false, |_, _| Ok(None))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        index
+            .walk(sample, (), 8, || true, |_, _| Ok(None))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+
+    assert_eq!(
+        index
+            .visit_children(sample, || false, |_| ControlFlow::Break(()))
+            .unwrap(),
+        Visit::Stopped
+    );
+    assert_eq!(
+        index
+            .visit_children(sample, || true, |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+    assert_eq!(
+        index
+            .visit_children(
+                sample ^ (1u64 << 48),
+                || false,
+                |_| ControlFlow::Continue(())
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn volume_reader_opens_ntfs_image_for_scoped_index() {
+    let path = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let volume = ntfs_mft::Volume::from_device_path(path).unwrap();
+    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let mut index =
+        zdirstat::scan::ntfs_index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
+    assert_ne!(index.root_reference().unwrap(), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn scoped_records_match_index_names_and_hard_links() {
+    use std::{io::BufReader, ops::ControlFlow, path::Path};
+    let path = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let volume = ntfs_mft::Volume::from_device_path(path).unwrap();
+    let mft = volume.raw_mft().unwrap();
+    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let mut index =
+        zdirstat::scan::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+    let root = index.root_reference().unwrap();
+    let mut sample = None;
+    index
+        .visit_children(
+            root,
+            || false,
+            |child| {
+                if child.name == "sample".encode_utf16().collect::<Vec<_>>() && child.directory {
+                    sample = Some(child.reference);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+    let sample = sample.unwrap();
+    let mut progress = 0;
+    let records = zdirstat::scan::ntfs::read_scoped_records(&mut index, &mft, sample, |done, _| {
+        progress = done;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(progress >= 3);
+    let paths = zdirstat::scan::ntfs::paths_under(
+        &records.entries,
+        sample & 0x0000_ffff_ffff_ffff,
+        Path::new("sample"),
+    )
+    .unwrap();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.path == Path::new("sample/hello.txt"))
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.path == Path::new("sample/sub/hardlink.txt"))
+    );
+    assert_eq!(paths.len(), 4);
+    assert!(
+        matches!(zdirstat::scan::ntfs::read_scoped_records(&mut index, &mft, sample, |_, _| ControlFlow::Break(())), Err(error) if error.kind() == std::io::ErrorKind::Interrupted)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+fn volume_reader_opens_selected_ntfs_mount() {
+    let path = std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap();
+    let volume = ntfs_mft::Volume::from_mount_point(path).unwrap();
+    let mft = volume.raw_mft().unwrap();
+    let root = mft.read_record(5).unwrap().unwrap();
+    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let mut index =
+        zdirstat::scan::ntfs_index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
+    assert_eq!(index.root_reference().unwrap(), root.file_reference.get());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ZDIRSTAT_NON_NTFS_TEST_DIR on a non-NTFS filesystem"]
@@ -108,7 +344,7 @@ fn elevated_windows_mft_matches_sparse_and_compressed_file_allocation() {
     let mut used_mft = false;
     let mft = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
-            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
             std::ops::ControlFlow::Continue(())
         })
         .unwrap();
@@ -173,8 +409,11 @@ fn scans_mounted_ntfs_directory_from_records() {
     let mut sized = 0;
     let snapshot = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
-            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
             match event {
+                zdirstat::scan::ScanEvent::MftProgress {
+                    verifying: false, ..
+                } => panic!("subtree scan read the whole-volume MFT"),
                 zdirstat::scan::ScanEvent::FileFound => found += 1,
                 zdirstat::scan::ScanEvent::Observed(observation)
                     if observation.kind == zdirstat::snapshot::EntryKind::File =>
@@ -195,6 +434,18 @@ fn scans_mounted_ntfs_directory_from_records() {
         "the scan unexpectedly fell back to filesystem traversal"
     );
     assert_eq!((sized, found), (2, 2));
+    let native = zdirstat::scan::NativeSnapshotProvider
+        .scan(&root, None, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(snapshot.entries().len(), native.entries().len());
+    assert_eq!(
+        snapshot.root().coverage,
+        zdirstat::snapshot::Coverage::Partial
+    );
+    assert!(
+        matches!((snapshot.root().subtree_bytes.apparent, native.root().subtree_bytes.apparent),
+        (zdirstat::snapshot::Bytes::Partial(actual), zdirstat::snapshot::Bytes::Known(expected)) if actual == expected)
+    );
     let first = snapshot
         .entries()
         .find(|entry| entry.path == root.join("hello.txt"))
@@ -218,6 +469,78 @@ fn scans_mounted_ntfs_directory_from_records() {
         })
         .unwrap_err();
     assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+fn unfenced_mft_scan_retains_missing_prior_entries() {
+    use std::{io::Write, ops::ControlFlow};
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let temp = tempfile::tempdir_in(mount).unwrap();
+    let path = temp.path().join("previous.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"previous").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let provider = zdirstat::scan::NativeSnapshotProvider;
+    let mut used = false;
+    let first = provider
+        .scan_with_ntfs(temp.path(), None, |event| {
+            used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used, "initial scan unexpectedly fell back");
+    assert!(first.entries().any(|entry| entry.path == path));
+    let database = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(database.path().join("index.sqlite3")).unwrap();
+    let mut index_used = false;
+    let update = index
+        .scan_with_method(temp.path(), true, |event| {
+            index_used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(index_used, "initial index scan unexpectedly fell back");
+    index.commit(&[update]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    used = false;
+    let second = provider
+        .scan_with_ntfs(temp.path(), Some(&first), |event| {
+            used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used, "rescan unexpectedly fell back");
+    assert_eq!(
+        second.root().coverage,
+        zdirstat::snapshot::Coverage::Partial
+    );
+    assert!(
+        second
+            .entries()
+            .any(|entry| entry.path == path && entry.stale)
+    );
+    index_used = false;
+    let update = index
+        .scan_with_method(temp.path(), true, |event| {
+            index_used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(index_used, "index rescan unexpectedly fell back");
+    index.commit(&[update]).unwrap();
+    let indexed = index
+        .read()
+        .unwrap()
+        .by_path(temp.path(), &path)
+        .unwrap()
+        .unwrap();
+    assert!(
+        indexed.entry.stale,
+        "unfenced refresh deleted the prior index entry"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -350,7 +673,7 @@ fn sparse_file_uses_physical_mft_run_allocation() {
     let mut used_mft = false;
     let snapshot = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
-            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
             std::ops::ControlFlow::Continue(())
         })
         .unwrap();
@@ -382,7 +705,7 @@ fn compressed_file_uses_physical_mft_run_allocation() {
     let mut used_mft = false;
     let snapshot = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
-            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
             std::ops::ControlFlow::Continue(())
         })
         .unwrap();

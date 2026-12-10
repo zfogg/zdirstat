@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut used_mft = false;
             let started = Instant::now();
             let observe = |event: zdirstat::scan::ScanEvent<'_>| {
-                used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+                used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
                 ControlFlow::Continue(())
             };
             let snapshot = if use_mft {

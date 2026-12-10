@@ -34,8 +34,11 @@ mod candidate_cli;
 mod cleanup_cli;
 mod config_cli;
 mod daemon_cli;
+mod index_cli;
 mod local_input;
+mod process_log;
 mod query_cli;
+mod service_cli;
 
 fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
@@ -65,6 +68,8 @@ fn command() -> Command {
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
+        .subcommand(service_cli::command())
+        .subcommand(index_cli::command())
         .subcommand(cleanup_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
@@ -341,6 +346,7 @@ fn escape_controls(message: &str) -> String {
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    process_log::record(&format!("error: {message}"));
     let safe_message = escape_controls(message);
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
@@ -554,8 +560,11 @@ fn main() -> ExitCode {
 fn route(matches: &ArgMatches) -> (Mode, &'static str) {
     match matches.subcommand() {
         Some(("server", _)) => (Mode::ForegroundServer, "server"),
-        Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
-        Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
+        Some(("daemon" | "service", daemon)) if daemon.subcommand().is_none() => {
+            (Mode::Daemon, "daemon")
+        }
+        Some(("daemon" | "service", _)) => (Mode::Cli, "daemon_control"),
+        Some(("index", _)) => (Mode::Cli, "index"),
         Some(("config", _)) => (Mode::Cli, "config"),
         Some(("cleanup", cleanup)) => (
             Mode::Cli,
@@ -594,6 +603,8 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
+    process_log::initialize(mode);
+    process_log::record(&format!("started: {route}"));
     let runtime = telemetry::initialize(mode, &Environment::capture());
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
@@ -625,6 +636,11 @@ fn launch(
     );
     operation.finish(outcome);
     telemetry::shutdown(runtime);
+    process_log::record(if exit == ExitCode::SUCCESS {
+        "completed: success"
+    } else {
+        "completed: failure"
+    });
     exit
 }
 
@@ -683,6 +699,12 @@ fn dispatch(
     if let Some(("server", server)) = matches.subcommand() {
         return finish(api_cli::server(server, tls_password), appearance);
     }
+    if let Some(("index", index)) = matches.subcommand() {
+        return finish(index_cli::run(index), appearance);
+    }
+    if let Some(("service", service)) = matches.subcommand() {
+        return finish(service_cli::run(service), appearance);
+    }
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);
     }
@@ -733,11 +755,12 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let mut snapshots = Vec::new();
             for path in roots {
-                let snapshot = local_input::open_with_ntfs(
+                let snapshot = local_input::open_with_ntfs_and_glyphs(
                     path,
                     options
                         .get_one::<String>("scan-method")
                         .is_some_and(|v| v == "mft"),
+                    glyphs == Glyphs::Utf8,
                 )?;
                 report_scan(&snapshot, appearance);
                 let native = snapshot.display_path(snapshot.root());
@@ -834,6 +857,79 @@ fn dispatch(
         );
     }
     let indexed = mode == ScanMode::ServerLive;
+    if options.get_flag("tui") && mode == ScanMode::ServerRefresh {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let client = api_cli::client(&config, options)?;
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            let local_files = options
+                .get_flag("local-file-actions")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            let cleanup_root = options
+                .get_flag("trust-local-cleanup-index")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            let cleanup_roots = options
+                .get_many::<PathBuf>("trust-local-cleanup-root")
+                .into_iter()
+                .flatten()
+                .map(|path| std::path::absolute(local_input::expand_home(path)?))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            tui::run_remote_refresh(
+                client,
+                root,
+                local_files,
+                cleanup_root,
+                cleanup_roots,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
+    if options.get_flag("tui")
+        && matches!(
+            mode,
+            ScanMode::LocalScan | ScanMode::LocalExisting | ScanMode::LocalRefresh
+        )
+        && !root.is_file()
+    {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let root = if matches!(mode, ScanMode::LocalScan | ScanMode::LocalRefresh) {
+                local_input::resolve_directory(root)?
+            } else {
+                std::path::absolute(local_input::expand_home(root)?)?
+            };
+            let database = (mode != ScanMode::LocalScan)
+                .then(|| api_cli::local_database(options))
+                .transpose()?;
+            tui::run_local_scanning(
+                root,
+                database,
+                mode == ScanMode::LocalRefresh,
+                options
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft"),
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                None,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.get_flag("tui") && indexed {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -916,11 +1012,12 @@ fn dispatch(
             api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
                 .map(|snapshot| (snapshot, None))
         }
-        ScanMode::LocalScan => local_input::open_with_ntfs(
+        ScanMode::LocalScan => local_input::open_with_ntfs_and_glyphs(
             root,
             options
                 .get_one::<String>("scan-method")
                 .is_some_and(|v| v == "mft"),
+            glyphs == Glyphs::Utf8,
         )
         .map(|snapshot| (snapshot, None)),
     };

@@ -11,7 +11,7 @@ use crate::{
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Debug)]
@@ -175,97 +175,6 @@ impl Refresh {
             subtree,
             parent,
             scan: Scan::new(times, &issues),
-            entries,
-            entry_count,
-            removed_count,
-        })
-    }
-
-    pub fn prepare(
-        old: Vec<Record>,
-        snapshot: &Snapshot,
-        observations: &HashMap<EntryId, (Coverage, Option<u64>)>,
-        subtree: Option<EntryId>,
-        parent: Option<EntryId>,
-        staging_directory: &Path,
-    ) -> Result<Self, Error> {
-        let mut old: HashMap<_, _> = old
-            .into_iter()
-            .map(|record| (record.path.clone(), record))
-            .collect();
-        let mut entries = tempfile::Builder::new()
-            .prefix("zdirstat-refresh-")
-            .tempfile_in(staging_directory)?;
-        let mut output = BufWriter::new(entries.as_file_mut());
-        let mut entry_count = 0;
-        let mut pending: Vec<Box<dyn Iterator<Item = &Entry> + '_>> =
-            vec![Box::new(std::iter::once(snapshot.root()))];
-        while let Some(iter) = pending.last_mut() {
-            let Some(entry) = iter.next() else {
-                pending.pop();
-                continue;
-            };
-            pending.push(Box::new(snapshot.children(entry.id)));
-            let path = NativePath::new(&entry.path);
-            let previous = old.remove(&path);
-            let (direct, observed_links) = observations
-                .get(&entry.id)
-                .copied()
-                .unwrap_or((entry.coverage, None));
-            let links = if entry.stale {
-                previous
-                    .as_ref()
-                    .and_then(|record| record.data.metadata.links)
-            } else {
-                observed_links
-            };
-            let metadata = Metadata {
-                kind: entry.kind,
-                object: entry.object,
-                links,
-                bytes: entry.observed_bytes,
-                observed: entry.observed_at.map(Stamp::from),
-                object_observed: entry.observed_at.map(Stamp::from),
-                modified: entry.modified_at.map(Stamp::from),
-                created: entry.created_at.map(Stamp::from),
-                stale: entry.stale,
-                direct: if entry.stale {
-                    Coverage::Unobserved
-                } else {
-                    direct
-                },
-            };
-            let parent = entry
-                .parent
-                .map(|id| {
-                    snapshot
-                        .entry(id)
-                        .map(|parent| NativePath::new(&parent.path))
-                        .ok_or(Error::Invalid("refresh parent is missing from snapshot"))
-                })
-                .transpose()?;
-            bincode::serialize_into(
-                &mut output,
-                &RefreshedEntry {
-                    parent,
-                    path,
-                    metadata,
-                    previous,
-                },
-            )?;
-            entry_count += 1;
-        }
-        let removed_count = old.len();
-        for record in old.into_values() {
-            bincode::serialize_into(&mut output, &record)?;
-        }
-        output.flush()?;
-        drop(output);
-        Ok(Self {
-            path: snapshot.root().path.clone(),
-            subtree,
-            parent,
-            scan: Scan::new(snapshot.times(), snapshot.issues()),
             entries,
             entry_count,
             removed_count,

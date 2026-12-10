@@ -1,8 +1,3 @@
-#[cfg(all(test, windows))]
-#[allow(dead_code)]
-#[path = "support/windows_security.rs"]
-mod windows_security;
-
 use std::{fs, process::Command};
 
 fn script() -> Command {
@@ -11,7 +6,7 @@ fn script() -> Command {
         let mut command = Command::new("powershell.exe");
         command
             .args(["-NoProfile", "-File"])
-            .arg(root.join("scripts/service.ps1"));
+            .arg(root.join("service/windows/service.ps1"));
         command
     } else {
         let mut command = Command::new("sh");
@@ -39,6 +34,137 @@ fn help_and_invalid_scope_return_the_expected_status() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("Invalid service scope"));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {
+    let wrapper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/service.ps1");
+    let run = |argument| {
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-File"])
+            .arg(&wrapper)
+            .arg(argument)
+            .output()
+            .unwrap()
+    };
+    let help = run("-Help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("LocalSystem"));
+    let invalid = run("-Install=unknown");
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Invalid service scope"));
+}
+
+#[cfg(windows)]
+#[test]
+fn embedded_windows_manager_is_self_contained() {
+    let temp = tempfile::tempdir().unwrap();
+    let embedded = temp.path().join("service.ps1");
+    fs::write(
+        &embedded,
+        concat!(
+            include_str!("../service/windows/permissions.ps1"),
+            "\n",
+            include_str!("../service/windows/service.ps1"),
+        ),
+    )
+    .unwrap();
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-File"])
+        .arg(embedded)
+        .arg("-Help")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("LocalSystem"));
+}
+
+#[cfg(windows)]
+#[test]
+fn system_service_rejects_user_writable_executable_directory() {
+    let temporary = tempfile::tempdir().unwrap();
+    let binary = temporary.path().join("fixture.exe");
+    fs::write(&binary, b"executable fixture").unwrap();
+    let stage = temporary.path().join("stage");
+    let install_dir = temporary.path().join("unprotected-bin");
+    let result = script()
+        .args(["-Install=system", "-Stage"])
+        .arg(&stage)
+        .arg("-Binary")
+        .arg(&binary)
+        .arg("-InstallDir")
+        .arg(&install_dir)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("administrator-protected directory"),
+        "{error}"
+    );
+    assert!(!install_dir.join("zdirstat.exe").exists());
+    assert!(!stage.join("service.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn standard_program_files_passes_system_service_acl_preflight() {
+    let permissions =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/permissions.ps1");
+    let result = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            ". $env:ZDIRSTAT_PERMISSIONS_SCRIPT; Assert-AdminOnlyInstallPath $env:ProgramFiles",
+        ])
+        .env("ZDIRSTAT_PERMISSIONS_SCRIPT", permissions)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn system_install_acl_rejects_write_and_parent_replacement_rights() {
+    let permissions =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/permissions.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+. $env:ZDIRSTAT_PERMISSIONS_SCRIPT
+function Check-Rule($Rights, $Target, $ExpectedFailure) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    $sid = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, $Rights, [Security.AccessControl.AccessControlType]::Allow)
+    $acl.AddAccessRule($rule)
+    $failed = $false
+    try { Assert-AdminOnlyInstallAcl $acl 'fixture' $Target } catch { $failed = $true }
+    if ($failed -ne $ExpectedFailure) { throw "Unexpected result for $Rights, target=$Target" }
+}
+Check-Rule ([Security.AccessControl.FileSystemRights]::WriteData) $true $true
+Check-Rule ([Security.AccessControl.FileSystemRights]::ReadAndExecute) $true $false
+Check-Rule ([Security.AccessControl.FileSystemRights]::WriteData) $false $false
+Check-Rule ([Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles) $false $true
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", check])
+        .env("ZDIRSTAT_PERMISSIONS_SCRIPT", permissions)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn stage_both_scopes_and_preserve_config_on_reinstall() {
     let temporary = tempfile::tempdir().unwrap();
@@ -51,6 +177,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
     }
 
     for scope in ["system", "user"] {
+        fs::write(&binary, b"initial executable").unwrap();
         let stage = temporary.path().join(format!("{scope} test & fixture"));
         let mut command = script();
         if cfg!(windows) {
@@ -79,10 +206,22 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
                 String::from_utf8_lossy(&result.stderr)
             );
             assert!(String::from_utf8_lossy(&result.stdout).contains("State staged"));
+            #[cfg(unix)]
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .contains(&stage.join("state/logs").display().to_string())
+            );
             if run == 0 {
                 fs::write(&configuration, "# preserve me\n").unwrap();
+                fs::write(&binary, b"updated executable").unwrap();
             }
         }
+        let installed_binary = stage.join("bin").join(if cfg!(windows) {
+            "zdirstat.exe"
+        } else {
+            "zdirstat"
+        });
+        assert_eq!(fs::read(installed_binary).unwrap(), b"updated executable");
         assert_eq!(
             fs::read_to_string(configuration).unwrap(),
             "# preserve me\n"
@@ -90,7 +229,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         let definition = if cfg!(windows) {
             "service.json"
         } else if cfg!(target_os = "macos") {
-            "com.zfogg.zdirstat.zdirstat.plist"
+            "gg.zfo.zdirstat.plist"
         } else {
             "zdirstat.service"
         };
@@ -100,7 +239,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         assert!(definition.contains(&format!("{scope} test")));
         if cfg!(windows) {
             assert!(definition.contains(if scope == "system" {
-                "LocalService"
+                "LocalSystem"
             } else {
                 "Limited"
             }));
@@ -230,8 +369,18 @@ mod extensive {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755))?;
         }
-        #[cfg(windows)]
-        super::windows_security::grant_local_service_fixture(fixture.path())?;
+        if cfg!(windows) {
+            let grant = Command::new("icacls.exe")
+                .arg(fixture.path())
+                .args(["/grant", "*S-1-5-19:(OI)(CI)RX"])
+                .output()?;
+            if !grant.status.success() {
+                return Err(io::Error::other(format!(
+                    "could not grant fixture access to LocalService: {}",
+                    String::from_utf8_lossy(&grant.stderr)
+                )));
+            }
+        }
         Ok(fixture)
     }
 
@@ -290,7 +439,13 @@ mod extensive {
             loop {
                 let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
                     .args([
-                        "--server", &endpoint, "--metric", "apparent", "--color", "never",
+                        "--indexed",
+                        "--endpoint",
+                        &endpoint,
+                        "--metric",
+                        "apparent",
+                        "--color",
+                        "never",
                     ])
                     .arg(&root)
                     .output()

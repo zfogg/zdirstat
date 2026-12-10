@@ -472,8 +472,13 @@ impl<R: FrameSource> MapApp<'_, R> {
 
     /// Apply a finished cleanup task. Returns true when the host should redraw.
     pub fn poll_tree_cleanup(&mut self) -> bool {
+        let allocations_changed = self
+            .tree
+            .review
+            .as_mut()
+            .is_some_and(|review| review.poll_allocations());
         let Some(pending) = &self.tree.pending else {
-            return false;
+            return allocations_changed;
         };
         let update = pending.job.poll();
         if pending.cancelled && !matches!(update, Ok(None)) {

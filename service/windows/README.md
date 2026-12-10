@@ -1,0 +1,3 @@
+Windows system installations use SCM and run the combined service as LocalSystem. User installations use a limited at-logon scheduled task. The lifecycle implementation is in `service/windows/service.ps1`; the `zdirstat service` command embeds and invokes it. `scripts/service.ps1` remains a compatibility entry point.
+
+The system executable directory, executable and their ancestors must have trusted owners and must prevent ordinary users from replacing the service binary. The installer checks the ACLs and rejects reparse points before registration. Use an administrator-protected `--system-install-dir` when overriding the default.

@@ -5,6 +5,7 @@ pub mod candidate_stage;
 mod generated;
 mod queries;
 mod replay;
+pub mod source;
 pub(crate) use replay::SemanticCursor;
 
 pub use replay::{SemanticEvent, SemanticSubtree};
@@ -422,6 +423,15 @@ impl Index {
         storage::open(database.as_ref())
     }
 
+    /// Open an existing index for readers without creating or migrating it.
+    pub fn open_existing(database: impl AsRef<Path>) -> Result<Self, Error> {
+        let database = database.as_ref();
+        drop(storage::read(database)?);
+        Ok(Self {
+            database: database.to_owned(),
+        })
+    }
+
     /// Open a committed reader without creating, migrating or writing the index.
     pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
         storage::read(database.as_ref())
@@ -446,6 +456,16 @@ impl Index {
         progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         self.prepare_scan(root, None, usize::MAX, progress)
+    }
+
+    /// Prepare a refresh using the selected filesystem provider.
+    pub fn scan_with_method(
+        &self,
+        root: &Path,
+        ntfs_mft: bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode(root, None, usize::MAX, ntfs_mft, progress)
     }
 
     /// Scan an indexed directory within an existing root and prepare a scoped
@@ -667,6 +687,47 @@ mod staged_scan_tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "extensive"]
+    fn staged_mft_indexes_over_100000_real_files() {
+        let mount = PathBuf::from(
+            std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
+        );
+        let root = std::fs::canonicalize(mount.join("sample")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut used_mft = false;
+        let mut scoped_problem = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, true, |event| {
+                if let ScanEvent::Issue(issue) = &event {
+                    scoped_problem |= issue.message.starts_with("scoped NTFS discovery failed:");
+                }
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "indexed scan fell back from MFT");
+        assert!(!scoped_problem, "scoped NTFS discovery fell back");
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            101_000
+        );
+        assert!(
+            read.by_path(&root, &root.join("d100/f0999"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
     fn staged_mft_indexes_real_ntfs_hardlinks_and_cancels() {
         let mount =
             PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").expect("NTFS test mount"));
@@ -676,16 +737,21 @@ mod staged_scan_tests {
         let temp = tempfile::tempdir().unwrap();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let mut used_mft = false;
+        let mut scoped_problem = false;
         let scan = index
             .prepare_scan_mode(&root, None, 2, true, |event| {
-                if let ScanEvent::Observed(item) = &event {
-                    eprintln!("observed {:?} {:?}", item.path, item.kind);
+                if let ScanEvent::Issue(issue) = &event {
+                    scoped_problem |= issue.message.starts_with("scoped NTFS discovery failed:");
                 }
                 used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
                 ControlFlow::Continue(())
             })
             .unwrap();
         assert!(used_mft, "indexed scan fell back from MFT");
+        assert!(
+            !scoped_problem,
+            "scoped NTFS discovery unexpectedly fell back"
+        );
         index.commit_revision(&[scan]).unwrap().unwrap();
         let read = index.read().unwrap();
         let first = read

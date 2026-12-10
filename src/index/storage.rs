@@ -473,55 +473,6 @@ pub(super) fn subtree(
         })
 }
 
-pub(super) fn root_records(
-    connection: &Connection,
-    root: &NativePath,
-) -> Result<Vec<Record>, Error> {
-    ListRootEntries::builder()
-        .root(&root.0)
-        .limit(i64::from(MAX_ENTRIES) + 1)
-        .build()
-        .map_bounded(connection, MAX_ENTRIES, |row| {
-            record(row.id, row.path, row.parent, &row.data)
-        })
-}
-
-pub(super) fn previous_snapshot(
-    path: &Path,
-    records: &[Record],
-) -> Result<Option<Snapshot>, Error> {
-    let key = NativePath::new(path);
-    let Some(root) = records.iter().find(|record| record.path == key) else {
-        return Ok(None);
-    };
-    let entries = records
-        .iter()
-        .map(|record| {
-            let mut entry = record.clone().indexed()?.entry;
-            if entry.id == root.id {
-                entry.parent = None;
-            }
-            Ok(entry)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    // Only the prior entries and their root are used by the scanner.
-    let time = UNIX_EPOCH;
-    let times = SnapshotTimes {
-        started_at: time,
-        finished_at: time,
-        reference_at: time,
-    };
-    Snapshot::new(
-        root.id,
-        entries,
-        times,
-        ByteAttribution::OncePerObject,
-        Vec::new(),
-    )
-    .map(Some)
-    .map_err(Error::Snapshot)
-}
-
 pub(super) fn root_revision(connection: &Connection, root: &NativePath) -> Result<Revision, Error> {
     Ok(Revision(
         ReadRootRevision::builder()

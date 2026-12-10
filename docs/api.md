@@ -1,11 +1,13 @@
 # Indexed API and foreground server
 
 ```sh
-zdirstat server --root /path/to/tree --data-dir /path/to/state
+zdirstat server --index --root /path/to/tree --data-dir /path/to/state
 zdirstat --server 127.0.0.1 /path/to/tree --metric apparent
 zdirstat --server 127.0.0.1 --tui /path/to/tree
 zdirstat --server 127.0.0.1 --indexed /path/to/tree
 ```
+
+Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer; it cannot request scans itself. Use `--index-file PATH` to select the database. Provisional scan frames are currently available only when the indexer and server run together.
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
