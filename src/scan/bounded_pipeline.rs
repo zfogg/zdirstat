@@ -156,8 +156,12 @@ where
             while let Some(result) = pending.remove(&next) {
                 match result {
                     Ok(output) => {
-                        if publish(output).is_break() {
-                            outcome = Err(interrupted());
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publish(output)
+                        })) {
+                            Ok(ControlFlow::Continue(())) => {}
+                            Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
+                            Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
                         }
                     }
                     Err(error) => {
@@ -296,5 +300,22 @@ mod tests {
             |_| ControlFlow::Continue(()),
         );
         assert_eq!(result.unwrap_err().to_string(), "cannot open inspector");
+    }
+
+    #[test]
+    fn publication_panic_unblocks_workers_and_discovery() {
+        let result = run(
+            1,
+            2,
+            |submit, _| {
+                for n in 0..1000 {
+                    submit(n)?;
+                }
+                Ok(())
+            },
+            || Ok(|n, _: &AtomicBool| Ok(n)),
+            |_| -> ControlFlow<()> { panic!("publication failed") },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "scan publication panicked");
     }
 }
