@@ -212,11 +212,11 @@ fn map_and_config_commands_respect_the_focused_widget() {
     assert_eq!(input.key_label(Context::Map, Action::ToggleTree), "F2");
     assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Map),
-        Some(Action::ToggleMark)
+        Some(Action::FocusNext)
     );
     for context in [Context::Map, Context::Tree, Context::Types] {
         assert_eq!(input.resolve(key(KeyCode::F(8)), context), None);
-        assert!(input.key_label(context, Action::FocusNext).is_empty());
+        assert_eq!(input.key_label(context, Action::FocusNext), "Tab");
         assert_eq!(input.key_label(context, Action::FocusPrevious), "Shift+Tab");
     }
     let ctrl_bracket = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
@@ -231,13 +231,16 @@ fn map_and_config_commands_respect_the_focused_widget() {
     );
     assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Tree),
-        Some(Action::ToggleMark)
+        Some(Action::FocusNext)
     );
     assert_eq!(
         input.resolve(key(KeyCode::BackTab), Context::Tree),
         Some(Action::FocusPrevious)
     );
-    assert_eq!(input.resolve(key(KeyCode::Tab), Context::Types), None);
+    assert_eq!(
+        input.resolve(key(KeyCode::Tab), Context::Types),
+        Some(Action::FocusNext)
+    );
     assert_eq!(
         input.resolve(char_key(' '), Context::Types),
         Some(Action::ToggleMark)
