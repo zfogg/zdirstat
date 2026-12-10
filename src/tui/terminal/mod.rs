@@ -65,6 +65,8 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 #[cfg(test)]
 mod tests;
 
+#[allow(dead_code, reason = "Ancestor recovery integration in progress")]
+mod paged_recovery;
 mod saved_sources;
 mod selection_proof;
 mod source_proofs;
@@ -2430,6 +2432,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     if let Some(history) = history_interests {
         entries.extend(history);
     }
+    // Retain original parent identities so a vanished browse directory can
+    // recover only to an ancestor proven by ordered reducer postimages.
+    if let Some(ancestors) = paged_recovery::ancestry(&map.snapshot, map.state.root()) {
+        entries.extend(ancestors);
+    }
     let valid_tree = match map.remote_tree.as_ref() {
         Some(_) if workspace.tree_rebuild_after.is_some() => true,
         Some(tree) if tree.revision() == revision => match tree.cursor_interests() {
@@ -2447,6 +2454,10 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         .windows(2)
         .all(|pair| pair[0].id != pair[1].id || pair[0] == pair[1]);
     entries.dedup_by_key(|entry| entry.id);
+    let within_limit = entries.len() <= super::paged_projection::MAX_TRACKED;
+    if !within_limit {
+        entries.clear();
+    }
     let unresolved = if workspace.quarantine_all_marks {
         marks.len()
     } else {
@@ -2469,11 +2480,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         if let Some(modal) = &mut workspace.indexed_review {
             modal.host.invalidate_scope(&mut modal.input);
         }
-    } else if !valid_tree || !consistent || !valid_history {
+    } else if !valid_tree || !consistent || !valid_history || !within_limit {
         workspace.file_message =
             Some("Displayed identity evidence is unavailable; waiting for a safe refresh".into());
     }
-    let valid = valid_tree && consistent && valid_history;
+    let valid = valid_tree && consistent && valid_history && within_limit;
     workspace.interest_blocked = !valid;
     let _ = feed.update_interest(
         root.path.clone(),
