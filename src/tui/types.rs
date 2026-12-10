@@ -13,9 +13,12 @@ use ratatui::{
 };
 
 use crate::{
-    file_type::{FileTypeIndex, TypeKey, TypeScope, TypeSort},
+    file_type::{
+        FileTypeIndex, RankedTypeMarks, RemoteTypeError, RemoteTypeReview, TypeKey, TypeScope,
+        TypeSort,
+    },
     map::Glyphs,
-    snapshot::{ByteMetric, Bytes, Coverage, EntryId, ObjectId},
+    snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, ObjectId},
     telemetry::{self, Outcome},
 };
 
@@ -23,6 +26,20 @@ use super::{
     Direction,
     input::{Action, Context, LineEditor},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankedTypePage {
+    First,
+    Previous,
+    Next,
+    Last,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedTypeNavigation {
+    pub page: RankedTypePage,
+    pub preferred: Option<TypeKey>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TypeIntent {
@@ -33,6 +50,7 @@ pub enum TypeIntent {
     /// The cohort's state changed. Read the current marks through `marked_keys`.
     ToggleMark(TypeKey),
     ReviewCleanup,
+    RankedWindow(RankedTypeNavigation),
 }
 
 /// Frozen input for the shared review. Keep the resulting cleanup plan after
@@ -60,6 +78,83 @@ struct MarkScope {
     browse_object: Option<ObjectId>,
 }
 
+/// Sparse marks captured before an irrecoverable history gap. They need
+/// ordered continuity evidence; installing a new window cannot activate them.
+#[derive(Default)]
+pub(super) struct TypeRecovery {
+    unresolved: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    drafts: HashMap<MarkScope, TypeDraft>,
+}
+
+struct TypeDraft {
+    sort: TypeSort,
+    search: String,
+    editor: Option<LineEditor>,
+}
+
+impl TypeRecovery {
+    pub(super) fn suspend(&mut self, panel: TypePanel) {
+        let key = panel.mark_scope();
+        let TypePanel {
+            marks,
+            sort,
+            search,
+            editor,
+            ..
+        } = panel;
+        for (scope, keys) in marks {
+            if !keys.is_empty() {
+                self.unresolved.entry(scope).or_default().extend(keys);
+            }
+        }
+        self.drafts.insert(
+            key,
+            TypeDraft {
+                sort,
+                search,
+                editor,
+            },
+        );
+    }
+
+    pub(super) fn preferences(&self, source: &Entry, browse: &Entry) -> (TypeSort, String) {
+        let key = MarkScope {
+            source: source.path.clone(),
+            source_object: source.object,
+            browse_path: browse.path.clone(),
+            browse_object: browse.object,
+        };
+        self.drafts.get(&key).map_or_else(
+            || (TypeSort::default(), String::new()),
+            |draft| (draft.sort, draft.search.clone()),
+        )
+    }
+
+    pub(super) fn restore_draft(&mut self, panel: &mut TypePanel) {
+        if let Some(draft) = self.drafts.remove(&panel.mark_scope()) {
+            panel.sort = draft.sort;
+            panel.search = draft.search;
+            panel.editor = draft.editor;
+            panel.rebuild_rows(None);
+        }
+        panel.unresolved_marks = self.unresolved_count();
+    }
+
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.unresolved.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
+    }
+
+    pub(super) fn unresolved_count(&self) -> usize {
+        self.unresolved.values().map(BTreeSet::len).sum()
+    }
+}
+
 pub struct TypePanel {
     index: FileTypeIndex,
     metric: ByteMetric,
@@ -71,6 +166,8 @@ pub struct TypePanel {
     before_search: Option<TypeKey>,
     editor: Option<LineEditor>,
     marks: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    unresolved_marks: usize,
+    mark_generation: u64,
 }
 
 impl TypePanel {
@@ -87,6 +184,8 @@ impl TypePanel {
             before_search: None,
             editor: None,
             marks: HashMap::new(),
+            unresolved_marks: 0,
+            mark_generation: 0,
         };
         panel.rebuild_rows(None);
         panel
@@ -95,10 +194,35 @@ impl TypePanel {
     pub fn replace_index(&mut self, index: FileTypeIndex, metric: ByteMetric) {
         let selected = self.selected().cloned();
         let scope = index.scope();
+        let before = self.marks.values().map(BTreeSet::len).sum::<usize>();
         self.marks.retain(|old, _| old.matches_revision(scope));
+        if before != self.marks.values().map(BTreeSet::len).sum::<usize>() {
+            self.mark_generation = self.mark_generation.wrapping_add(1);
+        }
         self.metric = display_metric(&index, metric);
         self.index = index;
         self.rebuild_rows(selected.as_ref());
+    }
+
+    /// Install the accepted server window and select its navigation target.
+    pub fn replace_ranked_index(
+        &mut self,
+        index: FileTypeIndex,
+        metric: ByteMetric,
+        navigation: &RankedTypeNavigation,
+    ) {
+        debug_assert!(index.is_ranked());
+        self.replace_index(index, metric);
+        self.cursor = navigation
+            .preferred
+            .as_ref()
+            .and_then(|key| self.rows.iter().position(|row| row == key))
+            .or_else(|| match navigation.page {
+                RankedTypePage::Previous | RankedTypePage::Last => self.rows.len().checked_sub(1),
+                RankedTypePage::First | RankedTypePage::Next => {
+                    (!self.rows.is_empty()).then_some(0)
+                }
+            });
     }
 
     pub fn index(&self) -> &FileTypeIndex {
@@ -125,6 +249,14 @@ impl TypePanel {
         self.cursor.and_then(|cursor| self.rows.get(cursor))
     }
 
+    pub(super) fn clamp_ranked_edge(&mut self, page: RankedTypePage) {
+        match page {
+            RankedTypePage::Previous => self.move_to(0),
+            RankedTypePage::Next => self.move_to(self.rows.len().saturating_sub(1)),
+            RankedTypePage::First | RankedTypePage::Last => {}
+        }
+    }
+
     pub fn highlighted(&self, entry: EntryId) -> bool {
         self.selected()
             .is_some_and(|key| self.index.contains(key, entry))
@@ -132,6 +264,47 @@ impl TypePanel {
 
     pub fn marked_keys(&self) -> impl Iterator<Item = &TypeKey> {
         self.marks.get(&self.mark_scope()).into_iter().flatten()
+    }
+
+    #[allow(dead_code, reason = "Used when retained type replay is connected")]
+    pub(super) fn marked_scopes(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &std::path::Path, &TypeKey)> {
+        self.marks.iter().flat_map(|(scope, keys)| {
+            keys.iter()
+                .map(move |key| (scope.source.as_path(), scope.browse_path.as_path(), key))
+        })
+    }
+
+    pub(super) fn has_noncurrent_mark(&self) -> bool {
+        let current = self.mark_scope();
+        self.unresolved_marks > 0
+            || self
+                .marks
+                .iter()
+                .any(|(scope, marks)| *scope != current && !marks.is_empty())
+    }
+
+    pub(super) fn mark_generation(&self) -> u64 {
+        self.mark_generation
+    }
+
+    pub fn sort(&self) -> TypeSort {
+        self.sort
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Capture native type keys independently of the visible ranked window.
+    pub fn freeze_ranked_marks(&self) -> Result<Option<RankedTypeMarks>, RemoteTypeError> {
+        self.index.freeze_ranked_marks(self.marked_keys())
+    }
+
+    /// Capture the marked remote cohorts before the host starts asynchronous review.
+    pub fn freeze_remote_review(&self) -> Result<Option<RemoteTypeReview>, RemoteTypeError> {
+        self.index.freeze_remote_review(self.marked_keys())
     }
 
     /// Resolve only the marked cohorts at the current revision. Keep stale
@@ -161,7 +334,7 @@ impl TypePanel {
         tree_marks: impl IntoIterator<Item = EntryId>,
     ) -> Option<TypeSelection> {
         let scope = self.index.scope();
-        if scope.read_only {
+        if scope.read_only || self.index.is_remote() {
             return None;
         }
         let entries = tree_marks
@@ -190,20 +363,47 @@ impl TypePanel {
                 _ => return TypeIntent::Unhandled,
             };
             self.editor = None;
-            self.set_search(query);
-            return TypeIntent::HighlightType(self.selected().cloned());
+            return self.set_search(query).map_or_else(
+                || TypeIntent::HighlightType(self.selected().cloned()),
+                TypeIntent::RankedWindow,
+            );
         }
         let max = self.rows.len().saturating_sub(1);
         let page = Self::page_size(area).max(1);
         let cursor = self.cursor.unwrap_or(0);
         let has_search = !self.search.is_empty();
+        if self.index.is_ranked() {
+            let ranked_page = match action {
+                Action::First => Some(RankedTypePage::First),
+                Action::Last => Some(RankedTypePage::Last),
+                Action::Move(Direction::Up) if cursor == 0 => Some(RankedTypePage::Previous),
+                Action::Move(Direction::Down) if cursor == max => Some(RankedTypePage::Next),
+                Action::PageUp if cursor < page => Some(RankedTypePage::Previous),
+                Action::PageDown if cursor.saturating_add(page) > max => Some(RankedTypePage::Next),
+                Action::PreviousMatch if has_search && cursor == 0 => {
+                    Some(RankedTypePage::Previous)
+                }
+                Action::NextMatch if has_search && cursor == max => Some(RankedTypePage::Next),
+                _ => None,
+            };
+            if let Some(page) = ranked_page {
+                return TypeIntent::RankedWindow(RankedTypeNavigation {
+                    page,
+                    preferred: None,
+                });
+            }
+        }
         match action {
             Action::Filter => {
                 self.editor = Some(LineEditor::new(self.search.clone(), vim));
                 return TypeIntent::Redraw;
             }
-            Action::Escape if has_search => self.set_search(String::new()),
-            Action::ClearQuery => self.set_search(String::new()),
+            Action::Escape | Action::ClearQuery if has_search => {
+                if let Some(navigation) = self.set_search(String::new()) {
+                    return TypeIntent::RankedWindow(navigation);
+                }
+            }
+            Action::ClearQuery => {}
             Action::SortPane => {
                 self.sort = match self.sort {
                     TypeSort::Size => TypeSort::Type,
@@ -211,6 +411,12 @@ impl TypePanel {
                     TypeSort::Count => TypeSort::Size,
                 };
                 let selected = self.selected().cloned();
+                if self.index.is_ranked() {
+                    return TypeIntent::RankedWindow(RankedTypeNavigation {
+                        page: RankedTypePage::First,
+                        preferred: selected,
+                    });
+                }
                 self.rebuild_rows(selected.as_ref());
             }
             Action::Move(Direction::Up) => self.move_to(cursor.saturating_sub(1)),
@@ -241,6 +447,18 @@ impl TypePanel {
         TypeIntent::HighlightType(self.selected().cloned())
     }
 
+    /// Restore a mark set when the host cannot retain the required evidence.
+    pub(super) fn restore_marked_keys(&mut self, keys: &BTreeSet<TypeKey>) {
+        let scope = self.mark_scope();
+        if keys.is_empty() {
+            self.marks.remove(&scope);
+        } else {
+            self.marks.insert(scope, keys.clone());
+        }
+        self.mark_generation = self.mark_generation.wrapping_add(1);
+        self.record_group_state();
+    }
+
     fn toggle_mark(&mut self) -> TypeIntent {
         let operation = self.index.telemetry.operation("file_types.mark");
         let key = if self.index.scope().read_only {
@@ -258,6 +476,7 @@ impl TypePanel {
         if !marks.remove(&key) {
             marks.insert(key.clone());
         }
+        self.mark_generation = self.mark_generation.wrapping_add(1);
         self.record_group_state();
         if let Some(operation) = operation {
             operation.finish(Outcome::Success);
@@ -289,9 +508,9 @@ impl TypePanel {
         self.cursor = self.rows.get(row).map(|_| row);
     }
 
-    fn set_search(&mut self, search: String) {
+    fn set_search(&mut self, search: String) -> Option<RankedTypeNavigation> {
         if self.search == search {
-            return;
+            return None;
         }
         let operation = self.index.telemetry.operation("file_types.filter");
         let mut selected = self.selected().cloned();
@@ -305,6 +524,10 @@ impl TypePanel {
         if let Some(operation) = operation {
             operation.finish(Outcome::Success);
         }
+        self.index.is_ranked().then_some(RankedTypeNavigation {
+            page: RankedTypePage::First,
+            preferred: selected,
+        })
     }
 
     fn rebuild_rows(&mut self, selected: Option<&TypeKey>) {
@@ -381,7 +604,12 @@ impl TypePanel {
         };
         let buf = frame.buffer_mut();
         buf.set_style(area, paint.panel);
-        let header = format!("{heading} | {metric}{coverage}");
+        let unresolved = match self.unresolved_marks {
+            0 => String::new(),
+            1 => " | 1 unresolved mark".into(),
+            count => format!(" | {count} unresolved marks"),
+        };
+        let header = format!("{heading} | {metric}{coverage}{unresolved}");
         buf.set_line(
             area.x,
             area.y,

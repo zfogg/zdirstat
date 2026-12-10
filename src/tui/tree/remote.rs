@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::index::Revision;
 use crate::snapshot::{ByteMetric, Entry, EntryId, EntryKind, ObjectId};
+use crate::tui::paged_projection::{IdentityChange, MAX_TRACKED};
 use crate::tui::panels::{MarkTarget, PaneIntent};
 
 use super::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, measured};
@@ -181,6 +182,8 @@ pub struct RemoteTree {
     recursive_capacity: bool,
     saved_expanded: Vec<Identity>,
     saved_cursor: Vec<Identity>,
+    invalidated: BTreeMap<EntryId, Option<PathBuf>>,
+    untrusted: bool,
     saved_revision: Option<Revision>,
 }
 
@@ -236,6 +239,8 @@ impl RemoteTree {
             recursive_capacity: false,
             saved_expanded: Vec::new(),
             saved_cursor: Vec::new(),
+            invalidated: BTreeMap::new(),
+            untrusted: false,
             saved_revision: None,
         })
     }
@@ -248,6 +253,94 @@ impl RemoteTree {
     }
     pub fn focused_entry(&self) -> &Entry {
         &self.entries[&self.selected]
+    }
+
+    /// A stale tree remains drawable while its replacement is loading, but
+    /// its cursor must not authorize file actions or cleanup selection.
+    pub fn trusted_focused_entry(&self) -> Option<&Entry> {
+        self.entries
+            .get(&self.selected)
+            .filter(|_| !self.invalid_entry(self.root) && !self.invalid_entry(self.selected))
+    }
+    /// Cached cursor ancestry to include in the reducer's bounded interests.
+    pub fn cursor_interests(&self) -> Result<Vec<Entry>, FetchError> {
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut next = Some(self.selected);
+        while let Some(id) = next {
+            if !seen.insert(id) || entries.len() >= MAX_TRACKED {
+                return Err(FetchError::InvalidPage);
+            }
+            let entry = self.entries.get(&id).ok_or(FetchError::InvalidPage)?;
+            entries.push(entry.clone());
+            next = if id == self.root { None } else { entry.parent };
+        }
+        if entries.last().is_none_or(|entry| entry.id != self.root) {
+            return Err(FetchError::InvalidPage);
+        }
+        Ok(entries)
+    }
+
+    fn invalid_entry(&self, id: EntryId) -> bool {
+        self.untrusted
+            || self.invalidated.values().any(Option::is_none)
+            || self.invalidated.contains_key(&id)
+            || self.entries.get(&id).is_some_and(|entry| {
+                self.invalidated.values().any(|path| {
+                    path.as_ref()
+                        .is_some_and(|path| entry.path.starts_with(path))
+                })
+            })
+    }
+
+    /// Keep stale rows visible but prevent their selection until a newer
+    /// revision is installed. Returns false if an invalidated path is unknown,
+    /// the browse root is invalid, or the bounded invalidation set is full; the
+    /// host must then block actions and rebuild the view.
+    pub fn invalidate_identities(&mut self, changes: &[IdentityChange]) -> bool {
+        for change in changes.iter().filter(|change| {
+            change.disappeared || change.replaced || change.moved || change.unresolved
+        }) {
+            if !self.invalidated.contains_key(&change.id) && self.invalidated.len() == MAX_TRACKED {
+                self.untrusted = true;
+                return false;
+            }
+            self.invalidated.insert(
+                change.id,
+                self.entries.get(&change.id).map(|entry| entry.path.clone()),
+            );
+        }
+        let unknown_path = self.invalidated.values().any(Option::is_none);
+        if !self.invalidated.is_empty() {
+            // Saved identities do not include IDs; an evicted stale item may
+            // otherwise be restored after the barrier is cleared.
+            self.saved_cursor.clear();
+            self.saved_expanded.clear();
+            self.saved_revision = None;
+            self.before_search_restoration = None;
+            self.before_search_revision = None;
+            self.recursive.clear();
+            let stale: Vec<_> = self
+                .expanded
+                .iter()
+                .copied()
+                .filter(|id| *id != self.root && (unknown_path || self.invalid_entry(*id)))
+                .collect();
+            for id in stale {
+                self.expanded.remove(&id);
+            }
+        }
+        if unknown_path || self.invalid_entry(self.root) {
+            return false;
+        }
+        while self.invalid_entry(self.selected) {
+            self.selected = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent)
+                .unwrap_or(self.root);
+        }
+        true
     }
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id)
@@ -281,6 +374,9 @@ impl RemoteTree {
         if root.path != self.root_path || root.kind != EntryKind::Directory {
             return Err(FetchError::InvalidPage);
         }
+        if self.invalid_entry(self.root) {
+            return Err(FetchError::InvalidPage);
+        }
         let root_identity = Identity::of(&self.entries[&self.root]);
         let same_revision = revision == self.revision && root_identity == Identity::of(&root);
         let same_root = same_revision || root_identity.matches(&root);
@@ -303,12 +399,16 @@ impl RemoteTree {
         self.saved_expanded = if same_root {
             self.expanded
                 .iter()
+                .filter(|id| !self.invalid_entry(**id))
                 .filter_map(|id| self.entries.get(id))
                 .map(Identity::of)
                 .collect()
         } else {
             Vec::new()
         };
+        if revision > self.revision {
+            self.invalidated.clear();
+        }
         self.generation = self.generation.wrapping_add(1);
         self.revision = revision;
         self.root = root.id;
@@ -345,7 +445,9 @@ impl RemoteTree {
     }
 
     pub fn pending_search(&self) -> Option<&SearchFetch> {
-        self.search_request.as_ref()
+        self.search_request
+            .as_ref()
+            .filter(|_| !self.invalid_entry(self.root))
     }
 
     pub fn search_failed(&self) -> bool {
@@ -373,6 +475,22 @@ impl RemoteTree {
             .flat_map(|state| state.members.iter().copied())
             .chain([self.root])
             .collect();
+        if self.search_only.contains(&self.selected) && !active.contains(&self.selected) {
+            let mut parent = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent);
+            let mut seen = BTreeSet::new();
+            self.selected = loop {
+                let Some(id) = parent.filter(|id| seen.insert(*id)) else {
+                    break self.root;
+                };
+                if active.contains(&id) && !self.invalid_entry(id) {
+                    break id;
+                }
+                parent = self.entries.get(&id).and_then(|entry| entry.parent);
+            };
+        }
         for id in std::mem::take(&mut self.search_only) {
             if !active.contains(&id) {
                 self.entries.remove(&id);
@@ -387,7 +505,10 @@ impl RemoteTree {
         request: &SearchFetch,
         page: SearchResult,
     ) -> Result<(), FetchError> {
-        if self.search_request.as_ref() != Some(request) || page.revision != self.revision {
+        if self.invalid_entry(self.root)
+            || self.search_request.as_ref() != Some(request)
+            || page.revision != self.revision
+        {
             return Err(FetchError::Stale);
         }
         if self.search_origin.is_some_and(|id| id != self.selected) {
@@ -540,6 +661,7 @@ impl RemoteTree {
         } else {
             self.selected = self.root;
         }
+        self.restore_valid_cursor();
         self.complete_navigation(self.root);
         Ok(())
     }
@@ -548,7 +670,7 @@ impl RemoteTree {
     /// requests alone, allowing a host to bound its worker concurrency.
     pub fn pending_requests(&mut self) -> Vec<DirectoryFetch> {
         let mut requests = Vec::new();
-        if !self.query.text.is_empty() {
+        if self.invalid_entry(self.root) || !self.query.text.is_empty() {
             return requests;
         }
         let mut candidates = BTreeSet::new();
@@ -843,7 +965,8 @@ impl RemoteTree {
         request: &DirectoryFetch,
         page: DirectoryResult,
     ) -> Result<(), FetchError> {
-        if request.generation != self.generation
+        if self.invalid_entry(request.directory)
+            || request.generation != self.generation
             || request.revision != self.revision
             || request.root != self.source_root
             || page.revision != self.revision
@@ -1034,6 +1157,7 @@ impl RemoteTree {
                     Some(WindowDirection::After(next));
             }
         }
+        self.restore_valid_cursor();
         self.complete_navigation(request.directory);
         Ok(())
     }
@@ -1251,7 +1375,36 @@ impl RemoteTree {
         });
     }
 
+    fn restore_valid_cursor(&mut self) {
+        let mut seen = BTreeSet::new();
+        while self.invalid_entry(self.selected) && seen.insert(self.selected) {
+            self.selected = self
+                .entries
+                .get(&self.selected)
+                .and_then(|entry| entry.parent)
+                .unwrap_or(self.root);
+        }
+    }
+
     pub fn action(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
+        if self.invalid_entry(self.root) {
+            return None;
+        }
+        let prior = self.selected;
+        let intent = self.action_inner(action, height);
+        if self.invalid_entry(self.selected) {
+            self.selected = if self.entries.contains_key(&prior) && !self.invalid_entry(prior) {
+                prior
+            } else {
+                self.root
+            };
+            self.fit_viewport(height);
+            return None;
+        }
+        intent
+    }
+
+    fn action_inner(&mut self, action: TreeAction, height: usize) -> Option<PaneIntent> {
         let prior = self.selected;
         self.viewport_height = height.max(1);
         if !self.continuing_page {

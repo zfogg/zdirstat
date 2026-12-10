@@ -31,6 +31,28 @@ fn mode_label(mode: CleanupMode) -> KeyValue {
     )
 }
 
+pub(super) fn indexed_docker_target(mode: CleanupMode, outcome: &CleanupOutcome) {
+    if !telemetry::enabled() {
+        return;
+    }
+    let label = match outcome {
+        CleanupOutcome::Trashed => "trashed",
+        CleanupOutcome::Removed => "removed",
+        CleanupOutcome::Gone => "gone",
+        CleanupOutcome::Changed(_) => "changed",
+        CleanupOutcome::Blocked(_) => "blocked",
+        CleanupOutcome::Failed(_) => "failed",
+    };
+    TARGET_COUNT.add(
+        1,
+        &[
+            mode_label(mode),
+            KeyValue::new("cleanup.target.kind", "docker"),
+            KeyValue::new("cleanup.outcome", label),
+        ],
+    );
+}
+
 pub(super) fn plan(mode: CleanupMode, run: impl FnOnce() -> CleanupPlan) -> CleanupPlan {
     if !telemetry::enabled() {
         return run();
@@ -209,4 +231,77 @@ pub(super) fn refresh(
         Outcome::Success
     });
     error
+}
+
+pub(super) fn indexed_execute(
+    mode: CleanupMode,
+    run: impl FnOnce() -> std::io::Result<super::IndexedCleanupResults>,
+) -> std::io::Result<super::IndexedCleanupResults> {
+    if !telemetry::enabled() {
+        return run();
+    }
+    let start = Instant::now();
+    let _active = EXECUTE_ACTIVE.enter();
+    let operation = telemetry::operation_with_attributes("cleanup.execute", &[mode_label(mode)]);
+    let attached = operation.attach();
+    let result = run();
+    drop(attached);
+
+    let mut failed_targets = 0;
+    let mut changed = 0;
+    let mut successes = 0;
+    let mut unresolved = true;
+    let mut execution_error = false;
+    if let Ok(results) = &result {
+        execution_error = results.execution_error.is_some();
+        if let Ok(totals) = results.telemetry_totals() {
+            for (outcome, count) in ["trashed", "removed", "gone", "changed", "blocked", "failed"]
+                .into_iter()
+                .zip(totals.counts)
+            {
+                if count != 0 {
+                    TARGET_COUNT.add(
+                        count,
+                        &[
+                            mode_label(mode),
+                            KeyValue::new("cleanup.target.kind", "filesystem"),
+                            KeyValue::new("cleanup.outcome", outcome),
+                        ],
+                    );
+                }
+            }
+            successes = totals.counts[0] + totals.counts[1];
+            failed_targets = totals.counts[5];
+            changed = totals.changed;
+            unresolved = totals.pending != 0
+                || totals.counts[2..].iter().any(|count| *count != 0)
+                || results.execution_error.is_some()
+                || results.refresh_error.is_some();
+        }
+    }
+    let label = if !unresolved {
+        "success"
+    } else if successes != 0 || changed != 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    let attributes = [mode_label(mode), KeyValue::new("cleanup.outcome", label)];
+    EXECUTE_DURATION.record(start.elapsed().as_secs_f64(), &attributes);
+    CHANGED_COUNT.record(changed, &attributes);
+    operation.attribute("cleanup.outcome", label);
+    operation.attribute("cleanup.execution_error", execution_error);
+    operation.attribute(
+        "cleanup.failed_targets",
+        i64::try_from(failed_targets).unwrap_or(i64::MAX),
+    );
+    if unresolved {
+        operation.event(Severity::Warn, "cleanup.execute.unresolved", &attributes);
+    }
+    operation.finish(if unresolved {
+        Outcome::Error
+    } else {
+        Outcome::Success
+    });
+    result
 }

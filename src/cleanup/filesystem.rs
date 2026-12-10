@@ -31,6 +31,34 @@ pub struct FilesystemMark {
 }
 
 impl FilesystemMark {
+    /// Capture a remotely indexed entry and its source root at one watermark.
+    /// A mark is evidence for later resolution, not authorization to execute.
+    pub fn from_indexed(root: &Entry, entry: &Entry, reasons: Vec<String>) -> Option<Self> {
+        if root.kind != EntryKind::Directory
+            || root.parent.is_some()
+            || root.object.is_none()
+            || entry.object.is_none()
+            || root.id == entry.id
+            || entry.path == root.path
+            || !entry.path.starts_with(&root.path)
+            || entry
+                .path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return None;
+        }
+        Some(Self {
+            root: root.path.clone(),
+            root_identity: root.object,
+            path: entry.path.clone(),
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+            reasons,
+        })
+    }
+
     pub fn from_snapshot(snapshot: &Snapshot, id: EntryId, reasons: Vec<String>) -> Option<Self> {
         let entry = snapshot.entry(id)?;
         if snapshot.archive().is_some() || entry.id == snapshot.root().id {
@@ -49,6 +77,37 @@ impl FilesystemMark {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Indexed source identity captured with this mark, retained across views.
+    pub fn source_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn source_root_identity(&self) -> Option<ObjectId> {
+        self.root_identity
+    }
+
+    pub fn reasons(&self) -> &[String] {
+        &self.reasons
+    }
+
+    pub(crate) fn indexed_evidence(
+        &self,
+        root: &Entry,
+    ) -> Option<crate::index::selection::SelectionMark> {
+        if self.root != root.path
+            || self.root_identity.is_none()
+            || self.root_identity != root.object
+        {
+            return None;
+        }
+        Some(crate::index::selection::SelectionMark {
+            path: self.path.clone(),
+            object: self.object,
+            kind: self.kind,
+            created: self.created,
+        })
     }
 
     pub(crate) fn kind(&self) -> EntryKind {
@@ -134,6 +193,76 @@ impl Member {
         }
         Ok(now.links)
     }
+}
+
+pub(super) fn verify_review_root(root: &Entry, resolved: &Path) -> Result<(), CleanupOutcome> {
+    let canonical = fs::canonicalize(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    if dunce::simplified(&canonical) != dunce::simplified(resolved) {
+        return Err(CleanupOutcome::Changed("scan root redirected".into()));
+    }
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let member = Member::from_entry(root)
+        .ok_or_else(|| CleanupOutcome::Changed("scan root identity is unavailable".into()))?;
+    member.check(mount, false)?;
+    Ok(())
+}
+
+pub(super) fn verify_review_member(
+    root: &Entry,
+    entry: &Entry,
+    contents: bool,
+) -> Result<Option<u64>, CleanupOutcome> {
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let member = Member::from_entry(entry)
+        .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
+        .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
+    member.check(mount, contents)
+}
+
+pub(super) fn remove_review_member(
+    root: &Entry,
+    resolved: &Path,
+    entry: &Entry,
+    ancestors: &[Entry],
+) -> Result<(), CleanupOutcome> {
+    verify_review_root(root, resolved)?;
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let mut parents = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        let parent = Member::from_entry(ancestor)
+            .ok_or_else(|| CleanupOutcome::Changed("parent identity is unavailable".into()))?;
+        parent.check(mount, false)?;
+        parents.push(parent);
+    }
+    let member = Member::from_entry(entry)
+        .ok_or_else(|| CleanupOutcome::Changed("target identity is unavailable".into()))?;
+    member.check(mount, member.kind == EntryKind::File)?;
+    let references: Vec<_> = parents.iter().collect();
+    platform::remove(&member, &references).map_err(|error| io_outcome(&entry.path, error))
+}
+
+pub(super) fn trash_review_target(
+    root: &Entry,
+    resolved: &Path,
+    entry: &Entry,
+    ancestors: &[Entry],
+) -> Result<(), CleanupOutcome> {
+    verify_review_root(root, resolved)?;
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let mut parents = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        let parent = Member::from_entry(ancestor)
+            .ok_or_else(|| CleanupOutcome::Changed("parent identity is unavailable".into()))?;
+        parent.check(mount, false)?;
+        parents.push(parent);
+    }
+    #[cfg(windows)]
+    let _handles =
+        platform::pin_ancestors(parents.iter()).map_err(|error| io_outcome(&entry.path, error))?;
+    let member = Member::from_entry(entry)
+        .ok_or_else(|| CleanupOutcome::Changed("target identity is unavailable".into()))?;
+    member.check(mount, true)?;
+    move_to_trash(dunce::simplified(&entry.path)).map_err(CleanupOutcome::Failed)
 }
 
 #[derive(Debug)]
@@ -373,14 +502,14 @@ fn io_outcome(path: &Path, error: io::Error) -> CleanupOutcome {
 }
 
 #[cfg(windows)]
-fn is_reparse(path: &Path) -> io::Result<bool> {
+pub(super) fn is_reparse(path: &Path) -> io::Result<bool> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     Ok(fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 #[cfg(not(windows))]
-fn is_reparse(_: &Path) -> io::Result<bool> {
+pub(super) fn is_reparse(_: &Path) -> io::Result<bool> {
     Ok(false)
 }
 

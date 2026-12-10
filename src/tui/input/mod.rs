@@ -24,10 +24,12 @@ pub enum Context {
     Tree,
     Types,
     CleanupReview,
+    IndexedCleanupReview,
     CleanupConfirm,
     CleanupProgress,
     CleanupApplying,
     CleanupResults,
+    IndexedCleanupResults,
     Entries,
     Details,
     Search,
@@ -75,6 +77,7 @@ pub enum Action {
     ToggleAge,
     Details,
     Parent,
+    HistoryBack,
     HistoryForward,
     PreviousRoot,
     NextRoot,
@@ -285,6 +288,19 @@ const CLEANUP_PREVIEW: &[Binding] = &[
     binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
     binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
 ];
+const INDEXED_REVIEW: &[Binding] = &[
+    binding!(FocusNext, "Switch filesystem / Docker", "Tab" => [key(Tab)]),
+    binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
+    binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
+    binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
+    binding!(Details, "Inspect selected members", "i" => [key(Char('i'))]),
+    binding!(Parent, "Return to targets", "Backspace" => [key(KeyCode::Backspace)]),
+];
+const INDEXED_RESULTS: &[Binding] = &[
+    binding!(FocusNext, "Switch filesystem / Docker", "Tab" => [key(Tab)]),
+    binding!(Details, "Inspect selected names", "i / Enter" => [key(Char('i')), key(Enter)]),
+    binding!(Parent, "Return to results", "Backspace" => [key(KeyCode::Backspace)]),
+];
 const CLEANUP_CONFIRM: &[Binding] = &[
     binding!(Activate, "Confirm selected choice", "Enter" => [key(Enter)]),
     binding!(ChooseYes, "Select Yes", "y / Left" => [key(Char('y')), key(KeyCode::Left)]),
@@ -362,6 +378,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Global, QUIT),
             (Group::Global, &[CONFIG_ROUTE]),
             (Group::Navigation, NAVIGATION),
+            (Group::Navigation, &[PAGE_UP, PAGE_DOWN]),
             (Group::Map, MAP),
             (Group::Map, &[EDIT_SELECTED, OPEN_NATIVE]),
             (Group::Map, ROOTS),
@@ -385,10 +402,26 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, SCROLL),
             (Group::Map, CLEANUP_PREVIEW),
         ],
+        IndexedCleanupReview => &[
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Map, INDEXED_REVIEW),
+        ],
         CleanupProgress | CleanupApplying => &[],
         CleanupResults => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
             (Group::Navigation, SCROLL),
+        ],
+        IndexedCleanupResults => &[
+            (
+                Group::Navigation,
+                &[MOVE_UP, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Map, INDEXED_RESULTS),
         ],
         CleanupConfirm => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
@@ -493,6 +526,7 @@ pub struct Input {
     workspace: bool,
     indexed: bool,
     multiple_roots: bool,
+    pages: bool,
 }
 
 impl Input {
@@ -531,22 +565,65 @@ impl Input {
         self.workspace
     }
 
+    pub(super) fn set_pages_available(&mut self, available: bool) {
+        self.pages = available;
+    }
+
+    pub(super) fn map_page_action(&self, event: KeyEvent) -> Option<Action> {
+        if !self.pages {
+            return None;
+        }
+        let event = normalize(event)?;
+        [PAGE_UP, PAGE_DOWN]
+            .into_iter()
+            .find(|row| row.regular.matches(event) || self.vim && row.vim.matches(event))
+            .map(|row| row.action)
+    }
+
+    pub(super) fn map_history_action(&self, event: KeyEvent) -> Option<Action> {
+        if !self.pages {
+            return None;
+        }
+        let event = normalize(event)?;
+        self.bindings(Context::Map)
+            .find(|(_, row)| {
+                matches!(row.action, Parent | HistoryBack | HistoryForward)
+                    && (row.regular.matches(event) || self.vim && row.vim.matches(event))
+            })
+            .map(|(_, row)| row.action)
+    }
+
+    pub(super) fn root_action(&self, context: Context, event: KeyEvent) -> Option<Action> {
+        if !self.multiple_roots {
+            return None;
+        }
+        let event = normalize(event)?;
+        self.bindings(context)
+            .find(|(_, row)| {
+                matches!(row.action, PreviousRoot | NextRoot)
+                    && (row.regular.matches(event) || self.vim && row.vim.matches(event))
+            })
+            .map(|(_, row)| row.action)
+    }
+
     fn bindings(
         &self,
         context: Context,
     ) -> impl Iterator<Item = (Group, &'static Binding)> + use<> {
-        let (vim, config, types, workspace, indexed, multiple_roots) = (
+        let (vim, config, types, workspace, indexed, multiple_roots, pages) = (
             self.vim,
             self.config,
             self.types,
             self.workspace,
             self.indexed,
             self.multiple_roots,
+            self.pages,
         );
         bindings(context, vim).filter(move |(_, row)| match row.action {
             Config => config,
             ToggleTypes => types,
             PreviousRoot | NextRoot => multiple_roots,
+            PageUp | PageDown if context == Context::Map => pages,
             FocusPane(_) => vim,
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
@@ -680,6 +757,26 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod file_action_tests {
     use super::*;
+
+    #[test]
+    fn indexed_page_keys_are_registered_only_when_available() {
+        let mut input = Input::new(true);
+        let page = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(input.map_page_action(page), None);
+        assert!(
+            !input
+                .shortcuts(Context::Map)
+                .any(|row| row.action == PageDown)
+        );
+        input.set_pages_available(true);
+        assert_eq!(input.map_page_action(page), Some(PageDown));
+        assert!(
+            input
+                .shortcuts(Context::Map)
+                .any(|row| row.action == PageDown)
+        );
+        assert_eq!(input.resolve(page, Context::Help), Some(PageDown));
+    }
 
     #[test]
     fn modified_enter_is_distinct_and_stays_out_of_modal_and_editor_contexts() {

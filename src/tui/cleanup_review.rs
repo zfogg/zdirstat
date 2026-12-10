@@ -1,5 +1,19 @@
 //! Shared terminal preview and explicit confirmation for an already-resolved cleanup plan.
 
+mod indexed;
+mod indexed_host;
+mod worker;
+pub use indexed::{
+    IndexedCleanupReview, IndexedPage, IndexedPageDirection, IndexedPageKind, IndexedReviewEvent,
+    IndexedReviewRow,
+};
+pub use indexed_host::{IndexedReviewHost, IndexedReviewHostEvent};
+pub use worker::{
+    CleanupProofInvalidator, MixedDockerInput, MixedReviewWorker, MixedWorkerConfig,
+    MixedWorkerReply, RefreshCallback, UnstagedMixedWorkerConfig, UnstagedUnionWorkerConfig,
+    indexed_refresh_callback,
+};
+
 use std::path::PathBuf;
 
 use crossterm::event::Event;
@@ -95,6 +109,16 @@ impl CleanupReview {
 
     pub fn plan(&self) -> Option<&CleanupPlan> {
         self.plan.as_ref()
+    }
+
+    /// Keep the modal and its draft visible while permanently preventing a
+    /// stale plan from authorizing an operation after a lost index history.
+    pub(super) fn invalidate_scope(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            self.plan = Some(plan.into_read_only_preview());
+        }
+        self.message = Some("Index changed; reopen this review to execute");
+        self.display = None;
     }
 
     pub fn finish(&mut self, results: CleanupResults) {
@@ -288,7 +312,7 @@ impl CleanupReview {
             .take(self.page)
             .map(|line| Line::raw(line.as_str()))
             .collect::<Vec<_>>();
-        Paragraph::new(visible).style(style).render(body, buf);
+        render_rows(visible, body, buf, style);
         self.display = Some(display);
     }
 
@@ -331,13 +355,16 @@ impl CleanupReview {
             }
         } else if let Some(plan) = self.plan() {
             header = format!("{title} | {} targets | Esc Cancel", plan.rows().len());
+            if plan.is_read_only() {
+                lines.push("Read-only preview; execution unavailable".into());
+            }
             lines.push(format!(
                 "Estimated reclaim {} B",
                 bytes(plan.filesystem_estimate())
             ));
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
-            } else if self.choice.is_none() {
+            } else if self.choice.is_none() && !plan.is_read_only() {
                 lines.push("Enter Confirm | p Permanent deletion | t Trash".into());
             }
             for row in plan.rows() {
@@ -375,6 +402,10 @@ fn render_title(title: &str, area: Rect, buf: &mut Buffer, style: Style) {
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
+fn render_rows(lines: Vec<Line<'_>>, area: Rect, buf: &mut Buffer, style: Style) {
+    Paragraph::new(lines).style(style).render(area, buf);
+}
+
 fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for line in lines {
@@ -401,5 +432,51 @@ fn target(target: &CleanupTarget, glyphs: Glyphs) -> String {
             format!("{:?} {}", object.kind(), object.id()).as_ref(),
             glyphs,
         ),
+    }
+}
+
+#[cfg(test)]
+mod provider_preview_tests {
+    use super::*;
+    use crate::{
+        cleanup::{CleanupMode, CleanupSelection, CleanupTarget},
+        docker::DockerObject,
+    };
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn docker_only_preview_preserves_marks_and_cannot_confirm_after_mode_changes() {
+        let object = DockerObject::dangling_test_image("provider-fixture");
+        let expected = object.object_ref.clone();
+        let mut selection = CleanupSelection::default();
+        selection.flag_docker(object);
+        let plan = selection
+            .plan(None, CleanupMode::Permanent)
+            .into_read_only_preview();
+        assert_eq!(plan.rows().len(), 1);
+        assert!(
+            matches!(&plan.rows()[0].target, CleanupTarget::Docker(target) if **target == expected)
+        );
+        let plan = plan
+            .with_mode(CleanupMode::Trash)
+            .with_mode(CleanupMode::Permanent);
+        assert!(plan.rows()[0].blocked.is_some());
+        let plan = match plan.confirm(CleanupMode::Permanent.confirmation()) {
+            Ok(_) => panic!("read-only preview authorized cleanup"),
+            Err(plan) => plan,
+        };
+        let mut widget = CleanupReview::new(plan);
+        let area = Rect::new(0, 0, 180, 20);
+        let mut buffer = Buffer::empty(area);
+        widget.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("provider-fixture"));
+        assert!(rendered.contains("read-only preview"));
+        let mut input = Input::new(false);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!matches!(
+            widget.event(&mut input, &enter),
+            ReviewEvent::Confirmed(_)
+        ));
     }
 }

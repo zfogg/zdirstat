@@ -1,10 +1,10 @@
 # Filesystem cleanup candidates
 
 ```text
-zdirstat --candidates ~/src
-zdirstat --candidates ~/src --expand-candidates --candidate-exclude project/.cache/keep
-zdirstat --candidates ~/src --flag-candidate project/target --flag-candidate project/build/output.o
-zdirstat --candidates /absolute/indexed/root --candidate-index /path/to/index.sqlite
+zdirstat cleanup --candidates ~/src
+zdirstat cleanup --candidates ~/src --expand-candidates --candidate-exclude project/.cache/keep
+zdirstat cleanup --candidates ~/src --flag-candidate project/target --flag-candidate project/build/output.o
+zdirstat cleanup --candidates /absolute/indexed/root --candidate-index /path/to/index.sqlite
 ```
 
 The report uses a foreground scan by default. `--candidate-index` opens an existing database as a pinned reader. Use the registered root path with its recorded native spelling. An unavailable root can still have a committed snapshot. The indexed report prints the root revision and uses the same coverage, observation time, and age reference as the map.

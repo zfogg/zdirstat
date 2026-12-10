@@ -1,3 +1,6 @@
+#[path = "api/remote_file_types.rs"]
+mod remote_file_types;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -19,6 +22,199 @@ use zdirstat::{
 };
 
 const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn semantic_replay_v2_rejects_oversized_chunked_response_before_json_parsing() {
+    use axum::{Router, body::Body, response::Response, routing::post};
+    use hyper::body::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::api::SemanticReplayRequest;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().route(
+        "/v2/semantic-replay",
+        post({
+            let calls = Arc::clone(&calls);
+            move || {
+                let over = calls.fetch_add(1, Ordering::SeqCst) != 0;
+                async move {
+                    let prefix = br#"{"revision":0,"ordinal":0,"events":[],"next":null}"#;
+                    let total = 1024 * 1024 + usize::from(over);
+                    let mut parts = vec![Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                        prefix,
+                    ))];
+                    let mut left = total - prefix.len();
+                    while left != 0 {
+                        let count = left.min(8192);
+                        parts.push(Ok(Bytes::from(vec![b' '; count])));
+                        left -= count;
+                    }
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(futures_util::stream::iter(parts)))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let request = SemanticReplayRequest {
+        revision: Revision(0),
+        ordinal: 0,
+        cursor: None,
+    };
+    assert!(client.semantic_replay_v2(&request).await.is_ok());
+    assert!(matches!(client.semantic_replay_v2(&request).await,
+        Err(Error::Protocol(ref message)) if message.contains("length limit")));
+    server.abort();
+}
+
+#[tokio::test]
+async fn semantic_replay_pages_preserve_commit_and_validate_cursors() {
+    use zdirstat::{api::SemanticReplayRequest, index::SemanticEvent};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("tree");
+    fs::create_dir(&root).unwrap();
+    for n in 0..700 {
+        fs::write(root.join(format!("{n:03}")), b"x").unwrap();
+    }
+    let database = temp.path().join("index.sqlite");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    assert!(matches!(
+        client
+            .semantic_replay(&SemanticReplayRequest {
+                revision: Revision(99),
+                ordinal: 0,
+                cursor: None
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    let mut request = SemanticReplayRequest {
+        revision: commit.revision,
+        ordinal: 0,
+        cursor: None,
+    };
+    let cancelled_client = client.clone();
+    let cancelled_request = request.clone();
+    let cancelled =
+        tokio::spawn(async move { cancelled_client.semantic_replay(&cancelled_request).await });
+    cancelled.abort();
+    let _ = cancelled.await;
+    let mut entries = Vec::new();
+    let mut ordinal = 0;
+    loop {
+        let page = client.semantic_replay(&request).await.unwrap();
+        assert_eq!(page.ordinal, ordinal);
+        assert_eq!(page.revision, commit.revision);
+        if ordinal == 0 {
+            fs::write(root.join("later"), b"later").unwrap();
+            let update = index
+                .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+                .unwrap();
+            index.commit(&[update]).unwrap();
+        }
+        if let Some(cursor) = &request.cursor {
+            let repeated = client.semantic_replay(&request).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&page).unwrap(),
+                serde_json::to_value(&repeated).unwrap()
+            );
+            let wrong_ordinal = SemanticReplayRequest {
+                revision: commit.revision,
+                ordinal: ordinal + 1,
+                cursor: Some(cursor.clone()),
+            };
+            assert!(client.semantic_replay(&wrong_ordinal).await.is_err());
+            let wrong_revision = SemanticReplayRequest {
+                revision: Revision(commit.revision.0 + 1),
+                ordinal,
+                cursor: Some(cursor.clone()),
+            };
+            assert!(client.semantic_replay(&wrong_revision).await.is_err());
+            let mut corrupt = cursor.clone();
+            corrupt.replace_range(0..2, if &cursor[0..2] == "00" { "01" } else { "00" });
+            assert!(
+                client
+                    .semantic_replay(&SemanticReplayRequest {
+                        revision: commit.revision,
+                        ordinal,
+                        cursor: Some(corrupt)
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+        let mut ended = false;
+        for event in page.events {
+            match event {
+                SemanticEvent::Entry(entry) => entries.push(entry),
+                SemanticEvent::End => ended = true,
+                _ => {}
+            }
+        }
+        match page.next {
+            Some(next) => {
+                assert!(!ended);
+                request.cursor = Some(next);
+                ordinal += 1;
+                request.ordinal = ordinal;
+            }
+            None => {
+                assert!(ended);
+                break;
+            }
+        }
+    }
+    assert_eq!(entries, commit.roots[0].entries);
+    let first = client
+        .semantic_replay(&SemanticReplayRequest {
+            revision: commit.revision,
+            ordinal: 0,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let continuation = first.next.expect("first page has a continuation");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute(
+            "DELETE FROM commit_chunks WHERE revision=?1 AND ordinal=0",
+            [commit.revision.0 as i64],
+        )
+        .unwrap();
+    assert!(matches!(
+        client
+            .semantic_replay(&SemanticReplayRequest {
+                revision: commit.revision,
+                ordinal: 1,
+                cursor: Some(continuation)
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    server.abort();
+}
 
 fn binary(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
@@ -331,6 +527,61 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
 }
 
 #[tokio::test]
+async fn deferred_stream_acknowledges_only_the_applied_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), "contents").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let commit = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv_deferred().await.unwrap() {
+                break commit;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(commit.revision, Revision(1));
+    assert!(stream.recv_deferred().await.is_err());
+    assert!(stream.acknowledge(Revision(2)).await.is_err());
+    stream.acknowledge(commit.revision).await.unwrap();
+    assert!(stream.acknowledge(commit.revision).await.is_err());
+    let mut abandoned = client.subscribe(Revision(0)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = abandoned.recv_deferred().await.unwrap() {
+                assert_eq!(commit.revision, Revision(1));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // A failed local application must reconnect from its applied watermark,
+    // rather than treating a received but unacknowledged revision as applied.
+    drop(abandoned);
+    let mut replay = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(15), next_commit(&mut replay))
+            .await
+            .unwrap()
+            .revision,
+        Revision(1)
+    );
+}
+
+#[tokio::test]
 async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("scan");
@@ -538,6 +789,39 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     assert_eq!(ancestors.entries[0].entry.id, id);
     assert_eq!(ancestors.entries[1].entry.path, root);
 
+    let summary = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary.watermark, Revision(1));
+    assert_eq!(summary.cohorts.len(), 1);
+    assert_eq!(
+        summary.cohorts[0].key,
+        zdirstat::api::TypeKey::Extension("txt".into())
+    );
+    assert_eq!(summary.cohorts[0].files, 1);
+    let members = client
+        .type_members(&zdirstat::api::TypeMembersRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            keys: vec![summary.cohorts[0].key.clone()],
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(members.entries.len(), 1);
+    assert_eq!(members.entries[0].indexed.entry.path, file);
+    assert_eq!(members.entries[0].ancestry.last().unwrap().entry.path, root);
+    assert!(members.next.is_none());
+
     let writer = rusqlite::Connection::open(&db).unwrap();
     writer
         .execute_batch("BEGIN IMMEDIATE; DELETE FROM entries;")
@@ -605,6 +889,30 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
     api.publish(std::slice::from_ref(&committed)).unwrap();
     assert_eq!(next_commit(&mut stream).await, committed);
     drop(stream);
+
+    let stale_summary = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_summary, Error::Response { status: 409, .. }));
+    let stale_members = client
+        .type_members(&zdirstat::api::TypeMembersRequest {
+            root: root.clone(),
+            browse_id: ancestors.entries[1].entry.id,
+            watermark: Revision(1),
+            keys: vec![zdirstat::api::TypeKey::Extension("txt".into())],
+            after: None,
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_members, Error::Response { status: 409, .. }));
 
     let mut reconnect = client.subscribe(Revision(1)).await.unwrap();
     assert_eq!(next_commit(&mut reconnect).await.revision, Revision(2));
@@ -887,6 +1195,1384 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     }
 }
 
+#[tokio::test]
+async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
+    use zdirstat::api::{DirectorySort, SortedDirectoryRequest};
+    use zdirstat::snapshot::ByteMetric;
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..300 {
+        fs::write(root.join(format!("file-{i:03}")), vec![0; i % 7]).unwrap();
+    }
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let observe = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[observe()]).unwrap();
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let first = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(Revision(1)),
+        })
+        .await
+        .unwrap();
+    let mut request = SortedDirectoryRequest {
+        root: root.clone(),
+        directory: first.directory.entry.id,
+        watermark: Revision(1),
+        sort: DirectorySort::Name,
+        metric: ByteMetric::Apparent,
+        after: None,
+        before: None,
+        last: false,
+        limit: 64,
+    };
+    for sort in [
+        DirectorySort::Name,
+        DirectorySort::Size,
+        DirectorySort::Modified,
+        DirectorySort::Created,
+    ] {
+        request.sort = sort;
+        request.after = None;
+        let mut entries = Vec::new();
+        loop {
+            let page = client.sorted_directory(&request).await.unwrap();
+            assert_eq!(page.total, 300);
+            assert!(page.children.len() <= 64);
+            entries.extend(page.children.iter().map(|e| e.entry.id));
+            request.after = page.next;
+            if request.after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(entries.len(), 300);
+        let unique: std::collections::HashSet<_> = entries.iter().collect();
+        assert_eq!(unique.len(), 300);
+        request.after = None;
+        request.last = true;
+        let last = client.sorted_directory(&request).await.unwrap();
+        assert_eq!(
+            last.children.iter().map(|e| e.entry.id).collect::<Vec<_>>(),
+            entries[236..]
+        );
+        request.last = false;
+        request.before = last.previous;
+        let prior = client.sorted_directory(&request).await.unwrap();
+        assert_eq!(
+            prior
+                .children
+                .iter()
+                .map(|e| e.entry.id)
+                .collect::<Vec<_>>(),
+            entries[172..236]
+        );
+        request.before = None;
+    }
+    let mut scoped = zdirstat::api::ScopedSearchRequest {
+        root: root.clone(),
+        browse_id: first.directory.entry.id,
+        watermark: Revision(1),
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "file-".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+        cursor: None,
+        limit: 64,
+    };
+    let mut hits = 0;
+    loop {
+        let page = client.scoped_search(&scoped).await.unwrap();
+        for hit in &page.hits {
+            assert_eq!(
+                hit.ancestry.first().unwrap().entry.id,
+                hit.hit.indexed.entry.id
+            );
+            assert_eq!(hit.ancestry.last().unwrap().entry.id, scoped.browse_id);
+        }
+        hits += page.hits.len();
+        scoped.cursor = page.next;
+        if scoped.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(hits, 300);
+    fs::write(root.join("new"), b"new").unwrap();
+    index.commit(&[observe()]).unwrap();
+    assert!(matches!(
+        client.sorted_directory(&request).await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client.scoped_search(&scoped).await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn scoped_search_stays_in_requested_root_and_browse_directory() {
+    use zdirstat::{api::ScopedSearchRequest, snapshot::ByteMetric};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let browse = root.join("browse");
+    let nested = browse.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(browse.join("needle-a"), b"a").unwrap();
+    fs::write(nested.join("needle-b"), b"b").unwrap();
+    fs::write(root.join("needle-outside"), b"c").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = |path: &std::path::Path| {
+        index
+            .scan(path, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan(&root), scan(&nested)]).unwrap();
+    let read = index.read().unwrap();
+    let browse_id = read.by_path(&root, &browse).unwrap().unwrap().entry.id;
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let mut request = ScopedSearchRequest {
+        root: root.clone(),
+        browse_id,
+        watermark: Revision(1),
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "needle".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+        cursor: None,
+        limit: 10,
+    };
+    let page = client.scoped_search(&request).await.unwrap();
+    assert_eq!(page.hits.len(), 2);
+    for hit in page.hits {
+        assert_eq!(hit.hit.root, root);
+        assert!(hit.hit.indexed.entry.path.starts_with(&browse));
+        assert_eq!(hit.ancestry.last().unwrap().entry.id, browse_id);
+    }
+    request.query.scope = Some(root.clone());
+    assert!(matches!(
+        client.scoped_search(&request).await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn selection_sessions_stage_batches_and_reject_stale_revisions() {
+    use zdirstat::{
+        api::{SelectionAppend, SelectionPageRequest, SelectionStart},
+        index::selection::SelectionMark,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..300 {
+        fs::write(root.join(format!("file-{i:03}")), b"a").unwrap();
+    }
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan()]).unwrap();
+    let read = index.read().unwrap();
+    let identity = read.by_path(&root, &root).unwrap().unwrap().entry.object;
+    let rows = read.entries_after(&root, None, 512).unwrap();
+    let marks: Vec<_> = rows
+        .into_iter()
+        .filter(|e| e.entry.path != root)
+        .map(|row| SelectionMark {
+            path: row.entry.path,
+            object: row.entry.object,
+            kind: row.entry.kind,
+            created: row.entry.created_at,
+        })
+        .collect();
+    assert_eq!(marks.len(), 300);
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    for (i, chunk) in marks.chunks(100).enumerate() {
+        let ack = client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: (i * 100) as u64,
+                marks: chunk.to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ack.next, ((i + 1) * 100) as u64);
+    }
+    let mut finish = SelectionPageRequest {
+        session: session.session.clone(),
+        offset: 0,
+        limit: 64,
+    };
+    let first_finish = client.selection_finish_page(&finish).await.unwrap();
+    assert!(first_finish.result.is_none());
+    assert_eq!(first_finish.next, Some(64));
+    assert_eq!(
+        client.selection_finish_page(&finish).await.unwrap().next,
+        Some(64)
+    );
+    assert!(matches!(
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 300,
+                marks: vec![marks[0].clone()]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: session.session.clone(),
+                after: None,
+                limit: 64
+            })
+            .await,
+        Err(Error::Response { status: 422, .. })
+    ));
+    finish.offset = first_finish.next.unwrap();
+    let summary = loop {
+        let page = client.selection_finish_page(&finish).await.unwrap();
+        match page.result {
+            Some(summary) => break summary,
+            None => finish.offset = page.next.unwrap(),
+        }
+    };
+
+    assert!(summary.identities_resolved);
+    assert_eq!(summary.marks, 300);
+    assert_eq!(
+        summary.sizes.apparent,
+        zdirstat::snapshot::Bytes::Known(300)
+    );
+    let mut inventory_request = zdirstat::api::SelectionInventoryRequest {
+        session: session.session.clone(),
+        after: None,
+        limit: 64,
+    };
+    let first_inventory = client
+        .selection_inventory(&inventory_request)
+        .await
+        .unwrap();
+    let replay = client
+        .selection_inventory(&inventory_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_inventory
+            .entries
+            .iter()
+            .map(|entry| entry.indexed.entry.id)
+            .collect::<Vec<_>>(),
+        replay
+            .entries
+            .iter()
+            .map(|entry| entry.indexed.entry.id)
+            .collect::<Vec<_>>()
+    );
+    assert!(!first_inventory.complete);
+    let mut inventory_count = first_inventory.entries.len();
+    inventory_request.after = first_inventory.next;
+    loop {
+        let page = client
+            .selection_inventory(&inventory_request)
+            .await
+            .unwrap();
+        for member in &page.entries {
+            assert_eq!(member.owner, member.indexed.entry.id);
+        }
+        inventory_count += page.entries.len();
+        if page.complete {
+            assert!(page.next.is_none());
+            break;
+        }
+        inventory_request.after = page.next;
+    }
+    assert_eq!(inventory_count, 300);
+    inventory_request.after = None;
+    assert!(matches!(
+        client.selection_inventory(&inventory_request).await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let mut offset = 0;
+    loop {
+        let page = client
+            .selection_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset,
+                limit: 64,
+            })
+            .await
+            .unwrap();
+        for member in &page.members {
+            assert!(member.indexed.is_some());
+            assert_eq!(member.ancestry.last().unwrap().entry.path, root);
+        }
+        match page.next {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(offset, 256);
+    assert!(matches!(
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 300,
+                marks: vec![marks[0].clone()]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let blocked = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let mut invalid = marks[0].clone();
+    invalid.object = None;
+    client
+        .selection_append(&SelectionAppend {
+            session: blocked.session.clone(),
+            offset: 0,
+            marks: vec![invalid, marks[1].clone()],
+        })
+        .await
+        .unwrap();
+    let blocked_summary = client.selection_finish(&blocked).await.unwrap();
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: blocked.session.clone(),
+                after: None,
+                limit: 10
+            })
+            .await,
+        Err(Error::Response { status: 422, .. })
+    ));
+    assert!(!blocked_summary.identities_resolved);
+    assert_eq!(blocked_summary.unresolved, 1);
+    let blocked_page = client
+        .selection_page(&SelectionPageRequest {
+            session: blocked.session.clone(),
+            offset: 0,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(!blocked_page.identities_resolved);
+    assert!(blocked_page.members[0].indexed.is_none());
+    assert!(blocked_page.members[1].indexed.is_some());
+    client.selection_close(&blocked).await.unwrap();
+    let changing = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: changing.session.clone(),
+            offset: 0,
+            marks: marks[..2].to_vec(),
+        })
+        .await
+        .unwrap();
+    client.selection_finish(&changing).await.unwrap();
+    let pending = client
+        .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+            session: changing.session.clone(),
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert!(!pending.complete);
+    let unfinished = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: identity,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: unfinished.session.clone(),
+            offset: 0,
+            marks: marks[..2].to_vec(),
+        })
+        .await
+        .unwrap();
+    let partial = client
+        .selection_finish_page(&SelectionPageRequest {
+            session: unfinished.session.clone(),
+            offset: 0,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert!(partial.result.is_none());
+    fs::write(root.join("new"), b"new").unwrap();
+    index.commit(&[scan()]).unwrap();
+    assert!(matches!(
+        client
+            .selection_page(&SelectionPageRequest {
+                session: session.session.clone(),
+                offset: 0,
+                limit: 64
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: session.session.clone(),
+                after: None,
+                limit: 10
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_inventory(&zdirstat::api::SelectionInventoryRequest {
+                session: changing.session.clone(),
+                after: pending.next,
+                limit: 1
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .selection_finish_page(&SelectionPageRequest {
+                session: unfinished.session.clone(),
+                offset: partial.next.unwrap(),
+                limit: 1
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    client.selection_close(&unfinished).await.unwrap();
+    client.selection_close(&changing).await.unwrap();
+    assert!(client.selection_close(&session).await.unwrap());
+    server.abort();
+}
+
+#[tokio::test]
+async fn ranked_type_sessions_page_complete_large_cohorts_and_pin_revision() {
+    use zdirstat::{
+        api::{
+            TypeBuildRequest, TypeKey, TypeLookupRequest, TypeRankRequest, TypeRankStart,
+            TypeSessionRef, TypeSessionStart,
+        },
+        index::type_stage::{RankedTypes, TypeRankSort, TypeRankSpec},
+        snapshot::ByteMetric,
+    };
+    async fn ranked(client: &Client, session: &str, spec: TypeRankSpec) -> RankedTypes {
+        let started = client
+            .type_rank_start(&TypeRankStart {
+                session: session.into(),
+                spec,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.watermark, Revision(1));
+        let mut request = TypeRankRequest {
+            session: session.into(),
+            token: started.token,
+            offset: 0,
+        };
+        loop {
+            let page = client.type_rank(&request).await.unwrap();
+            assert_eq!(page.watermark, Revision(1));
+            if let Some(result) = page.result {
+                let replay = client.type_rank(&request).await.unwrap();
+                assert_eq!(
+                    replay
+                        .result
+                        .unwrap()
+                        .cohorts
+                        .iter()
+                        .map(|row| row.key.clone())
+                        .collect::<Vec<_>>(),
+                    result
+                        .cohorts
+                        .iter()
+                        .map(|row| row.key.clone())
+                        .collect::<Vec<_>>()
+                );
+                return result;
+            }
+            let replay = client.type_rank(&request).await.unwrap();
+            assert_eq!(replay.next_offset, page.next_offset);
+            request.offset = page.next_offset.unwrap();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let browse = root.join("browse");
+    fs::create_dir_all(&browse).unwrap();
+    for i in 0..1100 {
+        fs::write(
+            browse.join(format!("item-{i:04}.x{i:04}")),
+            vec![0; i % 5 + 1],
+        )
+        .unwrap();
+    }
+    fs::write(browse.join("one.txt"), vec![0; 11]).unwrap();
+    fs::write(browse.join("two.TXT"), vec![0; 4]).unwrap();
+    fs::write(root.join("outside.txt"), b"outside").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan()]).unwrap();
+    let read = index.read().unwrap();
+    let browse_id = read.by_path(&root, &browse).unwrap().unwrap().entry.id;
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let session = client
+        .type_session_start(&TypeSessionStart {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let mut build = TypeBuildRequest {
+        session: session.session.clone(),
+        after: None,
+    };
+    let first = client.type_session_build(&build).await.unwrap();
+    assert!(!first.complete && first.summary.is_none());
+    assert_eq!(
+        client.type_session_build(&build).await.unwrap().next,
+        first.next
+    );
+    build.after = first.next;
+    let summary = loop {
+        let page = client.type_session_build(&build).await.unwrap();
+        if page.complete {
+            break page.summary.unwrap();
+        }
+        build.after = page.next;
+    };
+    let completed_replay = client.type_session_build(&build).await.unwrap();
+    assert!(completed_replay.complete);
+    assert_eq!(completed_replay.summary.unwrap().files, summary.files);
+    assert_eq!(summary.watermark, Revision(1));
+    assert_eq!(summary.files, 1102);
+    assert_eq!(summary.directory.entry.path, browse);
+    let baseline = client
+        .type_summary(&zdirstat::api::TypeSummaryRequest {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+            after: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    for (built, expected) in [
+        (summary.apparent_age, baseline.apparent_age),
+        (summary.allocated_age, baseline.allocated_age),
+    ] {
+        assert_eq!(built.total, expected.total);
+        assert_eq!(built.coverage, expected.coverage);
+        assert_eq!(
+            (
+                built.recent,
+                built.middle,
+                built.old,
+                built.unknown_mtime,
+                built.other,
+                built.unattributed
+            ),
+            (
+                expected.recent,
+                expected.middle,
+                expected.old,
+                expected.unknown_mtime,
+                expected.other,
+                expected.unattributed
+            )
+        );
+    }
+
+    let spec = || TypeRankSpec {
+        metric: ByteMetric::Apparent,
+        sort: TypeRankSort::Type,
+        search: String::new(),
+        after: None,
+        before: None,
+        last: false,
+        limit: 256,
+    };
+    let mut request = spec();
+    let mut all = Vec::new();
+    loop {
+        let page = ranked(&client, &session.session, request.clone()).await;
+        all.extend(page.cohorts.iter().map(|row| row.key.clone()));
+        match page.next {
+            Some(next) => request.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(all.len(), 1101);
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_eq!(all, sorted);
+    let mut last_spec = spec();
+    last_spec.last = true;
+    let last = ranked(&client, &session.session, last_spec).await;
+    assert_eq!(
+        last.cohorts
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        all[845..]
+    );
+    let mut before_spec = spec();
+    before_spec.before = last.previous;
+    let before = ranked(&client, &session.session, before_spec).await;
+    assert_eq!(
+        before
+            .cohorts
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        all[589..845]
+    );
+    let mut size_spec = spec();
+    size_spec.sort = TypeRankSort::Size;
+    size_spec.limit = 3;
+    let by_size = ranked(&client, &session.session, size_spec).await;
+    assert_eq!(by_size.cohorts[0].key, TypeKey::Extension("txt".into()));
+    assert_eq!(by_size.cohorts[0].files, 2);
+    let mut count_spec = spec();
+    count_spec.sort = TypeRankSort::Count;
+    count_spec.limit = 1;
+    assert_eq!(
+        ranked(&client, &session.session, count_spec).await.cohorts[0].key,
+        TypeKey::Extension("txt".into())
+    );
+    let mut search = spec();
+    search.search = "TEXT/PLAIN".into();
+    assert!(
+        ranked(&client, &session.session, search)
+            .await
+            .cohorts
+            .iter()
+            .any(|row| row.key == TypeKey::Extension("txt".into()))
+    );
+    let mut label_search = spec();
+    label_search.search = "X1099".into();
+    let label_result = ranked(&client, &session.session, label_search).await;
+    assert_eq!(label_result.cohorts.len(), 1);
+    assert_eq!(
+        label_result.cohorts[0].key,
+        TypeKey::Extension("x1099".into())
+    );
+    let keys = vec![
+        TypeKey::Extension("txt".into()),
+        TypeKey::Extension("missing-xyz".into()),
+        TypeKey::Extension("x1099".into()),
+    ];
+    let found = client
+        .type_lookup(&TypeLookupRequest {
+            session: session.session.clone(),
+            keys: keys.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.watermark, Revision(1));
+    assert_eq!(
+        found
+            .rows
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        keys
+    );
+    assert!(
+        found.rows[0].cohort.is_some()
+            && found.rows[1].cohort.is_none()
+            && found.rows[2].cohort.is_some()
+    );
+    let mut invalid = spec();
+    invalid.after = Some(TypeKey::Extension("not-present-xyz".into()));
+    assert!(matches!(
+        client
+            .type_rank_start(&TypeRankStart {
+                session: session.session.clone(),
+                spec: invalid
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session.clone(),
+                keys: vec![TypeKey::NoExtension; 513]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let pending_build_session = client
+        .type_session_start(&TypeSessionStart {
+            root: root.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    let pending_build = client
+        .type_session_build(&TypeBuildRequest {
+            session: pending_build_session.session.clone(),
+            after: None,
+        })
+        .await
+        .unwrap();
+    assert!(!pending_build.complete);
+    let obsolete = client
+        .type_rank_start(&TypeRankStart {
+            session: session.session.clone(),
+            spec: spec(),
+        })
+        .await
+        .unwrap();
+    let active = client
+        .type_rank_start(&TypeRankStart {
+            session: session.session.clone(),
+            spec: spec(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .type_rank(&TypeRankRequest {
+                session: session.session.clone(),
+                token: obsolete.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    fs::write(browse.join("new"), b"new").unwrap();
+    index.commit(&[scan()]).unwrap();
+    assert!(matches!(
+        client
+            .type_session_build(&TypeBuildRequest {
+                session: pending_build_session.session.clone(),
+                after: pending_build.next
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .type_rank(&TypeRankRequest {
+                session: session.session.clone(),
+                token: active.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    client
+        .type_session_close(&TypeSessionRef {
+            session: pending_build_session.session,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session.clone(),
+                keys: vec![TypeKey::NoExtension]
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(
+        client
+            .type_session_close(&TypeSessionRef {
+                session: session.session.clone()
+            })
+            .await
+            .unwrap()
+            .closed
+    );
+    assert!(matches!(
+        client
+            .type_lookup(&TypeLookupRequest {
+                session: session.session,
+                keys: vec![]
+            })
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn candidate_sessions_group_search_and_estimate_from_complete_pinned_report() {
+    use zdirstat::{
+        api::{
+            CandidateBuildRequest, CandidateEstimateAppend, CandidateEstimateRequest,
+            CandidateEstimateStart, CandidateLookupRequest, CandidateRankRequest,
+            CandidateRankStart, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
+            CandidateSessionRef, CandidateSessionStart,
+        },
+        candidates::{Report, Rules},
+        index::candidate_stage::{CandidateRankSpec, CandidateRanked, CandidateSearchSpec},
+        snapshot::{ByteMetric, EntryId},
+    };
+    async fn ranked(client: &Client, session: &str, spec: CandidateRankSpec) -> CandidateRanked {
+        let token = client
+            .candidate_rank_start(&CandidateRankStart {
+                session: session.into(),
+                spec,
+            })
+            .await
+            .unwrap();
+        let mut request = CandidateRankRequest {
+            session: session.into(),
+            token: token.token,
+            offset: 0,
+        };
+        loop {
+            let page = client.candidate_rank(&request).await.unwrap();
+            if let Some(result) = page.result {
+                return result;
+            }
+            let replay = client.candidate_rank(&request).await.unwrap();
+            assert_eq!(replay.next_offset, page.next_offset);
+            request.offset = page.next_offset.unwrap();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    let cache = root.join(".pytest_cache");
+    fs::create_dir_all(&cache).unwrap();
+    for i in 0..300 {
+        fs::write(cache.join(format!("item-{i:04}.pyc")), b"x").unwrap();
+    }
+    fs::hard_link(cache.join("item-0000.pyc"), root.join("alias.pyc")).unwrap();
+    fs::hard_link(cache.join("item-0001.pyc"), temp.path().join("outside.pyc")).unwrap();
+    let scoped_dir = cache.join("subdir");
+    fs::create_dir_all(scoped_dir.join(".next")).unwrap();
+    fs::write(scoped_dir.join("inside.pyc"), b"cache").unwrap();
+    fs::write(scoped_dir.join(".next/child.js"), b"build").unwrap();
+
+    fs::write(root.join("ordinary.txt"), b"outside").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let scan = || {
+        index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()
+    };
+    index.commit(&[scan()]).unwrap();
+    let read = index.read().unwrap();
+    let baseline = Report::from_index(&read, &root, &Rules::default())
+        .unwrap()
+        .unwrap();
+    let group = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == cache)
+        .unwrap()
+        .id;
+    let alias = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == root.join("alias.pyc"))
+        .unwrap()
+        .id;
+    let inside = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join("inside.pyc"))
+        .unwrap()
+        .id;
+    let nested_group = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join(".next"))
+        .unwrap()
+        .id;
+    let nested_child = baseline
+        .candidates()
+        .iter()
+        .find(|row| row.path == scoped_dir.join(".next/child.js"))
+        .unwrap()
+        .id;
+    let group_members: Vec<_> = baseline.members(group).iter().map(|row| row.id).collect();
+    let filters = zdirstat::query::Filters {
+        hidden: true,
+        category: Some("cache".into()),
+        sort: zdirstat::query::Sort::Path,
+        ..Default::default()
+    };
+    let query = zdirstat::query::Query {
+        view: zdirstat::query::View::List,
+        text: "".into(),
+        scope: Some(cache.clone()),
+        metric: ByteMetric::Apparent,
+        filters,
+    };
+    let expected_search = zdirstat::query::page(&read, &query, 1000, None, &|| false)
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|hit| hit.indexed.entry.id)
+        .collect::<Vec<_>>();
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let session = client
+        .candidate_session_start(&CandidateSessionStart {
+            root: root.clone(),
+            watermark: Revision(1),
+            rules: CandidateRules::default(),
+        })
+        .await
+        .unwrap();
+    let spec = |group| CandidateRankSpec {
+        group,
+        scope: None,
+        after: None,
+        before: None,
+        last: false,
+        limit: 64,
+    };
+    assert!(matches!(
+        client
+            .candidate_rank_start(&CandidateRankStart {
+                session: session.session.clone(),
+                spec: spec(None)
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let mut build = CandidateBuildRequest {
+        session: session.session.clone(),
+        step: 0,
+    };
+    let first = client.candidate_session_build(&build).await.unwrap();
+    assert!(!first.complete);
+    assert_eq!(
+        client
+            .candidate_session_build(&build)
+            .await
+            .unwrap()
+            .next_step,
+        first.next_step
+    );
+    build.step = first.next_step.unwrap();
+    let summary = loop {
+        let page = client.candidate_session_build(&build).await.unwrap();
+        if page.complete {
+            break page.summary.unwrap();
+        }
+        build.step = page.next_step.unwrap();
+    };
+    assert_eq!(summary.candidates, baseline.candidates().len() as u64);
+    assert_eq!(summary.watermark, Revision(1));
+    assert_eq!(
+        client
+            .candidate_session_build(&build)
+            .await
+            .unwrap()
+            .summary
+            .unwrap()
+            .candidates,
+        summary.candidates
+    );
+    let top = ranked(&client, &session.session, spec(None)).await;
+    assert!(
+        top.candidates
+            .iter()
+            .any(|row| row.indexed.entry.id == group)
+    );
+    let mut scoped_spec = spec(None);
+    scoped_spec.scope = Some(scoped_dir.clone());
+    let promoted = ranked(&client, &session.session, scoped_spec.clone()).await;
+    let promoted_ids = promoted
+        .candidates
+        .iter()
+        .map(|row| row.indexed.entry.id)
+        .collect::<Vec<_>>();
+    assert_eq!(promoted_ids.len(), 2);
+    assert!(promoted_ids.contains(&inside) && promoted_ids.contains(&nested_group));
+    assert!(!promoted_ids.contains(&nested_child));
+    assert!(
+        promoted
+            .candidates
+            .iter()
+            .all(|row| row.group == Some(group))
+    );
+    scoped_spec.limit = 1;
+    let first_scoped = ranked(&client, &session.session, scoped_spec.clone()).await;
+    assert_eq!(first_scoped.total, 2);
+    let mut next_scoped = scoped_spec.clone();
+    next_scoped.after = first_scoped.next;
+    let second_scoped = ranked(&client, &session.session, next_scoped).await;
+    assert_eq!(
+        [
+            first_scoped.candidates[0].indexed.entry.id,
+            second_scoped.candidates[0].indexed.entry.id
+        ],
+        promoted_ids.as_slice()
+    );
+    let mut last_scoped = scoped_spec.clone();
+    last_scoped.last = true;
+    let last_scoped = ranked(&client, &session.session, last_scoped).await;
+    let mut before_scoped = scoped_spec;
+    before_scoped.before = last_scoped.previous;
+    assert_eq!(
+        ranked(&client, &session.session, before_scoped)
+            .await
+            .candidates[0]
+            .indexed
+            .entry
+            .id,
+        promoted_ids[0]
+    );
+    let mut members = Vec::new();
+    let mut request = spec(Some(group));
+    loop {
+        let page = ranked(&client, &session.session, request.clone()).await;
+        assert_eq!(page.total, group_members.len() as u64);
+        members.extend(page.candidates.iter().map(|row| row.indexed.entry.id));
+        match page.next {
+            Some(next) => request.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(members, group_members);
+    let mut last = spec(Some(group));
+    last.last = true;
+    let last = ranked(&client, &session.session, last).await;
+    assert_eq!(
+        last.candidates
+            .iter()
+            .map(|row| row.indexed.entry.id)
+            .collect::<Vec<_>>(),
+        group_members[group_members.len() - 64..]
+    );
+    let mut before = spec(Some(group));
+    before.before = last.previous;
+    let preceding = ranked(&client, &session.session, before).await;
+    assert_eq!(
+        preceding
+            .candidates
+            .iter()
+            .map(|row| row.indexed.entry.id)
+            .collect::<Vec<_>>(),
+        group_members[group_members.len() - 128..group_members.len() - 64]
+    );
+    let lookup = client
+        .candidate_lookup(&CandidateLookupRequest {
+            session: session.session.clone(),
+            scope: None,
+            entries: vec![group, EntryId(999_999), group_members[0]],
+        })
+        .await
+        .unwrap();
+    assert!(
+        lookup.rows[0].candidate.is_some()
+            && lookup.rows[1].candidate.is_none()
+            && lookup.rows[2].candidate.is_some()
+    );
+    let scoped = client
+        .candidate_lookup(&CandidateLookupRequest {
+            session: session.session.clone(),
+            scope: Some(cache.clone()),
+            entries: vec![group, alias, group_members[0]],
+        })
+        .await
+        .unwrap();
+    assert!(
+        scoped.rows[0].candidate.is_some()
+            && scoped.rows[1].candidate.is_none()
+            && scoped.rows[2].candidate.is_some()
+    );
+    assert!(matches!(
+        client
+            .candidate_lookup(&CandidateLookupRequest {
+                session: session.session.clone(),
+                scope: Some(root.join("missing")),
+                entries: vec![group]
+            })
+            .await,
+        Err(Error::Response { status: 400, .. })
+    ));
+    let mut search_spec = CandidateSearchSpec {
+        query,
+        after: None,
+        limit: 64,
+    };
+    let mut search_hits = Vec::new();
+    loop {
+        let token = client
+            .candidate_search_start(&CandidateSearchStart {
+                session: session.session.clone(),
+                spec: search_spec.clone(),
+            })
+            .await
+            .unwrap();
+        let mut req = CandidateSearchRequest {
+            session: session.session.clone(),
+            token: token.token,
+            offset: 0,
+        };
+        let result = loop {
+            let page = client.candidate_search(&req).await.unwrap();
+            if let Some(result) = page.result {
+                break result;
+            }
+            req.offset = page.next_offset.unwrap();
+        };
+        for row in &result.hits {
+            assert_eq!(row.ancestry.last().unwrap().entry.path, root);
+        }
+        search_hits.extend(result.hits.iter().map(|row| row.hit.indexed.entry.id));
+        match result.next {
+            Some(next) => search_spec.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(search_hits, expected_search);
+    let estimate = client
+        .candidate_estimate_start(&CandidateEstimateStart {
+            session: session.session.clone(),
+        })
+        .await
+        .unwrap();
+    let selected = vec![group, group_members[0], group];
+    let append = CandidateEstimateAppend {
+        session: session.session.clone(),
+        token: estimate.token,
+        offset: 0,
+        entries: selected.clone(),
+    };
+    assert_eq!(
+        client
+            .candidate_estimate_append(&append)
+            .await
+            .unwrap()
+            .next,
+        3
+    );
+    assert_eq!(
+        client
+            .candidate_estimate_append(&append)
+            .await
+            .unwrap()
+            .next,
+        3
+    );
+    let mut req = CandidateEstimateRequest {
+        session: session.session.clone(),
+        token: estimate.token,
+        step: 0,
+    };
+    let actual = loop {
+        let page = client.candidate_estimate(&req).await.unwrap();
+        let replay = client.candidate_estimate(&req).await.unwrap();
+        assert_eq!(page.next_step, replay.next_step);
+        if let Some(value) = page.result {
+            break value;
+        }
+        req.step = page.next_step.unwrap();
+    };
+    assert_eq!(Some(actual), baseline.estimate(selected));
+    let pending = client
+        .candidate_rank_start(&CandidateRankStart {
+            session: session.session.clone(),
+            spec: spec(None),
+        })
+        .await
+        .unwrap();
+    let pending_build_session = client
+        .candidate_session_start(&CandidateSessionStart {
+            root: root.clone(),
+            watermark: Revision(1),
+            rules: CandidateRules::default(),
+        })
+        .await
+        .unwrap();
+    let pending_build = client
+        .candidate_session_build(&CandidateBuildRequest {
+            session: pending_build_session.session.clone(),
+            step: 0,
+        })
+        .await
+        .unwrap();
+    search_spec.after = None;
+    let pending_search = client
+        .candidate_search_start(&CandidateSearchStart {
+            session: session.session.clone(),
+            spec: search_spec.clone(),
+        })
+        .await
+        .unwrap();
+    let pending_estimate = client
+        .candidate_estimate_start(&CandidateEstimateStart {
+            session: session.session.clone(),
+        })
+        .await
+        .unwrap();
+    fs::write(root.join("new.tmp"), b"new").unwrap();
+    index.commit(&[scan()]).unwrap();
+    assert!(matches!(
+        client
+            .candidate_rank(&CandidateRankRequest {
+                session: session.session.clone(),
+                token: pending.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .candidate_session_build(&CandidateBuildRequest {
+                session: pending_build_session.session.clone(),
+                step: pending_build.next_step.unwrap()
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .candidate_search(&CandidateSearchRequest {
+                session: session.session.clone(),
+                token: pending_search.token,
+                offset: 0
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    assert!(matches!(
+        client
+            .candidate_estimate(&CandidateEstimateRequest {
+                session: session.session.clone(),
+                token: pending_estimate.token,
+                step: 0
+            })
+            .await,
+        Err(Error::Response { status: 409, .. })
+    ));
+    client
+        .candidate_session_close(&CandidateSessionRef {
+            session: pending_build_session.session,
+        })
+        .await
+        .unwrap();
+    client
+        .candidate_session_close(&CandidateSessionRef {
+            session: session.session,
+        })
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(temp.path().join("db")).unwrap();
+    db.execute("UPDATE roots SET scan=NULL", []).unwrap();
+    assert!(
+        matches!(client.candidate_session_start(&CandidateSessionStart{root,watermark:Revision(2),rules:CandidateRules::default()}).await,Err(Error::Response{status:422,ref code,..}) if code=="candidate_evidence_unavailable")
+    );
+    server.abort();
+}
+
 mod extensive {
     use super::*;
     use futures_util::StreamExt;
@@ -968,4 +2654,191 @@ mod extensive {
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
+    use zdirstat::{
+        api::{SelectionAppend, SelectionStart},
+        cleanup::{CleanupMode, IndexedEvidence, IndexedReview},
+        index::selection::SelectionMark,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("bridge-root");
+    fs::create_dir(&root).unwrap();
+    for i in 0..520 {
+        fs::write(root.join(format!("entry-{i:04}")), b"x").unwrap();
+    }
+    let index = Index::open(temp.path().join("bridge-index")).unwrap();
+    index
+        .commit(&[index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+    let selected = read
+        .by_path(&root, &root.join("entry-0519"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    drop(read);
+    let api = Api::new(index.clone(), Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}", bound.addresses()[0]);
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: session.session.clone(),
+            offset: 0,
+            marks: vec![SelectionMark {
+                path: selected.path.clone(),
+                object: selected.object,
+                kind: selected.kind,
+                created: selected.created_at,
+            }],
+        })
+        .await
+        .unwrap();
+    let summary = client.selection_finish(&session).await.unwrap();
+    let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+        .await
+        .unwrap();
+    assert!(evidence.complete());
+    assert_eq!(
+        evidence.marks_page(0, 1).unwrap()[0].mark.path,
+        selected.path
+    );
+    assert_eq!(
+        evidence.inventory_page(None, 1).unwrap()[0]
+            .indexed
+            .entry
+            .id,
+        selected.id
+    );
+    let wrong_root =
+        zdirstat::cleanup::NativeCleanupRoot::capture(&fs::canonicalize(temp.path()).unwrap())
+            .unwrap();
+    let wrong_review = IndexedReview::new(evidence, summary.watermark, Some(&wrong_root)).unwrap();
+    assert!(wrong_review.blocked_reason().is_some());
+    let evidence = wrong_review.into_evidence();
+    let remote_review = IndexedReview::new(evidence, summary.watermark, None).unwrap();
+    assert!(remote_review.blocked_reason().is_some());
+    {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use zdirstat::{
+            snapshot::Bytes,
+            tui::{
+                cleanup_review::{
+                    IndexedCleanupReview, IndexedPage, IndexedPageKind, IndexedReviewEvent,
+                    IndexedReviewRow,
+                },
+                input::{Context, Input},
+            },
+        };
+        let mut view = IndexedCleanupReview::from_plan(&remote_review, Bytes::Unknown, 0).unwrap();
+        assert!(
+            IndexedReviewRow::target(
+                remote_review
+                    .evidence()
+                    .targets_page(None, 1)
+                    .unwrap()
+                    .remove(0),
+                String::new(),
+            )
+            .is_err()
+        );
+        view.set_page(IndexedPage {
+            review_id: view.review_id(),
+            request_id: 0,
+            revision: summary.watermark,
+            kind: IndexedPageKind::Targets,
+            offset: 0,
+            total: 1,
+            rows: vec![
+                IndexedReviewRow::target(
+                    remote_review
+                        .evidence()
+                        .targets_page(None, 1)
+                        .unwrap()
+                        .remove(0),
+                    "Selected path".into(),
+                )
+                .unwrap(),
+            ],
+            has_previous: false,
+            has_next: false,
+        })
+        .unwrap();
+        let mut input = Input::new(false);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(view.event(&mut input, &enter), IndexedReviewEvent::Redraw);
+        assert_eq!(view.context(), Context::IndexedCleanupReview);
+    }
+    assert!(remote_review.confirm("TRASH").is_err());
+    assert!(client.selection_close(&session).await.unwrap());
+    let stale_session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity: root_entry.object,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&SelectionAppend {
+            session: stale_session.session.clone(),
+            offset: 0,
+            marks: vec![SelectionMark {
+                path: selected.path.clone(),
+                object: selected.object,
+                kind: selected.kind,
+                created: selected.created_at,
+            }],
+        })
+        .await
+        .unwrap();
+    let stale_summary = client.selection_finish(&stale_session).await.unwrap();
+    let stale_evidence =
+        IndexedEvidence::from_session(temp.path(), &client, &stale_session, &stale_summary)
+            .await
+            .unwrap();
+    let local = zdirstat::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+    let review = IndexedReview::new(stale_evidence, stale_summary.watermark, Some(&local))
+        .unwrap()
+        .with_mode(CleanupMode::Permanent);
+    let confirmed = match review.confirm("DELETE PERMANENTLY") {
+        Ok(value) => value,
+        Err(_) => panic!("valid local review was blocked"),
+    };
+    fs::write(root.join("new-entry"), b"new").unwrap();
+    index
+        .commit(&[index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    assert!(
+        IndexedEvidence::from_session(temp.path(), &client, &stale_session, &stale_summary)
+            .await
+            .is_err()
+    );
+    assert!(confirmed.execute(|_| Ok(())).await.is_err());
+    assert!(selected.path.exists());
+    assert!(client.selection_close(&stale_session).await.unwrap());
+    server.abort();
 }

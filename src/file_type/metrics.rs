@@ -17,6 +17,7 @@ pub(crate) enum Source {
     Archive,
     Sqlite,
     LegacySqlite,
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,7 @@ impl Dimensions {
             Source::Archive => "archive",
             Source::Sqlite => "sqlite",
             Source::LegacySqlite => "sqlite_legacy",
+            Source::Remote => "remote",
         };
         [
             KeyValue::new("file_types.source", source),

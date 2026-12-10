@@ -65,9 +65,9 @@ impl Details {
 pub struct MapApp<'a, R> {
     pub(super) snapshot: MapSnapshot<'a>,
     local_roots: Vec<Arc<Snapshot>>,
+    indexed_roots: Option<(usize, usize)>,
     root_index: usize,
     local_root_history: Vec<Option<RootHistory>>,
-    pub(super) indexed_page: bool,
     pub(super) state: MapState,
     pub(super) options: Options,
     renderer: R,
@@ -84,9 +84,17 @@ pub struct MapApp<'a, R> {
     pub(super) drag: Option<super::map_input::Drag>,
     pub(super) panels: Panels,
     pub(super) tree: TreeHost,
+    pub(super) remote_tree: Option<super::tree::remote::RemoteTree>,
+    pub(super) indexed_page: bool,
+    remote_selection: CleanupSelection,
     pub(super) types: Option<TypePanel>,
     pub(super) revision: Option<Revision>,
     types_dirty: bool,
+    pub(super) remote_types: bool,
+    pub(super) remote_types_ready: bool,
+    pub(super) remote_types_message: Option<String>,
+    pub(super) ranked_navigation: Option<super::types::RankedTypeNavigation>,
+    pub(super) type_recovery: super::types::TypeRecovery,
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
@@ -171,9 +179,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             state: MapState::new(&snapshot),
             snapshot,
             local_roots: Vec::new(),
+            indexed_roots: None,
             root_index: 0,
             local_root_history: Vec::new(),
-            indexed_page: false,
             options,
             renderer,
             cached: None,
@@ -189,9 +197,17 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             drag: None,
             panels: Panels::default(),
             tree: TreeHost::default(),
+            remote_tree: None,
+            indexed_page: false,
+            remote_selection: CleanupSelection::default(),
             types: None,
             revision: None,
             types_dirty: true,
+            remote_types: false,
+            remote_types_ready: false,
+            remote_types_message: None,
+            ranked_navigation: None,
+            type_recovery: Default::default(),
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
@@ -234,8 +250,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.root_index = next;
     }
 
-    pub(super) fn mark_indexed_page(&mut self) {
-        self.indexed_page = true;
+    pub(super) fn set_indexed_roots(&mut self, index: usize, count: usize) -> bool {
+        let next = (count > 1).then_some((index, count));
+        let changed = self.indexed_roots != next;
+        self.indexed_roots = next;
+        self.input.set_multiple_roots(count > 1);
+        changed
     }
 
     fn has_breadcrumbs(&self) -> bool {
@@ -247,7 +267,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             area,
             self.panels,
             self.has_breadcrumbs(),
-            self.local_roots.len() > 1,
+            self.local_roots.len() > 1 || self.indexed_roots.is_some(),
         )
     }
 
@@ -320,6 +340,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn replace_paged_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        let state = self.state.clone();
+        self.replace_snapshot(snapshot);
+        self.state = state;
+    }
+
+    pub(super) fn restore_pending_state(&mut self, state: MapState) {
+        self.state = state;
+        self.cached = None;
+        self.cached_group = None;
+        self.detail_cache = None;
+    }
+
     pub(super) fn switch_root(
         &mut self,
         snapshot: Arc<Snapshot>,
@@ -371,6 +404,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
 
     /// Return the concrete entry under the cursor of the active pane or list.
     pub fn active_entry(&self) -> Option<&Entry> {
+        if self.panels.focus() == Pane::Tree {
+            if let Some(tree) = &self.remote_tree {
+                return tree.trusted_focused_entry();
+            }
+            if self.indexed_page {
+                return None;
+            }
+        }
         let id = if self.list.is_some() {
             self.listed_entry()
         } else {
@@ -390,6 +431,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn sync_selection(&mut self, selection: &CleanupSelection) {
+        self.remote_selection = selection.clone();
         self.flags = super::cleanup::flagged_ids(selection, &self.snapshot);
         super::tree::record_mark_state(
             self.flags.len(),
@@ -398,11 +440,49 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .len()
                 .saturating_sub(self.flags.len()),
         );
-        self.selection_summary = SelectionSummary::new(&self.snapshot, selection, &self.flags);
+        self.selection_summary = if self.remote_tree.is_some() {
+            SelectionSummary::pending(selection, 0)
+        } else {
+            SelectionSummary::new(&self.snapshot, selection, &self.flags)
+        };
         self.flags_dirty = false;
     }
 
+    pub(super) fn pending_remote_selection(
+        &mut self,
+        selection: &CleanupSelection,
+        type_groups: usize,
+    ) {
+        self.sync_selection(selection);
+        if self.remote_tree.is_some() {
+            self.selection_summary = SelectionSummary::pending(selection, type_groups);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_test_counts(&self) -> Option<String> {
+        self.selection_summary.map(SelectionSummary::counts)
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_test_apparent(&self) -> Option<String> {
+        self.selection_summary
+            .map(|summary| summary.size(ByteMetric::Apparent, false))
+    }
+
+    pub(super) fn install_remote_selection(
+        &mut self,
+        result: &crate::index::selection::SelectionResult,
+    ) {
+        self.selection_summary = Some(SelectionSummary::indexed(result));
+    }
+
     pub(super) fn prepare_types(&mut self) {
+        // A page is not a whole-scope index. Remote summaries are supplied by
+        // the host only after the pinned request and scope have been checked.
+        if self.remote_types {
+            return;
+        }
         let root = self.state.browse_root();
         if !self.types_dirty
             && let Some(types) = &mut self.types
@@ -423,6 +503,66 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.types = Some(TypePanel::new(index, metric));
         }
         self.types_dirty = false;
+    }
+
+    pub(super) fn enable_remote_types(&mut self) {
+        self.remote_types = true;
+        self.remote_types_ready = false;
+        self.remote_types_message = None;
+        self.types = None;
+        self.types_dirty = false;
+    }
+
+    pub(super) fn invalidate_types_history(&mut self) {
+        if let Some(panel) = self.types.take() {
+            self.type_recovery.suspend(panel);
+        }
+        self.remote_types_ready = false;
+        self.ranked_navigation = None;
+    }
+
+    pub(super) fn mark_indexed_page(&mut self) {
+        self.indexed_page = true;
+    }
+
+    pub(super) fn install_remote_types_for_navigation(
+        &mut self,
+        index: FileTypeIndex,
+        navigation: Option<&super::types::RankedTypeNavigation>,
+    ) -> bool {
+        let scope = index.scope();
+        let root = self.state.browse_root();
+        let Some(browse) = self.snapshot.entry(root) else {
+            return false;
+        };
+        let source = self.snapshot.root();
+        if !index.is_remote()
+            || scope.revision != self.revision
+            || scope.root != root
+            || scope.source != source.path
+            || scope.source_object != source.object
+            || scope.browse_path != browse.path
+            || scope.browse_object != browse.object
+        {
+            return false;
+        }
+        let metric = effective_metric(browse, self.options.metric);
+        if let Some(panel) = &mut self.types {
+            if let Some(navigation) = navigation.filter(|_| index.is_ranked()) {
+                panel.replace_ranked_index(index, metric, navigation);
+            } else {
+                panel.replace_index(index, metric);
+            }
+        } else {
+            let mut panel = TypePanel::new(index, metric);
+            self.type_recovery.restore_draft(&mut panel);
+            self.types = Some(panel);
+        }
+        self.remote_types = true;
+        self.remote_types_ready = true;
+        self.remote_types_message = None;
+        self.types_dirty = false;
+        true
     }
 
     pub(super) fn shared_snapshot(&self) -> Arc<Snapshot> {
@@ -641,7 +781,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if !regions.tree.is_empty() && self.list.is_none() {
             let page = TreeWidget::row_capacity(regions.tree);
-            self.prepare_tree(page);
+            if !self.indexed_page {
+                self.prepare_tree(page);
+            }
             if self.panels.focus() == Pane::Map {
                 self.reveal_map_selection(page);
             }
@@ -666,9 +808,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         };
         let root = self.snapshot.entry(self.state.browse_root()).unwrap();
         let root_path = display_path(self.snapshot.display_path(root), self.options.glyphs);
-        let multiple = self.local_roots.len() > 1;
+        let (root_index, root_count) = self
+            .indexed_roots
+            .unwrap_or((self.root_index, self.local_roots.len()));
+        let multiple = root_count > 1;
         let root_label = if multiple && root.id == self.snapshot.root().id {
-            format!("[{} selected]", self.local_roots.len())
+            format!("[{} selected]", root_count)
         } else {
             root_path.clone()
         };
@@ -691,7 +836,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         path_header(buf, row(area, 1), selected, &path, colors.focus);
         let mut header_row = 2;
         if multiple && header_row < regions.header {
-            let prefix = format!("{}/{} [ ]  ", self.root_index + 1, self.local_roots.len());
+            let prefix = format!("{}/{} [ ]  ", root_index + 1, root_count);
             path_header(
                 buf,
                 row(area, header_row),
@@ -745,11 +890,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     summary
                 }
             };
-            let status = if self.indexed_page {
-                format!("Child page | {status}")
-            } else {
-                status
-            };
             text(buf, row(area, header_row), status, colors.base);
         }
         if area.height > 2 {
@@ -759,19 +899,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let metric = self.area_metric();
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
             let current = self.snapshot.entry(self.state.root()).unwrap();
-            field(&mut info.fields, "Scan root", root_path);
-            field(&mut info.fields, "Selected path", path);
-            field(
-                &mut info.fields,
-                "Directory coverage",
-                current.coverage.as_str(),
-            );
             let times = self.snapshot.times();
             timestamp(
                 &mut info.fields,
                 "Age reference",
                 Some(times.reference_at),
                 reference,
+            );
+            field(&mut info.fields, "Scan root", root_path);
+            field(&mut info.fields, "Selected path", path);
+            field(
+                &mut info.fields,
+                "Directory coverage",
+                current.coverage.as_str(),
             );
             timestamp(
                 &mut info.fields,
@@ -822,7 +962,46 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             self.draw_map(buf, &regions, colors, &mut painted);
-            if let Some(tree) = self.tree.states.get(&self.state.browse_root())
+            if let Some(tree) = &self.remote_tree
+                && !regions.tree.is_empty()
+            {
+                use super::tree::remote::{RemoteRow, RemoteTreeWidget};
+                let marked = |entry: &Entry| {
+                    self.remote_selection
+                        .filesystem()
+                        .iter()
+                        .any(|mark| mark.matches_hit(&self.snapshot.root().path, entry))
+                };
+                let highlighted = |_entry: &Entry| false;
+                let widget = RemoteTreeWidget {
+                    state: tree,
+                    glyphs: self.options.glyphs,
+                    focused: self.panels.focus() == Pane::Tree,
+                    base: colors.panel,
+                    focus: colors.focus,
+                    marked: &marked,
+                    highlighted: &highlighted,
+                };
+                for (index, row) in tree
+                    .rows(TreeWidget::row_capacity(regions.tree))
+                    .into_iter()
+                    .enumerate()
+                {
+                    if let RemoteRow::Entry { entry, .. } = row {
+                        painted.tree_rows.push((
+                            Rect::new(
+                                regions.tree.x,
+                                regions.tree.y + 2 + index as u16,
+                                regions.tree.width,
+                                1,
+                            ),
+                            entry.id,
+                        ));
+                    }
+                }
+                widget.render_at(regions.tree, buf, reference);
+            } else if !self.indexed_page
+                && let Some(tree) = self.tree.states.get(&self.state.browse_root())
                 && !regions.tree.is_empty()
             {
                 let focused = self.panels.focus() == Pane::Tree;
@@ -924,6 +1103,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         );
         if self.list.is_none()
             && self.overlay.is_none()
+            && (!self.remote_types || self.remote_types_ready)
             && let Some(panel) = &mut self.types
         {
             panel.draw(
@@ -936,6 +1116,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     panel: colors.panel,
                     focus: colors.focus,
                 },
+            );
+        } else if self.remote_types && !self.remote_types_ready && !regions.types.is_empty() {
+            frame.render_widget(
+                Paragraph::new(
+                    self.remote_types_message
+                        .as_deref()
+                        .unwrap_or("Loading file types…"),
+                ),
+                regions.types,
             );
         }
         let buf = frame.buffer_mut();
@@ -1175,12 +1364,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 key(Action::ToggleHelp)
             );
         }
-        if self.indexed_page {
-            return format!(
-                "PgUp/PgDn Page | {} Open | Backspace Parent | {help}",
-                key(Action::Activate)
-            );
-        }
         let age = format!("{} Age", key(Action::ToggleAge));
         let mark = format!("{} Mark", key(Action::ToggleMark));
         let panes = format!("{} Pane", key(Action::FocusPrevious));
@@ -1370,6 +1553,14 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn details(&self, reference: SystemTime) -> (String, Details) {
+        if self.list.is_none()
+            && self.panels.focus() == Pane::Tree
+            && let Some(tree) = &self.remote_tree
+        {
+            let entry = tree.focused_entry();
+            let (summary, fields) = entry_detail_fields(entry, reference);
+            return (self.selection_path(entry), Details { summary, fields });
+        }
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
         {

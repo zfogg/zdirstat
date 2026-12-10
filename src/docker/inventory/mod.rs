@@ -106,7 +106,7 @@ struct Volume {
     usage_data: Option<VolumeUsage>,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct VolumeIdentity {
     driver: String,

@@ -10,6 +10,10 @@ sql:
       - sql/subtree_scans.sql
       - sql/extension_index.sql
       - sql/scan_stage.sql
+      - sql/selection_stage.sql
+      - sql/type_stage.sql
+      - sql/candidate_stage.sql
+      - sql/candidate_estimate.sql
       - sql/commit_chunks.sql
     queries: sql/queries.sql
     engine: sqlite

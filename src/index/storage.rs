@@ -708,6 +708,30 @@ fn decode_reference(row: ReadRootReferenceRow) -> Result<SystemTime, Error> {
 }
 
 impl Read {
+    pub(crate) fn semantic_decoder(
+        &self,
+        revision: Revision,
+    ) -> Result<Option<super::replay::SemanticDecoder<'_>>, Error> {
+        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+            return Ok(None);
+        }
+        let revision =
+            i64::try_from(revision.0).map_err(|_| Error::Invalid("invalid journal revision"))?;
+        let Some(size) = ReadChunkedCommitSize::builder()
+            .revision(revision)
+            .build()
+            .optional(&self.connection)?
+            .and_then(|row| row.payload_size)
+        else {
+            return Ok(None);
+        };
+        let size = usize::try_from(size).map_err(|_| Error::Invalid("invalid journal size"))?;
+        Ok(Some(super::replay::SemanticDecoder::new(
+            &self.connection,
+            revision,
+            size,
+        )))
+    }
     pub fn roots(&self) -> Result<Vec<PathBuf>, Error> {
         ListRoots::builder()
             .limit(i64::from(MAX_ROOTS) + 1)
@@ -1131,6 +1155,14 @@ impl Read {
 
     /// Current branch reports in overlay order, from earliest to latest scan.
     pub fn completed_subtree_scans(&self, root: &Path) -> Result<Vec<CompletedSubtreeScan>, Error> {
+        self.completed_subtree_scans_with(root, &|| false)
+    }
+
+    pub(crate) fn completed_subtree_scans_with(
+        &self,
+        root: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CompletedSubtreeScan>, Error> {
         let root = NativePath::new(&normalized(root)?);
         // Version 1 stored only full-root scan reports.
         if schema_version(&self.connection)? == 1 {
@@ -1143,6 +1175,9 @@ impl Read {
             .max_bytes(MAX_PAYLOAD_BYTES.into())
             .build()
             .map_bounded(&self.connection, MAX_REPORTS, |row| {
+                if cancelled() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
                 charge_payload("subtree scan reports", &mut total, row.size)?;
                 StoredSubtreeScan {
                     entry: EntryId(row.entry as u64),
@@ -1519,5 +1554,386 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[test]
+    fn candidate_issue_overlay_resolves_missing_paths_and_rejects_unavailable_evidence() {
+        use crate::{
+            candidates::indexed_issue_ancestors,
+            index::Index,
+            snapshot::{ScanIssue, SnapshotTimes},
+        };
+        use std::{
+            fs,
+            ops::ControlFlow,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b/nested")).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let a = read
+            .by_path(&root, &root.join("a"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        let b = read
+            .by_path(&root, &root.join("b"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        drop(read);
+        for id in [a, b] {
+            index
+                .commit(&[index
+                    .scan_subtree(&root, id, |_| ControlFlow::Continue(()))
+                    .unwrap()])
+                .unwrap();
+        }
+        let issue = |path| ScanIssue {
+            path,
+            kind: std::io::ErrorKind::PermissionDenied,
+            message: "test".into(),
+        };
+        let make = |second, issues: Vec<ScanIssue>| {
+            let time = UNIX_EPOCH + Duration::from_secs(second);
+            bincode::serialize(&Scan::new(
+                SnapshotTimes {
+                    started_at: time,
+                    finished_at: time,
+                    reference_at: time,
+                },
+                &issues,
+            ))
+            .unwrap()
+        };
+        let connection = Connection::open(&database).unwrap();
+        let key = NativePath::new(&root).0;
+        connection
+            .execute(
+                "UPDATE roots SET scan=?1 WHERE path=?2",
+                rusqlite::params![
+                    make(
+                        1,
+                        vec![
+                            issue(root.join("a/old")),
+                            issue(root.join("b/old")),
+                            issue(root.join("orphan/missing"))
+                        ]
+                    ),
+                    key
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE subtree_scans SET scan=?1 WHERE entry=?2",
+                rusqlite::params![make(2, vec![]), a.0 as i64],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE subtree_scans SET scan=?1 WHERE entry=?2",
+                rusqlite::params![
+                    make(3, vec![issue(root.join("b/nested/missing"))]),
+                    b.0 as i64
+                ],
+            )
+            .unwrap();
+        let read = index.read().unwrap();
+        let issues = indexed_issue_ancestors(&read, &root, &|| false).unwrap();
+        assert_eq!(
+            issues,
+            [root.clone(), root.join("b/nested")].into_iter().collect()
+        );
+        assert!(
+            matches!(indexed_issue_ancestors(&read,&root,&||true),Err(Error::Scan(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+        );
+        drop(read);
+        connection
+            .execute(
+                "UPDATE roots SET scan=NULL WHERE path=?1",
+                rusqlite::params![NativePath::new(&root).0],
+            )
+            .unwrap();
+        assert!(matches!(
+            indexed_issue_ancestors(&index.read().unwrap(), &root, &|| false),
+            Err(Error::Invalid("candidate scan evidence unavailable"))
+        ));
+        connection
+            .execute(
+                "UPDATE roots SET scan=zeroblob(?1) WHERE path=?2",
+                rusqlite::params![i64::from(MAX_PAYLOAD_BYTES) + 1, NativePath::new(&root).0],
+            )
+            .unwrap();
+        assert!(matches!(
+            indexed_issue_ancestors(&index.read().unwrap(), &root, &|| false),
+            Err(Error::LimitExceeded { .. })
+        ));
+    }
+    mod extensive {
+        use super::*;
+        use crate::{candidates::effective_index_issue_paths, index::Index, snapshot::ScanIssue};
+        use std::{
+            cell::Cell,
+            fs,
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicU64, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        #[cfg(windows)]
+        fn working_set() -> u64 {
+            use windows_sys::Win32::System::{
+                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+                Threading::GetCurrentProcess,
+            };
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: size,
+                ..Default::default()
+            };
+            // The pseudo-handle and counters describe this test process.
+            assert_ne!(
+                unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) },
+                0
+            );
+            counters.WorkingSetSize as u64
+        }
+        #[cfg(not(windows))]
+        fn working_set() -> u64 {
+            0
+        }
+        #[test]
+        #[ignore = "extensive"]
+        fn candidate_overlay_near_legacy_limits_is_cancellable_and_measured() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            fs::create_dir(&root).unwrap();
+            for i in 0..4096 {
+                fs::create_dir(root.join(format!("d{i:04}"))).unwrap();
+            }
+            let database = temp.path().join("db");
+            let index = Index::open(&database).unwrap();
+            index
+                .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+                .unwrap();
+            let read = index.read().unwrap();
+            let times = read.completed_scan(&root).unwrap().unwrap().times;
+            let mut after = None;
+            let mut dirs = Vec::new();
+            loop {
+                let rows = read.entries_after(&root, after, 512).unwrap();
+                if rows.is_empty() {
+                    break;
+                }
+                after = rows.last().map(|row| row.entry.id);
+                dirs.extend(rows.into_iter().filter(|row| row.entry.path != root));
+            }
+            drop(read);
+            assert_eq!(dirs.len(), 4096);
+            let mut db = Connection::open(&database).unwrap();
+            let tx = db.transaction().unwrap();
+            let text = "x".repeat(7000);
+            let mut root_issues = Vec::new();
+            let mut total_bytes = 0usize;
+            for row in &dirs {
+                let issue = ScanIssue {
+                    path: row.entry.path.join("missing-subtree"),
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    message: text.clone(),
+                };
+                let blob = bincode::serialize(&Scan::new(times, &[issue])).unwrap();
+                total_bytes += blob.len();
+                tx.execute(
+                    "INSERT INTO subtree_scans(root,entry,path,scan) VALUES (?1,?2,?3,?4)",
+                    rusqlite::params![
+                        NativePath::new(&root).0,
+                        row.entry.id.0 as i64,
+                        NativePath::new(&row.entry.path).0,
+                        blob
+                    ],
+                )
+                .unwrap();
+                root_issues.push(ScanIssue {
+                    path: row.entry.path.join("missing-root"),
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    message: text.clone(),
+                });
+            }
+            assert!(total_bytes > 28 * 1024 * 1024 && total_bytes < MAX_PAYLOAD_BYTES as usize);
+            let root_blob = bincode::serialize(&Scan::new(times, &root_issues)).unwrap();
+            let root_bytes = root_blob.len();
+            assert!(root_bytes > 28 * 1024 * 1024 && root_bytes < MAX_PAYLOAD_BYTES as usize);
+            tx.execute(
+                "UPDATE roots SET scan=?1 WHERE path=?2",
+                rusqlite::params![root_blob, NativePath::new(&root).0],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            drop(root_issues);
+            drop(db);
+            let read = index.read().unwrap();
+            let before = working_set();
+            let peak = Arc::new(AtomicU64::new(before));
+            let done = Arc::new(AtomicBool::new(false));
+            let sampler = {
+                let peak = Arc::clone(&peak);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        peak.fetch_max(working_set(), Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            let started = Instant::now();
+            let paths = effective_index_issue_paths(&read, &root, &|| false).unwrap();
+            let elapsed = started.elapsed();
+            done.store(true, Ordering::Relaxed);
+            sampler.join().unwrap();
+            assert_eq!(paths.len(), 4096);
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| path.file_name().unwrap() == "missing-subtree")
+            );
+            let calls = Cell::new(0usize);
+            let cancelled = effective_index_issue_paths(&read, &root, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() > 32
+            });
+            assert!(
+                matches!(cancelled,Err(Error::Scan(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+            );
+            eprintln!(
+                "candidate overlay reports=4096 root_bytes={root_bytes} subtree_bytes={total_bytes} elapsed_ms={} baseline_working_set={} peak_sampled_working_set={}",
+                elapsed.as_millis(),
+                before,
+                peak.load(Ordering::Relaxed)
+            );
+            drop(paths);
+            drop(read);
+            // Exercise the same byte limit with many short issues, not only long messages.
+            let sample = ScanIssue {
+                path: dirs[0].entry.path.join("x000"),
+                kind: std::io::ErrorKind::PermissionDenied,
+                message: String::new(),
+            };
+            let empty = bincode::serialize(&Scan::new(times, &[])).unwrap().len();
+            let one = bincode::serialize(&Scan::new(times, &[sample]))
+                .unwrap()
+                .len()
+                - empty;
+            let per_report = (((MAX_PAYLOAD_BYTES as usize - 2 * 1024 * 1024) / 4096)
+                .saturating_sub(empty)
+                / one)
+                .clamp(2, 128);
+            let mut db = Connection::open(&database).unwrap();
+            let tx = db.transaction().unwrap();
+            let mut small_bytes = 0usize;
+            for row in &dirs {
+                let issues = (0..per_report)
+                    .map(|i| ScanIssue {
+                        path: row.entry.path.join(format!("x{i:03}")),
+                        kind: std::io::ErrorKind::PermissionDenied,
+                        message: String::new(),
+                    })
+                    .collect::<Vec<_>>();
+                let blob = bincode::serialize(&Scan::new(times, &issues)).unwrap();
+                small_bytes += blob.len();
+                tx.execute(
+                    "UPDATE subtree_scans SET scan=?1 WHERE entry=?2",
+                    rusqlite::params![blob, row.entry.id.0 as i64],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            drop(db);
+            assert!(small_bytes < MAX_PAYLOAD_BYTES as usize);
+            let read = index.read().unwrap();
+            let before = working_set();
+            let peak = Arc::new(AtomicU64::new(before));
+            let done = Arc::new(AtomicBool::new(false));
+            let sampler = {
+                let peak = Arc::clone(&peak);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        peak.fetch_max(working_set(), Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            let started = Instant::now();
+            let mut stage = crate::index::candidate_stage::CandidateStage::new(
+                temp.path(),
+                &read,
+                root.clone(),
+                crate::candidates::Rules::default(),
+                &|| false,
+            )
+            .unwrap()
+            .unwrap();
+            let stage_elapsed = started.elapsed();
+            done.store(true, Ordering::Relaxed);
+            sampler.join().unwrap();
+            let first = stage.build(&read, 0, &|| false).unwrap();
+            assert_eq!(
+                first.phase,
+                crate::index::candidate_stage::CandidatePhase::Issues
+            );
+            assert!(!first.complete);
+            let calls = Cell::new(0usize);
+            let cancelled = crate::index::candidate_stage::CandidateStage::new(
+                temp.path(),
+                &read,
+                root.clone(),
+                crate::candidates::Rules::default(),
+                &|| {
+                    calls.set(calls.get() + 1);
+                    calls.get() > 32
+                },
+            );
+            assert!(
+                matches!(cancelled,Err(Error::Scan(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+            );
+            let late_calls = Cell::new(0usize);
+            let cancellation_at = Cell::new(None::<Instant>);
+            let late_cancel = effective_index_issue_paths(&read, &root, &|| {
+                late_calls.set(late_calls.get() + 1);
+                if late_calls.get() > 8300 {
+                    cancellation_at.set(Some(Instant::now()));
+                    true
+                } else {
+                    false
+                }
+            });
+            let cancel_delay = cancellation_at.get().unwrap().elapsed();
+            assert!(
+                matches!(late_cancel,Err(Error::Scan(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+            );
+            eprintln!(
+                "candidate overlay cancellation_checks={} cancellation_return_us={}",
+                late_calls.get(),
+                cancel_delay.as_micros()
+            );
+            eprintln!(
+                "candidate short issues reports=4096 issues={} root_bytes={root_bytes} subtree_bytes={small_bytes} stage_start_ms={} baseline_working_set={} peak_sampled_working_set={}",
+                4096 * per_report,
+                stage_elapsed.as_millis(),
+                before,
+                peak.load(Ordering::Relaxed)
+            );
+        }
     }
 }

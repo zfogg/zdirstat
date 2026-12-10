@@ -783,13 +783,14 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
             && span.parent_span_id.is_empty()
     }));
     assert!(spans.iter().any(|span| {
-        attribute(&span.attributes, "http.route") == Some("/v1/snapshot")
+        span.name == "zdirstat.http.server.POST /v1/snapshot"
+            && attribute(&span.attributes, "http.route") == Some("/v1/snapshot")
             && span.trace_id == hex::decode(trace_id).unwrap()
             && span.parent_span_id == hex::decode(parent_id).unwrap()
     }));
     assert!(spans.iter().any(|span| {
-        attribute(&span.attributes, "db.system.name") == Some("sqlite")
-            && span.name.starts_with("zdirstat.")
+        span.name.starts_with("zdirstat.")
+            && attribute(&span.attributes, "db.system.name") == Some("sqlite")
             && span
                 .attributes
                 .iter()
@@ -957,4 +958,618 @@ fn cleanup_exports_bounded_decisions_targets_and_correlated_errors() {
                     && log.span_id == rejected.1
             })
     }));
+}
+
+#[test]
+fn indexed_cleanup_exports_bounded_outcomes_without_paths() {
+    const WORKER: &str = "ZDIRSTAT_TEST_INDEXED_CLEANUP_TELEMETRY";
+    const PRIVATE: &str = "private-indexed-cleanup-fixture";
+    if std::env::var_os(WORKER).is_some() {
+        use std::{
+            fs,
+            ops::ControlFlow,
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
+        use zdirstat::{
+            api::{
+                Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart,
+            },
+            cleanup::{CleanupMode, IndexedEvidence, IndexedReview, NativeCleanupRoot},
+            index::{Index, Revision, selection::SelectionMark},
+            telemetry::{self, Mode},
+            util::env::Environment,
+        };
+        struct FixtureRefresh(PathBuf);
+        impl Refresh for FixtureRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join(PRIVATE);
+        fs::write(&file, b"disposable").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &file).unwrap().unwrap().entry;
+        drop(read);
+        let telemetry = telemetry::initialize(Mode::Tui, &Environment::capture());
+        assert!(telemetry.is_some());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let api = Api::new(index, Arc::new(FixtureRefresh(root.clone()))).unwrap();
+            let bound = ListenerConfig {
+                port: 0,
+                ..Default::default()
+            }
+            .bind(api)
+            .await
+            .unwrap();
+            let client =
+                Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+            let server = tokio::spawn(bound.serve(std::future::pending()));
+            let session = client
+                .selection_start(&SelectionStart {
+                    root: root.clone(),
+                    root_identity: root_entry.object,
+                    watermark: Revision(1),
+                })
+                .await
+                .unwrap();
+            client
+                .selection_append(&SelectionAppend {
+                    session: session.session.clone(),
+                    offset: 0,
+                    marks: vec![SelectionMark {
+                        path: file.clone(),
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                })
+                .await
+                .unwrap();
+            let summary = client.selection_finish(&session).await.unwrap();
+            let evidence = IndexedEvidence::from_session(temp.path(), &client, &session, &summary)
+                .await
+                .unwrap();
+            let local = NativeCleanupRoot::capture(&root).unwrap();
+            let review = IndexedReview::new(evidence, summary.watermark, Some(&local))
+                .unwrap()
+                .with_mode(CleanupMode::Permanent);
+            let review = match review.confirm("") {
+                Ok(_) => panic!("blank confirmation"),
+                Err(review) => review,
+            };
+            let confirmed = match review.confirm("DELETE PERMANENTLY") {
+                Ok(value) => value,
+                Err(_) => panic!("valid confirmation was blocked"),
+            };
+            let result = confirmed.execute(|_| Ok(())).await.unwrap();
+            assert!(result.execution_error.is_none());
+            assert!(!file.exists());
+            assert!(client.selection_close(&session).await.unwrap());
+            server.abort();
+        });
+        drop(runtime);
+        telemetry::shutdown(telemetry);
+        return;
+    }
+
+    let collector = Collector::start();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    clear_otel(&mut child);
+    let output = run(child
+        .args([
+            "--exact",
+            "indexed_cleanup_exports_bounded_outcomes_without_paths",
+        ])
+        .env(WORKER, "1")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let requests = collector.finish();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+        assert!(
+            !body
+                .windows("DELETE PERMANENTLY".len())
+                .any(|bytes| bytes == b"DELETE PERMANENTLY")
+        );
+    }
+    let spans: Vec<_> = requests["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.cleanup.execute"
+                && attribute(&span.attributes, "cleanup.outcome") == Some("success"))
+    );
+    let metrics: Vec<_> = requests["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|resource| resource.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .collect();
+    assert!(metrics.iter().any(|metric| metric.name == "zdirstat.cleanup.target.count"
+        && matches!(&metric.data, Some(metric::Data::Sum(sum))
+            if sum.data_points.iter().any(|point| attribute(&point.attributes, "cleanup.outcome") == Some("removed")
+                && attribute(&point.attributes, "cleanup.target.kind") == Some("filesystem")))));
+}
+
+#[tokio::test]
+async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
+    use zdirstat::{
+        api::{
+            CandidateBuildRequest, CandidateEstimateAppend, CandidateEstimateRequest,
+            CandidateEstimateStart, CandidateLookupRequest, CandidatePath, CandidateRankRequest,
+            CandidateRankStart, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
+            CandidateSessionRef, CandidateSessionStart, Client,
+        },
+        index::candidate_stage::{CandidateRankSpec, CandidateSearchSpec},
+        snapshot::ByteMetric,
+    };
+    const PRIVATE: &str = "private-candidate-root-74681";
+    const PRIVATE_SEARCH: &str = "private-candidate-search-74681";
+    const PRIVATE_EXCLUSION: &str = "private-candidate-exclusion-74681";
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join(PRIVATE);
+    std::fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+    for i in 0..5 {
+        std::fs::write(root.join(format!(".pytest_cache/item-{i}.pyc")), b"fixture").unwrap();
+    }
+    std::fs::write(root.join(PRIVATE_EXCLUSION), b"private").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let state = fixture.path().join("state");
+    let config = fixture.path().join("daemon.toml");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let encoded_root = serde_json::to_string(root.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[daemon]\nroots = [{encoded_root}]\n\n[api]\nport = {port}\n"),
+    )
+    .unwrap();
+    let collector = Collector::start();
+    let mut child = ChildGuard(
+        zdirstat()
+            .args([
+                "daemon",
+                "--service-scope=user",
+                "--service-name",
+                "candidate-telemetry-fixture",
+            ])
+            .arg("--config")
+            .arg(config)
+            .arg("--data-dir")
+            .arg(&state)
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let watermark = loop {
+        if let Ok(status) = client.status().await
+            && status.watermark.0 > 0
+        {
+            break status.watermark;
+        }
+        assert!(Instant::now() < deadline, "daemon did not commit fixture");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let session = client
+        .candidate_session_start(&CandidateSessionStart {
+            root: root.clone(),
+            watermark,
+            rules: CandidateRules {
+                exclusions: vec![CandidatePath {
+                    path: root.join(PRIVATE_EXCLUSION),
+                }],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let mut build = CandidateBuildRequest {
+        session: session.session.clone(),
+        step: 0,
+    };
+    loop {
+        let page = client.candidate_session_build(&build).await.unwrap();
+        if page.complete {
+            break;
+        }
+        build.step = page.next_step.unwrap();
+    }
+    let bad = client
+        .candidate_session_build(&CandidateBuildRequest {
+            session: session.session.clone(),
+            step: u64::MAX,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad,
+        zdirstat::api::Error::Response { status: 400, .. }
+    ));
+    let rank = client
+        .candidate_rank_start(&CandidateRankStart {
+            session: session.session.clone(),
+            spec: CandidateRankSpec {
+                group: None,
+                scope: None,
+                after: None,
+                before: None,
+                last: false,
+                limit: 8,
+            },
+        })
+        .await
+        .unwrap();
+    let mut rank_req = CandidateRankRequest {
+        session: session.session.clone(),
+        token: rank.token,
+        offset: 0,
+    };
+    let rank_result = loop {
+        let page = client.candidate_rank(&rank_req).await.unwrap();
+        if let Some(result) = page.result {
+            break result;
+        }
+        rank_req.offset = page.next_offset.unwrap();
+    };
+    let entry = rank_result.candidates.first().unwrap().indexed.entry.id;
+    client
+        .candidate_lookup(&CandidateLookupRequest {
+            session: session.session.clone(),
+            scope: None,
+            entries: vec![entry],
+        })
+        .await
+        .unwrap();
+    let filters = zdirstat::query::Filters {
+        hidden: true,
+        category: Some("cache".into()),
+        ..Default::default()
+    };
+    let search = client
+        .candidate_search_start(&CandidateSearchStart {
+            session: session.session.clone(),
+            spec: CandidateSearchSpec {
+                query: zdirstat::query::Query {
+                    view: zdirstat::query::View::Search,
+                    text: PRIVATE_SEARCH.into(),
+                    scope: Some(root.clone()),
+                    metric: ByteMetric::Apparent,
+                    filters,
+                },
+                after: None,
+                limit: 8,
+            },
+        })
+        .await
+        .unwrap();
+    let mut search_req = CandidateSearchRequest {
+        session: session.session.clone(),
+        token: search.token,
+        offset: 0,
+    };
+    loop {
+        let page = client.candidate_search(&search_req).await.unwrap();
+        if page.result.is_some() {
+            break;
+        }
+        search_req.offset = page.next_offset.unwrap();
+    }
+    let estimate = client
+        .candidate_estimate_start(&CandidateEstimateStart {
+            session: session.session.clone(),
+        })
+        .await
+        .unwrap();
+    client
+        .candidate_estimate_append(&CandidateEstimateAppend {
+            session: session.session.clone(),
+            token: estimate.token,
+            offset: 0,
+            entries: vec![entry],
+        })
+        .await
+        .unwrap();
+    let mut estimate_req = CandidateEstimateRequest {
+        session: session.session.clone(),
+        token: estimate.token,
+        step: 0,
+    };
+    loop {
+        let page = client.candidate_estimate(&estimate_req).await.unwrap();
+        if page.result.is_some() {
+            break;
+        }
+        estimate_req.step = page.next_step.unwrap();
+    }
+    std::fs::write(root.join("new.tmp"), b"new").unwrap();
+    client.refresh(&root).await.unwrap();
+    let revision_deadline = Instant::now() + Duration::from_secs(20);
+    let changed = loop {
+        if let Ok(status) = client.status().await
+            && status.watermark > watermark
+        {
+            break status.watermark;
+        }
+        assert!(
+            Instant::now() < revision_deadline,
+            "daemon did not publish changed revision"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(changed > watermark);
+    let stale = client
+        .candidate_lookup(&CandidateLookupRequest {
+            session: session.session.clone(),
+            scope: None,
+            entries: vec![entry],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale,
+        zdirstat::api::Error::Response { status: 409, .. }
+    ));
+    client
+        .candidate_session_close(&CandidateSessionRef {
+            session: session.session.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        run(zdirstat()
+            .args(["daemon", "request-stop", "--data-dir"])
+            .arg(&state)
+            .env("OTEL_SDK_DISABLED", "true"))
+        .status
+        .success()
+    );
+    assert!(wait_for(|| child.0.try_wait().unwrap()).success());
+    let captured = collector.finish();
+    #[cfg(windows)]
+    let native_hex = |value: &str| {
+        use std::os::windows::ffi::OsStrExt;
+        hex::encode(
+            std::ffi::OsStr::new(value)
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    #[cfg(unix)]
+    let native_hex = |value: &str| {
+        use std::os::unix::ffi::OsStrExt;
+        hex::encode(std::ffi::OsStr::new(value).as_bytes())
+    };
+    let encoded_private = [PRIVATE, PRIVATE_SEARCH, PRIVATE_EXCLUSION].map(native_hex);
+
+    for body in captured.values().flatten() {
+        for private in [
+            PRIVATE,
+            PRIVATE_SEARCH,
+            PRIVATE_EXCLUSION,
+            session.session.as_str(),
+        ] {
+            assert!(
+                !body
+                    .windows(private.len())
+                    .any(|part| part == private.as_bytes()),
+                "private candidate input appeared in OTLP"
+            );
+        }
+    }
+    for body in captured.values().flatten() {
+        for encoded in &encoded_private {
+            assert!(
+                !body
+                    .windows(encoded.len())
+                    .any(|part| part == encoded.as_bytes()),
+                "native candidate input appeared in OTLP"
+            );
+        }
+    }
+    let spans: Vec<_> = captured["/v1/traces"]
+        .iter()
+        .flat_map(|body| {
+            ExportTraceServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|batch| batch.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    for span in spans
+        .iter()
+        .filter(|span| span.name.starts_with("zdirstat.candidates.session."))
+    {
+        for field in span
+            .attributes
+            .iter()
+            .filter(|field| field.key.starts_with("candidate."))
+        {
+            assert!(matches!(
+                field.key.as_str(),
+                "candidate.operation" | "candidate.phase" | "candidate.result"
+            ));
+        }
+    }
+    for operation in ["start", "build", "rank", "search", "estimate", "lookup"] {
+        let expected = format!("zdirstat.candidates.session.{operation}");
+        assert!(
+            spans.iter().any(|span| span.name == expected),
+            "missing {expected}"
+        );
+    }
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.candidates.session.build"
+                && attribute(&span.attributes, "candidate.result") == Some("invalid"))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "zdirstat.candidates.session.lookup"
+                && attribute(&span.attributes, "candidate.result") == Some("changed"))
+    );
+    let logs: Vec<_> = captured["/v1/logs"]
+        .iter()
+        .flat_map(|body| {
+            ExportLogsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_logs
+        })
+        .flat_map(|batch| batch.scope_logs)
+        .flat_map(|scope| scope.log_records)
+        .collect();
+    assert!(logs.iter().any(|log| {
+        log.event_name == "candidates.session.phase"
+            && spans.iter().any(|span| {
+                span.name == "zdirstat.candidates.session.build"
+                    && span.trace_id == log.trace_id
+                    && span.span_id == log.span_id
+            })
+    }));
+    let metrics: Vec<_> = captured["/v1/metrics"]
+        .iter()
+        .flat_map(|body| {
+            ExportMetricsServiceRequest::decode(&body[..])
+                .unwrap()
+                .resource_metrics
+        })
+        .flat_map(|batch| batch.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .collect();
+    for name in [
+        "zdirstat.candidates.session.operations",
+        "zdirstat.candidates.session.duration",
+        "zdirstat.candidates.session.items",
+        "zdirstat.candidates.sessions",
+        "zdirstat.candidates.session.lifecycle",
+    ] {
+        assert!(
+            metrics.iter().any(|metric| metric.name == name),
+            "missing {name}"
+        );
+    }
+    let duration = metrics
+        .iter()
+        .find(|metric| metric.name == "zdirstat.candidates.session.duration" && metric.unit == "s")
+        .unwrap();
+    let Some(metric::Data::Histogram(histogram)) = &duration.data else {
+        panic!("candidate duration must be a histogram")
+    };
+    for kind in ["build", "rank", "search", "estimate"] {
+        assert!(
+            histogram
+                .data_points
+                .iter()
+                .any(|point| attribute(&point.attributes, "candidate.operation") == Some(kind)),
+            "missing duration for {kind}"
+        );
+    }
+    assert!(
+        histogram
+            .data_points
+            .iter()
+            .any(|point| attribute(&point.attributes, "candidate.result") == Some("progress"))
+    );
+    assert!(
+        histogram
+            .data_points
+            .iter()
+            .any(|point| attribute(&point.attributes, "candidate.result") == Some("invalid"))
+    );
+    assert!(
+        histogram
+            .data_points
+            .iter()
+            .any(|point| attribute(&point.attributes, "candidate.result") == Some("changed"))
+    );
+    let lifecycle = metrics
+        .iter()
+        .find(|metric| metric.name == "zdirstat.candidates.session.lifecycle")
+        .unwrap();
+    let Some(metric::Data::Sum(lifecycle_sum)) = &lifecycle.data else {
+        panic!("candidate lifecycle must be a counter")
+    };
+    for state in ["opened", "closed"] {
+        assert!(
+            lifecycle_sum
+                .data_points
+                .iter()
+                .any(
+                    |point| attribute(&point.attributes, "candidate.session_state") == Some(state)
+                ),
+            "missing lifecycle state {state}"
+        );
+    }
+    let sessions = metrics
+        .iter()
+        .find(|metric| metric.name == "zdirstat.candidates.sessions")
+        .unwrap();
+    let Some(metric::Data::Sum(sum)) = &sessions.data else {
+        panic!("candidate sessions must be an up-down sum")
+    };
+    assert!(sum.data_points.iter().any(|point| matches!(
+        point.value,
+        Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(0))
+    )));
+
+    assert!(
+        metrics
+            .iter()
+            .filter(|metric| metric.name == "zdirstat.candidates.session.items")
+            .any(|metric| match &metric.data {
+                Some(metric::Data::Histogram(histogram)) => histogram.data_points.iter().any(
+                    |point| attribute(&point.attributes, "candidate.size") == Some("fetched")
+                        && point.max.is_some_and(|max| max <= 512.0)
+                ),
+                _ => false,
+            })
+    );
 }

@@ -82,6 +82,7 @@ async fn app_review_preserves_confirmed_targets_and_reports_reconciliation_outco
         toggle_path(&mut marks, &snapshot, entry.id, vec![]);
         let roots = vec![RootStatus {
             root: root.clone(),
+            configured: Some(true),
             revision: Revision(1),
             reference_at: None,
         }];

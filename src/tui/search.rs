@@ -214,6 +214,7 @@ struct Search {
     message: Option<(String, StyleRole)>,
     intent: Outcome,
     flags: Vec<FilesystemMark>,
+    scope_blocked: bool,
 }
 
 pub(super) struct SearchPane {
@@ -225,6 +226,16 @@ pub(super) struct SearchPane {
 }
 
 impl SearchPane {
+    #[cfg(test)]
+    pub(super) fn test_results_ready(&self) -> bool {
+        !self.view.pending
+            && self
+                .view
+                .page
+                .as_ref()
+                .is_some_and(|page| !page.hits.is_empty())
+    }
+
     pub fn scope(&self) -> Option<&Path> {
         self.view.query.scope.as_deref()
     }
@@ -269,6 +280,49 @@ impl SearchPane {
         self.view.input.clear();
     }
 
+    /// Drop results tied to an untrusted index revision without losing the
+    /// search editor, caret, focus, or shortcut-help modal.
+    pub(super) fn suspend_index(&mut self) {
+        self.worker.cancel();
+        self.view.scope_blocked = true;
+        self.view.pending = false;
+        self.view.cancelled = true;
+        self.view.page = None;
+        self.view.cursor = None;
+        self.view.previous.clear();
+        self.view.requested = None;
+        self.view.selection = 0;
+        self.view.message = Some((
+            "Index changed; waiting for a verified scope".into(),
+            StyleRole::Warning,
+        ));
+        self.jump = None;
+        self.flag = None;
+        self.flag_pending = false;
+    }
+
+    pub(super) fn rebind_index(
+        &mut self,
+        backend: Box<dyn Backend>,
+        scope: PathBuf,
+    ) -> io::Result<()> {
+        let worker = Worker::start(backend)?;
+        let retired = std::mem::replace(&mut self.worker, worker);
+        // Telemetry draining on Worker::drop can wait; keep it off the TUI.
+        let _ = thread::Builder::new()
+            .name("zdirstat-query-retire".into())
+            .spawn(move || drop(retired));
+        self.view.query.scope = Some(scope);
+        self.view.scope_blocked = false;
+        self.view.pending = false;
+        self.view.cancelled = false;
+        self.view.message = Some((
+            "Index refreshed; press Enter to search".into(),
+            StyleRole::Warning,
+        ));
+        Ok(())
+    }
+
     pub fn jump_changed(&mut self) {
         self.view.message = Some((
             "That result changed. Use / and Enter to refresh.".into(),
@@ -277,6 +331,9 @@ impl SearchPane {
     }
 
     pub fn poll(&mut self) -> io::Result<bool> {
+        if self.view.scope_blocked {
+            return Ok(false);
+        }
         let Some(reply) = self.worker.reply()? else {
             return Ok(false);
         };
@@ -339,7 +396,11 @@ impl SearchPane {
         if self.view.event(event, &self.worker) {
             return Outcome::Quit;
         }
-        match std::mem::replace(&mut self.view.intent, Outcome::Wait) {
+        let intent = std::mem::replace(&mut self.view.intent, Outcome::Wait);
+        if self.view.scope_blocked && matches!(intent, Outcome::Flag | Outcome::Review) {
+            return Outcome::Redraw;
+        }
+        match intent {
             Outcome::Wait => Outcome::Redraw,
             action => action,
         }
@@ -366,6 +427,7 @@ impl Search {
             message: None,
             intent: Outcome::Wait,
             flags: Vec::new(),
+            scope_blocked: false,
         }
     }
 
@@ -383,7 +445,7 @@ impl Search {
     }
 
     fn submit(&mut self, worker: &Worker, cursor: Option<String>, apply: bool) {
-        if self.pending {
+        if self.pending || self.scope_blocked {
             return;
         }
         if apply {
@@ -894,6 +956,50 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn gap_suspends_stale_results_but_preserves_editor_caret_and_help() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite");
+        let _index = Index::open(&database).unwrap();
+        let query = Query {
+            view: View::Search,
+            text: "".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Filters::default(),
+        };
+        let mut pane = SearchPane::open(
+            Box::new(query::Local(database.clone())),
+            query,
+            String::new(),
+            10,
+            false,
+            true,
+        )
+        .unwrap();
+        pane.event(&Event::Paste("draft".into()));
+        pane.event(&key(KeyCode::Left));
+        let caret = pane.view.text.caret();
+        pane.event(&key(KeyCode::Char('?')));
+        assert!(pane.view.help.is_open());
+        pane.suspend_index();
+        assert!(pane.view.help.is_open());
+        assert_eq!(pane.view.text.text(), "draft");
+        assert_eq!(pane.view.text.caret(), caret);
+        assert!(pane.view.page.is_none());
+        pane.event(&key(KeyCode::Esc));
+        pane.event(&key(KeyCode::Enter));
+        assert!(
+            !pane.view.pending,
+            "a stale backend must not receive a new query"
+        );
+        pane.rebind_index(Box::new(query::Local(database)), temp.path().to_owned())
+            .unwrap();
+        assert_eq!(pane.view.text.text(), "draft");
+        assert_eq!(pane.view.text.caret(), caret);
+        assert!(!pane.view.scope_blocked);
     }
 
     fn wait(worker: &Worker) -> Reply {

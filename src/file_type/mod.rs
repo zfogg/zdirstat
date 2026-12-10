@@ -6,8 +6,14 @@ use std::{
 };
 
 mod groups;
+pub(crate) use groups::capture_proven_type_scope;
 pub(crate) mod metrics;
-pub use groups::{FileIcon, FileTypeIndex, FileTypeRow, TypeScope, TypeSort};
+pub use groups::{
+    CapturedIndexedMarks, FileIcon, FileTypeIndex, FileTypeRow, IndexedCaptureRequest,
+    IndexedCaptureScope, RankedTypeEvent, RankedTypeMarks, RankedTypeOutcome, RankedTypeRequest,
+    RankedTypeSession, RankedTypeWindow, RankedTypeWorker, RemoteTypeError, RemoteTypeReview,
+    ResolvedIndexedRankedReview, ResolvedRankedReview, TypeScope, TypeSort,
+};
 
 /// Native, lossless identity of a filename extension cohort.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

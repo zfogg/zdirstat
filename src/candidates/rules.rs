@@ -2,27 +2,27 @@ use std::{ffi::OsStr, path::Path};
 
 use super::Reason;
 
-pub(super) fn named(name: &OsStr, names: &[&str]) -> bool {
+pub(crate) fn named(name: &OsStr, names: &[&str]) -> bool {
     names.iter().any(|candidate| {
         name.as_encoded_bytes()
             .eq_ignore_ascii_case(candidate.as_bytes())
     })
 }
 
-pub(super) enum MarkerScope {
+pub(crate) enum MarkerScope {
     ProjectFile,
     OutputFile,
     OutputDirectory,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct DirectoryMatch<'a> {
-    pub(super) reason: Reason,
-    pub(super) rule: &'static str,
-    pub(super) marker: Option<&'a Path>,
+pub(crate) struct DirectoryMatch<'a> {
+    pub(crate) reason: Reason,
+    pub(crate) rule: &'static str,
+    pub(crate) marker: Option<&'a Path>,
 }
 
-pub(super) fn directory<'a>(
+pub(crate) fn directory<'a>(
     name: &OsStr,
     find_marker: impl Fn(MarkerScope, &[&str]) -> Option<&'a Path>,
 ) -> Option<DirectoryMatch<'a>> {
@@ -91,7 +91,7 @@ pub(super) fn directory<'a>(
     }
 }
 
-pub(super) fn marker(name: &OsStr, markers: &[&str]) -> bool {
+pub(crate) fn marker(name: &OsStr, markers: &[&str]) -> bool {
     named(name, markers)
         || Path::new(name).extension().is_some_and(|extension| {
             markers.iter().any(|marker| {
@@ -102,11 +102,11 @@ pub(super) fn marker(name: &OsStr, markers: &[&str]) -> bool {
         })
 }
 
-pub(super) fn protected(name: &OsStr) -> bool {
+pub(crate) fn protected(name: &OsStr) -> bool {
     named(name, &[".git", ".hg", ".svn"])
 }
 
-pub(super) fn file(name: &OsStr, context: Option<(Reason, &OsStr)>) -> Option<Reason> {
+pub(crate) fn file(name: &OsStr, context: Option<(Reason, &OsStr)>) -> Option<Reason> {
     let name_bytes = name.as_encoded_bytes();
     let extension = Path::new(name).extension().unwrap_or_default();
     let category = context.map(|(reason, _)| reason);

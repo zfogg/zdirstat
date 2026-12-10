@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zdirstat::api::{Client, RefreshPhase, RefreshReply, Status};
+use zdirstat::api::{Client, RefreshPhase, RefreshReply, Status, StreamEvent};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_zdirstat");
 
@@ -142,8 +142,9 @@ fn until(description: &str, mut ready: impl FnMut() -> bool) {
 fn expect_success(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8(output.stdout).unwrap()
 }
@@ -293,6 +294,7 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     let read_index = || runtime.block_on(client.snapshot(&fixture.root)).unwrap();
     let initial = read_index();
     let before = initial.watermark;
+    let mut stream = runtime.block_on(client.subscribe(before)).unwrap();
     let initial = initial.snapshot.unwrap().into_snapshot().unwrap();
     assert!(initial.entries().any(|entry| entry.path == first));
     assert!(initial.entries().any(|entry| entry.path == second));
@@ -335,7 +337,25 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     let text = expect_success(output);
     assert!(text.contains("reconciled the committed index"), "{text}");
     assert!(!second.exists());
+    let published = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match stream.recv().await.expect("committed cleanup stream") {
+                    StreamEvent::Commit { commit } if commit.revision > before => {
+                        break commit.revision;
+                    }
+                    StreamEvent::Resnapshot { reason, .. } => {
+                        panic!("cleanup stream gap: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the cleanup commit")
+    });
     let committed = read_index();
+    assert!(committed.watermark >= published);
     assert!(committed.watermark > before);
     let committed = committed.snapshot.unwrap().into_snapshot().unwrap();
     assert!(
@@ -343,6 +363,170 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
             .entries()
             .any(|entry| entry.path == first || entry.path == second)
     );
+}
+
+#[test]
+fn indexed_worker_cleanup_publishes_a_real_daemon_revision() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use zdirstat::{
+        cleanup::{IndexedMarkWithReasons, IndexedMarks},
+        docker::DockerEngine,
+        index::selection::SelectionMark,
+        tui::{
+            cleanup_review::{
+                MixedDockerInput, MixedReviewWorker, MixedWorkerReply, UnstagedMixedWorkerConfig,
+                indexed_refresh_callback,
+            },
+            input::Input,
+        },
+    };
+    let mut fixture = Fixture::new();
+    fixture.data = fixture.root.join("service state");
+    fs::create_dir(&fixture.data).unwrap();
+    let file = fixture.data.join("worker disposable");
+    fs::write(&file, b"worker fixture").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _daemon = fixture.start();
+    until("the initial indexed worker scan", || {
+        status(&client).is_some_and(|status| {
+            status
+                .progress
+                .iter()
+                .any(|progress| progress.phase == RefreshPhase::Complete)
+        })
+    });
+    let initial = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    let revision = initial.watermark;
+    let snapshot = initial.snapshot.unwrap().into_snapshot().unwrap();
+    let root = snapshot.root();
+    let entry = snapshot.entries().find(|entry| entry.path == file).unwrap();
+    let mut stream = runtime.block_on(client.subscribe(revision)).unwrap();
+    let mut marks = IndexedMarks::new(&fixture.directory, &root.path, revision).unwrap();
+    marks
+        .append_with_reasons(
+            &root.path,
+            revision,
+            &[IndexedMarkWithReasons {
+                mark: SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                },
+                reasons: vec!["disposable worker fixture".into()],
+            }],
+        )
+        .unwrap();
+    let worker = MixedReviewWorker::start_from_local_marks(
+        UnstagedMixedWorkerConfig {
+            directory: fixture.directory.clone(),
+            client: client.clone(),
+            marks,
+            root_identity: root.object,
+            local_root: None,
+            docker: MixedDockerInput::Owned(Vec::new()),
+            expected_docker: 0,
+            engine: DockerEngine::default(),
+            refresh: indexed_refresh_callback(client.clone()),
+            reason: Box::new(|_| "selected".into()),
+        },
+        fixture.root.clone(),
+    )
+    .unwrap();
+    let next = || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(reply) = worker.try_reply().unwrap() {
+                break reply;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for indexed cleanup worker"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut widget = match next() {
+        MixedWorkerReply::Ready(widget) => widget,
+        _ => panic!("expected review"),
+    };
+    worker.submit(widget.initial_request()).unwrap();
+    let page = match next() {
+        MixedWorkerReply::Page(page) => page,
+        _ => panic!("expected review page"),
+    };
+    widget.set_page(page).unwrap();
+    let mut input = Input::new(false);
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    worker
+        .submit(widget.event(&mut input, &key(KeyCode::Char('p'))))
+        .unwrap();
+    match next() {
+        MixedWorkerReply::Mode {
+            review_id,
+            request_id,
+            mode,
+            estimate,
+        } => widget
+            .set_mode(review_id, request_id, mode, estimate)
+            .unwrap(),
+        _ => panic!("expected permanent mode"),
+    }
+    widget.event(&mut input, &key(KeyCode::Enter));
+    widget.event(&mut input, &key(KeyCode::Enter));
+    assert!(file.exists(), "default No must preserve the file");
+    widget.event(&mut input, &key(KeyCode::Enter));
+    widget.event(&mut input, &key(KeyCode::Char('y')));
+    widget.event(&mut input, &key(KeyCode::Enter));
+    widget.event(&mut input, &Event::Paste("DELETE PERMANENTLY".into()));
+    worker
+        .submit(widget.event(&mut input, &key(KeyCode::Enter)))
+        .unwrap();
+    match next() {
+        MixedWorkerReply::Results {
+            execution_error: None,
+            refresh_error: None,
+            docker_error: None,
+            close_error: None,
+            ..
+        } => {}
+        _ => panic!("expected successful cleanup and committed refresh"),
+    }
+    assert!(!file.exists());
+    let published = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match stream.recv().await.expect("worker cleanup stream") {
+                    StreamEvent::Commit { commit } if commit.revision > revision => {
+                        break commit.revision;
+                    }
+                    StreamEvent::Resnapshot { reason, .. } => {
+                        panic!("worker cleanup stream gap: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for worker cleanup commit")
+    });
+    let after = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
+    assert!(after.watermark >= published);
+    assert!(
+        !after
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap()
+            .entries()
+            .any(|entry| entry.path == file)
+    );
+    worker.cancel();
 }
 
 #[test]

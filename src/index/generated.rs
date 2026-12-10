@@ -4006,3 +4006,1338 @@ impl<'a> PageScanNodesBuilder<'a, (i64, i64)> {
         PageScanNodes { after, limit }
     }
 }
+pub struct AppendSelectionMark<'a> {
+    position: i64,
+    path: &'a [u8],
+    mark: &'a [u8],
+}
+impl TypedQuery for AppendSelectionMark<'_> {
+    const NAME: &'static str = "AppendSelectionMark";
+    const SQL: &'static str =
+        r#"INSERT INTO selection_marks(position, path, mark) VALUES (:position, :path, :mark)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":path", &self.path),
+            (":mark", &self.mark),
+        ];
+        params
+    }
+}
+impl WriteQuery for AppendSelectionMark<'_> {}
+impl<'a> AppendSelectionMark<'a> {
+    pub const fn builder() -> AppendSelectionMarkBuilder<'a, ((), (), ())> {
+        AppendSelectionMarkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AppendSelectionMarkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Path, Mark> AppendSelectionMarkBuilder<'a, ((), Path, Mark)> {
+    pub fn position(self, position: i64) -> AppendSelectionMarkBuilder<'a, (i64, Path, Mark)> {
+        let ((), path, mark) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Mark> AppendSelectionMarkBuilder<'a, (Position, (), Mark)> {
+    pub fn path(
+        self,
+        path: &'a [u8],
+    ) -> AppendSelectionMarkBuilder<'a, (Position, &'a [u8], Mark)> {
+        let (position, (), mark) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Path> AppendSelectionMarkBuilder<'a, (Position, Path, ())> {
+    pub fn mark(
+        self,
+        mark: &'a [u8],
+    ) -> AppendSelectionMarkBuilder<'a, (Position, Path, &'a [u8])> {
+        let (position, path, ()) = self.fields;
+        let _phantom = self._phantom;
+        AppendSelectionMarkBuilder {
+            fields: (position, path, mark),
+            _phantom,
+        }
+    }
+}
+impl<'a> AppendSelectionMarkBuilder<'a, (i64, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> AppendSelectionMark<'a> {
+        let (position, path, mark) = self.fields;
+        AppendSelectionMark {
+            position,
+            path,
+            mark,
+        }
+    }
+}
+pub struct ReadSelectionMarkRow {
+    pub mark: Vec<u8>,
+}
+impl ReadSelectionMarkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { mark: row.get(0)? })
+    }
+}
+pub struct ReadSelectionMark {
+    position: i64,
+}
+impl TypedQuery for ReadSelectionMark {
+    const NAME: &'static str = "ReadSelectionMark";
+    const SQL: &'static str = r#"SELECT mark FROM selection_marks WHERE position = :position"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":position", &self.position)];
+        params
+    }
+}
+impl ReadQuery for ReadSelectionMark {
+    type Row = ReadSelectionMarkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadSelectionMarkRow::from_row;
+}
+impl ReadSelectionMark {
+    pub const fn builder() -> ReadSelectionMarkBuilder<'static, ((),)> {
+        ReadSelectionMarkBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadSelectionMarkBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadSelectionMarkBuilder<'a, ((),)> {
+    pub fn position(self, position: i64) -> ReadSelectionMarkBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadSelectionMarkBuilder {
+            fields: (position,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadSelectionMarkBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadSelectionMark {
+        let (position,) = self.fields;
+        ReadSelectionMark { position }
+    }
+}
+pub struct FindSelectionMarkRow {
+    pub mark: Vec<u8>,
+}
+impl FindSelectionMarkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { mark: row.get(0)? })
+    }
+}
+pub struct FindSelectionMark<'a> {
+    path: &'a [u8],
+}
+impl TypedQuery for FindSelectionMark<'_> {
+    const NAME: &'static str = "FindSelectionMark";
+    const SQL: &'static str = r#"SELECT mark FROM selection_marks WHERE path = :path"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
+        params
+    }
+}
+impl ReadQuery for FindSelectionMark<'_> {
+    type Row = FindSelectionMarkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindSelectionMarkRow::from_row;
+}
+impl<'a> FindSelectionMark<'a> {
+    pub const fn builder() -> FindSelectionMarkBuilder<'a, ((),)> {
+        FindSelectionMarkBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindSelectionMarkBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindSelectionMarkBuilder<'a, ((),)> {
+    pub fn path(self, path: &'a [u8]) -> FindSelectionMarkBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindSelectionMarkBuilder {
+            fields: (path,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindSelectionMarkBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindSelectionMark<'a> {
+        let (path,) = self.fields;
+        FindSelectionMark { path }
+    }
+}
+pub struct InsertTypeStageCohort<'a> {
+    position: i64,
+    key: &'a [u8],
+    cohort: &'a [u8],
+}
+impl TypedQuery for InsertTypeStageCohort<'_> {
+    const NAME: &'static str = "InsertTypeStageCohort";
+    const SQL: &'static str = r#"INSERT INTO type_stage_cohorts(position, key, cohort) VALUES (:position, :key, :cohort)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":key", &self.key),
+            (":cohort", &self.cohort),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertTypeStageCohort<'_> {}
+impl<'a> InsertTypeStageCohort<'a> {
+    pub const fn builder() -> InsertTypeStageCohortBuilder<'a, ((), (), ())> {
+        InsertTypeStageCohortBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertTypeStageCohortBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Key, Cohort> InsertTypeStageCohortBuilder<'a, ((), Key, Cohort)> {
+    pub fn position(self, position: i64) -> InsertTypeStageCohortBuilder<'a, (i64, Key, Cohort)> {
+        let ((), key, cohort) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Cohort> InsertTypeStageCohortBuilder<'a, (Position, (), Cohort)> {
+    pub fn key(
+        self,
+        key: &'a [u8],
+    ) -> InsertTypeStageCohortBuilder<'a, (Position, &'a [u8], Cohort)> {
+        let (position, (), cohort) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Key> InsertTypeStageCohortBuilder<'a, (Position, Key, ())> {
+    pub fn cohort(
+        self,
+        cohort: &'a [u8],
+    ) -> InsertTypeStageCohortBuilder<'a, (Position, Key, &'a [u8])> {
+        let (position, key, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertTypeStageCohortBuilder {
+            fields: (position, key, cohort),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertTypeStageCohortBuilder<'a, (i64, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> InsertTypeStageCohort<'a> {
+        let (position, key, cohort) = self.fields;
+        InsertTypeStageCohort {
+            position,
+            key,
+            cohort,
+        }
+    }
+}
+pub struct UpdateTypeStageCohort<'a> {
+    cohort: &'a [u8],
+    key: &'a [u8],
+}
+impl TypedQuery for UpdateTypeStageCohort<'_> {
+    const NAME: &'static str = "UpdateTypeStageCohort";
+    const SQL: &'static str = r#"UPDATE type_stage_cohorts SET cohort = :cohort WHERE key = :key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":cohort", &self.cohort), (":key", &self.key)];
+        params
+    }
+}
+impl WriteQuery for UpdateTypeStageCohort<'_> {}
+impl<'a> UpdateTypeStageCohort<'a> {
+    pub const fn builder() -> UpdateTypeStageCohortBuilder<'a, ((), ())> {
+        UpdateTypeStageCohortBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct UpdateTypeStageCohortBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Key> UpdateTypeStageCohortBuilder<'a, ((), Key)> {
+    pub fn cohort(self, cohort: &'a [u8]) -> UpdateTypeStageCohortBuilder<'a, (&'a [u8], Key)> {
+        let ((), key) = self.fields;
+        let _phantom = self._phantom;
+        UpdateTypeStageCohortBuilder {
+            fields: (cohort, key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Cohort> UpdateTypeStageCohortBuilder<'a, (Cohort, ())> {
+    pub fn key(self, key: &'a [u8]) -> UpdateTypeStageCohortBuilder<'a, (Cohort, &'a [u8])> {
+        let (cohort, ()) = self.fields;
+        let _phantom = self._phantom;
+        UpdateTypeStageCohortBuilder {
+            fields: (cohort, key),
+            _phantom,
+        }
+    }
+}
+impl<'a> UpdateTypeStageCohortBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> UpdateTypeStageCohort<'a> {
+        let (cohort, key) = self.fields;
+        UpdateTypeStageCohort { cohort, key }
+    }
+}
+pub struct FindTypeStageCohortRow {
+    pub cohort: Vec<u8>,
+}
+impl FindTypeStageCohortRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            cohort: row.get(0)?,
+        })
+    }
+}
+pub struct FindTypeStageCohort<'a> {
+    key: &'a [u8],
+}
+impl TypedQuery for FindTypeStageCohort<'_> {
+    const NAME: &'static str = "FindTypeStageCohort";
+    const SQL: &'static str = r#"SELECT cohort FROM type_stage_cohorts WHERE key = :key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":key", &self.key)];
+        params
+    }
+}
+impl ReadQuery for FindTypeStageCohort<'_> {
+    type Row = FindTypeStageCohortRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindTypeStageCohortRow::from_row;
+}
+impl<'a> FindTypeStageCohort<'a> {
+    pub const fn builder() -> FindTypeStageCohortBuilder<'a, ((),)> {
+        FindTypeStageCohortBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindTypeStageCohortBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindTypeStageCohortBuilder<'a, ((),)> {
+    pub fn key(self, key: &'a [u8]) -> FindTypeStageCohortBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindTypeStageCohortBuilder {
+            fields: (key,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindTypeStageCohortBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindTypeStageCohort<'a> {
+        let (key,) = self.fields;
+        FindTypeStageCohort { key }
+    }
+}
+pub struct PageTypeStageCohortsRow {
+    pub position: i64,
+    pub cohort: Vec<u8>,
+}
+impl PageTypeStageCohortsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            cohort: row.get(1)?,
+        })
+    }
+}
+pub struct PageTypeStageCohorts {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageTypeStageCohorts {
+    const NAME: &'static str = "PageTypeStageCohorts";
+    const SQL: &'static str = r#"SELECT position, cohort FROM type_stage_cohorts WHERE position > :after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageTypeStageCohorts {
+    type Row = PageTypeStageCohortsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageTypeStageCohortsRow::from_row;
+}
+impl PageTypeStageCohorts {
+    pub const fn builder() -> PageTypeStageCohortsBuilder<'static, ((), ())> {
+        PageTypeStageCohortsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageTypeStageCohortsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageTypeStageCohortsBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> PageTypeStageCohortsBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageTypeStageCohortsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageTypeStageCohortsBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageTypeStageCohortsBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageTypeStageCohortsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageTypeStageCohortsBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> PageTypeStageCohorts {
+        let (after, limit) = self.fields;
+        PageTypeStageCohorts { after, limit }
+    }
+}
+pub struct InsertCandidateStageNode<'a> {
+    position: i64,
+    entry: i64,
+    data: &'a [u8],
+}
+impl TypedQuery for InsertCandidateStageNode<'_> {
+    const NAME: &'static str = "InsertCandidateStageNode";
+    const SQL: &'static str = r#"INSERT INTO candidate_stage_nodes(position, entry, data) VALUES (:position, :entry, :data)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":entry", &self.entry),
+            (":data", &self.data),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertCandidateStageNode<'_> {}
+impl<'a> InsertCandidateStageNode<'a> {
+    pub const fn builder() -> InsertCandidateStageNodeBuilder<'a, ((), (), ())> {
+        InsertCandidateStageNodeBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCandidateStageNodeBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry, Data> InsertCandidateStageNodeBuilder<'a, ((), Entry, Data)> {
+    pub fn position(
+        self,
+        position: i64,
+    ) -> InsertCandidateStageNodeBuilder<'a, (i64, Entry, Data)> {
+        let ((), entry, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateStageNodeBuilder {
+            fields: (position, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Data> InsertCandidateStageNodeBuilder<'a, (Position, (), Data)> {
+    pub fn entry(self, entry: i64) -> InsertCandidateStageNodeBuilder<'a, (Position, i64, Data)> {
+        let (position, (), data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateStageNodeBuilder {
+            fields: (position, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Entry> InsertCandidateStageNodeBuilder<'a, (Position, Entry, ())> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> InsertCandidateStageNodeBuilder<'a, (Position, Entry, &'a [u8])> {
+        let (position, entry, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateStageNodeBuilder {
+            fields: (position, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCandidateStageNodeBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> InsertCandidateStageNode<'a> {
+        let (position, entry, data) = self.fields;
+        InsertCandidateStageNode {
+            position,
+            entry,
+            data,
+        }
+    }
+}
+pub struct UpdateCandidateStageNode<'a> {
+    data: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for UpdateCandidateStageNode<'_> {
+    const NAME: &'static str = "UpdateCandidateStageNode";
+    const SQL: &'static str =
+        r#"UPDATE candidate_stage_nodes SET data = :data WHERE entry = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":data", &self.data), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for UpdateCandidateStageNode<'_> {}
+impl<'a> UpdateCandidateStageNode<'a> {
+    pub const fn builder() -> UpdateCandidateStageNodeBuilder<'a, ((), ())> {
+        UpdateCandidateStageNodeBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct UpdateCandidateStageNodeBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> UpdateCandidateStageNodeBuilder<'a, ((), Entry)> {
+    pub fn data(self, data: &'a [u8]) -> UpdateCandidateStageNodeBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        UpdateCandidateStageNodeBuilder {
+            fields: (data, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Data> UpdateCandidateStageNodeBuilder<'a, (Data, ())> {
+    pub fn entry(self, entry: i64) -> UpdateCandidateStageNodeBuilder<'a, (Data, i64)> {
+        let (data, ()) = self.fields;
+        let _phantom = self._phantom;
+        UpdateCandidateStageNodeBuilder {
+            fields: (data, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> UpdateCandidateStageNodeBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> UpdateCandidateStageNode<'a> {
+        let (data, entry) = self.fields;
+        UpdateCandidateStageNode { data, entry }
+    }
+}
+pub struct ReadCandidateStageNodeRow {
+    pub data: Vec<u8>,
+}
+impl ReadCandidateStageNodeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct ReadCandidateStageNode {
+    entry: i64,
+}
+impl TypedQuery for ReadCandidateStageNode {
+    const NAME: &'static str = "ReadCandidateStageNode";
+    const SQL: &'static str = r#"SELECT data FROM candidate_stage_nodes WHERE entry = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":entry", &self.entry)];
+        params
+    }
+}
+impl ReadQuery for ReadCandidateStageNode {
+    type Row = ReadCandidateStageNodeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCandidateStageNodeRow::from_row;
+}
+impl ReadCandidateStageNode {
+    pub const fn builder() -> ReadCandidateStageNodeBuilder<'static, ((),)> {
+        ReadCandidateStageNodeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCandidateStageNodeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadCandidateStageNodeBuilder<'a, ((),)> {
+    pub fn entry(self, entry: i64) -> ReadCandidateStageNodeBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadCandidateStageNodeBuilder {
+            fields: (entry,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCandidateStageNodeBuilder<'a, (i64,)> {
+    pub fn build(self) -> ReadCandidateStageNode {
+        let (entry,) = self.fields;
+        ReadCandidateStageNode { entry }
+    }
+}
+pub struct PageCandidateStageNodesRow {
+    pub position: i64,
+    pub data: Vec<u8>,
+}
+impl PageCandidateStageNodesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            data: row.get(1)?,
+        })
+    }
+}
+pub struct PageCandidateStageNodes {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCandidateStageNodes {
+    const NAME: &'static str = "PageCandidateStageNodes";
+    const SQL: &'static str = r#"SELECT position, data FROM candidate_stage_nodes WHERE position > :after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageCandidateStageNodes {
+    type Row = PageCandidateStageNodesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCandidateStageNodesRow::from_row;
+}
+impl PageCandidateStageNodes {
+    pub const fn builder() -> PageCandidateStageNodesBuilder<'static, ((), ())> {
+        PageCandidateStageNodesBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCandidateStageNodesBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageCandidateStageNodesBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> PageCandidateStageNodesBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCandidateStageNodesBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageCandidateStageNodesBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageCandidateStageNodesBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCandidateStageNodesBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCandidateStageNodesBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> PageCandidateStageNodes {
+        let (after, limit) = self.fields;
+        PageCandidateStageNodes { after, limit }
+    }
+}
+pub struct ReverseCandidateStageNodesRow {
+    pub position: i64,
+    pub data: Vec<u8>,
+}
+impl ReverseCandidateStageNodesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            data: row.get(1)?,
+        })
+    }
+}
+pub struct ReverseCandidateStageNodes {
+    before: i64,
+    limit: i64,
+}
+impl TypedQuery for ReverseCandidateStageNodes {
+    const NAME: &'static str = "ReverseCandidateStageNodes";
+    const SQL: &'static str = r#"SELECT position, data FROM candidate_stage_nodes WHERE position < :before ORDER BY position DESC LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":before", &self.before), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for ReverseCandidateStageNodes {
+    type Row = ReverseCandidateStageNodesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReverseCandidateStageNodesRow::from_row;
+}
+impl ReverseCandidateStageNodes {
+    pub const fn builder() -> ReverseCandidateStageNodesBuilder<'static, ((), ())> {
+        ReverseCandidateStageNodesBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReverseCandidateStageNodesBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> ReverseCandidateStageNodesBuilder<'a, ((), Limit)> {
+    pub fn before(self, before: i64) -> ReverseCandidateStageNodesBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        ReverseCandidateStageNodesBuilder {
+            fields: (before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Before> ReverseCandidateStageNodesBuilder<'a, (Before, ())> {
+    pub fn limit(self, limit: i64) -> ReverseCandidateStageNodesBuilder<'a, (Before, i64)> {
+        let (before, ()) = self.fields;
+        let _phantom = self._phantom;
+        ReverseCandidateStageNodesBuilder {
+            fields: (before, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReverseCandidateStageNodesBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> ReverseCandidateStageNodes {
+        let (before, limit) = self.fields;
+        ReverseCandidateStageNodes { before, limit }
+    }
+}
+pub struct ReadCandidateStageObjectRow {
+    pub data: Vec<u8>,
+}
+impl ReadCandidateStageObjectRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct ReadCandidateStageObject<'a> {
+    object: &'a [u8],
+}
+impl TypedQuery for ReadCandidateStageObject<'_> {
+    const NAME: &'static str = "ReadCandidateStageObject";
+    const SQL: &'static str = r#"SELECT data FROM candidate_stage_objects WHERE object = :object"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":object", &self.object)];
+        params
+    }
+}
+impl ReadQuery for ReadCandidateStageObject<'_> {
+    type Row = ReadCandidateStageObjectRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCandidateStageObjectRow::from_row;
+}
+impl<'a> ReadCandidateStageObject<'a> {
+    pub const fn builder() -> ReadCandidateStageObjectBuilder<'a, ((),)> {
+        ReadCandidateStageObjectBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCandidateStageObjectBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadCandidateStageObjectBuilder<'a, ((),)> {
+    pub fn object(self, object: &'a [u8]) -> ReadCandidateStageObjectBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadCandidateStageObjectBuilder {
+            fields: (object,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCandidateStageObjectBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ReadCandidateStageObject<'a> {
+        let (object,) = self.fields;
+        ReadCandidateStageObject { object }
+    }
+}
+pub struct WriteCandidateStageObject<'a> {
+    object: &'a [u8],
+    data: &'a [u8],
+}
+impl TypedQuery for WriteCandidateStageObject<'_> {
+    const NAME: &'static str = "WriteCandidateStageObject";
+    const SQL: &'static str = r#"INSERT INTO candidate_stage_objects(object, data) VALUES (:object, :data) ON CONFLICT(object) DO UPDATE SET data = excluded.data"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":object", &self.object), (":data", &self.data)];
+        params
+    }
+}
+impl WriteQuery for WriteCandidateStageObject<'_> {}
+impl<'a> WriteCandidateStageObject<'a> {
+    pub const fn builder() -> WriteCandidateStageObjectBuilder<'a, ((), ())> {
+        WriteCandidateStageObjectBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct WriteCandidateStageObjectBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Data> WriteCandidateStageObjectBuilder<'a, ((), Data)> {
+    pub fn object(
+        self,
+        object: &'a [u8],
+    ) -> WriteCandidateStageObjectBuilder<'a, (&'a [u8], Data)> {
+        let ((), data) = self.fields;
+        let _phantom = self._phantom;
+        WriteCandidateStageObjectBuilder {
+            fields: (object, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Object> WriteCandidateStageObjectBuilder<'a, (Object, ())> {
+    pub fn data(self, data: &'a [u8]) -> WriteCandidateStageObjectBuilder<'a, (Object, &'a [u8])> {
+        let (object, ()) = self.fields;
+        let _phantom = self._phantom;
+        WriteCandidateStageObjectBuilder {
+            fields: (object, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> WriteCandidateStageObjectBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> WriteCandidateStageObject<'a> {
+        let (object, data) = self.fields;
+        WriteCandidateStageObject { object, data }
+    }
+}
+pub struct InsertCandidateEstimateSelection {
+    entry: i64,
+}
+impl TypedQuery for InsertCandidateEstimateSelection {
+    const NAME: &'static str = "InsertCandidateEstimateSelection";
+    const SQL: &'static str =
+        r#"INSERT OR IGNORE INTO candidate_estimate_selection(entry) VALUES (:entry)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for InsertCandidateEstimateSelection {}
+impl InsertCandidateEstimateSelection {
+    pub const fn builder() -> InsertCandidateEstimateSelectionBuilder<'static, ((),)> {
+        InsertCandidateEstimateSelectionBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCandidateEstimateSelectionBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> InsertCandidateEstimateSelectionBuilder<'a, ((),)> {
+    pub fn entry(self, entry: i64) -> InsertCandidateEstimateSelectionBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateEstimateSelectionBuilder {
+            fields: (entry,),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCandidateEstimateSelectionBuilder<'a, (i64,)> {
+    pub fn build(self) -> InsertCandidateEstimateSelection {
+        let (entry,) = self.fields;
+        InsertCandidateEstimateSelection { entry }
+    }
+}
+pub struct FindCandidateEstimateSelectionRow {
+    pub entry: i64,
+}
+impl FindCandidateEstimateSelectionRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { entry: row.get(0)? })
+    }
+}
+pub struct FindCandidateEstimateSelection {
+    entry: i64,
+}
+impl TypedQuery for FindCandidateEstimateSelection {
+    const NAME: &'static str = "FindCandidateEstimateSelection";
+    const SQL: &'static str =
+        r#"SELECT entry FROM candidate_estimate_selection WHERE entry = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":entry", &self.entry)];
+        params
+    }
+}
+impl ReadQuery for FindCandidateEstimateSelection {
+    type Row = FindCandidateEstimateSelectionRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindCandidateEstimateSelectionRow::from_row;
+}
+impl FindCandidateEstimateSelection {
+    pub const fn builder() -> FindCandidateEstimateSelectionBuilder<'static, ((),)> {
+        FindCandidateEstimateSelectionBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindCandidateEstimateSelectionBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindCandidateEstimateSelectionBuilder<'a, ((),)> {
+    pub fn entry(self, entry: i64) -> FindCandidateEstimateSelectionBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindCandidateEstimateSelectionBuilder {
+            fields: (entry,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindCandidateEstimateSelectionBuilder<'a, (i64,)> {
+    pub fn build(self) -> FindCandidateEstimateSelection {
+        let (entry,) = self.fields;
+        FindCandidateEstimateSelection { entry }
+    }
+}
+pub struct ReadCandidateEstimateObjectRow {
+    pub data: Vec<u8>,
+}
+impl ReadCandidateEstimateObjectRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { data: row.get(0)? })
+    }
+}
+pub struct ReadCandidateEstimateObject<'a> {
+    object: &'a [u8],
+}
+impl TypedQuery for ReadCandidateEstimateObject<'_> {
+    const NAME: &'static str = "ReadCandidateEstimateObject";
+    const SQL: &'static str =
+        r#"SELECT data FROM candidate_estimate_objects WHERE object = :object"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":object", &self.object)];
+        params
+    }
+}
+impl ReadQuery for ReadCandidateEstimateObject<'_> {
+    type Row = ReadCandidateEstimateObjectRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCandidateEstimateObjectRow::from_row;
+}
+impl<'a> ReadCandidateEstimateObject<'a> {
+    pub const fn builder() -> ReadCandidateEstimateObjectBuilder<'a, ((),)> {
+        ReadCandidateEstimateObjectBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCandidateEstimateObjectBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ReadCandidateEstimateObjectBuilder<'a, ((),)> {
+    pub fn object(self, object: &'a [u8]) -> ReadCandidateEstimateObjectBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ReadCandidateEstimateObjectBuilder {
+            fields: (object,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCandidateEstimateObjectBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ReadCandidateEstimateObject<'a> {
+        let (object,) = self.fields;
+        ReadCandidateEstimateObject { object }
+    }
+}
+pub struct InsertCandidateEstimateObject<'a> {
+    position: i64,
+    object: &'a [u8],
+    data: &'a [u8],
+}
+impl TypedQuery for InsertCandidateEstimateObject<'_> {
+    const NAME: &'static str = "InsertCandidateEstimateObject";
+    const SQL: &'static str = r#"INSERT INTO candidate_estimate_objects(position, object, data) VALUES (:position, :object, :data)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":position", &self.position),
+            (":object", &self.object),
+            (":data", &self.data),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertCandidateEstimateObject<'_> {}
+impl<'a> InsertCandidateEstimateObject<'a> {
+    pub const fn builder() -> InsertCandidateEstimateObjectBuilder<'a, ((), (), ())> {
+        InsertCandidateEstimateObjectBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCandidateEstimateObjectBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Object, Data> InsertCandidateEstimateObjectBuilder<'a, ((), Object, Data)> {
+    pub fn position(
+        self,
+        position: i64,
+    ) -> InsertCandidateEstimateObjectBuilder<'a, (i64, Object, Data)> {
+        let ((), object, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateEstimateObjectBuilder {
+            fields: (position, object, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Data> InsertCandidateEstimateObjectBuilder<'a, (Position, (), Data)> {
+    pub fn object(
+        self,
+        object: &'a [u8],
+    ) -> InsertCandidateEstimateObjectBuilder<'a, (Position, &'a [u8], Data)> {
+        let (position, (), data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateEstimateObjectBuilder {
+            fields: (position, object, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Object> InsertCandidateEstimateObjectBuilder<'a, (Position, Object, ())> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> InsertCandidateEstimateObjectBuilder<'a, (Position, Object, &'a [u8])> {
+        let (position, object, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateEstimateObjectBuilder {
+            fields: (position, object, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCandidateEstimateObjectBuilder<'a, (i64, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> InsertCandidateEstimateObject<'a> {
+        let (position, object, data) = self.fields;
+        InsertCandidateEstimateObject {
+            position,
+            object,
+            data,
+        }
+    }
+}
+pub struct UpdateCandidateEstimateObject<'a> {
+    data: &'a [u8],
+    object: &'a [u8],
+}
+impl TypedQuery for UpdateCandidateEstimateObject<'_> {
+    const NAME: &'static str = "UpdateCandidateEstimateObject";
+    const SQL: &'static str =
+        r#"UPDATE candidate_estimate_objects SET data = :data WHERE object = :object"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":data", &self.data), (":object", &self.object)];
+        params
+    }
+}
+impl WriteQuery for UpdateCandidateEstimateObject<'_> {}
+impl<'a> UpdateCandidateEstimateObject<'a> {
+    pub const fn builder() -> UpdateCandidateEstimateObjectBuilder<'a, ((), ())> {
+        UpdateCandidateEstimateObjectBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct UpdateCandidateEstimateObjectBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Object> UpdateCandidateEstimateObjectBuilder<'a, ((), Object)> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> UpdateCandidateEstimateObjectBuilder<'a, (&'a [u8], Object)> {
+        let ((), object) = self.fields;
+        let _phantom = self._phantom;
+        UpdateCandidateEstimateObjectBuilder {
+            fields: (data, object),
+            _phantom,
+        }
+    }
+}
+impl<'a, Data> UpdateCandidateEstimateObjectBuilder<'a, (Data, ())> {
+    pub fn object(
+        self,
+        object: &'a [u8],
+    ) -> UpdateCandidateEstimateObjectBuilder<'a, (Data, &'a [u8])> {
+        let (data, ()) = self.fields;
+        let _phantom = self._phantom;
+        UpdateCandidateEstimateObjectBuilder {
+            fields: (data, object),
+            _phantom,
+        }
+    }
+}
+impl<'a> UpdateCandidateEstimateObjectBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> UpdateCandidateEstimateObject<'a> {
+        let (data, object) = self.fields;
+        UpdateCandidateEstimateObject { data, object }
+    }
+}
+pub struct PageCandidateEstimateObjectsRow {
+    pub position: i64,
+    pub data: Vec<u8>,
+}
+impl PageCandidateEstimateObjectsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            data: row.get(1)?,
+        })
+    }
+}
+pub struct PageCandidateEstimateObjects {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCandidateEstimateObjects {
+    const NAME: &'static str = "PageCandidateEstimateObjects";
+    const SQL: &'static str = r#"SELECT position, data FROM candidate_estimate_objects WHERE position > :after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageCandidateEstimateObjects {
+    type Row = PageCandidateEstimateObjectsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCandidateEstimateObjectsRow::from_row;
+}
+impl PageCandidateEstimateObjects {
+    pub const fn builder() -> PageCandidateEstimateObjectsBuilder<'static, ((), ())> {
+        PageCandidateEstimateObjectsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCandidateEstimateObjectsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageCandidateEstimateObjectsBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> PageCandidateEstimateObjectsBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCandidateEstimateObjectsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageCandidateEstimateObjectsBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageCandidateEstimateObjectsBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCandidateEstimateObjectsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCandidateEstimateObjectsBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> PageCandidateEstimateObjects {
+        let (after, limit) = self.fields;
+        PageCandidateEstimateObjects { after, limit }
+    }
+}
+pub struct InsertCandidateStageIssue<'a> {
+    path: &'a [u8],
+}
+impl TypedQuery for InsertCandidateStageIssue<'_> {
+    const NAME: &'static str = "InsertCandidateStageIssue";
+    const SQL: &'static str =
+        r#"INSERT OR IGNORE INTO candidate_stage_issues(path) VALUES (:path)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
+        params
+    }
+}
+impl WriteQuery for InsertCandidateStageIssue<'_> {}
+impl<'a> InsertCandidateStageIssue<'a> {
+    pub const fn builder() -> InsertCandidateStageIssueBuilder<'a, ((),)> {
+        InsertCandidateStageIssueBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCandidateStageIssueBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> InsertCandidateStageIssueBuilder<'a, ((),)> {
+    pub fn path(self, path: &'a [u8]) -> InsertCandidateStageIssueBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        InsertCandidateStageIssueBuilder {
+            fields: (path,),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCandidateStageIssueBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> InsertCandidateStageIssue<'a> {
+        let (path,) = self.fields;
+        InsertCandidateStageIssue { path }
+    }
+}
+pub struct FindCandidateStageIssueRow {
+    pub path: Vec<u8>,
+}
+impl FindCandidateStageIssueRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { path: row.get(0)? })
+    }
+}
+pub struct FindCandidateStageIssue<'a> {
+    path: &'a [u8],
+}
+impl TypedQuery for FindCandidateStageIssue<'_> {
+    const NAME: &'static str = "FindCandidateStageIssue";
+    const SQL: &'static str = r#"SELECT path FROM candidate_stage_issues WHERE path = :path"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
+        params
+    }
+}
+impl ReadQuery for FindCandidateStageIssue<'_> {
+    type Row = FindCandidateStageIssueRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindCandidateStageIssueRow::from_row;
+}
+impl<'a> FindCandidateStageIssue<'a> {
+    pub const fn builder() -> FindCandidateStageIssueBuilder<'a, ((),)> {
+        FindCandidateStageIssueBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindCandidateStageIssueBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindCandidateStageIssueBuilder<'a, ((),)> {
+    pub fn path(self, path: &'a [u8]) -> FindCandidateStageIssueBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindCandidateStageIssueBuilder {
+            fields: (path,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindCandidateStageIssueBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindCandidateStageIssue<'a> {
+        let (path,) = self.fields;
+        FindCandidateStageIssue { path }
+    }
+}
