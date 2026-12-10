@@ -2,6 +2,8 @@
 
 The foreground scanner uses the copied Dust walker, then collects native metadata and verifies directory identity and contents before producing a snapshot. When the Dust result cannot be reconciled, it falls back to the native scanner. Cleanup observations and indexed staging retain the native traversal, including its bounded discovery and metadata queues and directory replacement checks.
 
+The Dust snapshot integration test also passes on Linux, including native metadata, hard-link accounting, and non-UTF-8 filenames. This is a correctness check, not a Linux performance measurement.
+
 Foreground progress indicates that scanning and metadata checks are underway. The native streaming scan reports files sized over files found so far; its denominator can grow while directories are searched. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
 
 ## Dust comparison
