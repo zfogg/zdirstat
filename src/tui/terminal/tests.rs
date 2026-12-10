@@ -799,6 +799,11 @@ mod paged_host_races {
             fs::create_dir(&other).unwrap();
             fs::write(other.join("other-file"), b"other").unwrap();
         }
+        let other = if switch_source {
+            fs::canonicalize(other).unwrap()
+        } else {
+            other
+        };
         let marked = root.join("marked");
         fs::write(&marked, b"old").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
