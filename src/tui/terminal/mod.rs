@@ -252,6 +252,8 @@ struct LoopObservation {
     observed: Option<Revision>,
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
+    selected_tile: String,
+    snapshot_children: String,
     marks: usize,
     tracked: usize,
     quarantined: usize,
@@ -4229,6 +4231,9 @@ where
                     .as_ref()
                     .and_then(MapApp::active_entry)
                     .map(|entry| entry.path.clone()),
+                selected_tile: format!("{:?}", app.as_ref().and_then(|map| map.state.selection())),
+                snapshot_children: format!("{:?}", app.as_ref().map(|map| map.snapshot.children(map.state.root())
+                    .map(|entry| (entry.id, entry.path.clone(), entry.kind, entry.subtree_bytes)).collect::<Vec<_>>())),
                 marks: workspace.selection.filesystem().len(),
                 tracked: workspace.mark_evidence.len(),
                 quarantined: if workspace.quarantine_all_marks {
