@@ -86,9 +86,9 @@ The [M1 performance baseline](m1-performance.md) has workloads for the productio
 
 ## Compiler cache
 
-Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) uses it as the rustc wrapper and disables incremental compilation so debug library builds are cacheable. Cargo uses the existing sccache configuration and cache. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
+Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) enables incremental compilation and uses sccache as the rustc wrapper, with `SCCACHE_ALLOW_INCREMENTAL=cache` so eligible incremental crates can also use the shared cache. Reuse the same target directory for subsequent builds. An sccache hit does not populate the incremental directory, so the first rebuild after an edit may be slower. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
 
-To verify caching, run `cargo build --locked --workspace --target-dir PATH` twice from this checkout, using two different empty target directories. Keep the same toolchain, profile, and build options and set `CARGO_INCREMENTAL=0` if the environment overrides the repository config. Run `sccache --show-stats` immediately before and after the second build and compare the Rust hit count. The `zdirstat` library can hit the cache. Linking the executable runs on each clean build. [sccache Rust behavior](https://github.com/mozilla/sccache/blob/main/docs/Rust.md)
+To verify sccache across clean targets, set `CARGO_INCREMENTAL=0` and run `cargo build --locked --workspace --target-dir PATH` twice using two different empty target directories. Keep the same toolchain, profile, and build options. Run `sccache --show-stats` immediately before and after the second build and compare the Rust hit count. The `zdirstat` library can hit the cache. Linking the executable runs on each clean build. [sccache Rust behavior](https://github.com/mozilla/sccache/blob/main/docs/Rust.md)
 
 ## Staged formatting
 
