@@ -1641,12 +1641,32 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn same_revision_gap_before_mutation_cancels_confirmed_union() {
-        exercise_gap(false).await;
+        exercise_gap(false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn gap_after_first_root_keeps_results_pageable() {
-        exercise_gap(true).await;
+        exercise_gap(true, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_receipt_blocks_confirmed_union_before_first_mutation() {
+        exercise_gap(false, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_receipt_after_first_root_preserves_results_and_stops_rest() {
+        exercise_gap(true, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_revision_stops_confirmed_union_before_first_mutation() {
+        exercise_gap(false, 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_revision_after_first_root_preserves_results() {
+        exercise_gap(true, 2).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1788,7 +1808,7 @@ mod tests {
         server.abort();
     }
 
-    async fn exercise_gap(after_first_root: bool) {
+    async fn exercise_gap(after_first_root: bool, stream_mode: u8) {
         use crate::tui::cleanup_review::{IndexedReviewHost, IndexedReviewHostEvent};
         struct Roots(Vec<PathBuf>);
         impl Refresh for Roots {
@@ -1844,16 +1864,71 @@ mod tests {
             });
         }
         drop(read);
-        let api = Api::new(index, Arc::new(Roots(roots.clone()))).unwrap();
+        let api = Api::new(index.clone(), Arc::new(Roots(roots.clone()))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..Default::default()
         }
-        .bind(api)
+        .bind(api.clone())
         .await
         .unwrap();
         let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
         let server = tokio::spawn(bound.serve(std::future::pending()));
+        let mut live_feed = if stream_mode == 2 {
+            let request = crate::api::DirectoryRequest {
+                root: roots[0].clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            let mut feed = crate::tui::paged_live::PagedFeed::start(
+                client.clone(),
+                request,
+                Duration::from_millis(16),
+            )
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                        break frame;
+                    }
+                    feed.view.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(frame.page.watermark, revision);
+            let root_entry = frame.snapshot.root().clone();
+            assert!(feed.update_interest(
+                roots[0].clone(),
+                revision,
+                frame.request.clone(),
+                vec![root_entry],
+                0,
+                false
+            ));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    feed.poll_stage();
+                    let view = feed.view.borrow().clone();
+                    if view.connected
+                        && !view.refreshing
+                        && view.observed == Some(revision)
+                        && feed.interest_ready(&view)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            Some(feed)
+        } else {
+            None
+        };
         let entered = Arc::new(tokio::sync::Notify::new());
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let entered_probe = entered.clone();
@@ -1893,6 +1968,36 @@ mod tests {
             })),
         })
         .unwrap();
+        let proof_signal = worker.proof_invalidator();
+        let gate = live_feed.as_ref().map_or_else(
+            || Arc::new(crate::tui::paged_proof::PagedProofGate::default()),
+            |feed| Arc::clone(&feed.proof_gate),
+        );
+        let (view_tx, synthetic_view) =
+            tokio::sync::watch::channel(crate::tui::paged_live::PagedView {
+                connected: true,
+                ..Default::default()
+            });
+        let view_rx = live_feed
+            .as_ref()
+            .map_or_else(|| synthetic_view.clone(), |feed| feed.view.clone());
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_at_signal = Arc::new(std::sync::Mutex::new(None));
+        if stream_mode != 0 {
+            assert!(gate.arm(
+                &view_rx,
+                Arc::new(move |view| view.connected
+                    && (stream_mode != 2 || view.observed == Some(revision)))
+            ));
+            let signalled = signalled.clone();
+            let signal_view = view_rx.clone();
+            let observed_at_signal = observed_at_signal.clone();
+            gate.attach(Arc::new(move || {
+                *observed_at_signal.lock().unwrap() = signal_view.borrow().observed;
+                proof_signal.invalidate();
+                signalled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
         let mut host = IndexedReviewHost::with_initial_mode(worker, Some(CleanupMode::Permanent));
         let mut input = Input::new(false);
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1921,8 +2026,41 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), entered.notified())
             .await
             .unwrap();
-        assert!(host.invalidate_scope(&mut input));
-        barrier.wait();
+        if stream_mode != 0 {
+            if stream_mode == 1 {
+                crate::tui::paged_live::fence_received_event(
+                    &gate,
+                    &Ok(crate::api::StreamEvent::CommitPaged {
+                        revision: crate::index::Revision(revision.0 + 1),
+                    }),
+                );
+            } else {
+                fs::write(roots[1].join("external-change"), b"new").unwrap();
+                let scan = index
+                    .scan(&roots[1], |_| ControlFlow::Continue(()))
+                    .unwrap();
+                let commit = index.commit(&[scan]).unwrap().unwrap();
+                api.publish(&[commit]).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !signalled.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(feed) = &mut live_feed {
+                            feed.poll_stage();
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("websocket receipt must invalidate the proof");
+                assert_eq!(*observed_at_signal.lock().unwrap(), Some(revision));
+            }
+            assert!(signalled.load(std::sync::atomic::Ordering::SeqCst));
+            // The worker must stop solely from feed receipt, before UI invalidation.
+            barrier.wait();
+        } else {
+            assert!(host.invalidate_scope(&mut input));
+            barrier.wait();
+        }
+        drop(view_tx);
         if after_first_root {
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
@@ -1974,6 +2112,7 @@ mod tests {
         for session in recorded {
             assert!(client.selection_close(&session).await.is_err());
         }
+        drop(live_feed);
         server.abort();
     }
 

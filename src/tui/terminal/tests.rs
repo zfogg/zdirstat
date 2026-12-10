@@ -2209,6 +2209,11 @@ mod paged_host_races {
         indexed_root_review_case(5).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prior_type_marks_join_cross_root_review() {
+        indexed_root_review_case(6).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2329,7 +2334,7 @@ mod paged_host_races {
             if injection != 5 {
                 trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
             }
-            if injection == 3 || injection == 5 {
+            if injection == 3 || injection == 5 || injection == 6 {
                 trusted.push(crate::cleanup::NativeCleanupRoot::capture(&b).unwrap());
             }
         }
@@ -2386,6 +2391,17 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        if injection == 6 {
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.types_ready);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.types_marked == 1 && state.type_mark_revisions == vec![state.revision]
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        }
         events
             .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
             .unwrap();
@@ -2398,6 +2414,9 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
+        if injection == 6 {
+            wait(&|state| state.types_ready);
+        }
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
@@ -2472,12 +2491,25 @@ mod paged_host_races {
         }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
+        if injection == 6 {
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+        }
         events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.types_ready);
+        wait(&|state| {
+            state.types_ready && (injection != 6 || state.input_context.as_deref() == Some("Types"))
+        });
         events
             .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.types_marked == 1);
+        wait(&|state| {
+            state.types_marked == 1
+                && if injection == 6 {
+                    state.type_mark_revisions.len() == 2
+                        && state.type_mark_revisions.contains(&state.revision)
+                } else {
+                    state.type_mark_revisions == vec![state.revision]
+                }
+        });
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
@@ -2545,7 +2577,7 @@ mod paged_host_races {
                 .unwrap();
             return;
         }
-        if injection >= 3 {
+        if injection == 3 || injection == 4 {
             wait(&|state| {
                 state.review_targets == Some(2)
                     && state.review_docker == Some(0)
@@ -2602,6 +2634,77 @@ mod paged_host_races {
                     .unwrap();
                 assert!(marked.exists() && b.join("other").exists());
             }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            let closed = wait(&|state| !state.review_open || state.review_closed);
+            if closed.review_open {
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                wait(&|state| !state.review_open);
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.search_open);
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            shutdown.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if injection == 6 {
+            wait(&|state| {
+                state.review_targets == Some(2)
+                    && state.review_docker == Some(0)
+                    && state.review_state.is_some_and(|view| view.0 && !view.2)
+                    && state.review_reasons.iter().any(|reason| {
+                        reason.contains("Marked file type") && reason.contains("Selected path")
+                    })
+            });
+            events
+                .send(key(KeyCode::Char('p'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state
+                    .review_state
+                    .is_some_and(|view| view.0 && view.1 == CleanupMode::Permanent && !view.2)
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|view| view.3));
+            events
+                .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|view| view.4));
+            events
+                .send(Event::Paste("DELETE PERMANENTLY".into()))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_results_ready);
+            assert!(!marked.exists() && !b.join("other").exists());
+            let read = db.read().unwrap();
+            assert!(read.by_path(&a, &marked).unwrap().is_none());
+            assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+            drop(read);
+            assert!(refresh.refreshed.lock().unwrap().contains(&a));
+            assert!(refresh.refreshed.lock().unwrap().contains(&b));
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             let closed = wait(&|state| !state.review_open || state.review_closed);
             if closed.review_open {
@@ -4475,6 +4578,7 @@ mod paged_host_races {
                 host,
                 scope,
                 multi_fence: None,
+                type_proof: None,
                 input: Input::new(false),
                 help: ShortcutHelp::default(),
             };
@@ -4567,6 +4671,7 @@ mod paged_host_races {
             indexed_review: Some(IndexedModal {
                 host,
                 scope,
+                type_proof: None,
                 multi_fence: Some(fence),
                 input: Input::new(false),
                 help: ShortcutHelp::default(),
