@@ -152,6 +152,8 @@ pub struct MixedReviewWorker {
     jobs: mpsc::Sender<IndexedReviewEvent>,
     replies: mpsc::Receiver<MixedWorkerReply>,
     cancel: watch::Sender<bool>,
+    #[cfg(test)]
+    phase: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// A one-way signal that can be held by a proof feed independently of the UI.
@@ -172,6 +174,10 @@ impl MixedReviewWorker {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         let (cancel, cancelled) = watch::channel(false);
+        #[cfg(test)]
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        #[cfg(test)]
+        let worker_phase = phase.clone();
         thread::Builder::new()
             .name("zdirstat-union-review".into())
             .spawn(move || {
@@ -188,12 +194,21 @@ impl MixedReviewWorker {
                         return;
                     }
                 };
-                runtime.block_on(run_union(config, requests, send, cancelled));
+                runtime.block_on(run_union(
+                    config,
+                    requests,
+                    send,
+                    cancelled,
+                    #[cfg(test)]
+                    worker_phase,
+                ));
             })?;
         Ok(Self {
             jobs,
             replies,
             cancel,
+            #[cfg(test)]
+            phase,
         })
     }
     /// A nonempty filesystem union is required. Docker-only selections use the
@@ -270,6 +285,8 @@ impl MixedReviewWorker {
             jobs,
             replies,
             cancel,
+            #[cfg(test)]
+            phase: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
 
@@ -299,6 +316,8 @@ impl MixedReviewWorker {
             jobs,
             replies,
             cancel,
+            #[cfg(test)]
+            phase: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
     }
     pub fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
@@ -321,6 +340,18 @@ impl MixedReviewWorker {
     pub fn invalidate(&self) {
         let _ = self.cancel.send(true);
         let _ = self.jobs.send(IndexedReviewEvent::Redraw);
+    }
+    #[cfg(test)]
+    pub(crate) fn test_phase(&self) -> &'static str {
+        match self.phase.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => "normalizing scopes",
+            2 => "freezing Docker marks",
+            3 => "staging selection",
+            4 => "loading evidence",
+            5 => "estimating reclaim",
+            6 => "ready",
+            _ => "starting",
+        }
     }
 }
 impl Drop for MixedReviewWorker {
@@ -994,6 +1025,7 @@ async fn run_union(
     requests: mpsc::Receiver<IndexedReviewEvent>,
     replies: mpsc::Sender<MixedWorkerReply>,
     mut cancelled: watch::Receiver<bool>,
+    #[cfg(test)] phase: std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) {
     let UnstagedUnionWorkerConfig {
         directory,
@@ -1026,6 +1058,8 @@ async fn run_union(
                 .iter()
                 .any(|root| root.matches_indexed(&scope.root))
         });
+    #[cfg(test)]
+    phase.store(1, std::sync::atomic::Ordering::Relaxed);
     let normalized =
         match normalize_indexed_scopes(&directory, &client, scopes, &mut cancelled).await {
             Ok(scopes) => scopes,
@@ -1042,6 +1076,8 @@ async fn run_union(
                 return;
             }
         };
+    #[cfg(test)]
+    phase.store(2, std::sync::atomic::Ordering::Relaxed);
     let docker = match docker {
         MixedDockerInput::Frozen(docker)
             if docker.is_frozen() && docker.len() == expected_docker =>
@@ -1089,6 +1125,8 @@ async fn run_union(
             None
         };
         let (dummy, stage_replies) = mpsc::channel();
+        #[cfg(test)]
+        phase.store(3, std::sync::atomic::Ordering::Relaxed);
         let staged = stage(
             UnstagedMixedWorkerConfig {
                 directory: directory.clone(),
@@ -1149,6 +1187,8 @@ async fn run_union(
         if let Some(probe) = &test_stage_probe {
             probe();
         }
+        #[cfg(test)]
+        phase.store(4, std::sync::atomic::Ordering::Relaxed);
         let evidence = if *cancelled.borrow() {
             None
         } else {
@@ -1203,6 +1243,8 @@ async fn run_union(
     };
     let check = cancelled.clone();
     let is_cancelled = || *check.borrow();
+    #[cfg(test)]
+    phase.store(5, std::sync::atomic::Ordering::Relaxed);
     let estimate = plan
         .as_ref()
         .unwrap()
@@ -1226,6 +1268,8 @@ async fn run_union(
     };
     let revision = plan.as_ref().unwrap().revision();
     let review_id = widget.review_id();
+    #[cfg(test)]
+    phase.store(6, std::sync::atomic::Ordering::Relaxed);
     if replies
         .send(MixedWorkerReply::Ready(Box::new(widget)))
         .is_err()
