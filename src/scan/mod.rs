@@ -1,11 +1,21 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "the bounded worker pipeline is used on non-Windows hosts"
+    )
+)]
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
+mod ntfs_bulk;
+#[cfg(windows)]
+mod ntfs_extents;
 pub mod ntfs_index;
 mod ntfs_pipeline;
 #[allow(

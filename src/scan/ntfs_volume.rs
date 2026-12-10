@@ -14,6 +14,7 @@ pub struct AlignedReader<R> {
     inner: R,
     position: u64,
     alignment: usize,
+    buffer: Vec<u8>,
 }
 
 impl<R: Read + Seek> AlignedReader<R> {
@@ -29,6 +30,7 @@ impl<R: Read + Seek> AlignedReader<R> {
             inner,
             position,
             alignment,
+            buffer: Vec::new(),
         })
     }
 }
@@ -47,7 +49,7 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
         if output.is_empty() {
             return Ok(0);
         }
-        let requested = output.len().min(1024 * 1024);
+        let requested = output.len().min(4 * 1024 * 1024);
         let mask = (self.alignment - 1) as u64;
         let start = self.position & !mask;
         let skip = (self.position - start) as usize;
@@ -56,11 +58,11 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
             .and_then(|n| n.checked_add(self.alignment - 1))
             .map(|n| n & !(self.alignment - 1))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device read too large"))?;
-        let mut buffer = vec![0; needed];
+        self.buffer.resize(needed, 0);
         self.inner.seek(SeekFrom::Start(start))?;
         let mut count = 0;
-        while count <= skip && count < buffer.len() {
-            match self.inner.read(&mut buffer[count..]) {
+        while count <= skip && count < self.buffer.len() {
+            match self.inner.read(&mut self.buffer[count..]) {
                 Ok(0) => break,
                 Ok(read) => count += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -68,7 +70,7 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
             }
         }
         let copied = count.saturating_sub(skip).min(requested);
-        output[..copied].copy_from_slice(&buffer[skip..skip + copied]);
+        output[..copied].copy_from_slice(&self.buffer[skip..skip + copied]);
         self.position = self.position.checked_add(copied as u64).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "device position overflow")
         })?;

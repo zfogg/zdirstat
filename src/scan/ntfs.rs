@@ -133,8 +133,11 @@ impl MftInspector {
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
             .map_err(io::Error::other)?
             .resolve_extensions(true);
+        // Scoped record lookups seek between unrelated MFT records. A large
+        // sequential buffer amplifies each random read across the volume.
+        const RANDOM_READ_BUFFER: usize = 16 * 1024;
         let reader = std::io::BufReader::with_capacity(
-            1024 * 1024,
+            RANDOM_READ_BUFFER,
             mft.byte_reader().map_err(io::Error::other)?,
         );
         Ok(Self {
@@ -142,7 +145,7 @@ impl MftInspector {
             raw_reader: mft
                 .byte_reader()
                 .ok()
-                .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader)),
+                .map(|reader| std::io::BufReader::with_capacity(RANDOM_READ_BUFFER, reader)),
             raw_record: vec![0; mft.file_record_size()],
             cluster_size: mft.cluster_size(),
         })
