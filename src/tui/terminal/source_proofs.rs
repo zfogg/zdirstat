@@ -110,12 +110,26 @@ struct SourceProof {
     evidence: HashMap<PathBuf, (Revision, Entry)>,
     quarantined: HashSet<PathBuf>,
     ready: Option<VerifiedMarkScope>,
+    ready_epochs: Option<(u64, u64)>,
 }
 
 struct SourceProofs {
     target: Revision,
     deadline: Instant,
     sources: Vec<SourceProof>,
+}
+
+fn ready_view_continues(
+    epochs: Option<(u64, u64)>,
+    view: &crate::tui::paged_live::PagedView,
+) -> bool {
+    epochs == Some((view.connection_epoch, view.transition_epoch))
+        && view.connection_epoch != u64::MAX
+        && view.connected
+        && !view.refreshing
+        && view.problem.is_none()
+        && view.transition_revision.is_none()
+        && view.identity_changes.is_empty()
 }
 
 impl SourceProofs {
@@ -174,6 +188,7 @@ impl SourceProofs {
                 evidence: input.evidence,
                 quarantined: input.quarantined,
                 ready: None,
+                ready_epochs: None,
             });
         }
         Ok(Self {
@@ -204,9 +219,20 @@ impl SourceProofs {
                 return Err(ReturnError::Missing);
             }
             if source.ready.is_some() {
+                if !ready_view_continues(source.ready_epochs, &view)
+                    || !source.feed.interest_ready(&view)
+                {
+                    return Err(ReturnError::UnresolvedMarks);
+                }
                 continue;
             }
-            if view.observed != Some(self.target) || !source.feed.interest_ready(&view) {
+            if view.observed != Some(self.target)
+                || !view.connected
+                || view.refreshing
+                || view.problem.is_some()
+                || view.connection_epoch == u64::MAX
+                || !source.feed.interest_ready(&view)
+            {
                 continue;
             }
             source.ready = Some(source.saved.verify_marks_at(
@@ -217,6 +243,7 @@ impl SourceProofs {
                 &source.evidence,
                 &source.quarantined,
             )?);
+            source.ready_epochs = Some((view.connection_epoch, view.transition_epoch));
         }
         if self.sources.iter().any(|source| source.ready.is_none()) {
             return Ok(None);
@@ -247,6 +274,245 @@ pub(super) struct ProofWorker {
     fence: ProofFence,
     cancel: Arc<AtomicBool>,
     reply: Receiver<Result<Vec<IndexedScopeMarks>, String>>,
+}
+
+type SourceGates = Vec<Arc<crate::tui::paged_proof::PagedProofGate>>;
+type SourceLeaseReply = Result<(Vec<IndexedScopeMarks>, SourceGates), String>;
+/// Retains all source feeds after staging. The host must keep this lease until
+/// the summary worker has stopped and all opened sessions have been closed.
+pub(super) struct SourceProofLease {
+    fence: ProofFence,
+    cancel: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    reply: Receiver<SourceLeaseReply>,
+    gates: Option<SourceGates>,
+    invalidator: Arc<std::sync::Mutex<Option<crate::tui::paged_proof::Callback>>>,
+}
+
+impl SourceProofLease {
+    pub fn start(
+        client: Client,
+        inputs: ProofInputs,
+        fence: ProofFence,
+        admission: &ProofAdmission,
+        directory: PathBuf,
+        interval: Duration,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let lease = admission.acquire()?;
+        let (send, reply) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
+        let invalidator: Arc<std::sync::Mutex<Option<crate::tui::paged_proof::Callback>>> =
+            Arc::default();
+        let stopped = cancel.clone();
+        let running = alive.clone();
+        let callback = invalidator.clone();
+        let target = fence.revision;
+        thread::Builder::new()
+            .name("zdirstat-source-lease".into())
+            .spawn(move || {
+                let _lease = lease;
+                let run = || -> Result<(), String> {
+                    let mut proofs = SourceProofs::start(
+                        &client,
+                        inputs.values,
+                        target,
+                        interval,
+                        timeout,
+                        &stopped,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let scopes = loop {
+                        if stopped.load(Ordering::Acquire) {
+                            return Err("source proof cancelled".into());
+                        }
+                        let views: Vec<_> = proofs
+                            .sources
+                            .iter()
+                            .map(|source| source.feed.view.borrow().clone())
+                            .collect();
+                        match proofs
+                            .poll()
+                            .map_err(|e| format!("source proof unavailable: {e:?}"))?
+                        {
+                            Some(scopes) => {
+                                let mut gates: Vec<Arc<crate::tui::paged_proof::PagedProofGate>> =
+                                    Vec::new();
+                                for (source, before) in proofs.sources.iter().zip(&views) {
+                                    let (interest, token_fence) = source
+                                        .feed
+                                        .proof_interest()
+                                        .ok_or("source interest unavailable")?;
+                                    let epoch = before.connection_epoch;
+                                    let transition = before.transition_epoch;
+                                    let root = source.saved.frame.snapshot.root().clone();
+                                    let expected = interest.clone();
+                                    let gate = Arc::clone(&source.feed.proof_gate);
+                                    let predicate = Arc::new(
+                                        move |view: &crate::tui::paged_live::PagedView| {
+                                            view.connected
+                                                && !view.refreshing
+                                                && view.problem.is_none()
+                                                && view.connection_epoch == epoch
+                                                && epoch != u64::MAX
+                                                && view.transition_epoch == transition
+                                                && view.transition_revision.is_none()
+                                                && view.identity_changes.is_empty()
+                                                && view.observed == Some(target)
+                                                && view.interest_ready == Some(expected.token)
+                                                && token_fence.current(expected.token)
+                                                && view.frame.as_ref().is_some_and(|frame| {
+                                                    frame.page.watermark == target
+                                                        && frame.request == expected.page
+                                                        && frame.snapshot.root().path == root.path
+                                                        && frame.snapshot.root().object
+                                                            == root.object
+                                                        && frame.snapshot.root().created_at
+                                                            == root.created_at
+                                                })
+                                                && (target == expected.displayed
+                                                    || view.interest_evidence.as_ref().is_some_and(
+                                                        |(revision, _)| *revision == target,
+                                                    ))
+                                        },
+                                    );
+                                    if !gate.arm(&source.feed.view, predicate) {
+                                        for gate in &gates {
+                                            gate.invalidate();
+                                        }
+                                        return Err("source proof changed while arming".into());
+                                    }
+                                    let stop = stopped.clone();
+                                    let notify = callback.clone();
+                                    gate.attach(Arc::new(move || {
+                                        if !stop.swap(true, Ordering::AcqRel) {
+                                            let notify = notify
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .clone();
+                                            if let Some(notify) = notify {
+                                                notify();
+                                            }
+                                        }
+                                    }));
+                                    gates.push(gate);
+                                }
+                                break (scopes, gates);
+                            }
+                            None => thread::sleep(Duration::from_millis(10)),
+                        }
+                    };
+                    let (verified, gates) = scopes;
+                    let staged = stage_scopes(verified, &directory, &stopped)?;
+                    if stopped.load(Ordering::Acquire) || !gates.iter().all(|gate| gate.valid()) {
+                        return Err("source proof changed before staging".into());
+                    }
+                    running.store(true, Ordering::Release);
+                    send.send(Ok((staged, gates.clone())))
+                        .map_err(|_| "source proof consumer closed".to_string())?;
+                    while !stopped.load(Ordering::Acquire) {
+                        for source in &mut proofs.sources {
+                            source.feed.poll_stage();
+                        }
+                        if !gates.iter().all(|gate| gate.valid()) {
+                            return Err("source proof changed after staging".into());
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(())
+                };
+                if let Err(error) = run() {
+                    running.store(false, Ordering::Release);
+                    let _ = send.send(Err(error));
+                }
+                running.store(false, Ordering::Release);
+            })?;
+        Ok(Self {
+            fence,
+            cancel,
+            alive,
+            reply,
+            gates: None,
+            invalidator,
+        })
+    }
+
+    pub fn poll(
+        &mut self,
+        current: &ProofFence,
+        applied: Revision,
+        received: Revision,
+    ) -> io::Result<Option<Vec<IndexedScopeMarks>>> {
+        if current != &self.fence
+            || applied != self.fence.revision
+            || received != self.fence.revision
+        {
+            self.cancel();
+            return Err(io::Error::other("cleanup selection or revision changed"));
+        }
+        match self.reply.try_recv() {
+            Ok(Ok((scopes, gates))) => {
+                self.gates = Some(gates);
+                if !self.valid() {
+                    return Err(io::Error::other("source proof changed before handoff"));
+                }
+                Ok(Some(scopes))
+            }
+            Ok(Err(error)) => Err(io::Error::other(error)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("source proof stopped")),
+        }
+    }
+
+    pub fn attach_invalidator(&self, callback: crate::tui::paged_proof::Callback) -> bool {
+        {
+            let mut slot = self
+                .invalidator
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot.is_some() {
+                drop(slot);
+                self.cancel();
+                callback();
+                return false;
+            }
+            *slot = Some(callback.clone());
+        }
+        let valid = self.valid();
+        if !valid {
+            callback();
+        }
+        valid
+    }
+
+    pub fn valid(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && !self.cancel.load(Ordering::Acquire)
+            && self
+                .gates
+                .as_ref()
+                .is_some_and(|gates| gates.iter().all(|gate| gate.valid()))
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancel.swap(true, Ordering::AcqRel) {
+            let callback = self
+                .invalidator
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+}
+
+impl Drop for SourceProofLease {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Admission remains occupied until all child feeds have stopped, even after
@@ -446,6 +712,179 @@ impl Drop for ProofWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_source_cannot_survive_a_coalesced_reconnect() {
+        let mut view = crate::tui::paged_live::PagedView {
+            connected: true,
+            connection_epoch: 3,
+            transition_epoch: 7,
+            ..Default::default()
+        };
+        assert!(ready_view_continues(Some((3, 7)), &view));
+        view.connection_epoch = 4;
+        assert!(!ready_view_continues(Some((3, 7)), &view));
+        view.connection_epoch = u64::MAX;
+        assert!(!ready_view_continues(Some((u64::MAX, 7)), &view));
+        view.connection_epoch = 3;
+        view.transition_epoch = 8;
+        assert!(!ready_view_continues(Some((3, 7)), &view));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_lease_retains_two_feeds_and_invalidates_on_commit() {
+        use crate::{
+            api::{Api, DirectoryRequest, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+            tui::{MapState, PagedHistory, paged_live},
+        };
+        use std::{fs, ops::ControlFlow, path::Path, sync::atomic::AtomicUsize};
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = Vec::new();
+        for name in ["a", "b"] {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("item"), b"fixture").unwrap();
+            roots.push(fs::canonicalize(root).unwrap());
+        }
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        let mut revision = index.commit(&scans).unwrap().unwrap().revision;
+        let api = Api::new(index.clone(), Arc::new(Fresh(roots.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let mut inputs = ProofInputs::default();
+        let mut first_root = None;
+        for (position, root) in roots.iter().enumerate() {
+            let request = DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: Some(revision),
+            };
+            let frame = Arc::new(paged_live::fetch(&client, request).await.unwrap());
+            let entry = frame
+                .snapshot
+                .entries()
+                .find(|entry| entry.path == root.join("item"))
+                .unwrap()
+                .clone();
+            let mark =
+                FilesystemMark::from_indexed(frame.snapshot.root(), &entry, vec!["fixture".into()])
+                    .unwrap();
+            let mut state = MapState::new(&frame.snapshot);
+            state.select(crate::map::TileId::Entry(entry.id));
+            let saved = SavedSource::capture(
+                frame.clone(),
+                state,
+                PagedHistory::default(),
+                revision,
+                vec![entry.clone()],
+                0,
+                false,
+            );
+            inputs
+                .add(
+                    &saved,
+                    &[mark],
+                    &HashMap::from([(entry.path.clone(), (revision, entry))]),
+                    &HashSet::new(),
+                )
+                .unwrap();
+            if first_root.is_none() {
+                first_root = Some(frame.snapshot.root().clone());
+            }
+            if position == 0 {
+                fs::write(root.join("unrelated"), b"newer baseline").unwrap();
+                let scan = index.scan(root, |_| ControlFlow::Continue(())).unwrap();
+                let commit = index.commit(&[scan]).unwrap().unwrap();
+                revision = commit.revision;
+                api.publish(&[commit]).unwrap();
+            }
+        }
+        let root = first_root.unwrap();
+        let fence = ProofFence {
+            generation: 1,
+            types_generation: None,
+            revision,
+            source: root.path.clone(),
+            source_object: root.object,
+            browse: root.id,
+            browse_object: root.object,
+        };
+        let admission = ProofAdmission::default();
+        let mut lease = SourceProofLease::start(
+            client,
+            inputs,
+            fence.clone(),
+            &admission,
+            temp.path().to_owned(),
+            Duration::from_millis(16),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let scopes = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(scopes) = lease.poll(&fence, revision, revision).unwrap() {
+                    break scopes;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert!(admission.is_busy());
+        let fired = Arc::new(AtomicUsize::new(0));
+        let signal = fired.clone();
+        assert!(lease.attach_invalidator(Arc::new(move || {
+            signal.fetch_add(1, Ordering::SeqCst);
+        })));
+        fs::write(roots[1].join("new"), b"changed").unwrap();
+        let scan = index
+            .scan(&roots[1], |_| ControlFlow::Continue(()))
+            .unwrap();
+        let commit = index.commit(&[scan]).unwrap().unwrap();
+        api.publish(&[commit]).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fired.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!lease.valid());
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admission.is_busy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
 
     fn fence() -> ProofFence {
         ProofFence {
