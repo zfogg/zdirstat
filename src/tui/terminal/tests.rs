@@ -8947,21 +8947,64 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     wait(&|state| state.active.as_ref() == Some(&root.join("fresh")));
     events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
     wait(&|state| state.preview_tree_marks == 1);
+    let mut disk_preview = crate::tui::preview_index::PreviewIndex::new(root.clone()).unwrap();
+    let root_observation = crate::scan::observe_file(&root).unwrap().0;
+    let fresh_observation = crate::scan::observe_file(&root.join("fresh")).unwrap().0;
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&root_observation))
+        .unwrap();
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&fresh_observation))
+        .unwrap();
+    disk_preview.flush().unwrap();
+    preview.snapshot = None;
+    preview.paged_ready = Some(crate::tui::local_scan::PagedLocalReady {
+        database: disk_preview.database(),
+        root: root.clone(),
+        revision: disk_preview.revision(),
+        preview: Some(disk_preview.owner()),
+    });
+    updates.send_replace(preview.clone());
+    let state = wait(&|state| {
+        state.local_preview
+            && !state.page_loading
+            && state.revision == Some(disk_preview.revision())
+            && state.snapshot_children.contains("fresh")
+    });
+    assert_eq!(state.marks, 1);
+    assert_eq!(state.quarantined, 1);
+    assert!(disk_preview.owner().installed());
+    fs::write(root.join("later"), b"new").unwrap();
+    let later_observation = crate::scan::observe_file(&root.join("later")).unwrap().0;
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&later_observation))
+        .unwrap();
+    disk_preview.flush().unwrap();
+    wait(&|state| state.local_preview && state.snapshot_children.contains("later"));
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    let state = wait(&|state| state.processed_inputs >= 3);
+    assert!(!state.review_open);
+    assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
     preview.active = false;
     preview.paged_ready = Some(crate::tui::local_scan::PagedLocalReady {
         database,
         root: root.clone(),
         revision,
+        preview: None,
     });
     updates.send_replace(preview);
-    let state = wait(&|state| state.revision == Some(revision) && !state.page_loading);
+    let state = wait(&|state| {
+        !state.local_preview && state.revision == Some(revision) && !state.page_loading
+    });
     assert_eq!(state.marks, 1);
     assert_eq!(state.quarantined, 1);
     assert_eq!(state.preview_tree_marks, 0);
     events
         .send(key(KeyCode::Delete, KeyModifiers::NONE))
         .unwrap();
-    let state = wait(&|state| state.processed_inputs >= 3);
+    let state = wait(&|state| state.processed_inputs >= 4);
     assert!(!state.review_open);
     assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
     events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();

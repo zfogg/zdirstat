@@ -45,7 +45,14 @@ pub struct LocalDirectory {
 
 impl LocalIndex {
     pub fn open(database: &Path) -> Result<Self, index::Error> {
-        let index = Index::open_existing_pinned(database)?;
+        Self::open_with_owner(database, None)
+    }
+
+    pub(crate) fn open_with_owner(
+        database: &Path,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, index::Error> {
+        let index = Index::open_existing_pinned_with_owner(database, owner)?;
         let api = Api::new(index.clone(), Arc::new(ReadOnly))?;
         let mut cursor = api.published_revision();
         let worker_index = index.clone();

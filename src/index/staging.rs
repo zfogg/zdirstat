@@ -66,6 +66,9 @@ impl DiskTree {
     }
 
     pub(crate) fn owns_path(&self, path: &Path) -> bool {
+        if crate::scan::internal_paths::contains(path) {
+            return true;
+        }
         if !path
             .file_name()
             .is_some_and(|name| self.internal_names.iter().any(|internal| internal == name))

@@ -111,6 +111,8 @@ struct Workspace {
     local_after_scan: bool,
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
+    // The temporary database must outlive both its feed and any retiring feed.
+    local_preview: Option<Arc<super::preview_index::PreviewDirectory>>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -593,6 +595,7 @@ type TestMultiHandoff = (
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
     local_enabled: bool,
+    local_preview: bool,
     processed_inputs: u64,
     source_root_count: usize,
     retired_paged_busy: bool,
@@ -4879,15 +4882,28 @@ where
             if closed {
                 workspace.local_scan.take();
             }
-            if let Some(ready) = paged_ready {
-                let local = crate::api::LocalIndex::open(&ready.database)?;
+            if let Some(ready) = paged_ready
+                && ready.preview.as_ref().is_none_or(|preview| {
+                    workspace
+                        .local_preview
+                        .as_ref()
+                        .is_none_or(|current| !Arc::ptr_eq(current, preview))
+                })
+            {
+                let owner = ready
+                    .preview
+                    .clone()
+                    .map(|owner| owner as Arc<dyn Send + Sync>);
+                let local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
                 let mut initial = local.resolve_directory(&ready.root)?;
-                if initial.revision != ready.revision {
+                if initial.revision < ready.revision
+                    || (ready.preview.is_none() && initial.revision != ready.revision)
+                {
                     return Err(
                         "local index changed while opening the refreshed scan; retry".into(),
                     );
                 }
-                initial.require_exact_revision = true;
+                initial.require_exact_revision = ready.preview.is_none();
                 let client = local.client();
                 let request = crate::api::DirectoryRequest {
                     root: initial.source.path.clone(),
@@ -4903,8 +4919,10 @@ where
                     Some(initial.source.path.clone()),
                     interval,
                 )?;
-                workspace.local_scan.take();
-                workspace.local_after_scan = false;
+                if ready.preview.is_none() {
+                    workspace.local_scan.take();
+                    workspace.local_after_scan = false;
+                }
                 workspace.local = false;
                 if let Some(map) = &mut app {
                     let preview_marks = map.tree.take_selection();
@@ -4918,19 +4936,80 @@ where
                         review.invalidate_scope();
                     }
                     map.invalidate_types_history();
+                    map.remote_tree = None;
                 }
+                workspace.type_marks.quarantine_all()?;
+                workspace.page_transition = None;
+                workspace.page_seek = None;
+                workspace.refresh_probe = None;
+                workspace.refresh_page = None;
+                workspace.refresh_blocked = None;
+                workspace.search_seek = None;
+                cancel_source_jump(workspace);
+                if let Some(search) = &mut workspace.search {
+                    search.suspend_index();
+                }
+                workspace.search_source = None;
+                workspace.search_revision = None;
+                workspace.tree_requests.clear();
+                workspace.tree_page = None;
+                workspace.tree_rebuild_after = None;
+                if let Some(search) = workspace.tree_search.take() {
+                    search.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(capture) = workspace.indexed_capture.take()
+                    && let Some(worker) = &mut workspace.type_worker
+                {
+                    worker.cancel_indexed_capture(capture.generation);
+                }
+                if let Some(capture) = workspace.multi_capture.take()
+                    && let Some(generation) = capture.types_generation
+                    && let Some(worker) = &mut workspace.type_worker
+                {
+                    worker.cancel_indexed_capture(generation);
+                }
+                workspace.type_worker = None;
+                workspace.type_pending = None;
+                workspace.type_cursors = None;
+                workspace.type_failed = None;
+                workspace.type_retry = None;
+                workspace.remote_candidates = None;
+                workspace.candidates = None;
+                workspace.candidates_open = false;
+                if let Some(modal) = &mut workspace.indexed_review {
+                    modal.host.invalidate_scope(&mut modal.input);
+                }
+                workspace.summary_job = None;
+                workspace.saved_sources = saved_sources::SavedSources::default();
+                workspace.history_changes.clear();
+                workspace.invalidated_page_ids.clear();
+                workspace.invalidated_group_selection = None;
+                workspace.gap_barrier = None;
+                workspace.degraded_source = None;
+                workspace.degraded_generation = None;
+                workspace.source_roots.clear();
+                workspace.source_roots_job = None;
+                workspace.source_roots_requested = false;
+                live_state = LiveView::default();
                 workspace.mark_evidence.clear();
                 workspace.quarantined_marks.clear();
                 workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
                 workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
                 workspace.flags_changed = true;
+                workspace.paged.take();
+                workspace.displayed_page = None;
+                workspace.paged_view = PagedView::default();
+                workspace.page_history = super::PagedHistory::default();
                 workspace.client = Some(client);
                 workspace.local_index = Some(local);
+                workspace.local_preview = ready.preview.clone();
                 workspace.initial_local_directory = Some(initial);
                 workspace.page_loading = true;
                 workspace.pending_page = Some(request);
                 workspace.paged = Some(paged);
-                local_scan_state = None;
+                if ready.preview.is_none() {
+                    local_scan_state = None;
+                }
                 dirty = true;
             }
             if local_scan_state.as_ref().is_some_and(|state| {
@@ -5061,6 +5140,9 @@ where
                     map.revision = Some(frame.page.watermark);
                     map.input.set_workspace_available(true, true);
                     workspace.initial_local_directory = None;
+                    if let Some(preview) = &workspace.local_preview {
+                        preview.acknowledge();
+                    }
                 }
                 finish_initial_preview(workspace, &mut app, &mut live_state, &next);
                 if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)?
@@ -5086,6 +5168,7 @@ where
         {
             let observation = LoopObservation {
                 local_enabled: workspace.local,
+                local_preview: workspace.local_preview.is_some(),
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
                 retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {
