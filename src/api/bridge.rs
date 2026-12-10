@@ -402,7 +402,7 @@ where
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local bridge writer timed out"))?
     }
-    let result = async {
+    async {
         send(&mut writer, 0, Response::Hello { instance: instance.clone() }).await?;
         // A server may connect after a scan has already started. Deliver the
         // current state immediately instead of waiting for another update.
@@ -506,8 +506,7 @@ where
                 }
             }
         }
-    }.await;
-    result
+    }.await
 }
 
 #[cfg(test)]
