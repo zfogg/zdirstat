@@ -23,6 +23,46 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NON_NTFS_TEST_DIR on a non-NTFS filesystem"]
+fn progressive_stream_resets_when_non_ntfs_falls_back_to_walk() {
+    use std::time::{Duration, Instant};
+    use zdirstat::scan::progressive::{LoadingEvent, LoadingScan};
+
+    let parent = std::env::var_os("ZDIRSTAT_NON_NTFS_TEST_DIR").unwrap();
+    let dir = tempfile::tempdir_in(parent).unwrap();
+    std::fs::write(dir.path().join("file"), b"hello").unwrap();
+    let scan = LoadingScan::start(dir.path().to_owned(), true, 2);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut reset = false;
+    let mut observed = false;
+    loop {
+        match scan.try_recv() {
+            Ok(LoadingEvent::Reset { generation: 1 }) => reset = true,
+            Ok(LoadingEvent::Records { .. }) => panic!("non-NTFS volume entered MFT scanning"),
+            Ok(LoadingEvent::Observation {
+                generation: 1,
+                observation,
+            }) if observation.path.ends_with("file") => observed = true,
+            Ok(LoadingEvent::Finished {
+                generation: 1,
+                result,
+            }) => {
+                result.unwrap();
+                break;
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("scan stream ended early: {error}"),
+        }
+    }
+    assert!(reset && observed);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires Administrator access to a writable NTFS volume"]
