@@ -534,6 +534,10 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
     )
     .unwrap();
     std::fs::create_dir(&mount).unwrap();
+    let _scratch = ScratchMount {
+        directory: Some(directory),
+        mount: mount.clone(),
+    };
     assert!(
         std::process::Command::new("mount")
             .args(["-t", "ntfs-3g", "-o", "loop"])
@@ -543,10 +547,6 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
             .unwrap()
             .success()
     );
-    let _scratch = ScratchMount {
-        directory: Some(directory),
-        mount: mount.clone(),
-    };
     let temp = tempfile::tempdir_in(mount).unwrap();
     let path = temp.path().join("previous.txt");
     let mut file = std::fs::File::create(&path).unwrap();
