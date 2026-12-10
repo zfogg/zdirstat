@@ -19,6 +19,9 @@ pub mod paged_projection;
 mod paged_proof;
 pub mod paged_refresh;
 pub mod panels;
+#[path = "../tui-widgets/popup_box.rs"]
+mod popup_box;
+mod protected_paths;
 mod renderer;
 mod search;
 mod selection;
@@ -77,6 +80,7 @@ pub enum Outcome {
     Redraw,
     Quit,
     Config,
+    ConfigDeleteFile,
     Search,
     Candidates,
     Flag,
@@ -112,6 +116,8 @@ pub struct Options {
     /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
     pub mouse: bool,
+    /// Prevent filesystem cleanup from this interactive session.
+    pub read_only: bool,
 }
 
 impl Default for Options {
@@ -122,6 +128,7 @@ impl Default for Options {
             glyphs: Glyphs::Utf8,
             theme: Theme::default(),
             mouse: true,
+            read_only: false,
         }
     }
 }

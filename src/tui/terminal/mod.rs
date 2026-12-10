@@ -97,6 +97,9 @@ struct TestUiPause {
 
 #[derive(Default)]
 struct Workspace {
+    popup: Option<super::popup_box::PopupBox>,
+    pending_review: Option<Option<CleanupMode>>,
+    pending_config_delete: bool,
     client: Option<Client>,
     feed: Option<LiveFeed>,
     paged: Option<PagedFeed>,
@@ -978,6 +981,50 @@ impl Workspace {
         Ok(())
     }
     fn open_review<R: FrameSource>(
+        &mut self,
+        app: Option<&mut MapApp<'_, R>>,
+        vim: bool,
+        mode: Option<CleanupMode>,
+        read_only: bool,
+    ) -> Result<(), FrameError> {
+        if read_only {
+            self.popup = Some(super::popup_box::PopupBox {
+                title: "Deletion disabled",
+                message: "Cannot delete files or directories while --read-only is enabled.\n\nPress Esc or Enter to close.",
+                warning: false,
+            });
+            return Ok(());
+        }
+        let protected_mark = self
+            .selection
+            .filesystem()
+            .iter()
+            .any(|mark| super::protected_paths::protected(mark.path()));
+        let protected_focus = app
+            .as_ref()
+            .and_then(|map| map.active_entry())
+            .is_some_and(|entry| super::protected_paths::protected(&entry.path));
+        // A type selection can span the entire source, including entries not loaded in a page.
+        let protected_type_scope = self.type_marks.has_protected_scope()
+            || app.as_ref().is_some_and(|map| {
+                map.types
+                    .as_ref()
+                    .is_some_and(|types| types.marked_keys().next().is_some())
+                    && super::protected_paths::protected(&map.snapshot.root().path)
+            });
+        if protected_mark || (mode.is_some() && protected_focus) || protected_type_scope {
+            self.popup = Some(super::popup_box::PopupBox {
+                title: "System or package files",
+                message: "This selection may contain operating system or package-managed files. Deleting them can damage your system.\n\nEnter: open confirmation (no deletion yet)    Esc: cancel",
+                warning: true,
+            });
+            self.pending_review = Some(mode);
+            return Ok(());
+        }
+        self.open_review_inner(app, vim, mode)
+    }
+
+    fn open_review_inner<R: FrameSource>(
         &mut self,
         app: Option<&mut MapApp<'_, R>>,
         vim: bool,
@@ -5435,7 +5482,7 @@ where
                     area = current;
                     aspect = cell_aspect(area.width, area.height);
                 }
-                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                let result = if let Some(view) = config_view.as_mut().filter(|_| config_open) {
                     view.draw(frame);
                     Ok(())
                 } else {
@@ -5518,7 +5565,11 @@ where
                     } else {
                         Ok(())
                     }
+                };
+                if let Some(popup) = workspace.as_ref().and_then(|workspace| workspace.popup.as_ref()) {
+                    popup.draw(area, frame.buffer_mut());
                 }
+                result
             })
             })?;
             if let Some(map) = &app {
@@ -5601,6 +5652,31 @@ where
                 area
             };
         }
+        if let Some(workspace) = &mut workspace
+            && workspace.popup.is_some()
+        {
+            if let Event::Key(key) = event {
+                use crossterm::event::{KeyCode, KeyEventKind};
+                if key.kind != KeyEventKind::Release
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                {
+                    workspace.popup = None;
+                    let pending = workspace.pending_review.take();
+                    if key.code == KeyCode::Enter {
+                        if let Some(mode) = pending {
+                            workspace.open_review_inner(app.as_mut(), vim, mode)?;
+                        } else if workspace.pending_config_delete
+                            && let Some(view) = &mut config_view
+                        {
+                            view.begin_file_delete();
+                        }
+                    }
+                    workspace.pending_config_delete = false;
+                    dirty = true;
+                }
+            }
+            continue;
+        }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
             match metrics::input(pane, kind, || view.event(event)) {
                 Outcome::Quit => {
@@ -5611,6 +5687,30 @@ where
                     dirty = true;
                 }
                 Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
+                Outcome::ConfigDeleteFile => {
+                    if let Some(workspace) = &mut workspace {
+                        if options.read_only {
+                            workspace.popup = Some(super::popup_box::PopupBox {
+                                title: "Deletion disabled",
+                                message: "Cannot delete files or directories while --read-only is enabled.\n\nPress Esc or Enter to close.",
+                                warning: false,
+                            });
+                        } else if view
+                            .delete_target()
+                            .is_some_and(super::protected_paths::protected)
+                        {
+                            workspace.popup = Some(super::popup_box::PopupBox {
+                                title: "System or package files",
+                                message: "This selection may contain operating system or package-managed files. Deleting them can damage your system.\n\nEnter: open confirmation (no deletion yet)    Esc: cancel",
+                                warning: true,
+                            });
+                            workspace.pending_config_delete = true;
+                        } else {
+                            view.begin_file_delete();
+                        }
+                        dirty = true;
+                    }
+                }
                 _ => {}
             }
             vim = view.vim();
@@ -5748,7 +5848,9 @@ where
                         map.reset_input();
                     }
                 }
-                Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                Outcome::Review => {
+                    workspace.open_review(app.as_mut(), vim, None, options.read_only)?
+                }
                 Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
                 _ => {}
             }
@@ -5770,7 +5872,9 @@ where
                         }
                     }
                     Outcome::Flag => search.flag_selected(),
-                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                    Outcome::Review => {
+                        workspace.open_review(app.as_mut(), vim, None, options.read_only)?
+                    }
                     _ => {}
                 }
             }
@@ -6021,7 +6125,10 @@ where
             Outcome::Config => {
                 if let Some((settings, scope, palette)) = &configuration {
                     config_view.get_or_insert_with(|| {
-                        ConfigView::new(settings.clone(), scope.clone(), vim, *palette)
+                        let mut view =
+                            ConfigView::new(settings.clone(), scope.clone(), vim, *palette);
+                        view.intercept_file_delete();
+                        view
                     });
                     config_open = true;
                     if let Some(app) = &mut app {
@@ -6137,7 +6244,7 @@ where
                     } else {
                         CleanupMode::Trash
                     };
-                    workspace.open_review(app.as_mut(), vim, Some(mode))?;
+                    workspace.open_review(app.as_mut(), vim, Some(mode), options.read_only)?;
                     dirty = true;
                 }
             }

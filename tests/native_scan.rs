@@ -197,6 +197,31 @@ fn reports_native_metadata_and_counts_each_path_but_charges_hard_links_once() {
     assert!(updated.observed_at.unwrap() >= refreshed.times().started_at);
 }
 
+#[test]
+fn progress_counts_discovered_and_sized_regular_files() {
+    let tree = Tree::new();
+    fs::create_dir(tree.0.join("nested")).unwrap();
+    fs::write(tree.0.join("one"), b"1").unwrap();
+    fs::write(tree.0.join("nested/two"), b"22").unwrap();
+    let mut found = 0;
+    let mut sized = 0;
+    let snapshot = NativeSnapshotProvider
+        .scan(&tree.0, None, |event| {
+            match event {
+                ScanEvent::FileFound => found += 1,
+                ScanEvent::Observed(entry) if entry.kind == EntryKind::File => {
+                    sized += 1;
+                    assert!(sized <= found);
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!((sized, found), (2, 2));
+    assert_eq!(snapshot.root().descendants.files, 2);
+}
+
 #[cfg(windows)]
 #[test]
 fn ntfs_compressed_file_reports_compressed_allocation() {
