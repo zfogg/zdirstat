@@ -154,7 +154,7 @@ fn object_id(entry: &RawMftEntry, volume: u64) -> ObjectId {
     ObjectId { volume, file }
 }
 
-fn entry_kind(entry: &RawMftEntry) -> EntryKind {
+pub(super) fn entry_kind(entry: &RawMftEntry) -> EntryKind {
     if entry.is_reparse_point && (entry.is_directory || entry.reparse_tag == Some(0xA000_000C)) {
         EntryKind::Symlink
     } else if entry.is_directory {
@@ -164,7 +164,7 @@ fn entry_kind(entry: &RawMftEntry) -> EntryKind {
     }
 }
 
-fn observation(
+pub(super) fn observation(
     path: &Path,
     entry: &RawMftEntry,
     evidence: &ntfs::MftEvidence,
@@ -231,6 +231,126 @@ fn resident_allocation(size: u64) -> Bytes {
         let _ = size;
         Bytes::Unknown
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scan context, provider and callback are independent"
+)]
+fn scan_scoped<R, F, P>(
+    index: super::ntfs_index::DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    root_object: ObjectId,
+    root_observation: Observation,
+    root_issues: Vec<io::Error>,
+    previous: Option<&Snapshot>,
+    started: SystemTime,
+    workers: usize,
+    open_verified: F,
+    on_event: &mut P,
+) -> io::Result<ScanTree>
+where
+    R: io::Read + io::Seek + Send,
+    F: Fn() -> io::Result<Volume> + Sync,
+    P: FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+{
+    use super::bounded_pipeline::Event;
+    use std::sync::atomic::AtomicBool;
+    let mut scan = Scan::new(on_event);
+    scan.add(None, root_observation, root_issues);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    let mut parents = HashMap::from([(root.to_owned(), 0usize)]);
+    let mut publication_error = None;
+    let cancelled = AtomicBool::new(false);
+    let result = super::ntfs_pipeline::run_scoped(
+        index,
+        root.to_owned(),
+        root_reference,
+        root_object.volume,
+        &cancelled,
+        workers.saturating_mul(4).max(1),
+        workers,
+        open_verified,
+        |event| {
+            match event {
+                Event::Discovered => scan.emit(ScanEvent::FileFound),
+                Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
+                Event::Processed(observation) => {
+                    let parent = observation
+                        .path
+                        .parent()
+                        .and_then(|path| parents.get(path).copied());
+                    let Some(parent) = parent else {
+                        publication_error = Some(io::Error::other(
+                            "NTFS observation arrived before its parent",
+                        ));
+                        return ControlFlow::Break(());
+                    };
+                    let path = observation.path.clone();
+                    let directory = observation.kind == EntryKind::Directory;
+                    let id = scan.nodes.len();
+                    scan.add(Some(parent), observation, Vec::new());
+                    if directory {
+                        parents.insert(path, id);
+                    }
+                }
+            }
+            if scan.cancelled {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    if let Some(error) = publication_error {
+        return Err(error);
+    }
+    result?;
+    let current = native::observe(root)?.0;
+    if current.object != Some(root_object) || current.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    for node in &mut scan.nodes {
+        if node.entry.kind == EntryKind::Directory {
+            node.entry.coverage = Coverage::Partial;
+            node.retain_missing = true;
+        }
+    }
+    scan.issue(
+        root,
+        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
+    );
+    scan.emit(ScanEvent::TraversalFinished);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    let direct: HashMap<_, _> = scan
+        .nodes
+        .iter()
+        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
+        .collect();
+    let mut tree = scan.finish(previous, started)?;
+    tree.observations = tree
+        .snapshot
+        .entries()
+        .filter(|entry| !entry.stale)
+        .filter_map(|entry| {
+            direct
+                .get(&entry.path)
+                .copied()
+                .map(|value| (entry.id, value))
+        })
+        .collect();
+    Ok(tree)
 }
 
 #[cfg(all(test, windows))]
@@ -369,7 +489,6 @@ pub(super) fn scan(
     // subtree, enumerate its directory indexes so unrelated volume records do
     // not dominate latency or memory. Any unsafe observation falls back to
     // native traversal before snapshot observations have been emitted.
-    let mut scoped_files = 0usize;
     let records = if scoped {
         if on_event(ScanEvent::Started(&root)).is_break() {
             return Err(io::Error::new(
@@ -388,6 +507,7 @@ pub(super) fn scan(
             ));
         }
         let reader = scoped_reader.take().expect("scoped volume reader");
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut index = super::ntfs_index::DirectoryIndex::new(std::io::BufReader::with_capacity(
             1024 * 1024,
             reader,
@@ -409,21 +529,61 @@ pub(super) fn scan(
                 "NTFS index volume does not match scan root",
             ));
         }
-        ntfs::read_scoped_records(
-            &mut index,
-            &mft,
-            root_entry.file_reference.get(),
-            |_, found_file| {
-                if found_file {
-                    scoped_files = scoped_files.saturating_add(1);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let source = {
+            use std::os::fd::AsRawFd;
+            let fd = pinned_device
+                .as_ref()
+                .expect("pinned scoped device")
+                .as_raw_fd();
+            let prefix = if cfg!(target_os = "linux") {
+                "/proc/self/fd"
+            } else {
+                "/dev/fd"
+            };
+            format!("{prefix}/{fd}")
+        };
+        let expected_reference = root_entry.file_reference.get();
+        let open_verified = || -> io::Result<Volume> {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let candidate = Volume::from_device_path(&source).map_err(io::Error::other)?;
+            #[cfg(windows)]
+            let candidate = volume_for(&root).map_err(io::Error::other)?;
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            let candidate = volume_for(&root).map_err(io::Error::other)?;
+            #[cfg(windows)]
+            {
+                let reader = super::ntfs_volume::open(&candidate)?;
+                let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+                if index.volume_serial() != root_object.volume {
+                    return Err(io::Error::other("NTFS worker volume changed"));
                 }
-                on_event(if found_file {
-                    ScanEvent::FileFound
-                } else {
-                    ScanEvent::Discovering
-                })
-            },
-        )?
+            }
+            let raw = candidate.raw_mft().map_err(io::Error::other)?;
+            let entry = raw
+                .read_record(root_record)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+            if entry.file_reference.get() != expected_reference
+                || native::observe(&root)?.0.object != Some(root_object)
+            {
+                return Err(io::Error::other("NTFS worker root changed"));
+            }
+            Ok(candidate)
+        };
+        return scan_scoped(
+            index,
+            &root,
+            expected_reference,
+            root_object,
+            root_observation,
+            root_issues,
+            previous,
+            started,
+            workers.get(),
+            open_verified,
+            &mut on_event,
+        );
     } else {
         ntfs::read_records_cancellable(&mft, workers, |processed, total| {
             on_event(ScanEvent::MftProgress {
@@ -441,18 +601,6 @@ pub(super) fn scan(
         })
     })?;
     let paths = ntfs::paths_under(&records.entries, root_record, &root)?;
-    if scoped
-        && paths
-            .iter()
-            .skip(1)
-            .filter(|path| entry_kind(&records.entries[path.record_index]) == EntryKind::File)
-            .count()
-            != scoped_files
-    {
-        return Err(io::Error::other(
-            "NTFS scoped discovery and reconstructed paths disagree",
-        ));
-    }
     #[cfg(windows)]
     if u128::from(records.entries[paths[0].record_index].file_reference.get()) != root_object.file {
         return Err(io::Error::other(
