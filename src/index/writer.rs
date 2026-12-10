@@ -335,7 +335,6 @@ fn prepare_update<'a>(
 struct Writer<'a> {
     db: &'a Connection,
     root: NativePath,
-    dirty: HashSet<EntryId>,
     objects: HashSet<ObjectId>,
     refresh_objects: HashSet<ObjectId>,
     scan: Option<Scan>,
@@ -349,7 +348,6 @@ impl<'a> Writer<'a> {
         Self {
             db,
             root,
-            dirty: HashSet::new(),
             objects: HashSet::new(),
             refresh_objects: HashSet::new(),
             scan: None,
@@ -360,7 +358,6 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
-        self.dirty.extend(next.dirty);
         self.objects.extend(next.objects);
         self.refresh_objects.extend(next.refresh_objects);
         self.subtree_scans.extend(next.subtree_scans);
@@ -641,7 +638,7 @@ impl<'a> Writer<'a> {
             };
             record.path = NativePath::new(&new_path);
             self.stamp(&record.path, at)?;
-            self.dirty.insert(id);
+            self.mark_dirty(id)?;
             self.save(&record)?;
         }
         Ok(())
@@ -735,7 +732,7 @@ impl<'a> Writer<'a> {
                 record.parent = parent;
                 record.data.metadata = metadata;
                 self.note_object(&record.data.metadata);
-                self.dirty.insert(record.id);
+                self.mark_dirty(record.id)?;
                 self.save(&record)?;
             }
             return Ok(record.id);
@@ -759,12 +756,21 @@ impl<'a> Writer<'a> {
             .execute(self.db)?;
         let id = EntryId(self.db.last_insert_rowid() as u64);
         self.remember_before(id, None)?;
-        self.dirty.insert(id);
+        self.mark_dirty(id)?;
         Ok(id)
     }
 
     fn note_object(&mut self, metadata: &Metadata) {
         self.objects.extend(file_object(metadata));
+    }
+
+    fn mark_dirty(&self, id: EntryId) -> Result<(), Error> {
+        AddCommitDirty::builder()
+            .root(&self.root.0)
+            .entry(id.0 as i64)
+            .build()
+            .execute(self.db)?;
+        Ok(())
     }
 
     fn remember_before(&self, id: EntryId, prior: Option<&Record>) -> Result<(), Error> {
@@ -779,7 +785,9 @@ impl<'a> Writer<'a> {
 
     fn remember(&mut self, record: &Record) -> Result<(), Error> {
         self.remember_before(record.id, Some(record))?;
-        self.dirty.extend(record.parent);
+        if let Some(parent) = record.parent {
+            self.mark_dirty(parent)?;
+        }
         self.note_object(&record.data.metadata);
         Ok(())
     }
@@ -818,7 +826,7 @@ impl<'a> Writer<'a> {
             }
             let mut owner = None;
             for alias in aliases {
-                self.dirty.insert(alias.id);
+                self.mark_dirty(alias.id)?;
                 let key = (alias.data.metadata.stale, alias.path.decode()?, alias.id);
                 if owner.as_ref().is_none_or(|best| &key < best) {
                     owner = Some(key);
@@ -828,28 +836,52 @@ impl<'a> Writer<'a> {
                 owners.insert(object, id);
             }
         }
-        let mut pending: Vec<_> = self.dirty.drain().collect();
-        let mut affected = HashMap::new();
-        while let Some(id) = pending.pop() {
-            if affected.contains_key(&id) {
-                continue;
+        SeedCommitAffected::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        while ExpandCommitAffected::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?
+            != 0
+        {}
+        loop {
+            let leaves = PageCommitAffectedLeaves::builder()
+                .root(&self.root.0)
+                .limit(1024)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if leaves.is_empty() {
+                if HasCommitAffected::builder()
+                    .root(&self.root.0)
+                    .build()
+                    .one(self.db)?
+                    .present
+                    != 0
+                {
+                    return Err(Error::Invalid("cycle in indexed parent relationships"));
+                }
+                break;
             }
-            if let Some(record) = by_id(self.db, &self.root, id)? {
-                pending.extend(record.parent);
-                affected.insert(id, record);
-            }
-        }
-        let mut order = affected
-            .into_values()
-            .map(|record| Ok((record.path.decode()?.components().count(), record)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        order.sort_unstable_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-        for (_, mut record) in order {
-            let rollup = fold(self.db, &self.root, &record, &owners)?;
-            if record.data.rollup != rollup {
-                self.remember_before(record.id, Some(&record))?;
-                record.data.rollup = rollup;
-                self.save(&record)?;
+            for leaf in leaves {
+                let id = EntryId(
+                    u64::try_from(leaf.entry)
+                        .map_err(|_| Error::Invalid("invalid affected entry ID"))?,
+                );
+                let mut record = by_id(self.db, &self.root, id)?
+                    .ok_or(Error::Invalid("affected index entry is missing"))?;
+                let rollup = fold(self.db, &self.root, &record, &owners)?;
+                if record.data.rollup != rollup {
+                    self.remember_before(record.id, Some(&record))?;
+                    record.data.rollup = rollup;
+                    self.save(&record)?;
+                }
+                DeleteCommitAffected::builder()
+                    .root(&self.root.0)
+                    .entry(leaf.entry)
+                    .build()
+                    .execute(self.db)?;
             }
         }
         Ok(())

@@ -157,6 +157,329 @@ impl<'a> PageCommitEntriesBuilder<'a, (&'a [u8], i64, i64)> {
         PageCommitEntries { root, after, limit }
     }
 }
+pub struct AddCommitDirty<'a> {
+    root: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for AddCommitDirty<'_> {
+    const NAME: &'static str = "AddCommitDirty";
+    const SQL: &'static str =
+        r#"INSERT OR IGNORE INTO commit_dirty(root, entry) VALUES (:root, :entry)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for AddCommitDirty<'_> {}
+impl<'a> AddCommitDirty<'a> {
+    pub const fn builder() -> AddCommitDirtyBuilder<'a, ((), ())> {
+        AddCommitDirtyBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AddCommitDirtyBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> AddCommitDirtyBuilder<'a, ((), Entry)> {
+    pub fn root(self, root: &'a [u8]) -> AddCommitDirtyBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitDirtyBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> AddCommitDirtyBuilder<'a, (Root, ())> {
+    pub fn entry(self, entry: i64) -> AddCommitDirtyBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitDirtyBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> AddCommitDirtyBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> AddCommitDirty<'a> {
+        let (root, entry) = self.fields;
+        AddCommitDirty { root, entry }
+    }
+}
+pub struct SeedCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for SeedCommitAffected<'_> {
+    const NAME: &'static str = "SeedCommitAffected";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_dirty d ON d.root = e.root AND d.entry = e.id
+WHERE e.root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for SeedCommitAffected<'_> {}
+impl<'a> SeedCommitAffected<'a> {
+    pub const fn builder() -> SeedCommitAffectedBuilder<'a, ((),)> {
+        SeedCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct SeedCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> SeedCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> SeedCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        SeedCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> SeedCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> SeedCommitAffected<'a> {
+        let (root,) = self.fields;
+        SeedCommitAffected { root }
+    }
+}
+pub struct ExpandCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for ExpandCommitAffected<'_> {
+    const NAME: &'static str = "ExpandCommitAffected";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
+WHERE e.root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for ExpandCommitAffected<'_> {}
+impl<'a> ExpandCommitAffected<'a> {
+    pub const fn builder() -> ExpandCommitAffectedBuilder<'a, ((),)> {
+        ExpandCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ExpandCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ExpandCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> ExpandCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ExpandCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ExpandCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ExpandCommitAffected<'a> {
+        let (root,) = self.fields;
+        ExpandCommitAffected { root }
+    }
+}
+pub struct PageCommitAffectedLeavesRow {
+    pub entry: i64,
+}
+impl PageCommitAffectedLeavesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { entry: row.get(0)? })
+    }
+}
+pub struct PageCommitAffectedLeaves<'a> {
+    root: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageCommitAffectedLeaves<'_> {
+    const NAME: &'static str = "PageCommitAffectedLeaves";
+    const SQL: &'static str = r#"SELECT a.entry FROM commit_affected a
+WHERE a.root = :root AND NOT EXISTS (
+  SELECT 1 FROM commit_affected child
+  WHERE child.root = a.root AND child.parent = a.entry
+)
+ORDER BY a.entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageCommitAffectedLeaves<'_> {
+    type Row = PageCommitAffectedLeavesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitAffectedLeavesRow::from_row;
+}
+impl<'a> PageCommitAffectedLeaves<'a> {
+    pub const fn builder() -> PageCommitAffectedLeavesBuilder<'a, ((), ())> {
+        PageCommitAffectedLeavesBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitAffectedLeavesBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageCommitAffectedLeavesBuilder<'a, ((), Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitAffectedLeavesBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> PageCommitAffectedLeavesBuilder<'a, (Root, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitAffectedLeavesBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitAffectedLeavesBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> PageCommitAffectedLeaves<'a> {
+        let (root, limit) = self.fields;
+        PageCommitAffectedLeaves { root, limit }
+    }
+}
+pub struct DeleteCommitAffected<'a> {
+    root: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for DeleteCommitAffected<'_> {
+    const NAME: &'static str = "DeleteCommitAffected";
+    const SQL: &'static str =
+        r#"DELETE FROM commit_affected WHERE root = :root AND entry = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for DeleteCommitAffected<'_> {}
+impl<'a> DeleteCommitAffected<'a> {
+    pub const fn builder() -> DeleteCommitAffectedBuilder<'a, ((), ())> {
+        DeleteCommitAffectedBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct DeleteCommitAffectedBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> DeleteCommitAffectedBuilder<'a, ((), Entry)> {
+    pub fn root(self, root: &'a [u8]) -> DeleteCommitAffectedBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        DeleteCommitAffectedBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> DeleteCommitAffectedBuilder<'a, (Root, ())> {
+    pub fn entry(self, entry: i64) -> DeleteCommitAffectedBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        DeleteCommitAffectedBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> DeleteCommitAffectedBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> DeleteCommitAffected<'a> {
+        let (root, entry) = self.fields;
+        DeleteCommitAffected { root, entry }
+    }
+}
+pub struct HasCommitAffectedRow {
+    pub present: i64,
+}
+impl HasCommitAffectedRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            present: row.get(0)?,
+        })
+    }
+}
+pub struct HasCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for HasCommitAffected<'_> {
+    const NAME: &'static str = "HasCommitAffected";
+    const SQL: &'static str = r#"SELECT CAST(EXISTS(SELECT 1 FROM commit_affected WHERE root = :root) AS INTEGER) AS present"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl ReadQuery for HasCommitAffected<'_> {
+    type Row = HasCommitAffectedRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        HasCommitAffectedRow::from_row;
+}
+impl<'a> HasCommitAffected<'a> {
+    pub const fn builder() -> HasCommitAffectedBuilder<'a, ((),)> {
+        HasCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct HasCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> HasCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> HasCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        HasCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> HasCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> HasCommitAffected<'a> {
+        let (root,) = self.fields;
+        HasCommitAffected { root }
+    }
+}
 pub struct MigrationEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,

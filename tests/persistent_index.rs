@@ -899,6 +899,22 @@ fn same_root_updates_keep_the_first_preimage_across_a_batch() {
 }
 
 #[test]
+fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory(""), f.directory("a"), f.directory("a/sub")];
+    changes.extend(
+        (0..1100).map(|index| f.file(&format!("a/sub/file-{index:04}"), index + 1, 1, 11, 1)),
+    );
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    for path in [&f.root, &f.root.join("a"), &f.root.join("a/sub")] {
+        let entry = read.by_path(&f.root, path).unwrap().unwrap().entry;
+        assert_eq!(entry.descendants.files, 1100);
+        assert_eq!(entry.subtree_bytes.apparent, Bytes::Known(1100));
+    }
+}
+
+#[test]
 fn interrupted_sqlite_writer_recovers_the_previous_revision() {
     const CHILD: &str = "ZDIRSTAT_TEST_INTERRUPTED_INDEX_PATH";
     if let Some(path) = std::env::var_os(CHILD) {

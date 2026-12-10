@@ -7,6 +7,35 @@ SELECT entry, prior FROM commit_before
 WHERE root = :root AND entry > :after
 ORDER BY entry LIMIT :limit;
 
+-- name: AddCommitDirty :exec
+INSERT OR IGNORE INTO commit_dirty(root, entry) VALUES (:root, :entry);
+
+-- name: SeedCommitAffected :exec
+INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_dirty d ON d.root = e.root AND d.entry = e.id
+WHERE e.root = :root;
+
+-- name: ExpandCommitAffected :exec
+INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
+WHERE e.root = :root;
+
+-- name: PageCommitAffectedLeaves :many
+SELECT a.entry FROM commit_affected a
+WHERE a.root = :root AND NOT EXISTS (
+  SELECT 1 FROM commit_affected child
+  WHERE child.root = a.root AND child.parent = a.entry
+)
+ORDER BY a.entry LIMIT :limit;
+
+-- name: DeleteCommitAffected :exec
+DELETE FROM commit_affected WHERE root = :root AND entry = :entry;
+
+-- name: HasCommitAffected :one
+SELECT CAST(EXISTS(SELECT 1 FROM commit_affected WHERE root = :root) AS INTEGER) AS present;
+
 -- name: MigrationEntries :many
 SELECT
   id,
