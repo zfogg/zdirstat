@@ -26,7 +26,9 @@ fn zdirstat() -> Command {
 
 fn render(root: &Path) -> Command {
     let mut command = zdirstat();
-    command.arg(root);
+    // Rendering acceptance checks use the deterministic walk provider, even
+    // when the test process has permission to read a live NTFS volume.
+    command.arg("--scan-method=walk").arg(root);
     command
 }
 
@@ -109,11 +111,48 @@ fn help_lists_positional_commands_and_flags() {
         "--output-file",
         "--age",
         "--no-mouse",
+        "--scan-method",
         "--vim-bindings[=<true|false>]",
     ] {
         assert!(help.contains(expected), "{help}");
     }
-    assert!(!help.contains("--scan"), "{help}");
+    assert!(!help.contains("--ntfs-mft"), "{help}");
+}
+
+#[test]
+fn scan_method_accepts_walk_and_mft() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("one.txt"), b"hello").unwrap();
+    for flag in ["--scan-method=walk", "--scan-method=mft"] {
+        let result = zdirstat().arg(flag).arg(temp.path()).output().unwrap();
+        assert_success(&result);
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|line| line.starts_with("Apparent:") && line.contains("5 B"))
+        );
+    }
+    let invalid = zdirstat()
+        .arg("--scan-method=stat")
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn managed_commands_expose_the_same_scan_methods() {
+    for command in ["server", "daemon"] {
+        let help = zdirstat().args([command, "--help"]).output().unwrap();
+        assert_success(&help);
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("--scan-method"), "{help}");
+        assert!(!help.contains("--ntfs-mft"), "{help}");
+        for invalid in ["--scan-method=stat", "--ntfs-mft"] {
+            let output = zdirstat().args([command, invalid]).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command} {invalid}");
+        }
+    }
 }
 
 #[test]
@@ -221,17 +260,10 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
-        &[
-            "--tui",
-            "--indexed",
-            "--trust-local-cleanup-root",
-            ".",
-            "--trust-local-cleanup-root",
-            "other",
-        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path())
             .args(args)
             .output()
             .unwrap();
@@ -252,7 +284,8 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     for args in [
         &["--tui", "--fps", "0"][..],
         &["--fps", "24"],
-        &["--indexed", "--tui", "--refresh-index"],
+        &["--tui", "--refresh-index"],
+        &["--server", "localhost", "--index-file", "other"],
         &["--trust-local-cleanup-index"],
         &["--tui", "--trust-local-cleanup-index"],
         &["--indexed", "--trust-local-cleanup-index"],
@@ -791,11 +824,19 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         let error = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            error.contains("permission denied")
-                && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
-            "{error}"
-        );
+        if args.is_empty() {
+            assert!(
+                error.contains("permission denied")
+                    && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+                "{error}"
+            );
+        } else {
+            // The TUI opens before starting its asynchronous scan; this child has no terminal.
+            assert!(
+                error.contains("requires an interactive terminal"),
+                "{error}"
+            );
+        }
     }
     let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
         .args(["cleanup", "--candidates"])
@@ -936,9 +977,85 @@ fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::Un
 }
 
 #[test]
+fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = temp.path().join("selected.sqlite3");
+    let index = Index::open(&db).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit(&[update]).unwrap();
+    fs::write(root.join("file"), b"new content").unwrap();
+    let run = |refresh| {
+        let mut command = zdirstat();
+        command
+            .args(["--indexed", "--index-file"])
+            .arg(&db)
+            .arg("--metric")
+            .arg("apparent")
+            .arg(&root);
+        if refresh {
+            command.arg("--refresh-index");
+        }
+        command.output().unwrap()
+    };
+    let old = run(false);
+    assert_success(&old);
+    assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let refreshed = run(true);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));
+}
+
+#[test]
 fn read_only_requires_interactive_mode() {
     let output = zdirstat().arg("--read-only").output().unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("--tui"), "{error}");
+}
+
+#[test]
+fn selected_index_file_without_indexed_creates_and_scans_locally() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"contents").unwrap();
+    let database = temp.path().join("chosen.sqlite3");
+    let output = zdirstat()
+        .args(["--index-file"])
+        .arg(&database)
+        .args(["--metric", "apparent"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(database.is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 8 B"));
+}
+
+#[test]
+fn relative_index_file_is_created_in_the_launch_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let output = zdirstat()
+        .current_dir(temp.path())
+        .args([
+            "--index-file",
+            "relative.sqlite3",
+            "--metric",
+            "apparent",
+            "root",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(temp.path().join("relative.sqlite3").is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 4 B"));
 }

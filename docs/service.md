@@ -1,13 +1,30 @@
 # Managed indexing
 
 The managed service watches configured directories and keeps a last-known map in
-SQLite. Use the local commands without a service, or select an indexed endpoint
-explicitly with `--indexed` and `--endpoint`. Both stdout and TUI open the
-committed snapshot and submit a catch-up hint. During the first scan there may
+SQLite. Normal scans use a live configured service when it covers the requested root, and otherwise scan in process. Use `--server HOST` to select a service explicitly. Adding `--indexed` uses its existing committed snapshot without requesting a refresh. `--indexed` without `--server` reads a local index, optionally selected with `--index-file`. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs.
 
 ## Install and configure
+
+`zdirstat service install` installs the combined indexer and API and starts it.
+Use `--start=false` to install without starting, and `--root PATH` to choose a
+root. The default system scope runs elevated and scans `C:\` on Windows or `/`
+on Unix; `--user` selects a user service and defaults to the user's home.
+Manage either scope with `service start`, `stop`, `restart`, and `uninstall`,
+using `--user` or `--system` consistently. System operations require an
+Administrator terminal on Windows or `sudo` on Unix. On Windows press
+Windows+X, then A, and approve the prompt to open an Administrator terminal.
+Stop and uninstall preserve configuration and index data.
+
+On Windows the system executable defaults to
+`%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `service install
+--system-install-dir PATH` chooses another protected directory. The installer
+checks its ownership and write permissions before copying the executable.
+System state is under the protected LocalSystem profile at
+`%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
+User configuration is selected in order from `%APPDATA%\zdirstat`,
+`%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`.
 
 Build with `make build DEBUG=0`. The service scripts copy a built executable
 into the chosen scope's installation directory and make it the persistent
@@ -19,8 +36,11 @@ installs preserve that config. The default configuration has no scan roots.
 ```toml
 [daemon]
 roots = ["/absolute/path/to/scan"]
+# Optional; relative paths are resolved against this config file's directory.
+index_file = "/absolute/path/to/index.sqlite3"
 reconcile_seconds = 900
 observations_per_second = 1000
+# ntfs_mft = true
 
 [api]
 port = 8118
@@ -41,6 +61,14 @@ accounting and revision. An unavailable root with an existing snapshot retains
 its last-known entries. Configuration, index state, and service identity are
 specific to the selected scope and instance.
 
+The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
+
+`ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
+also be overridden with `zdirstat daemon --scan-method walk|mft` or
+`zdirstat server --index --scan-method walk|mft`. The foreground indexer starts
+watching its roots and performs its first scan when a client requests one.
+On restart it reconciles any previously indexed roots to catch offline changes.
+
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
 the selected service, configuration and logs, and checks that the API responds
@@ -60,8 +88,8 @@ directory does not supply launch configuration.
 ```sh
 ./scripts/service.sh --install=user --binary="/absolute/path/to/zdirstat"
 ./scripts/service.sh --start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
-zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
+zdirstat --server http://127.0.0.1:8118 /absolute/path/to/scan
+zdirstat --tui --server http://127.0.0.1:8118 /absolute/path/to/scan
 ./scripts/service.sh --status
 ./scripts/service.sh --restart
 ./scripts/service.sh --stop
@@ -71,7 +99,7 @@ zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
 ```powershell
 .\scripts\service.ps1 -Install user -Binary 'C:\path with spaces\zdirstat.exe'
 .\scripts\service.ps1 -Start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 'C:\Scan Fixture'
+zdirstat --server http://127.0.0.1:8118 'C:\Scan Fixture'
 .\scripts\service.ps1 -Status
 .\scripts\service.ps1 -Restart
 .\scripts\service.ps1 -Stop
@@ -109,10 +137,12 @@ and any console or askpass prompt to your explicitly invoked sudo.
 
 User installs use a LaunchAgent in the user's `gui/<uid>` domain.
 Install and start from that user's signed-in session. System scope uses a
-LaunchDaemon in the system domain, installed with explicit sudo and the same
-non-root `--run-as=USER` option. The program, config and instance state
+LaunchDaemon in the system domain, installed with explicit sudo. The `service`
+command runs system scope as root; the lower-level script also accepts
+`--run-as=USER`. The program, config and instance state
 live below the scope's `Library/Application Support/zdirstat` directory.
-Follow the printed `daemon.log` path for both stdout and stderr.
+Follow the printed `logs/service.<pid>.log` path for both stdout and stderr.
+The default system plist is `/Library/LaunchDaemons/gg.zfo.zdirstat.plist`.
 
 LaunchAgents start at login and enabled LaunchDaemons load at boot. Stop
 disables and unloads a job. Start enables and loads it again. User Agents
@@ -122,16 +152,15 @@ inherit the account's filesystem access and macOS privacy restrictions.
 
 User scope registers a Task Scheduler background task with an at-logon
 trigger, interactive logon type and limited privileges. Manage it from the
-same account. State and logs are in the instance directory under
-`%LOCALAPPDATA%\zdirstat-service`. Start enables the task and waits for its
+same account. State is under `%LOCALAPPDATA%\zdirstat\service\user` and logs
+are under `%TEMP%\zdirstat\service.<pid>.log`. Start enables the task and waits for its
 API. Stop disables the logon trigger and requests the process to stop through
 its private state directory, allowing the index writer to drain.
 
 System scope registers a real automatically started SCM service running as
-LocalService. It handles SCM start, stop and shutdown controls. The program
-and configuration are installed under `%ProgramFiles%\zdirstat-service`.
-LocalService can write to the instance's state directory. Give it read
-access to the chosen roots and any TLS and API credential files. Use an
+LocalSystem. It handles SCM start, stop and shutdown controls. The executable
+and state use the paths described above. Give the service identity access to
+the chosen roots and any TLS and API credential files. Use an
 already elevated PowerShell for system install and changes. For example,
 `.\scripts\service.ps1 -Install system` and
 `.\scripts\service.ps1 -Restart -Scope system`.
@@ -146,11 +175,15 @@ policy. The script leaves sudo settings to the user.
 
 ## Resource and freshness behavior
 
-A coordinator collects native watcher hints into bounded queues and
+A coordinator collects watcher hints into bounded queues and
 coalesces them for 200 ms. A changed branch on one root can refresh while
 a full reconciliation is in progress on another. Events on the same root
-wait for its active traversal to finish. An existing file with the same filesystem object can refresh
-without scanning its siblings. Move notifications reconcile both affected
+wait for its active traversal to finish. File additions, changes and deletions
+can refresh without scanning siblings when their indexed ancestry is stable.
+On Windows, a readable NTFS volume with an active USN journal uses the journal;
+other volumes and unelevated processes use the native watcher. A journal gap,
+unresolvable event, or queue overflow schedules reconciliation.
+Move notifications reconcile both affected
 branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
 reconciliation. A full pass after startup catches offline changes. A

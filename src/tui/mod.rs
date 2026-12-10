@@ -12,6 +12,7 @@ mod file_editor;
 mod file_target;
 pub mod input;
 mod live;
+mod local_scan;
 mod map_input;
 mod native_open;
 pub mod paged_interest;
@@ -43,7 +44,18 @@ mod widgets;
 pub fn managed_paged_search(
     client: crate::api::Client,
 ) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
-    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(client)?))
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, false,
+    )?))
+}
+
+/// Search a managed index without requesting a refresh.
+pub fn managed_existing_paged_search(
+    client: crate::api::Client,
+) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, true,
+    )?))
 }
 
 pub use renderer::TerminalMapSource;
@@ -53,12 +65,13 @@ pub use state::{
     PagedHistory, Viewport, VisibleTiles,
 };
 pub use terminal::{
-    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at, run_indexed,
-    run_indexed_appearance, run_indexed_appearance_with_cleanup_roots,
-    run_indexed_appearance_with_local_cleanup, run_indexed_directory,
-    run_indexed_directory_appearance, run_indexed_with_local_files,
+    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at,
+    run_existing_appearance, run_indexed, run_indexed_appearance,
+    run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
+    run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
-    run_local_configured_at, run_local_roots_configured, run_map_configured, run_map_configured_at,
+    run_local_configured_at, run_local_indexed_paged_appearance, run_local_roots_configured,
+    run_local_scanning, run_map_configured, run_map_configured_at, run_remote_refresh,
     run_roots_configured, run_roots_configured_at, run_with_vim,
 };
 pub use volumes::{run_volumes, run_volumes_at};

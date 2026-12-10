@@ -31,6 +31,7 @@ const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
 #[derive(Clone, Default)]
 pub(super) struct LiveView {
     pub snapshot: Option<Arc<Snapshot>>,
+    pub(super) preview: Option<(u64, Arc<Snapshot>)>,
     pub snapshot_limit: bool,
     pub revision: Option<Revision>,
     pub progress: Option<Progress>,
@@ -54,6 +55,27 @@ impl LiveFeed {
         canonical: PathBuf,
         interval: Duration,
     ) -> io::Result<Self> {
+        Self::start_mode(client, root, canonical, interval, false, false)
+    }
+
+    /// Show only first-scan previews until the paged committed view is ready.
+    pub fn start_initial(
+        client: Client,
+        root: PathBuf,
+        canonical: PathBuf,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, root, canonical, interval, true, false)
+    }
+
+    fn start_mode(
+        client: Client,
+        root: PathBuf,
+        canonical: PathBuf,
+        interval: Duration,
+        initial_only: bool,
+        request_refresh: bool,
+    ) -> io::Result<Self> {
         let endpoint = client.endpoint();
         let (updates, view) = watch::channel(LiveView::default());
         let (stop, mut stopped) = watch::channel(());
@@ -66,7 +88,7 @@ impl LiveFeed {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped.changed() => {}
-                        _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates) => {}
+                        _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates, initial_only, request_refresh) => {}
                     }
                 }.with_context(operation.context().clone()));
                 metrics::connected(false);
@@ -96,6 +118,8 @@ async fn follow(
     canonical: PathBuf,
     interval: Duration,
     updates: watch::Sender<LiveView>,
+    initial_only: bool,
+    request_refresh: bool,
 ) {
     let mut state = LiveView::default();
     let mut replica = Replica::default();
@@ -112,8 +136,15 @@ async fn follow(
                 .await;
             if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
                 operation.finish_result(&response);
+                if initial_only {
+                    return std::future::pending().await;
+                }
                 state.snapshot_limit = true;
                 updates.send_replace(state);
+                return std::future::pending().await;
+            }
+            if initial_only && matches!(&response, Ok(response) if response.snapshot.is_some()) {
+                operation.finish_result(&response);
                 return std::future::pending().await;
             }
             let result = response
@@ -150,7 +181,7 @@ async fn follow(
 
         let operation = telemetry::operation("tui.live.subscribe");
         let subscribed = client
-            .subscribe(replica.revision)
+            .subscribe_preview(replica.revision)
             .with_context(operation.context().clone())
             .await;
         operation.finish_result(&subscribed);
@@ -180,7 +211,7 @@ async fn follow(
             }
         };
         tokio::pin!(refresh);
-        let mut admitted = false;
+        let mut admitted = initial_only || !request_refresh;
         loop {
             let event = stream.recv();
             tokio::pin!(event);
@@ -233,8 +264,61 @@ async fn follow(
                 }
                 Ok(StreamEvent::Progress { roots }) => {
                     state.progress = roots.into_iter().find(|progress| progress.root == root);
+                    if state
+                        .progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.phase == RefreshPhase::Complete)
+                    {
+                        state.refresh_problem = None;
+                        state.preview = None;
+                    }
+                }
+                Ok(StreamEvent::Preview {
+                    generation,
+                    instance: _,
+                    base,
+                    root: preview_root,
+                    snapshot,
+                    problem,
+                }) => {
+                    replica.preview(
+                        &mut state,
+                        &root,
+                        &preview_root,
+                        generation,
+                        base,
+                        snapshot.map(|data| *data),
+                    );
+                    if preview_root == root
+                        && replica.revision == base
+                        && !replica.dirty
+                        && let Some(problem) = problem
+                    {
+                        if state
+                            .preview
+                            .as_ref()
+                            .is_some_and(|(current, _)| *current <= generation)
+                        {
+                            state.preview = None;
+                        }
+                        state.refresh_problem = Some(problem);
+                    }
                 }
                 Ok(StreamEvent::Commit { commit }) => {
+                    if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
+                        state.snapshot = None;
+                        state.preview = None;
+                        state.revision = None;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
+                    }
+                    // A preview is based on the global watermark, so any commit
+                    // invalidates it, including one for another configured root.
+                    if state.preview.take().is_some() {
+                        state.snapshot = None;
+                        state.revision = None;
+                    }
+                    state.refresh_problem = None;
                     let measurement = telemetry::enabled().then(|| {
                         let entries = commit
                             .roots
@@ -266,6 +350,13 @@ async fn follow(
                 }
                 Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })
                 | Err(Error::UnexpectedRevision { .. }) => {
+                    if initial_only {
+                        state.snapshot = None;
+                        state.preview = None;
+                        state.revision = None;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
+                    }
                     disconnected(
                         &mut state,
                         &updates,
@@ -333,6 +424,10 @@ fn disconnected(
     disconnected_at.get_or_insert_with(time::Instant::now);
     metrics::recovery(reason, transition);
     state.connected = false;
+    if state.preview.take().is_some() {
+        state.snapshot = None;
+        state.revision = None;
+    }
     state.progress = None;
     state.refresh_problem = None;
     state.problem = Some(problem);
@@ -365,7 +460,9 @@ impl LiveView {
                     return format!("{} | {detail}", caption("Refresh failed"));
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
-                    let stage = if self.snapshot.is_some() {
+                    let stage = if self.preview.is_some() {
+                        "Scanning · provisional"
+                    } else if self.snapshot.is_some() {
                         "Refreshing"
                     } else {
                         "First scan"
@@ -379,6 +476,9 @@ impl LiveView {
                 }
                 RefreshPhase::Complete => {}
             }
+        }
+        if self.preview.is_some() {
+            return caption("Scanning · provisional");
         }
         if let Some(snapshot) = &self.snapshot {
             if self.catching_up {
@@ -396,6 +496,19 @@ impl LiveView {
             } else {
                 "Connecting"
             })
+        }
+    }
+}
+
+impl crate::loading::LoadingSource for LiveView {
+    fn progress(&self) -> crate::loading::LoadingProgress {
+        crate::loading::LoadingProgress {
+            kind: crate::loading::LoadingKind::RemoteIndex,
+            completed: self
+                .progress
+                .as_ref()
+                .map_or(0, |progress| progress.observed),
+            total: None,
         }
     }
 }
@@ -418,6 +531,38 @@ struct Replica {
 }
 
 impl Replica {
+    fn preview(
+        &self,
+        state: &mut LiveView,
+        root: &Path,
+        preview_root: &Path,
+        generation: u64,
+        base: Revision,
+        data: Option<crate::api::SnapshotData>,
+    ) {
+        if preview_root != root || self.revision != base || self.dirty {
+            return;
+        }
+        match data {
+            Some(data) => match data.into_snapshot() {
+                Ok(snapshot) if snapshot.root().path == root => {
+                    state.preview = Some((generation, Arc::new(snapshot)));
+                }
+                _ => {
+                    state.preview = None;
+                    state.problem = Some("Invalid provisional scan data".into());
+                }
+            },
+            None if state
+                .preview
+                .as_ref()
+                .is_some_and(|(current, _)| *current == generation) =>
+            {
+                state.preview = None;
+            }
+            None => {}
+        }
+    }
     fn reset(&mut self, root: &Path, response: SnapshotResponse) -> Result<(), FrameError> {
         let mut initialized = Self {
             revision: response.watermark,
@@ -639,8 +784,16 @@ impl Replica {
 
     fn publish(&self, state: &mut LiveView, updates: &watch::Sender<LiveView>) {
         if !self.dirty {
-            state.snapshot.clone_from(&self.snapshot);
-            state.revision = Some(self.revision);
+            if let Some((_, snapshot)) = &state.preview {
+                state.snapshot = Some(Arc::clone(snapshot));
+                state.revision = None;
+            } else if let Some(snapshot) = &self.snapshot {
+                state.snapshot = Some(Arc::clone(snapshot));
+                state.revision = Some(self.revision);
+            } else {
+                state.snapshot = None;
+                state.revision = Some(self.revision);
+            }
         }
         updates.send_if_modified(|view| {
             let same_snapshot = match (&view.snapshot, &state.snapshot) {

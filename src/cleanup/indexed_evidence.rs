@@ -2995,8 +2995,9 @@ mod execution_tests {
         let root = temp.path().join("root");
         fs::create_dir_all(root.join("src/empty")).unwrap();
         fs::write(root.join("src/a"), b"a").unwrap();
-        fs::write(root.join("src/b"), b"bbbb").unwrap();
-        fs::write(root.join("z"), b"zz").unwrap();
+        // Use distinct allocated sizes even on filesystems with large clusters.
+        fs::write(root.join("src/b"), vec![b'b'; 128 * 1024]).unwrap();
+        fs::write(root.join("z"), vec![b'z'; 32 * 1024]).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let index = Index::open(temp.path().join("index")).unwrap();
         index
@@ -3033,6 +3034,30 @@ mod execution_tests {
         evidence
             .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
             .unwrap();
+        // File lengths do not imply different allocated sizes on real filesystems.
+        // Pin distinct allocations so the ordering test is platform independent.
+        for mut member in evidence.inventory_page(None, 512).unwrap() {
+            let entry = &mut member.indexed.entry;
+            let size = if entry.path.ends_with("src/b") {
+                3
+            } else if entry.path.ends_with("z") {
+                2
+            } else if entry.path.ends_with("src/a") {
+                1
+            } else {
+                0
+            };
+            entry.observed_bytes.allocated = Bytes::Known(size);
+            entry.subtree_bytes.allocated = Bytes::Known(size);
+            let id = entry.id;
+            evidence
+                .connection
+                .execute(
+                    "UPDATE members SET data = ?2 WHERE id = ?1",
+                    params![key(id).as_slice(), encode(&member).unwrap()],
+                )
+                .unwrap();
+        }
         let (first, total) = evidence
             .review_inventory_page(SortOrder::SelectedFirst, None, None, false, 2)
             .unwrap();

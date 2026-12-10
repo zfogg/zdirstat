@@ -30,6 +30,13 @@ impl Managed {
         })
     }
 
+    /// Open a managed query without requesting catch-up refreshes.
+    pub fn existing(client: Client) -> Result<Self, Error> {
+        let backend = Self::new(client)?;
+        backend.needs_refresh.set(false);
+        Ok(backend)
+    }
+
     fn run<T>(
         &self,
         cancel: &dyn Fn() -> bool,
