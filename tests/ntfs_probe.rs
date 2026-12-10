@@ -23,6 +23,31 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_FILE_BACKED_NTFS_MOUNT using ntfs-3g on an image file"]
+fn file_backed_ntfs_mount_falls_back_when_raw_identity_is_unverified() {
+    use std::ops::ControlFlow;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_FILE_BACKED_NTFS_MOUNT").unwrap())
+            .join("sample");
+    let mut fallback = false;
+    let mut mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            fallback |= matches!(event, zdirstat::scan::ScanEvent::Fallback);
+            mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(fallback && !mft);
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("hello.txt"))
+    );
+}
+
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
 fn directory_index_streams_scoped_sequence_verified_children() {
@@ -515,10 +540,55 @@ fn cancelled_mft_index_generation_is_not_committed_or_retried_as_walk() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+#[ignore = "requires ZDIRSTAT_NTFS_BASE_IMAGE, ntfs-3g, and mount permission"]
 fn unfenced_mft_scan_retains_missing_prior_entries() {
     use std::{io::Write, ops::ControlFlow};
-    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    // Keep this mutating regression isolated: a mounted ntfs-3g filesystem
+    // can retain raw MFT changes in userspace after a file is removed, which
+    // would otherwise contaminate later tests using the shared image.
+    struct ScratchMount {
+        directory: Option<tempfile::TempDir>,
+        mount: std::path::PathBuf,
+    }
+    impl Drop for ScratchMount {
+        fn drop(&mut self) {
+            let unmounted = std::process::Command::new("umount")
+                .arg(&self.mount)
+                .status()
+                .is_ok_and(|status| status.success());
+            if !unmounted {
+                if let Some(directory) = self.directory.take() {
+                    eprintln!(
+                        "could not unmount NTFS test fixture; retained {:?}",
+                        directory.keep()
+                    );
+                }
+            }
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("volume.img");
+    let mount = directory.path().join("mount");
+    std::fs::copy(
+        std::env::var_os("ZDIRSTAT_NTFS_BASE_IMAGE")
+            .expect("set ZDIRSTAT_NTFS_BASE_IMAGE to an unmounted NTFS fixture"),
+        &image,
+    )
+    .unwrap();
+    std::fs::create_dir(&mount).unwrap();
+    let _scratch = ScratchMount {
+        directory: Some(directory),
+        mount: mount.clone(),
+    };
+    assert!(
+        std::process::Command::new("mount")
+            .args(["-t", "ntfs-3g", "-o", "loop"])
+            .arg(&image)
+            .arg(&mount)
+            .status()
+            .unwrap()
+            .success()
+    );
     let temp = tempfile::tempdir_in(mount).unwrap();
     let path = temp.path().join("previous.txt");
     let mut file = std::fs::File::create(&path).unwrap();

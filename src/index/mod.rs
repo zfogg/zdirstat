@@ -9,6 +9,7 @@ pub mod source;
 pub(crate) use replay::SemanticCursor;
 
 pub use replay::{SemanticEvent, SemanticSubtree};
+pub(crate) mod mft_staging;
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
@@ -31,7 +32,7 @@ use std::{
 };
 
 use crate::{
-    scan::{NativeSnapshotProvider, Observation, PriorSnapshot, ScanEvent},
+    scan::{NativeSnapshotProvider, Observation, ScanEvent},
     snapshot::{Coverage, Entry, EntryId, ScanIssue, Snapshot},
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
@@ -333,10 +334,97 @@ impl IndexWriter {
     }
 }
 
+/// A writer that publishes revisions without materializing journal payloads.
+pub struct RevisionIndexWriter {
+    index: Index,
+    pipeline: CommitPipeline<Submission, Revision>,
+}
+
+impl RevisionIndexWriter {
+    pub fn new(
+        index: Index,
+        input_capacity: NonZeroUsize,
+        publication_capacity: NonZeroUsize,
+    ) -> Self {
+        Self {
+            index,
+            pipeline: CommitPipeline::new(input_capacity, publication_capacity),
+        }
+    }
+
+    pub fn try_push(
+        &mut self,
+        submission: Submission,
+        now: Instant,
+    ) -> Result<(), PushError<Submission>> {
+        self.pipeline.try_push(submission, now)
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pipeline.next_deadline()
+    }
+
+    pub fn close(&mut self) {
+        self.pipeline.close();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.pipeline.is_finished()
+    }
+
+    /// Drive once from the service's monotonic clock. The publication sink must
+    /// tolerate an identical retry after it reports a failure.
+    pub fn drive<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+    ) -> WriterResult<PublishError> {
+        let mut rejected = Vec::new();
+        let stages = self.pipeline.drive(
+            clock,
+            |submissions| {
+                let updates = submissions.iter().map(|item| (item.ticket, &item.update));
+                match writer::commit_revision(&self.index.database, updates, true) {
+                    Ok((commit, failures)) => {
+                        rejected = failures;
+                        Ok(commit)
+                    }
+                    Err(Error::LimitExceeded {
+                        operation,
+                        limit,
+                        unit,
+                    }) => {
+                        // The transaction rolled back. Retrying the same oversized batch
+                        // would block every later submission.
+                        rejected.extend(submissions.iter().map(|submission| RejectedUpdate {
+                            ticket: submission.ticket,
+                            root: submission.update.root.clone(),
+                            error: Error::limit(operation, limit, unit),
+                        }));
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            },
+            publish,
+        );
+        WriterResult { stages, rejected }
+    }
+}
+
 /// A file-backed index handle. Open independent readers while a scan or commit is active.
 #[derive(Debug, Clone)]
 pub struct Index {
     database: PathBuf,
+    pinned: Option<std::sync::Arc<PinnedDatabase>>,
+}
+
+#[derive(Debug)]
+struct PinnedDatabase {
+    // Keep the original object alive so its identity cannot be reused while this
+    // view is active, even if another process replaces the path.
+    _file: std::fs::File,
+    identity: crate::snapshot::ObjectId,
 }
 
 impl Index {
@@ -350,7 +438,66 @@ impl Index {
         drop(storage::read(database)?);
         Ok(Self {
             database: database.to_owned(),
+            pinned: None,
         })
+    }
+
+    /// Open an existing index and reject subsequent reads if its file is replaced.
+    pub fn open_existing_pinned(database: impl AsRef<Path>) -> Result<Self, Error> {
+        let database = dunce::canonicalize(database).map_err(Error::Scan)?;
+        let file = std::fs::File::open(&database).map_err(Error::Scan)?;
+        let identity = Self::opened_database_identity(&file)?;
+        if Self::database_identity(&database)? != identity {
+            return Err(Error::Stale(database));
+        }
+        let index = Self {
+            database,
+            pinned: Some(std::sync::Arc::new(PinnedDatabase {
+                _file: file,
+                identity,
+            })),
+        };
+        drop(index.read()?);
+        Ok(index)
+    }
+
+    fn database_identity(database: &Path) -> Result<crate::snapshot::ObjectId, Error> {
+        crate::scan::observe_file(database)
+            .map_err(Error::Scan)?
+            .0
+            .object
+            .ok_or(Error::Invalid("index database identity is unavailable"))
+    }
+
+    #[cfg(unix)]
+    fn opened_database_identity(file: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(Error::Scan)?;
+        Ok(crate::snapshot::ObjectId {
+            volume: metadata.dev(),
+            file: metadata.ino().into(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn opened_database_identity(file: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        crate::scan::file_identity(file)
+            .map_err(Error::Scan)?
+            .ok_or(Error::Invalid("index database identity is unavailable"))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn opened_database_identity(_: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        Err(Error::Invalid("index database identity is unavailable"))
+    }
+
+    fn check_pinned(&self) -> Result<(), Error> {
+        if let Some(pinned) = &self.pinned
+            && Self::database_identity(&self.database)? != pinned.identity
+        {
+            return Err(Error::Stale(self.database.clone()));
+        }
+        Ok(())
     }
 
     /// Open a committed reader without creating, migrating or writing the index.
@@ -366,7 +513,10 @@ impl Index {
     }
 
     pub fn read(&self) -> Result<Read, Error> {
-        storage::read(&self.database)
+        self.check_pinned()?;
+        let read = storage::read(&self.database)?;
+        self.check_pinned()?;
+        Ok(read)
     }
 
     /// Prepare a refresh against a consistent prior snapshot. Events are progress/error
@@ -421,7 +571,6 @@ impl Index {
         let root = storage::normalized(root)?;
         let read = self.read()?;
         let expected = read.root_revision(&root)?;
-        let key = storage::NativePath::new(&root);
         let (path, parent, ancestors) = if let Some(id) = subtree {
             let mut ancestry = read.ancestry(&root, id)?.into_iter();
             let entry = ancestry
@@ -440,61 +589,20 @@ impl Index {
         };
         drop(read);
 
-        let mut records = Vec::new();
-        let mut prior_error = None;
-        let mut load_prior = || -> io::Result<Option<Snapshot>> {
-            let load = || -> Result<Vec<storage::Record>, Error> {
-                let read = self.read()?;
-                match subtree {
-                    Some(id) => storage::subtree(&read.connection, &key, id),
-                    None => storage::root_records(&read.connection, &key),
-                }
-            };
-            let result = load().and_then(|loaded| {
-                records = loaded;
-                storage::previous_snapshot(&path, &records)
-            });
-            result.map_err(|error| {
-                prior_error = Some(error);
-                io::Error::other("read previous index data")
-            })
-        };
-        let mut observed = 0;
-        let mut issues = 0;
-        let mut scan_bytes = 0usize;
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
+        let mut issues = 0_u32;
         let mut limit_error = None;
-        let staging = Some(
-            self.database
-                .parent()
-                .ok_or(Error::Invalid("index has no staging directory"))?,
-        );
-        let mut visit = |event: ScanEvent<'_>| {
-            scan_bytes += match &event {
-                ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
-                ScanEvent::Issue(issue) => issue.path.as_os_str().len() + issue.message.len(),
-                _ => 0,
-            };
-            if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-                limit_error = Some(Error::limit(
-                    "indexed scan",
-                    storage::MAX_MATERIALIZED_BYTES,
-                    "path and issue bytes",
-                ));
-                return ControlFlow::Break(());
-            }
-            match &event {
-                ScanEvent::Observed(_) => {
-                    if observed == storage::MAX_ENTRIES {
-                        limit_error = Some(Error::limit(
-                            "indexed scan",
-                            storage::MAX_ENTRIES,
-                            "entries",
-                        ));
-                        return ControlFlow::Break(());
-                    }
-                    observed += 1;
-                }
-                ScanEvent::Issue(_) => {
+        let staged = NativeSnapshotProvider.scan_index_staged(
+            &path,
+            &ancestors,
+            worker_limit,
+            ntfs_mft,
+            staging,
+            |event| {
+                if let ScanEvent::Issue(_) = &event {
                     if issues == storage::MAX_SCAN_ISSUES {
                         limit_error = Some(Error::limit(
                             "indexed scan",
@@ -505,70 +613,20 @@ impl Index {
                     }
                     issues += 1;
                 }
-                _ => {}
-            }
-            progress(event)
-        };
-        let next = if ntfs_mft {
-            NativeSnapshotProvider.scan_index_with_ntfs(
-                &path,
-                PriorSnapshot::Deferred(&mut load_prior),
-                &ancestors,
-                worker_limit,
-                staging,
-                &mut visit,
-            )
-        } else {
-            NativeSnapshotProvider.scan_with_ancestors(
-                &path,
-                PriorSnapshot::Deferred(&mut load_prior),
-                &ancestors,
-                worker_limit,
-                staging,
-                &mut visit,
-            )
-        };
+                progress(event)
+            },
+        );
         if let Some(error) = limit_error {
             return Err(error);
         }
-        if let Some(error) = prior_error {
-            return Err(error);
-        }
-        let tree = next?;
-        let next = tree.snapshot;
-        if next.entries().len() > storage::MAX_ENTRIES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                storage::MAX_ENTRIES,
-                "entries",
-            ));
-        }
-        let retained_bytes = next
-            .entries()
-            .map(|entry| entry.path.as_os_str().len())
-            .sum::<usize>()
-            + next
-                .issues()
-                .iter()
-                .map(|issue| issue.path.as_os_str().len() + issue.message.len())
-                .sum::<usize>();
-        if retained_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                storage::MAX_MATERIALIZED_BYTES,
-                "path and issue bytes",
-            ));
-        }
+        let staged = staged?;
+        let read = self.read()?;
+        let refresh =
+            writer::Refresh::prepare_staged(staged, &read, &root, &path, subtree, parent, staging)?;
         Ok(Update {
             root,
             expected,
-            changes: writer::Changes::Refresh(Box::new(writer::Refresh::prepare(
-                records,
-                &next,
-                &tree.observations,
-                subtree,
-                parent,
-            ))),
+            changes: writer::Changes::Refresh(Box::new(refresh)),
         })
     }
 
@@ -582,6 +640,18 @@ impl Index {
         )
         .map(|(commit, _)| commit)
     }
+
+    /// Apply a transaction and return its revision without materializing the
+    /// complete journal delta. The durable journal remains available to paged
+    /// replay consumers after the transaction commits.
+    pub fn commit_revision(&self, updates: &[Update]) -> Result<Option<Revision>, Error> {
+        writer::commit_revision(
+            &self.database,
+            updates.iter().map(|update| (0, update)),
+            false,
+        )
+        .map(|(revision, _)| revision)
+    }
 }
 
 /// A pinned database read transaction and its global watermark.
@@ -593,5 +663,516 @@ pub struct Read {
 impl Read {
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+}
+
+#[cfg(test)]
+mod staged_scan_tests {
+    #[test]
+    fn pinned_existing_index_rejects_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite");
+        drop(super::Index::open(&database).unwrap());
+        let pinned = super::Index::open_existing_pinned(&database).unwrap();
+        pinned.read().unwrap();
+        std::fs::rename(&database, temp.path().join("old.sqlite")).unwrap();
+        drop(super::Index::open(&database).unwrap());
+        assert!(matches!(pinned.read(), Err(super::Error::Stale(_))));
+    }
+    use super::*;
+    use std::{fs, ops::ControlFlow};
+
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_walk_indexes_over_100000_entries_with_revision_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for directory in 0..101 {
+            let path = root.join(format!("d{directory:03}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..1000 {
+                fs::write(path.join(format!("f{file:04}")), b"x").unwrap();
+            }
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let first = index.commit_revision(&[scan]).unwrap().unwrap();
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            101_000
+        );
+        fs::remove_file(root.join("d000/f0000")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(index.commit_revision(&[scan]).unwrap().unwrap() > first);
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            100_999
+        );
+        assert!(
+            read.by_path(&root, &root.join("d000/f0000"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_mft_falls_back_to_walk_for_non_ntfs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut fallback = false;
+        let update = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                fallback |= matches!(event, ScanEvent::Fallback);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(fallback);
+        index.commit_revision(&[update]).unwrap().unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("file"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_mft_volume_root_indexes_over_100000_real_files() {
+        let root = std::fs::canonicalize(PathBuf::from(
+            std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
+        ))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let mut used_mft = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, true, |event| {
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "volume root scan fell back from MFT");
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files
+                >= 101_000
+        );
+        assert!(
+            read.by_path(&root, &root.join("sample/d100/f0999"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let selected = local.resolve_directory(&root.join("sample/d100")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = runtime.block_on(async {
+            local
+                .client()
+                .directory(&crate::api::DirectoryRequest {
+                    root: selected.source.path.clone(),
+                    directory: Some(selected.directory.id),
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: Some(selected.revision),
+                })
+                .await
+                .unwrap()
+        });
+        assert_eq!(page.directory.entry.id, selected.directory.id);
+        assert_eq!(page.children.len(), 256);
+        assert!(page.next.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_mft_indexes_over_100000_real_files() {
+        let mount = PathBuf::from(
+            std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
+        );
+        let root = std::fs::canonicalize(mount.join("sample")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut used_mft = false;
+        let mut scoped_problem = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, true, |event| {
+                if let ScanEvent::Issue(issue) = &event {
+                    scoped_problem |= issue.message.starts_with("scoped NTFS discovery failed:");
+                }
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "indexed scan fell back from MFT");
+        assert!(!scoped_problem, "scoped NTFS discovery fell back");
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            101_000
+        );
+        assert!(
+            read.by_path(&root, &root.join("d100/f0999"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_mft_indexes_real_ntfs_hardlinks_and_cancels() {
+        let mount =
+            PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").expect("NTFS test mount"));
+        let root = std::fs::canonicalize(mount.join("sample")).unwrap();
+        let transient = root.join("codex-staged-mft-stale.tmp");
+        fs::write(&transient, b"stale").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut used_mft = false;
+        let mut scoped_problem = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                if let ScanEvent::Issue(issue) = &event {
+                    scoped_problem |= issue.message.starts_with("scoped NTFS discovery failed:");
+                }
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "indexed scan fell back from MFT");
+        assert!(
+            !scoped_problem,
+            "scoped NTFS discovery unexpectedly fell back"
+        );
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let first = read
+            .by_path(&root, &root.join("hello.txt"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        let second = read
+            .by_path(&root, &root.join("sub/hardlink.txt"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(first.object, second.object);
+        assert_eq!(
+            first.observed_bytes.apparent,
+            crate::snapshot::Bytes::Known(5)
+        );
+        assert_eq!(
+            read.by_path(&root, &root).unwrap().unwrap().entry.coverage,
+            Coverage::Partial
+        );
+        drop(read);
+        let interrupted = index
+            .prepare_scan_mode(&root, None, 2, true, |event| {
+                if matches!(
+                    event,
+                    ScanEvent::MftProgress {
+                        verifying: true,
+                        ..
+                    }
+                ) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(interrupted, Error::Scan(ref error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        fs::remove_file(&transient).unwrap();
+        let update = index
+            .prepare_scan_mode(&root, None, 2, true, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap().unwrap();
+        let retained = index
+            .read()
+            .unwrap()
+            .by_path(&root, &transient)
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(
+            retained.stale,
+            "unfenced MFT scan must retain missing prior entries as stale"
+        );
+    }
+
+    #[test]
+    fn staged_walk_refresh_preserves_identity_and_removes_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"data").unwrap();
+        fs::hard_link(root.join("sub/file"), root.join("alias")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let before = read
+            .by_path(&root, &root.join("sub/file"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        let native = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        for entry in native.entries() {
+            assert_eq!(
+                read.by_path(&root, &entry.path).unwrap().unwrap().entry.id,
+                entry.id
+            );
+        }
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            2
+        );
+        drop(read);
+        fs::remove_file(root.join("alias")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let after = read
+            .by_path(&root, &root.join("sub/file"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(before.id, after.id);
+        assert!(read.by_path(&root, &root.join("alias")).unwrap().is_none());
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            1
+        );
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .subtree_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(4)
+        );
+    }
+
+    #[test]
+    fn staged_partial_directory_retains_old_child_but_replacement_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        for replaced in [false, true] {
+            let mut staged = NativeSnapshotProvider
+                .scan_walk_staged(&root, &[], 2, temp.path(), |_| ControlFlow::Continue(()))
+                .unwrap();
+            let (parent_position, mut parent) =
+                staged.stage.find(&root.join("sub")).unwrap().unwrap();
+            let (file_position, _) = staged.stage.find(&root.join("sub/file")).unwrap().unwrap();
+            staged.stage.rewind(file_position).unwrap();
+            parent.retain_missing = true;
+            parent.entry.coverage = Coverage::Partial;
+            if replaced {
+                let mut object = parent.entry.object.expect("native directory identity");
+                object.file ^= 1;
+                parent.entry.object = Some(object);
+            }
+            staged
+                .stage
+                .finish_directory(parent_position, &parent)
+                .unwrap();
+            let read = index.read().unwrap();
+            let expected = read.root_revision(&root).unwrap();
+            let refresh = writer::Refresh::prepare_staged(
+                staged,
+                &read,
+                &root,
+                &root,
+                None,
+                None,
+                temp.path(),
+            )
+            .unwrap();
+            drop(read);
+            index
+                .commit(&[Update {
+                    root: root.clone(),
+                    expected,
+                    changes: writer::Changes::Refresh(Box::new(refresh)),
+                }])
+                .unwrap()
+                .unwrap();
+            let read = index.read().unwrap();
+            let file = read.by_path(&root, &root.join("sub/file")).unwrap();
+            if replaced {
+                assert!(file.is_none());
+            } else {
+                let file = file.unwrap().entry;
+                assert!(file.stale);
+                assert_eq!(file.coverage, Coverage::Unobserved);
+            }
+        }
+    }
+
+    #[test]
+    fn staged_walk_rejects_revision_changed_during_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"data").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let first = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit(&[first]).unwrap().unwrap().revision;
+        let mut committed = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |event| {
+                if !committed && matches!(event, ScanEvent::Observed(_)) {
+                    let (mut observation, _) = crate::scan::observe_file(&file).unwrap();
+                    observation.bytes.apparent = crate::snapshot::Bytes::Known(99);
+                    observation.observed_at =
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+                    let update = Update::changes(
+                        root.clone(),
+                        revision,
+                        vec![Change::Put {
+                            observation,
+                            coverage: Coverage::Complete,
+                        }],
+                    );
+                    index.commit(&[update]).unwrap().unwrap();
+                    committed = true;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(committed);
+        assert!(matches!(index.commit(&[scan]), Err(Error::Conflict { .. })));
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(99)
+        );
+    }
+
+    #[test]
+    fn staged_walk_cancellation_and_missing_root_preserve_prior_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"data").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let first = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit(&[first]).unwrap().unwrap().revision;
+        let cancelled = index.prepare_scan_mode(&root, None, 2, false, |event| {
+            if matches!(event, ScanEvent::Observed(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(
+            matches!(cancelled, Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(
+            index.read().unwrap().root_revision(&root).unwrap(),
+            revision
+        );
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&root).unwrap();
+        let missing = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[missing]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert!(read.by_path(&root, &root).unwrap().unwrap().entry.stale);
+        let child = read.by_path(&root, &file).unwrap().unwrap().entry;
+        assert!(child.stale);
+        assert_eq!(child.coverage, Coverage::Unobserved);
     }
 }

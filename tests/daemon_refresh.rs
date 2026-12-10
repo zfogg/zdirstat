@@ -310,6 +310,44 @@ fn publication_failure_retries_the_committed_revision() {
 }
 
 #[test]
+fn revision_publication_failure_retries_the_committed_revision() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("scan");
+    fs::create_dir(&root).unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let observer = index.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let (send, receive) = mpsc::channel();
+    let _runtime = Runtime::start_revisions_with_preview(
+        index,
+        settings,
+        handle,
+        move |commits| {
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].0, 1);
+            assert_eq!(observer.read().unwrap().watermark().0, 1);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("subscriber temporarily unavailable").into());
+            }
+            Ok(())
+        },
+        move |progress| {
+            send.send(progress).unwrap();
+        },
+        |_| {},
+    )
+    .unwrap();
+    until(&receive, complete);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn dirty_branch_commits_while_another_root_is_reconciling() {
     let temporary = tempfile::tempdir().unwrap();
     let small = temporary.path().join("a hot root");

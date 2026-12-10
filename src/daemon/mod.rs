@@ -23,7 +23,10 @@ use notify::{
 
 use crate::{
     api::ReconcileCompletion,
-    index::{Change, Commit, Error, Index, IndexWriter, Read, Submission, Update},
+    index::{
+        Change, Commit, Error, Index, IndexWriter, Read, Revision, RevisionIndexWriter, Submission,
+        Update,
+    },
     operation_metrics::{Count, Distribution, InFlight, Level, measured},
     scan::{
         ScanEvent, check_directory, observe_file,
@@ -413,7 +416,15 @@ impl Runtime {
         publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
         progress: impl Fn(Progress) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start_internal(index, settings, handle, publish, progress, |_| {}, false)
+        Self::start_internal(
+            index,
+            settings,
+            handle,
+            Publication::Full(Box::new(publish)),
+            progress,
+            |_| {},
+            false,
+        )
     }
 
     pub fn start_with_preview(
@@ -424,14 +435,42 @@ impl Runtime {
         progress: impl Fn(Progress) + Send + Sync + 'static,
         preview: impl Fn(Preview) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start_internal(index, settings, handle, publish, progress, preview, true)
+        Self::start_internal(
+            index,
+            settings,
+            handle,
+            Publication::Full(Box::new(publish)),
+            progress,
+            preview,
+            true,
+        )
+    }
+
+    /// Start a preview-enabled worker publishing only durable revision watermarks.
+    pub fn start_revisions_with_preview(
+        index: Index,
+        settings: Settings,
+        handle: RefreshHandle,
+        publish: impl Fn(&[Revision]) -> RunResult + Send + 'static,
+        progress: impl Fn(Progress) + Send + Sync + 'static,
+        preview: impl Fn(Preview) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start_internal(
+            index,
+            settings,
+            handle,
+            Publication::Revisions(Box::new(publish)),
+            progress,
+            preview,
+            true,
+        )
     }
 
     fn start_internal(
         index: Index,
         settings: Settings,
         handle: RefreshHandle,
-        publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
+        publish: Publication,
         progress: impl Fn(Progress) + Send + Sync + 'static,
         preview: impl Fn(Preview) + Send + Sync + 'static,
         preview_enabled: bool,
@@ -788,11 +827,81 @@ impl Pacer {
     }
 }
 
+type CommitPublication = Box<dyn Fn(&[Commit]) -> RunResult + Send>;
+type RevisionPublication = Box<dyn Fn(&[Revision]) -> RunResult + Send>;
+
+enum Publication {
+    Full(CommitPublication),
+    Revisions(RevisionPublication),
+}
+
+enum RuntimeWriter {
+    Full(IndexWriter),
+    Revisions(RevisionIndexWriter),
+}
+
+impl RuntimeWriter {
+    fn new(index: Index, publication: &Publication) -> Self {
+        match publication {
+            Publication::Full(_) => Self::Full(IndexWriter::new(
+                index,
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+            )),
+            Publication::Revisions(_) => Self::Revisions(RevisionIndexWriter::new(
+                index,
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+            )),
+        }
+    }
+    fn try_push(
+        &mut self,
+        submission: Submission,
+        now: Instant,
+    ) -> Result<(), crate::utils::batcher::PushError<Submission>> {
+        match self {
+            Self::Full(writer) => writer.try_push(submission, now),
+            Self::Revisions(writer) => writer.try_push(submission, now),
+        }
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Full(writer) => writer.next_deadline(),
+            Self::Revisions(writer) => writer.next_deadline(),
+        }
+    }
+    fn close(&mut self) {
+        match self {
+            Self::Full(writer) => writer.close(),
+            Self::Revisions(writer) => writer.close(),
+        }
+    }
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Full(writer) => writer.is_finished(),
+            Self::Revisions(writer) => writer.is_finished(),
+        }
+    }
+    fn drive(
+        &mut self,
+        publication: &Publication,
+    ) -> crate::index::WriterResult<service::RunError> {
+        match (self, publication) {
+            (Self::Full(writer), Publication::Full(publish)) => writer.drive(Instant::now, publish),
+            (Self::Revisions(writer), Publication::Revisions(publish)) => {
+                writer.drive(Instant::now, publish)
+            }
+            _ => unreachable!("writer and publication modes match"),
+        }
+    }
+}
+
 fn work(
     index: &Index,
     settings: &Settings,
     shared: &Arc<Shared>,
-    publish: impl Fn(&[Commit]) -> RunResult,
+    publish: Publication,
     progress: impl Fn(Progress) + Sync,
     preview: impl Fn(Preview) + Sync,
     preview_enabled: bool,
@@ -813,7 +922,7 @@ fn work(
         })
         .collect();
     let (sender, events) = mpsc::sync_channel(256);
-    let mut writer = IndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
+    let mut writer = RuntimeWriter::new(index.clone(), &publish);
     let pacer = Pacer::new(settings.observations_per_second);
     let mut watch_at = Instant::now();
     thread::scope(|scope| {
@@ -923,7 +1032,7 @@ fn work(
     }
 }
 
-fn drain_writer(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunResult) -> RunResult {
+fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     writer.close();
     while !writer.is_finished() {
         drive(writer, publish)?;
@@ -973,8 +1082,8 @@ fn finish_scan(
     outcome: ScanOutcome,
     settings: &Settings,
     shared: &Shared,
-    writer: &mut IndexWriter,
-    publish: &impl Fn(&[Commit]) -> RunResult,
+    writer: &mut RuntimeWriter,
+    publish: &Publication,
     progress: &impl Fn(Progress),
 ) -> Outcome {
     let ScanOutcome {
@@ -1467,11 +1576,11 @@ fn resolved_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn drive(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunResult) -> RunResult {
+fn drive(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     if let Some(deadline) = writer.next_deadline() {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    let result = writer.drive(Instant::now, publish);
+    let result = writer.drive(publish);
     if let Some(result) = result.stages.commit {
         result?;
     }
@@ -1485,10 +1594,10 @@ fn drive(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunResult) ->
 }
 
 fn submit(
-    writer: &mut IndexWriter,
+    writer: &mut RuntimeWriter,
     update: crate::index::Update,
     shared: &Shared,
-    publish: &impl Fn(&[Commit]) -> RunResult,
+    publish: &Publication,
 ) -> RunResult {
     if writer
         .try_push(Submission { ticket: 0, update }, Instant::now())
