@@ -625,6 +625,9 @@ impl Client {
 
     async fn connect(&self) -> Result<Socket, Error> {
         if let Some(api) = &self.in_process {
+            if api.stopped() {
+                return Err(Error::Disconnected);
+            }
             let (client, server) = tokio::io::duplex(64 * 1024);
             let routes = api.routes(None);
             tokio::spawn(super::listener::serve_connection(server, routes));

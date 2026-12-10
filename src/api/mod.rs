@@ -6,6 +6,7 @@ pub(crate) mod codec;
 mod forced_refresh;
 mod foreground;
 mod listener;
+mod local_index;
 mod scoped_search;
 mod selection;
 mod server;
@@ -39,6 +40,7 @@ pub use client::{Client, Error, Subscription};
 pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
+pub use local_index::LocalIndex;
 pub use server::{Api, PublishError};
 
 use std::{

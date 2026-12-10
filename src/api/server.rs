@@ -331,6 +331,14 @@ impl Api {
         self.inner.shutdown.send_replace(true);
     }
 
+    pub(super) fn stopped(&self) -> bool {
+        *self.inner.shutdown.borrow()
+    }
+
+    pub(super) fn published_revision(&self) -> Revision {
+        *self.inner.published.borrow()
+    }
+
     pub(super) fn routes(&self, token: Option<Token>) -> Router {
         let router = Router::new()
             .route("/v1/status", get(status))
