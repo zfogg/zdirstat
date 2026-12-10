@@ -186,10 +186,23 @@ struct Workspace {
     #[cfg(test)]
     before_multi_handoff: Option<TestMultiHandoff>,
     #[cfg(test)]
+    before_summary_install: Option<TestSummaryInstall>,
+    #[cfg(test)]
+    summary_install_blocked: bool,
+    #[cfg(test)]
     multi_handoff_blocked: bool,
     #[cfg(test)]
     multi_union_starts: usize,
 }
+
+#[cfg(test)]
+type TestSummaryInstall = (
+    std::sync::mpsc::SyncSender<(
+        tokio::sync::watch::Sender<PagedView>,
+        Arc<super::paged_proof::PagedProofGate>,
+    )>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 #[cfg(test)]
 type TestMultiHandoff = (
@@ -229,6 +242,7 @@ struct LoopObservation {
     review_reasons: Vec<String>,
     review_docker: Option<u64>,
     multi_handoff_blocked: bool,
+    summary_install_blocked: bool,
     multi_union_starts: usize,
     search_ready: bool,
     review_closed: bool,
@@ -3769,6 +3783,7 @@ where
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_docker_marks()),
                 multi_handoff_blocked: workspace.multi_handoff_blocked,
+                summary_install_blocked: workspace.summary_install_blocked,
                 multi_union_starts: workspace.multi_union_starts,
                 search_ready: workspace.search_open
                     && workspace
@@ -4521,7 +4536,45 @@ where
                 {
                     match job.proof.poll(fence, fence.revision, fence.revision) {
                         Ok(Some(summary)) => {
-                            map.install_remote_selection(&summary);
+                            #[cfg(test)]
+                            if workspace.type_marks.len() == 3
+                                && let Some((entered, release)) =
+                                    workspace.before_summary_install.take()
+                            {
+                                let feed = workspace.paged.as_ref().expect("ready feed");
+                                let _ = entered
+                                    .send((feed.test_updates(), Arc::clone(&feed.proof_gate)));
+                                let _ = release.recv_timeout(Duration::from_secs(10));
+                            }
+                            let active = workspace.paged.as_ref().expect("ready feed");
+                            let displayed = workspace.displayed_page.as_ref().expect("ready page");
+                            let installed = job.proof.install_if_valid(
+                                Arc::clone(&active.proof_gate),
+                                || {
+                                    multi_feed_ready(
+                                        active,
+                                        &active.view.borrow(),
+                                        fence.revision,
+                                        displayed,
+                                    )
+                                },
+                                || map.install_remote_selection(&summary),
+                            );
+                            if !installed {
+                                #[cfg(test)]
+                                {
+                                    workspace.summary_install_blocked = true;
+                                }
+                                workspace.summary_failed =
+                                    Some((job.key.clone(), job.type_generation));
+                                workspace.summary_retry_at =
+                                    Some(Instant::now() + Duration::from_secs(1));
+                                workspace.summary_job = None;
+                                map.pending_remote_selection(
+                                    &workspace.selection,
+                                    workspace.type_marks.len(),
+                                );
+                            }
                             dirty = true;
                         }
                         Ok(None) => {}

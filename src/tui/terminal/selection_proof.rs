@@ -102,6 +102,55 @@ impl SummaryProof {
             && self.types.as_ref().is_none_or(TypeProofWorker::valid)
     }
 
+    /// Install while the active and every proof feed gate is held.
+    pub fn install_if_valid(
+        &self,
+        active: Arc<crate::tui::paged_proof::PagedProofGate>,
+        validate: impl FnOnce() -> bool,
+        install: impl FnOnce(),
+    ) -> bool {
+        let mut proofs = Vec::new();
+        if let Some(source) = &self.source {
+            let Some(items) = source.display_gates() else {
+                return false;
+            };
+            proofs.extend_from_slice(items);
+        }
+        if let Some(types) = &self.types {
+            let Some(items) = types.display_gates() else {
+                return false;
+            };
+            proofs.extend_from_slice(items);
+        }
+        let mut gates = proofs.clone();
+        gates.push(active);
+        gates.sort_unstable_by_key(|gate| Arc::as_ptr(gate) as usize);
+        gates.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let guards: Vec<_> = gates.iter().map(|gate| gate.display_guard()).collect();
+        if *self.cancel.borrow()
+            || gates.iter().zip(&guards).any(|(gate, guard)| {
+                if proofs.iter().any(|proof| Arc::ptr_eq(proof, gate)) {
+                    !guard.is_valid()
+                } else {
+                    !guard.is_quiescent()
+                }
+            })
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|proof| !proof.display_running())
+            || self
+                .types
+                .as_ref()
+                .is_some_and(|proof| !proof.display_running())
+            || !validate()
+        {
+            return false;
+        }
+        install();
+        true
+    }
+
     pub fn poll(
         &mut self,
         current: &ProofFence,
@@ -135,20 +184,19 @@ impl SummaryProof {
             }
             return Ok(None);
         }
-        if self.source_scopes.is_none() {
-            if let Some(scopes) = self
+        if self.source_scopes.is_none()
+            && let Some(scopes) = self
                 .source
                 .as_mut()
                 .expect("source proof")
                 .poll(current, applied, received)?
-            {
-                self.source_scopes = Some(scopes);
-            }
+        {
+            self.source_scopes = Some(scopes);
         }
-        if self.type_scopes.is_none() {
-            if let Some(scopes) = self.types.as_mut().expect("type proof").poll()? {
-                self.type_scopes = Some(scopes);
-            }
+        if self.type_scopes.is_none()
+            && let Some(scopes) = self.types.as_mut().expect("type proof").poll()?
+        {
+            self.type_scopes = Some(scopes);
         }
         if self.source_scopes.is_none() || self.type_scopes.is_none() {
             return Ok(None);

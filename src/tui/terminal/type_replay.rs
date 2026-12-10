@@ -313,6 +313,20 @@ impl TypeProofWorker {
         valid
     }
 
+    pub(super) fn display_gates(
+        &self,
+    ) -> Option<&[std::sync::Arc<crate::tui::paged_proof::PagedProofGate>]> {
+        self.gates.as_deref()
+    }
+
+    pub(super) fn display_running(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self
+                .monitors
+                .as_ref()
+                .is_some_and(|monitors| monitors.iter().all(|monitor| monitor.valid()))
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.alive.load(Ordering::Acquire)
             && self

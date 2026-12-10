@@ -38,7 +38,21 @@ impl Default for PagedProofGate {
         }
     }
 }
+pub(super) struct DisplayGuard<'a>(std::sync::MutexGuard<'a, State>);
+impl DisplayGuard<'_> {
+    pub fn is_valid(&self) -> bool {
+        matches!(self.0.phase, Phase::Armed(_)) && !self.0.in_flight
+    }
+    pub fn is_quiescent(&self) -> bool {
+        !self.0.in_flight
+    }
+}
+
 impl PagedProofGate {
+    pub fn display_guard(&self) -> DisplayGuard<'_> {
+        DisplayGuard(self.state.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
     /// Must be used for every publication by the feed owner.
     pub fn publish(&self, updates: &watch::Sender<PagedView>, view: PagedView) {
         #[cfg(test)]

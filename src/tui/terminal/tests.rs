@@ -2281,6 +2281,11 @@ mod paged_host_races {
         indexed_root_review_case(9).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_change_before_summary_install_cannot_display_stale_bytes() {
+        indexed_root_review_case(10).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2388,6 +2393,9 @@ mod paged_host_races {
             watermark: None,
         };
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (summary_entered, summary_wait) = mpsc::sync_channel(1);
+        let (summary_release, summary_continue) = mpsc::channel();
+        let summary_hook = (injection == 10).then_some((summary_entered, summary_continue));
         let (handoff_entered, handoff_wait) = mpsc::sync_channel(1);
         let (handoff_release, release_wait) = mpsc::channel();
         let handoff = (injection == 1 || injection == 2).then_some((handoff_entered, release_wait));
@@ -2472,6 +2480,7 @@ mod paged_host_races {
                     resume: ui_resume_wait,
                 }),
                 before_multi_handoff: handoff,
+                before_summary_install: summary_hook,
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -2685,8 +2694,63 @@ mod paged_host_races {
                     state.type_mark_revisions == vec![state.revision]
                 }
         });
+        if injection == 10 {
+            let (updates, active_gate) = summary_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("summary did not reach install barrier");
+            fs::write(b.join("external-change.tmp"), b"outside").unwrap();
+            let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
+            let commit = db.commit(&[scan]).unwrap().unwrap();
+            let newer = commit.revision;
+            api.publish(&[commit]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let in_flight = !active_gate.display_guard().is_quiescent();
+                let advanced = updates
+                    .borrow()
+                    .observed
+                    .is_some_and(|revision| revision >= newer);
+                if in_flight || advanced {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real stream did not reach active feed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            summary_release.send(()).unwrap();
+            let state = wait(&|state| state.summary_install_blocked);
+            assert_ne!(state.selection_apparent.as_deref(), Some("Apparent 21 B"));
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
         if injection >= 6 {
-            wait(&|state| state.selection_apparent.as_deref() == Some("Apparent 21 B"));
+            wait(&|state| {
+                state.selection_apparent.as_deref() == Some("Apparent 21 B")
+                    && state.selection_counts.as_deref() == Some("3 files | 0 directories")
+            });
         }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
