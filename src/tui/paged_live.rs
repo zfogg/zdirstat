@@ -3,6 +3,7 @@ use std::{
     io,
     path::PathBuf,
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
 };
@@ -983,6 +984,8 @@ pub(super) struct PagedSnapshot {
 #[derive(Clone, Default)]
 pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
+    /// Generation of an explicitly requested fresh-root baseline.
+    pub fresh_root_generation: Option<u64>,
     /// Last ordered stream revision received; the displayed frame may lag.
     pub observed: Option<Revision>,
     pub transition_revision: Option<Revision>,
@@ -1176,6 +1179,11 @@ pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     pub(super) proof_gate: Arc<super::paged_proof::PagedProofGate>,
     request: watch::Sender<DirectoryRequest>,
+    #[allow(
+        dead_code,
+        reason = "Host integration of fresh root baselines is pending"
+    )]
+    fresh_root_generation: Arc<AtomicU64>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
     baseline_offer: watch::Sender<Option<Arc<PagedSnapshot>>>,
@@ -1284,6 +1292,7 @@ impl PagedFeed {
                 view,
                 proof_gate: Arc::new(super::paged_proof::PagedProofGate::default()),
                 request,
+                fresh_root_generation: Arc::new(AtomicU64::new(0)),
                 identity_ack,
                 interest,
                 baseline_offer,
@@ -1314,6 +1323,8 @@ impl PagedFeed {
         interval: Duration,
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
+        let fresh_root_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&fresh_root_generation);
         let (identity_ack, acknowledgements) = watch::channel(None);
         let (interest, interests) = watch::channel(None);
         let (baseline_offer, baseline_offers) = watch::channel(None);
@@ -1341,7 +1352,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, worker_generation) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1352,6 +1363,7 @@ impl PagedFeed {
             view,
             proof_gate,
             request,
+            fresh_root_generation,
             identity_ack,
             interest,
             baseline_offer,
@@ -1384,6 +1396,23 @@ impl PagedFeed {
         request.watermark = None;
         self.request.send_replace(request.clone());
         request
+    }
+
+    /// Request a new root baseline after the host has quarantined every old
+    /// identity. Only a frame carrying the returned generation is eligible.
+    #[allow(
+        dead_code,
+        reason = "Host integration of fresh root baselines is pending"
+    )]
+    pub fn fresh_root_after_quarantine(&self) -> Option<(DirectoryRequest, u64)> {
+        let old = self
+            .fresh_root_generation
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                value.checked_add(1)
+            })
+            .ok()?;
+        let generation = old + 1;
+        Some((self.reset_to_root(), generation))
     }
 
     pub fn refresh(&self) {
@@ -1570,6 +1599,7 @@ pub(super) async fn follow(
     proof_gate: &Arc<super::paged_proof::PagedProofGate>,
     canonical: Option<PathBuf>,
     interval: Duration,
+    fresh_root_generation: Arc<AtomicU64>,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
@@ -1584,7 +1614,17 @@ pub(super) async fn follow(
     let mut baselines = VecDeque::<Arc<PagedSnapshot>>::new();
     let mut reducer_interest = None::<InterestSnapshot>;
     let mut replay_failures = 0u8;
+    let mut accepted_generation = 0;
     'reconnect: loop {
+        let generation = fresh_root_generation.load(Ordering::SeqCst);
+        if generation != accepted_generation {
+            retained = None;
+            baselines.clear();
+            reducer_interest = None;
+            view.identity_changes.clear();
+            view.transition_revision = None;
+            accepted_generation = generation;
+        }
         #[cfg(test)]
         proof_gate.set_test_phase(1);
         let mut request = requests.borrow_and_update().clone();
@@ -1615,7 +1655,7 @@ pub(super) async fn follow(
                             && canonical.as_ref().is_some_and(|path| path != &request.root) => {
                                 let mut fallback = request.clone();
                                 fallback.root = canonical.clone().unwrap();
-                                fetch_for_feed(&client, fallback, proof_gate).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
+                                fetch_for_feed(&client, fallback, proof_gate).await.map(|frame| (frame, Some((request.root.clone(), canonical.clone().unwrap()))))
                             }
                         result => result.map(|frame| (frame, None)),
                     }
@@ -1627,6 +1667,13 @@ pub(super) async fn follow(
         let frame = match result {
             None => None,
             Some(Ok((frame, alias))) => {
+                if fresh_root_generation.load(Ordering::SeqCst) != generation
+                    || requests.has_changed().unwrap_or(true)
+                {
+                    retained = None;
+                    baselines.clear();
+                    continue 'reconnect;
+                }
                 if alias.is_some() {
                     canonical_alias = alias;
                 }
@@ -1665,6 +1712,8 @@ pub(super) async fn follow(
                 let baseline_request = frame.request.clone();
                 remember_baseline(&mut baselines, frame.clone());
                 view.frame = Some(frame);
+                view.fresh_root_generation =
+                    (generation != 0 && request.directory.is_none()).then_some(generation);
                 view.observed = Some(revision);
                 mark_disconnected(&mut view);
                 view.refreshing = true;
@@ -1717,7 +1766,17 @@ pub(super) async fn follow(
             }
             tokio::select! {
                 changed = interests.changed() => if changed.is_err() { return; },
-                changed = requests.changed() => if changed.is_err() { return; },
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    if fresh_root_generation.load(Ordering::SeqCst) != generation {
+                        baselines.clear();
+                        retained = None;
+                        reducer_interest = None;
+                        view.identity_changes.clear();
+                        view.transition_revision = None;
+                        continue 'reconnect;
+                    }
+                },
             }
         };
         #[cfg(test)]
@@ -1818,7 +1877,7 @@ pub(super) async fn follow(
                         if let Some(frame) = future_frame.take() {
                             if frame.page.watermark == observed {
                                 match page_reducer(&frame, &reducer, &interest, &view, observed, &fence, &requests, &interests) {
-                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = !preserved; }
+                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); view.fresh_root_generation = None; dirty = false; restart_after_frame = !preserved; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if frame.page.watermark.0 > observed.0 {
@@ -1842,6 +1901,9 @@ pub(super) async fn follow(
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     if let Some(task) = loading.take() { task.abort(); }
+                    if fresh_root_generation.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
                     future_frame = None;
                     dirty = true;
                     next_load = time::Instant::now();
@@ -1874,7 +1936,7 @@ pub(super) async fn follow(
                             view.problem = None;
                             if displayed == observed && view.identity_changes.is_empty() {
                                 match page_reducer(&frame, &reducer, &interest, &view, observed, &fence, &requests, &interests) {
-                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); dirty = false; restart_after_frame = !preserved; }
+                                    Ok((next, preserved)) => { let root = frame.snapshot.root().path.clone(); reconnect_after_frame = root != refresh_root; refresh_root = root; reducer = next; reducer_interest = preserved.then(|| interest.clone()); baseline_request = frame.request.clone(); let frame = Arc::new(frame); remember_baseline(&mut baselines, frame.clone()); view.frame = Some(frame); view.fresh_root_generation = None; dirty = false; restart_after_frame = !preserved; }
                                     Err(error) => { view.problem = Some(error.to_string()); dirty = true; }
                                 }
                             } else if displayed == observed {
@@ -2057,6 +2119,7 @@ pub(super) async fn follow(
                                     let frame = Arc::new(frame);
                                     remember_baseline(&mut baselines, frame.clone());
                                     view.frame = Some(frame);
+                                    view.fresh_root_generation = None;
                                     restart_after_frame = !preserved;
                                 }
                                 Err(error) => {
@@ -2104,6 +2167,14 @@ pub(super) async fn follow(
         proof_gate.publish(&updates, view.clone());
         if let Some(task) = loading {
             task.abort();
+        }
+        if fresh_root_generation.load(Ordering::SeqCst) != generation {
+            baselines.clear();
+            retained = None;
+            reducer_interest = None;
+            view.identity_changes.clear();
+            view.transition_revision = None;
+            continue 'reconnect;
         }
         if replay_interests {
             let current = interests.borrow_and_update().clone();

@@ -32,7 +32,7 @@ pub(super) struct PagedProofGate {
 
 #[cfg(test)]
 struct TestFetchPause {
-    directory: crate::snapshot::EntryId,
+    directory: Option<crate::snapshot::EntryId>,
     entered: std::sync::mpsc::Sender<crate::index::Revision>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -76,7 +76,20 @@ impl PagedProofGate {
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
         *self.fetch_pause.lock().unwrap() = Some(TestFetchPause {
-            directory,
+            directory: Some(directory),
+            entered,
+            release,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_root_fetch_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<crate::index::Revision>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.fetch_pause.lock().unwrap() = Some(TestFetchPause {
+            directory: None,
             entered,
             release,
         });
@@ -88,7 +101,7 @@ impl PagedProofGate {
             let mut slot = self.fetch_pause.lock().unwrap();
             if slot
                 .as_ref()
-                .is_some_and(|pause| frame.request.directory == Some(pause.directory))
+                .is_some_and(|pause| frame.request.directory == pause.directory)
             {
                 slot.take()
             } else {
