@@ -834,6 +834,38 @@ fn dispatch(
         );
     }
     let indexed = mode == ScanMode::ServerLive;
+    if options.get_flag("tui")
+        && matches!(mode, ScanMode::LocalScan | ScanMode::LocalExisting)
+        && !root.is_file()
+    {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let root = if mode == ScanMode::LocalScan {
+                local_input::resolve_directory(root)?
+            } else {
+                std::path::absolute(local_input::expand_home(root)?)?
+            };
+            let database = (mode == ScanMode::LocalExisting)
+                .then(|| api_cli::local_database(options))
+                .transpose()?;
+            tui::run_local_scanning(
+                root,
+                database,
+                options
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft"),
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                None,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.get_flag("tui") && indexed {
         let result = (|| {
             let config = config_cli::startup(options)?;
