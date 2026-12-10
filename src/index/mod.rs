@@ -772,7 +772,8 @@ mod staged_scan_tests {
         ))
         .unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
         let mut used_mft = false;
         let scan = index
             .prepare_scan_mode(&root, None, 4, true, |event| {
@@ -797,6 +798,30 @@ mod staged_scan_tests {
                 .unwrap()
                 .is_some()
         );
+        drop(read);
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let selected = local.resolve_directory(&root.join("sample/d100")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = runtime.block_on(async {
+            local
+                .client()
+                .directory(&crate::api::DirectoryRequest {
+                    root: selected.source.path.clone(),
+                    directory: Some(selected.directory.id),
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: Some(selected.revision),
+                })
+                .await
+                .unwrap()
+        });
+        assert_eq!(page.directory.entry.id, selected.directory.id);
+        assert_eq!(page.children.len(), 256);
+        assert!(page.next.is_some());
     }
 
     #[cfg(unix)]
