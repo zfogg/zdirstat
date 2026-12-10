@@ -548,7 +548,8 @@ impl Index {
                 &tree.observations,
                 subtree,
                 parent,
-            ))),
+                staging.expect("index staging directory is present"),
+            )?)),
         })
     }
 

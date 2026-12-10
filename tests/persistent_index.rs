@@ -22,6 +22,67 @@ struct Fixture {
     index: Index,
 }
 
+mod extensive {
+    use super::*;
+
+    #[test]
+    #[ignore = "extensive"]
+    fn indexed_scan_above_previous_entry_limit_can_refresh_and_page() {
+        let f = Fixture::new();
+        // Spread the names across directories so the test exercises both a large
+        // root and bounded child pages without relying on one huge directory.
+        for directory in 0..101 {
+            let path = f.root.join(format!("dir-{directory:03}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..1000 {
+                fs::write(path.join(format!("file-{file:04}")), b"x").unwrap();
+            }
+        }
+        let update = f
+            .index
+            .scan(&f.root, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let first = f.index.commit(&[update]).unwrap().unwrap().revision;
+        let read = f.index.read().unwrap();
+        let root = read.by_path(&f.root, &f.root).unwrap().unwrap();
+        assert_eq!(root.entry.descendants.files, 101_000);
+        let mut count = 0usize;
+        let mut cursor = None;
+        loop {
+            let page = read.entries_after(&f.root, cursor, 512).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            count += page.len();
+            cursor = page.last().map(|entry| entry.entry.id);
+        }
+        assert_eq!(count, 101_102);
+        drop(read);
+        fs::remove_file(f.root.join("dir-000/file-0000")).unwrap();
+        let update = f
+            .index
+            .scan(&f.root, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let second = f.index.commit(&[update]).unwrap().unwrap().revision;
+        assert!(second > first);
+        let read = f.index.read().unwrap();
+        assert!(
+            read.by_path(&f.root, &f.root.join("dir-000/file-0000"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read.by_path(&f.root, &f.root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            100_999
+        );
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();

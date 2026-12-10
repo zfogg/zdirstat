@@ -116,25 +116,41 @@ impl DiskTree {
         Ok(())
     }
 
-    // The existing snapshot and merge contracts consume an owned tree.
-    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
-        let mut nodes = Vec::with_capacity(self.len);
+    /// Visit the staged observations in traversal order without loading the
+    /// entire stage into memory. The visitor may stop on its first error.
+    pub(crate) fn visit_nodes(
+        &self,
+        mut visit: impl FnMut(Node) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut visited = 0;
         let mut after = -1;
-        while nodes.len() < self.len {
+        while visited < self.len {
             let page = PageScanNodes::builder()
                 .after(after)
                 .limit(STAGE_BATCH as i64)
                 .build()
                 .map(&self.connection, Ok::<_, rusqlite::Error>)
                 .map_err(io::Error::other)?;
-            for row in &page {
-                after = row.position;
-                nodes.push(bincode::deserialize(&row.node).map_err(io::Error::other)?);
-            }
             if page.is_empty() {
                 return Err(io::Error::other("incomplete index scan staging data"));
             }
+            for row in page {
+                after = row.position;
+                visit(bincode::deserialize(&row.node).map_err(io::Error::other)?)?;
+                visited += 1;
+            }
         }
+        Ok(())
+    }
+
+    // Existing snapshot consumers still need the complete tree. Index writers
+    // can instead consume `visit_nodes` directly in bounded pages.
+    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
+        let mut nodes = Vec::with_capacity(self.len);
+        self.visit_nodes(|node| {
+            nodes.push(node);
+            Ok(())
+        })?;
         Ok(nodes)
     }
 }

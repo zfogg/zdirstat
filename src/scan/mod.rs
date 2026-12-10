@@ -1005,6 +1005,47 @@ mod tests {
     }
 
     #[test]
+    fn disk_stage_visits_ordered_pages_and_propagates_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        scan.stage = Some(DiskTree::new(dir.path()).unwrap());
+        for index in 0..2050 {
+            scan.add(
+                None,
+                observation(
+                    PathBuf::from(format!("file-{index}")),
+                    EntryKind::File,
+                    None,
+                ),
+                vec![],
+            );
+        }
+        let stage = scan.stage.as_ref().unwrap();
+        let mut count = 0;
+        stage
+            .visit_nodes(|node| {
+                assert_eq!(node.entry.path, PathBuf::from(format!("file-{count}")));
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 2050);
+        let mut visited = 0;
+        let error = stage
+            .visit_nodes(|_| {
+                visited += 1;
+                if visited == 1100 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(visited, 1100);
+    }
+
+    #[test]
     fn entry_ids_follow_native_paths_independent_of_worker_order() {
         let make_snapshot = |siblings: &[&str], previous: Option<&Snapshot>| {
             let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());

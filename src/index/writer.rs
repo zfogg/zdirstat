@@ -12,6 +12,7 @@ use crate::{
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Debug)]
 pub(super) enum Changes {
@@ -25,14 +26,14 @@ pub(super) struct Refresh {
     subtree: Option<EntryId>,
     parent: Option<EntryId>,
     scan: Scan,
-    entries: Vec<RefreshedEntry>,
-    removed: Vec<Record>,
+    entries: tempfile::NamedTempFile,
+    entry_count: usize,
+    removed_count: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct RefreshedEntry {
-    id: EntryId,
-    parent: Option<EntryId>,
+    parent: Option<NativePath>,
     path: NativePath,
     metadata: Metadata,
     previous: Option<Record>,
@@ -45,23 +46,25 @@ impl Refresh {
         observations: &HashMap<EntryId, (Coverage, Option<u64>)>,
         subtree: Option<EntryId>,
         parent: Option<EntryId>,
-    ) -> Self {
+        staging_directory: &Path,
+    ) -> Result<Self, Error> {
         let mut old: HashMap<_, _> = old
             .into_iter()
             .map(|record| (record.path.clone(), record))
             .collect();
-        let mut children: HashMap<EntryId, Vec<&Entry>> = HashMap::new();
-        for entry in snapshot.entries() {
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry);
-            }
-        }
-        let mut entries = Vec::with_capacity(snapshot.entries().len());
-        let mut pending = vec![snapshot.root()];
-        while let Some(entry) = pending.pop() {
-            if let Some(children) = children.remove(&entry.id) {
-                pending.extend(children.into_iter().rev());
-            }
+        let mut entries = tempfile::Builder::new()
+            .prefix("zdirstat-refresh-")
+            .tempfile_in(staging_directory)?;
+        let mut output = BufWriter::new(entries.as_file_mut());
+        let mut entry_count = 0;
+        let mut pending: Vec<Box<dyn Iterator<Item = &Entry> + '_>> =
+            vec![Box::new(std::iter::once(snapshot.root()))];
+        while let Some(iter) = pending.last_mut() {
+            let Some(entry) = iter.next() else {
+                pending.pop();
+                continue;
+            };
+            pending.push(Box::new(snapshot.children(entry.id)));
             let path = NativePath::new(&entry.path);
             let previous = old.remove(&path);
             let (direct, observed_links) = observations
@@ -91,22 +94,41 @@ impl Refresh {
                     direct
                 },
             };
-            entries.push(RefreshedEntry {
-                id: entry.id,
-                parent: entry.parent,
-                path,
-                metadata,
-                previous,
-            });
+            let parent = entry
+                .parent
+                .map(|id| {
+                    snapshot
+                        .entry(id)
+                        .map(|parent| NativePath::new(&parent.path))
+                        .ok_or(Error::Invalid("refresh parent is missing from snapshot"))
+                })
+                .transpose()?;
+            bincode::serialize_into(
+                &mut output,
+                &RefreshedEntry {
+                    parent,
+                    path,
+                    metadata,
+                    previous,
+                },
+            )?;
+            entry_count += 1;
         }
-        Self {
+        let removed_count = old.len();
+        for record in old.into_values() {
+            bincode::serialize_into(&mut output, &record)?;
+        }
+        output.flush()?;
+        drop(output);
+        Ok(Self {
             path: snapshot.root().path.clone(),
             subtree,
             parent,
             scan: Scan::new(snapshot.times(), snapshot.issues()),
             entries,
-            removed: old.into_values().collect(),
-        }
+            entry_count,
+            removed_count,
+        })
     }
 }
 
@@ -630,10 +652,18 @@ impl<'a> Writer<'a> {
     }
 
     fn refresh(&mut self, refresh: &Refresh) -> Result<(), Error> {
-        let mut ids = HashMap::with_capacity(refresh.entries.len());
+        let mut input = BufReader::new(refresh.entries.reopen()?);
         let finished = refresh.scan.reference();
-        for entry in &refresh.entries {
-            let parent = entry.parent.map_or(refresh.parent, |id| Some(ids[&id]));
+        for _ in 0..refresh.entry_count {
+            let entry: RefreshedEntry = bincode::deserialize_from(&mut input)?;
+            let parent = match &entry.parent {
+                Some(path) => Some(
+                    by_path(self.db, &self.root, path)?
+                        .ok_or(Error::Invalid("refresh parent is missing"))?
+                        .id,
+                ),
+                None => refresh.parent,
+            };
             if !entry.metadata.stale {
                 let at = entry.metadata.observed.unwrap_or(finished);
                 self.stamp(&entry.path, at)?;
@@ -642,20 +672,20 @@ impl<'a> Writer<'a> {
                     self.refresh_objects.extend(file_object(&entry.metadata));
                 }
             }
-            let id = self.put(
+            self.put(
                 entry.path.clone(),
                 parent,
                 entry.metadata.clone(),
                 entry.previous.clone(),
             )?;
-            ids.insert(entry.id, id);
         }
-        for record in &refresh.removed {
+        for _ in 0..refresh.removed_count {
+            let record: Record = bincode::deserialize_from(&mut input)?;
             self.stamp(&record.path, finished)?;
             if record.data.metadata.kind == EntryKind::Directory {
                 self.record_incarnation(&record.path, finished)?;
             }
-            self.delete(record.clone())?;
+            self.delete(record)?;
         }
         self.refresh_paths.push(refresh.path.clone());
         if let Some(entry) = refresh.subtree {
