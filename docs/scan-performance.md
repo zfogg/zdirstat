@@ -4,6 +4,8 @@ The foreground scanner uses the copied Dust walker, then collects native metadat
 
 The Dust snapshot integration test also passes on Linux, including native metadata, hard-link accounting, and non-UTF-8 filenames. This is a correctness check, not a Linux performance measurement.
 
+After merging current main, a three-round warm-cache Windows run forced local walking with `--indexed=false --scan-method walk --metric apparent` and disabled telemetry for the comparison. Dust 1.2.8 (`-P -s -n 1`) took 1.019, 0.898 and 0.749 seconds (median 0.898); zdirstat took 1.323, 1.246 and 1.405 seconds (median 1.323). The zdirstat median was 47% higher. The displayed totals differed: Dust reported 3.9 MiB and zdirstat reported 136.7 KiB, so these are not yet verified as equivalent size semantics. This run does not establish cold-scan performance.
+
 Foreground progress indicates that scanning and metadata checks are underway. The native streaming scan reports files sized over files found so far; its denominator can grow while directories are searched. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
 
 ## Dust comparison
