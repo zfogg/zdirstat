@@ -1364,6 +1364,320 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_gap_revokes_previously_authorized_native_actions() {
+        use crate::api::{Api, Gap, ListenerConfig, Refresh, RefreshReply, StreamEvent};
+        use crate::index::Index;
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            extract::{Request, WebSocketUpgrade, ws::Message},
+            http::{Response, StatusCode},
+            routing::get,
+        };
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let original = root.join("original");
+        fs::write(&original, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let upstream = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let upstream_address = upstream
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (upstream_shutdown, upstream_stopped) = tokio::sync::oneshot::channel();
+        let upstream_server = tokio::spawn(async move {
+            upstream
+                .serve(async {
+                    let _ = upstream_stopped.await;
+                })
+                .await
+                .unwrap()
+        });
+        let base = format!("http://{upstream_address}");
+        let (trigger, gate) = tokio::sync::watch::channel(false);
+        let streams = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route(
+                "/v1/stream",
+                get({
+                    let streams = Arc::clone(&streams);
+                    let db = db.clone();
+                    move |ws: WebSocketUpgrade| {
+                        let streams = Arc::clone(&streams);
+                        let db = db.clone();
+                        let mut gate = gate.clone();
+                        async move {
+                            ws.on_upgrade(move |mut socket| async move {
+                                let first = streams.fetch_add(1, Ordering::SeqCst) == 0;
+                                let watermark = db.read().unwrap().watermark();
+                                let ready =
+                                    serde_json::to_string(&StreamEvent::Ready { watermark })
+                                        .unwrap();
+                                if socket.send(Message::Text(ready.into())).await.is_err() {
+                                    return;
+                                }
+                                if first {
+                                    if gate.wait_for(|value| *value).await.is_err() {
+                                        return;
+                                    }
+                                    let watermark = db.read().unwrap().watermark();
+                                    let gap = serde_json::to_string(&StreamEvent::Resnapshot {
+                                        watermark,
+                                        reason: Gap::ReplayLimit,
+                                    })
+                                    .unwrap();
+                                    let _ = socket.send(Message::Text(gap.into())).await;
+                                    return;
+                                }
+                                while socket.recv().await.is_some() {}
+                            })
+                        }
+                    }
+                }),
+            )
+            .fallback({
+                let base = base.clone();
+                move |request: Request| {
+                    let base = base.clone();
+                    async move {
+                        let method = request.method().clone();
+                        let path = request.uri().to_string();
+                        let bytes = match to_bytes(request.into_body(), 32 * 1024 * 1024).await {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        };
+                        match reqwest::Client::new()
+                            .request(method, format!("{base}{path}"))
+                            .header("content-type", "application/json")
+                            .body(bytes)
+                            .send()
+                            .await
+                        {
+                            Ok(response) => {
+                                let status = response.status();
+                                let body = response.bytes().await.unwrap_or_default();
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(body))
+                                    .unwrap()
+                            }
+                            Err(_) => Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(Body::empty())
+                                .unwrap(),
+                        }
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (proxy_shutdown, proxy_stopped) = tokio::sync::oneshot::channel();
+        let proxy = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .with_graceful_shutdown(async {
+                    let _ = proxy_stopped.await;
+                })
+                .await
+                .unwrap()
+        });
+        let client = Client::new(&endpoint, None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let file_root = root.clone();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                trusted_cleanup_roots: vec![authority],
+                local_file_root: Some(file_root),
+                native_dry_run: true,
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("generic gap observation: {error}; last={last:?}")
+                    });
+                if predicate(&state) {
+                    break state;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.paged_connected && !state.paged_refreshing
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&original));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        wait(&|state| {
+            state.native_action_attempts == 2
+                && state.native_authorized_attempts == 2
+                && state.trusted_roots_count == 1
+        });
+        let old_root = temp.path().join("old-root");
+        fs::rename(&root, &old_root).unwrap();
+        fs::create_dir(&root).unwrap();
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"new root").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        trigger.send(true).unwrap();
+        wait(&|state| {
+            state.revision == Some(Revision(2))
+                && state.directory.as_ref() == Some(&root)
+                && !state.degraded
+                && state.trusted_roots_count == 0
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&replacement));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        wait(&|state| state.native_action_attempts == 4 && state.native_authorized_attempts == 2);
+        assert_eq!(fs::read(&replacement).unwrap(), b"new root");
+        assert_eq!(fs::read(old_root.join("original")).unwrap(), b"old");
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("generic gap workers did not stop");
+        let _ = proxy_shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), proxy)
+            .await
+            .expect("proxy did not stop")
+            .unwrap();
+        let _ = upstream_shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), upstream_server)
+            .await
+            .expect("upstream did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_browse_uses_fresh_read_only_pages() {
         objectless_browse(false, false).await;
     }
