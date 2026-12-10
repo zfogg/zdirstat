@@ -201,3 +201,15 @@ Run `cargo test --locked --test telemetry` for subprocess and OTLP tests.
 Use [the dedicated Spaniel stack](telemetry-spaniel.md) to inspect all three
 signals through HTTP and MCP. The [metric catalog](telemetry-metrics.md) lists
 the units and emitting production callsites.
+
+### Windows ConPTY screenshots
+
+Use `uv run scripts/conpty-screenshot.py` to capture the actual terminal cell grid from a Windows ConPTY. `uv` installs the script's declared Python dependencies into its cache. For example:
+
+```powershell
+uv run scripts/conpty-screenshot.py --output map.png -- target/debug/zdirstat.exe C:/path/to/fixture
+uv run scripts/conpty-screenshot.py --output help.png --wait-for "Help" --key "?" --expect "Keyboard shortcuts" -- target/debug/zdirstat.exe --tui C:/path/to/fixture
+uv run scripts/test_conpty_screenshot.py
+```
+
+Use repeatable `--key` arguments to navigate before capture. Named keys include arrows, Enter, Escape, Tab, PageUp, PageDown, Home, End, Delete, F2–F5, F7, Shift+arrows, and Ctrl+letters; other values are sent literally. `--columns`, `--rows`, `--settle`, and `--timeout` control the terminal and synchronization. Completed CLI captures include terminal scrollback; live TUI captures show the current screen. `--wait-for` and `--expect` wait for visible text and fail on a timeout. PNGs are rendered from the ConPTY stream with terminal styles, not captured from a desktop window.
