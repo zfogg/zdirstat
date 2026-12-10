@@ -274,6 +274,8 @@ pub(super) struct ProofWorker {
     fence: ProofFence,
     cancel: Arc<AtomicBool>,
     reply: Receiver<Result<Vec<IndexedScopeMarks>, String>>,
+    #[cfg(test)]
+    phase: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type SourceGates = Vec<Arc<crate::tui::paged_proof::PagedProofGate>>;
@@ -607,11 +609,17 @@ impl ProofWorker {
         let stopped = cancel.clone();
         let target = fence.revision;
         #[cfg(test)]
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let worker_phase = phase.clone();
+        #[cfg(test)]
         let gate = admission.gate.clone();
         thread::Builder::new()
             .name("zdirstat-source-proofs".into())
             .spawn(move || {
                 let _lease = lease;
+                #[cfg(test)]
+                worker_phase.store(1, Ordering::Relaxed);
                 let result = match SourceProofs::start(
                     &client,
                     inputs.values,
@@ -625,7 +633,9 @@ impl ProofWorker {
                         if let Some(gate) = &gate {
                             let _ = gate.started.send(());
                         }
-                        loop {
+                        #[cfg(test)]
+                        worker_phase.store(2, Ordering::Relaxed);
+                        let result = loop {
                             if stopped.load(Ordering::Acquire) {
                                 #[cfg(test)]
                                 if let Some(gate) = &gate {
@@ -640,6 +650,8 @@ impl ProofWorker {
                             }
                             match proofs.poll() {
                                 Ok(Some(scopes)) => {
+                                    #[cfg(test)]
+                                    worker_phase.store(3, Ordering::Relaxed);
                                     break stage_scopes(scopes, &directory, &stopped);
                                 }
                                 Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -647,10 +659,16 @@ impl ProofWorker {
                                     break Err(format!("source proof unavailable: {error:?}"));
                                 }
                             }
-                        }
+                        };
+                        #[cfg(test)]
+                        worker_phase.store(4, Ordering::Relaxed);
+                        drop(proofs);
+                        result
                     }
                     Err(error) => Err(error.to_string()),
                 };
+                #[cfg(test)]
+                worker_phase.store(5, Ordering::Relaxed);
                 if !stopped.load(Ordering::Acquire) {
                     let _ = send.send(result);
                 }
@@ -659,7 +677,21 @@ impl ProofWorker {
             fence,
             cancel,
             reply,
+            #[cfg(test)]
+            phase,
         })
+    }
+
+    #[cfg(test)]
+    pub fn test_phase(&self) -> &'static str {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => "starting source feeds",
+            2 => "replaying source feeds",
+            3 => "staging proven marks",
+            4 => "joining source feeds",
+            5 => "sending proof result",
+            _ => "starting worker",
+        }
     }
 
     pub fn poll(
@@ -916,6 +948,7 @@ mod tests {
                 fence: fence(),
                 cancel: cancel.clone(),
                 reply,
+                phase: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             };
             let mut current = fence();
             if case == 0 {
