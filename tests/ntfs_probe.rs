@@ -1,5 +1,52 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
+    use std::{io, ops::ControlFlow};
+    use zdirstat::api::direct_mft::{Checkpoint, Guarded, Raw, children};
+
+    let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
+    let mft = volume.raw_mft().unwrap();
+    let root = mft.read_record(5).unwrap().unwrap().file_reference.get();
+    // The test owns an immutable image for this read. This is not a live
+    // journal-continuity proof and must not be used for a mounted volume.
+    let source = Guarded::new(
+        Raw(&mft),
+        || {
+            Ok(Checkpoint {
+                instance: [1; 16],
+                volume: [2; 16],
+                journal: 3,
+                generation: 4,
+            })
+        },
+        |parent| {
+            if parent == root {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        },
+    );
+    let mut cursor = None;
+    let mut sample_found = false;
+    loop {
+        let page = children(&source, root, cursor.as_ref(), 4_096, 64, || {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        sample_found |= page.children.iter().any(|child| child.name == "sample");
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(sample_found);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn rejects_a_non_ntfs_image() {
     let path = tempfile::NamedTempFile::new().unwrap();
     path.as_file().set_len(1024 * 1024).unwrap();

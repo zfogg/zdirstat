@@ -35,6 +35,60 @@ pub trait FencedMft: RecordSource {
     fn authorize_directory(&self, reference: u64) -> io::Result<()>;
 }
 
+/// Bind a raw record reader to independently supplied continuity and scope
+/// proofs. The closures must inspect the same pinned volume as `source`.
+pub struct Guarded<S, C, A> {
+    source: S,
+    checkpoint: C,
+    authorize: A,
+}
+
+/// Borrow an already opened MFT so its owner can keep the selected volume
+/// pinned for the entire query.
+pub struct Raw<'a, 'volume>(pub &'a ntfs_mft::RawMft<'volume>);
+
+impl RecordSource for Raw<'_, '_> {
+    fn count(&self) -> u64 {
+        self.0.count()
+    }
+    fn slot(&self, number: u64) -> io::Result<direct_mft::Slot> {
+        self.0.slot(number)
+    }
+}
+
+impl<S, C, A> Guarded<S, C, A> {
+    pub fn new(source: S, checkpoint: C, authorize: A) -> Self {
+        Self {
+            source,
+            checkpoint,
+            authorize,
+        }
+    }
+}
+
+impl<S: RecordSource, C, A> RecordSource for Guarded<S, C, A> {
+    fn count(&self) -> u64 {
+        self.source.count()
+    }
+    fn slot(&self, number: u64) -> io::Result<direct_mft::Slot> {
+        self.source.slot(number)
+    }
+}
+
+impl<S, C, A> FencedMft for Guarded<S, C, A>
+where
+    S: RecordSource,
+    C: Fn() -> io::Result<Checkpoint>,
+    A: Fn(u64) -> io::Result<()>,
+{
+    fn checkpoint(&self) -> io::Result<Checkpoint> {
+        (self.checkpoint)()
+    }
+    fn authorize_directory(&self, reference: u64) -> io::Result<()> {
+        (self.authorize)(reference)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectoryCursor {
     checkpoint: Checkpoint,
