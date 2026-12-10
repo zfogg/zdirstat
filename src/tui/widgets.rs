@@ -959,9 +959,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
-            let key_style = Style::default()
-                .fg(super::colors::help_accent(self.options.theme))
-                .add_modifier(Modifier::BOLD);
+            let key_style = if colors.theme == Theme::Monochrome {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(super::colors::help_accent(self.options.theme))
+                    .add_modifier(Modifier::BOLD)
+            };
             footer
                 .colorize_shortcuts(&self.input, context, key_style)
                 .style(colors.base)
@@ -1188,8 +1192,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 );
             }
         }
-        let accent = super::colors::help_accent(self.options.theme);
-        self.help.set_key_style(Style::new().fg(accent));
+        let key_style = if colors.theme == Theme::Monochrome {
+            Style::new()
+        } else {
+            Style::new().fg(super::colors::help_accent(self.options.theme))
+        };
+        self.help.set_key_style(key_style);
         let help_area = Rect::new(
             area.x,
             regions.body.y,

@@ -9,6 +9,14 @@ use chrono::{DateTime, Local};
 
 use crate::snapshot::Bytes;
 
+/// Ellipsis suitable for the selected terminal glyph set.
+pub fn ellipsis(glyphs: crate::map::Glyphs) -> &'static str {
+    match glyphs {
+        crate::map::Glyphs::Utf8 => "…",
+        crate::map::Glyphs::Ascii => "...",
+    }
+}
+
 /// Select decimal (SI) or binary (IEC) byte units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteUnits {

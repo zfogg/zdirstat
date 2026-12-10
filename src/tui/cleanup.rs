@@ -938,7 +938,12 @@ impl Review {
                 self.state = ReviewState::Ready;
                 Ok((true, snapshot))
             }
-            ReviewState::Ready => Ok((false, None)),
+            ReviewState::Ready => Ok((
+                self.view
+                    .as_mut()
+                    .is_some_and(|view| view.poll_allocations()),
+                None,
+            )),
         }
     }
 

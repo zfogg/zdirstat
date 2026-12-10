@@ -1707,6 +1707,11 @@ mod paged_host_races {
                                     .unwrap();
                             }
                         };
+                        #[allow(
+                            deprecated,
+                            reason = "Use the shared ring provider in this test fixture"
+                        )]
+                        let _ = rustls::crypto::ring::default_provider().install_default();
                         match proxy_client
                             .request(method, format!("{base}{path}"))
                             .header("content-type", "application/json")

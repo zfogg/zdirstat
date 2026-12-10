@@ -421,46 +421,34 @@ impl TerminalText {
             } else {
                 bytes_label(tile.weight)
             };
-            let full = format!("{name} {size} {}", self.glyphs.age(tile.age.band));
-            let with_size = format!("{name} {size}");
-            let label = [full.as_str(), with_size.as_str()]
-                .into_iter()
-                .find(|candidate| {
-                    candidate
-                        .graphemes(true)
-                        .map(UnicodeWidthStr::width)
-                        .sum::<usize>()
-                        <= width
-                })
-                .map(str::to_owned)
-                .unwrap_or_else(|| shorten(&name, width, self.glyphs));
-            let start = usize::from(rect.left - clip.left + 1);
-            let row = &mut rows[usize::from(rect.top - clip.top + 1)][start..start + width];
-            if label.is_empty() || row.iter().any(|cell| cell.tile != Some(tile.id)) {
-                continue;
-            }
-            for cell in &mut *row {
-                cell.symbol = Cow::Borrowed(" ");
-            }
-            let mut column = 0;
-            let numeric_start = name.len() + 1;
-            let numeric_end = numeric_start
-                + size
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .count();
-            let has_size = label == full || label == with_size;
-            for (offset, grapheme) in label.grapheme_indices(true) {
-                let width = grapheme.width();
-                if width > 0 {
-                    row[column].symbol = Cow::Owned(grapheme.to_owned());
-                    if has_size && offset >= numeric_start && offset < numeric_end {
-                        row[column].size_color = crate::util::format::size_color(tile.weight);
+            let size = shorten(&size, width, self.glyphs);
+            let labels = [(shorten(&name, width, self.glyphs), 1), (size, 2)];
+            for (label, offset) in labels {
+                if offset >= rect.height() - 1 || label.is_empty() {
+                    continue;
+                }
+                let start = usize::from(rect.left - clip.left + 1);
+                let row =
+                    &mut rows[usize::from(rect.top - clip.top + offset)][start..start + width];
+                if row.iter().any(|cell| cell.tile != Some(tile.id)) {
+                    continue;
+                }
+                for cell in &mut *row {
+                    cell.symbol = Cow::Borrowed(" ");
+                }
+                let mut column = 0;
+                for grapheme in label.graphemes(true) {
+                    let width = grapheme.width();
+                    if width > 0 {
+                        row[column].symbol = Cow::Owned(grapheme.to_owned());
+                        if offset == 2 && grapheme.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                            row[column].size_color = crate::util::format::size_color(tile.weight);
+                        }
+                        for cell in &mut row[column + 1..column + width] {
+                            cell.symbol = Cow::Borrowed("");
+                        }
+                        column += width;
                     }
-                    for cell in &mut row[column + 1..column + width] {
-                        cell.symbol = Cow::Borrowed("");
-                    }
-                    column += width;
                 }
             }
         }

@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     io,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -11,7 +12,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::Style,
-    text::Line,
+    text::{Line, Span},
     widgets::{Clear, Widget},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -58,6 +59,7 @@ pub enum IndexedPageDirection {
 pub struct IndexedReviewRow {
     id: EntryId,
     label: OsString,
+    size: Bytes,
     detail: Option<String>,
     /// Required on target and result rows; includes the target name itself.
     member_count: Option<u64>,
@@ -74,6 +76,7 @@ impl IndexedReviewRow {
         Self {
             id: entry.item.indexed.entry.id,
             label: entry.item.indexed.entry.path.clone().into_os_string(),
+            size: entry.item.indexed.entry.observed_bytes.allocated,
             detail,
             member_count: Some(1),
             sort_entry: Some(entry),
@@ -142,8 +145,11 @@ impl IndexedReviewRow {
             format!("{}; eligibility not established", mark.reason)
         };
         let detail = format!(
-            "Standalone estimate: {} B; {eligibility}",
-            bytes(mark.estimate)
+            "Standalone estimate: {}; {eligibility}",
+            crate::util::format::format_byte_measure(
+                mark.estimate,
+                crate::util::format::ByteUnits::Iec
+            )
         );
         Self {
             id: EntryId(mark.position),
@@ -154,6 +160,7 @@ impl IndexedReviewRow {
                 mark.object.id()
             )
             .into(),
+            size: mark.estimate,
             detail: Some(detail),
             member_count: None,
             sort_entry: None,
@@ -190,6 +197,11 @@ impl IndexedReviewRow {
             .ok_or_else(|| io::Error::other("review member count overflow"))?;
         Ok(Self {
             id: entry.id,
+            size: if entry.kind == crate::snapshot::EntryKind::Directory {
+                entry.subtree_bytes.allocated
+            } else {
+                entry.observed_bytes.allocated
+            },
             label: entry.path.into_os_string(),
             detail: Some(reason),
             member_count: Some(count),
@@ -202,6 +214,11 @@ impl IndexedReviewRow {
         let entry = member.indexed.entry;
         Self {
             id: entry.id,
+            size: if entry.kind == crate::snapshot::EntryKind::Directory {
+                entry.subtree_bytes.allocated
+            } else {
+                entry.observed_bytes.allocated
+            },
             label: entry.path.into_os_string(),
             detail: reason,
             member_count: None,
@@ -291,6 +308,7 @@ pub struct IndexedCleanupReview {
     target_count: u64,
     review_count: u64,
     sort: SortOrder,
+    roots: Vec<PathBuf>,
     expected_total: u64,
     selected: usize,
     horizontal: usize,
@@ -323,6 +341,7 @@ impl IndexedCleanupReview {
             rows: vec![IndexedReviewRow {
                 id: EntryId(1),
                 label: "example".into(),
+                size: Bytes::Unknown,
                 detail: Some("fixture".into()),
                 member_count: Some(1),
                 sort_entry: None,
@@ -344,6 +363,7 @@ impl IndexedCleanupReview {
         )?;
         review.review_count = plan.evidence().review_inventory_count()?;
         review.expected_total = review.review_count;
+        review.roots.extend(plan.source_root().map(PathBuf::from));
         Ok(review)
     }
 
@@ -361,6 +381,9 @@ impl IndexedCleanupReview {
         review.mixed = !plan.docker().is_empty();
         review.review_count = filesystem.evidence().review_inventory_count()?;
         review.expected_total = review.review_count;
+        review
+            .roots
+            .extend(filesystem.source_root().map(PathBuf::from));
         Ok(review)
     }
 
@@ -381,6 +404,13 @@ impl IndexedCleanupReview {
         review.mixed = !plan.docker().is_empty();
         review.review_count = plan.review_inventory_count()?;
         review.expected_total = review.review_count;
+        review.roots.extend(
+            plan.scopes()
+                .iter()
+                .filter_map(|scope| scope.source_root().map(PathBuf::from)),
+        );
+        review.roots.sort();
+        review.roots.dedup();
         Ok(review)
     }
 
@@ -420,6 +450,7 @@ impl IndexedCleanupReview {
             target_count,
             review_count: target_count,
             sort: SortOrder::SelectedFirst,
+            roots: Vec::new(),
             expected_total: target_count,
             selected: 0,
             horizontal: 0,
@@ -948,7 +979,7 @@ impl IndexedCleanupReview {
             }
             Some(Action::Move(Direction::Right)) => {
                 if let Some(row) = page.rows.get(self.selected) {
-                    let mut text = row_label(page.kind, row, Glyphs::Utf8);
+                    let mut text = row_label(page.kind, row, &self.roots, Glyphs::Utf8);
                     if let Some(detail) = &row.detail {
                         text.push_str("  ");
                         text.push_str(&escape_label(detail.as_ref(), Glyphs::Utf8));
@@ -1073,11 +1104,21 @@ impl IndexedCleanupReview {
         }
         let footer_rows = if inner.height >= 4 { 2 } else { 1 };
         let footer_top = inner.bottom() - footer_rows;
-        let mut summary = vec![format!(
-            "Filesystem estimated reclaim {} B  |  {} targets",
-            bytes(self.estimate),
+        let mut summary = Vec::new();
+        if self.roots.len() == 1 {
+            summary.push(format!(
+                "Root: {}",
+                crate::util::format::display_path(&self.roots[0], glyphs)
+            ));
+        }
+        summary.push(format!(
+            "Filesystem estimated reclaim {}  |  {} targets",
+            crate::util::format::format_byte_measure(
+                self.estimate,
+                crate::util::format::ByteUnits::Iec
+            ),
             self.target_count
-        )];
+        ));
         if self.mode == CleanupMode::Trash && inner.height >= 8 {
             summary.push("Space is freed after Trash is emptied".into());
         }
@@ -1117,8 +1158,11 @@ impl IndexedCleanupReview {
         if let Some(message) = &self.message {
             summary.push(escape_label(message.as_ref(), glyphs));
         }
+        if self.page.is_some() {
+            summary.push(super::table_header(true));
+        }
         let mut y = inner.y;
-        for (index, line) in summary.iter().enumerate() {
+        for line in &summary {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
@@ -1129,7 +1173,7 @@ impl IndexedCleanupReview {
                 Line::raw(line.as_str()).style(accent)
             };
             summary_line.render(Rect::new(inner.x, y, inner.width, 1), buf);
-            if index == 0
+            if line.starts_with("Filesystem estimated reclaim ")
                 && let Some(color) = crate::util::format::size_color(self.estimate)
                 && let Some(ink) = super::size_style(style, color)
             {
@@ -1143,7 +1187,12 @@ impl IndexedCleanupReview {
             }
             y += 1;
         }
-        if y.saturating_add(1) < footer_top && !summary.is_empty() {
+        if y.saturating_add(1) < footer_top
+            && !summary.is_empty()
+            && !summary
+                .iter()
+                .any(|line| line == &super::table_header(true))
+        {
             y += 1;
         }
         let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
@@ -1169,7 +1218,7 @@ impl IndexedCleanupReview {
                 .take(space)
                 .map(|(offset, row)| {
                     let marker = if offset == self.selected { "> " } else { "  " };
-                    let mut text = row_label(page.kind, row, glyphs);
+                    let mut text = row_label(page.kind, row, &self.roots, glyphs);
                     if let Some(detail) = &row.detail {
                         let detail = format!("  {}", escape_label(detail.as_ref(), glyphs));
                         if !matches!(
@@ -1187,6 +1236,49 @@ impl IndexedCleanupReview {
                     } else {
                         0
                     };
+                    let size = if matches!(
+                        page.kind,
+                        IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                    ) {
+                        Some(row.size)
+                    } else {
+                        None
+                    };
+                    let (mut number, mut suffix, mut color) = match size {
+                        Some(Bytes::Known(value) | Bytes::Partial(value)) => {
+                            let (number, suffix, color) = crate::util::format::format_colored_bytes(
+                                value.into(),
+                                crate::util::format::ByteUnits::Iec,
+                            );
+                            (
+                                number,
+                                format!(
+                                    "{suffix}{}  ",
+                                    if matches!(size, Some(Bytes::Partial(_))) {
+                                        " partial"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                super::size_style(style, color),
+                            )
+                        }
+                        Some(Bytes::Unknown) if body.width < 24 => {
+                            ("?".to_owned(), "  ".to_owned(), None)
+                        }
+                        Some(Bytes::Unknown) => ("unavailable".to_owned(), "  ".to_owned(), None),
+                        None => (String::new(), String::new(), None),
+                    };
+                    if unicode_width::UnicodeWidthStr::width(number.as_str())
+                        + unicode_width::UnicodeWidthStr::width(suffix.as_str())
+                        >= usize::from(body.width.saturating_sub(3))
+                    {
+                        number.clear();
+                        suffix.clear();
+                        color = None;
+                    }
+                    let prefix_width = unicode_width::UnicodeWidthStr::width(number.as_str())
+                        + unicode_width::UnicodeWidthStr::width(suffix.as_str());
                     let text = if horizontal == 0 {
                         let (prefix, path) = text
                             .strip_prefix('[')
@@ -1199,6 +1291,7 @@ impl IndexedCleanupReview {
                             crate::util::format::truncate_path_start(
                                 path,
                                 usize::from(body.width.saturating_sub(2))
+                                    .saturating_sub(prefix_width)
                                     .saturating_sub(unicode_width::UnicodeWidthStr::width(prefix)),
                                 glyphs
                             )
@@ -1206,10 +1299,30 @@ impl IndexedCleanupReview {
                     } else {
                         text.graphemes(true).skip(horizontal).collect::<String>()
                     };
-                    Line::raw(format!("{marker}{text}"))
+                    Line::from(vec![
+                        Span::raw(marker),
+                        Span::styled(number, color.unwrap_or_default()),
+                        Span::raw(suffix),
+                        Span::raw(text),
+                    ])
                 })
                 .collect::<Vec<_>>();
-            super::render_rows(lines, body, buf, style);
+            let scrolling = page.has_previous || page.has_next || page.rows.len() > space;
+            let list = Rect::new(
+                body.x,
+                body.y,
+                body.width.saturating_sub(u16::from(scrolling)),
+                body.height,
+            );
+            super::render_rows(lines, list, buf, style);
+            if scrolling && body.width > 0 {
+                let limit = page.total.saturating_sub(u64::from(body.height)).max(1) as usize;
+                let position = page
+                    .offset
+                    .saturating_add(self.selected as u64)
+                    .min(limit as u64) as usize;
+                super::draw_scrollbar(body, buf, position, limit, accent, glyphs);
+            }
         }
         let controls = if self.busy {
             "Esc  Cancel"
@@ -1272,12 +1385,31 @@ impl IndexedCleanupReview {
     }
 }
 
-fn row_label(kind: IndexedPageKind, row: &IndexedReviewRow, glyphs: Glyphs) -> String {
+fn row_label(
+    kind: IndexedPageKind,
+    row: &IndexedReviewRow,
+    roots: &[PathBuf],
+    glyphs: Glyphs,
+) -> String {
     match kind {
         IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults => {
             escape_label(&row.label, glyphs)
         }
-        _ => crate::util::format::display_path(std::path::Path::new(&row.label), glyphs),
+        _ => {
+            let path = std::path::Path::new(&row.label);
+            let root = super::root_for_path(path, roots);
+            let relative = super::relative_path(path, root, glyphs);
+            if roots.len() > 1
+                && let Some(root) = root
+            {
+                format!(
+                    "[{}] {relative}",
+                    crate::util::format::display_path(root, glyphs)
+                )
+            } else {
+                relative
+            }
+        }
     }
 }
 
@@ -1292,12 +1424,13 @@ mod tests {
         let mut row = IndexedReviewRow {
             id: EntryId(1),
             label: root.join("src/example.rs").into_os_string(),
+            size: Bytes::Unknown,
             detail: None,
             member_count: Some(1),
             sort_entry: None,
         };
         assert!(row.make_relative(root, Some(2)));
-        let rendered = row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8);
+        let rendered = row_label(IndexedPageKind::Targets, &row, &[], Glyphs::Utf8);
         assert!(rendered.starts_with("[2:project] "));
         assert!(rendered.ends_with("example.rs"));
         assert!(!rendered.contains("/one/project"));
@@ -1327,6 +1460,7 @@ mod tests {
                 .map(|id| IndexedReviewRow {
                     id: EntryId(*id),
                     label: format!("/disposable/{id}").into(),
+                    size: Bytes::Unknown,
                     detail: Some("reviewed".into()),
                     member_count: Some(2),
                     sort_entry: None,
@@ -1341,6 +1475,43 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn indexed_paths_use_their_own_root_and_keep_ambiguous_names_distinct() {
+        let roots = vec![PathBuf::from("/first"), PathBuf::from("/second")];
+        let row = |path: &str| IndexedReviewRow {
+            id: EntryId(1),
+            label: path.into(),
+            size: Bytes::Known(4096),
+            detail: None,
+            member_count: Some(1),
+            sort_entry: None,
+        };
+        let first = row_label(
+            IndexedPageKind::Targets,
+            &row("/first/same.txt"),
+            &roots,
+            Glyphs::Utf8,
+        );
+        let second = row_label(
+            IndexedPageKind::Targets,
+            &row("/second/same.txt"),
+            &roots,
+            Glyphs::Utf8,
+        );
+        assert_ne!(first, second);
+        assert!(first.contains("first") && second.contains("second"));
+        assert!(first.ends_with("same.txt") && second.ends_with("same.txt"));
+        assert_eq!(
+            row_label(
+                IndexedPageKind::Targets,
+                &row("/first/same.txt"),
+                &roots[..1],
+                Glyphs::Utf8
+            ),
+            "same.txt"
+        );
     }
 
     #[test]
@@ -1447,8 +1618,8 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("Filesystem estimated reclaim 100+ B"));
-        assert!(text.contains("Standalone estimate: unknown B"));
+        assert!(text.contains("Filesystem estimated reclaim 100 B partial"));
+        assert!(text.contains("Standalone estimate: unavailable"));
     }
 
     #[test]
@@ -2017,7 +2188,7 @@ mod tests {
         first.rows[0].label = "long-filename-ending-XYZ".into();
         review.set_page(first).unwrap();
         let area = Rect::new(0, 0, 12, 8);
-        for _ in 0..18 {
+        for _ in 0..21 {
             review.event(&mut input, &key(KeyCode::Right));
         }
         let mut buffer = Buffer::empty(area);
@@ -2041,12 +2212,13 @@ fn indexed_filesystem_paths_use_native_display_format() {
     let row = IndexedReviewRow {
         id: crate::snapshot::EntryId(1),
         label: r"\\?\UNC\server\share\folder\file.txt".into(),
+        size: Bytes::Unknown,
         detail: None,
         member_count: None,
         sort_entry: None,
     };
     assert_eq!(
-        row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8),
+        row_label(IndexedPageKind::Targets, &row, &[], Glyphs::Utf8),
         r"\\server\share\folder\file.txt"
     );
 }

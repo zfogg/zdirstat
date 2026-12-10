@@ -276,12 +276,13 @@ pub(super) fn trash_review_target(
     move_to_trash(dunce::simplified(&entry.path)).map_err(CleanupOutcome::Failed)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct CheckedTarget {
     resolved_root: PathBuf,
     ancestors: Vec<Member>,
     // Directories sort before their descendants. The first entry is the target.
     members: Vec<Member>,
+    links: Vec<Option<u64>>,
 }
 
 impl CheckedTarget {
@@ -345,6 +346,7 @@ impl CheckedTarget {
             resolved_root,
             ancestors,
             members,
+            links: Vec::new(),
         })
     }
 
@@ -638,6 +640,7 @@ pub(super) fn review(
                 created: mark.created,
                 selected: selected_order(mark.path()),
             }],
+            member_sizes: Vec::new(),
             coverage: entry.map(|entry| entry.coverage),
             estimate: Bytes::Unknown,
             allocated: Bytes::Unknown,
@@ -654,7 +657,7 @@ pub(super) fn review(
             _ => Err("selected path or its identity changed"),
         };
         match checked {
-            Ok(checked) => {
+            Ok(mut checked) => {
                 row.review_metadata = checked
                     .members
                     .iter()
@@ -674,6 +677,22 @@ pub(super) fn review(
                     .iter()
                     .skip(1)
                     .map(|member| member.path.clone())
+                    .collect();
+                row.member_sizes = checked
+                    .members
+                    .iter()
+                    .skip(1)
+                    .map(|member| {
+                        paths
+                            .get(member.path.as_path())
+                            .map_or(Bytes::Unknown, |entry| {
+                                if entry.kind == EntryKind::Directory {
+                                    entry.subtree_bytes.allocated
+                                } else {
+                                    entry.observed_bytes.allocated
+                                }
+                            })
+                    })
                     .collect();
                 if let Some(parent) = mark
                     .path()
@@ -699,6 +718,7 @@ pub(super) fn review(
                 }
                 match checked.validate() {
                     Ok((_, links)) => {
+                        checked.links = links.clone();
                         let mut standalone = BTreeMap::<_, Reclaim>::new();
                         for (member, links) in checked.members.iter().zip(links) {
                             let key = (member.object.volume, member.object.file);
@@ -742,6 +762,210 @@ pub(super) fn review(
     (rows, estimate(combined.into_values()))
 }
 
+/// Reuse a known allocation for another name of the same reviewed object.
+pub(super) fn reuse_allocation_evidence(rows: &mut [CleanupRow]) -> bool {
+    let mut known = BTreeMap::new();
+    for row in rows.iter() {
+        if let Some(checked) = &row.checked {
+            for member in &checked.members {
+                if let Bytes::Known(value) = member.allocated {
+                    known
+                        .entry((
+                            member.object.volume,
+                            member.object.file,
+                            member.created,
+                            member.modified,
+                            match member.apparent {
+                                Bytes::Known(value) => Some(value),
+                                _ => None,
+                            },
+                        ))
+                        .and_modify(|current: &mut Option<u64>| {
+                            if *current != Some(value) {
+                                *current = None;
+                            }
+                        })
+                        .or_insert(Some(value));
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for row in rows.iter_mut() {
+        if let Some(checked) = &mut row.checked {
+            for member in &mut checked.members {
+                if !matches!(member.allocated, Bytes::Known(_))
+                    && let Some(Some(value)) = known.get(&(
+                        member.object.volume,
+                        member.object.file,
+                        member.created,
+                        member.modified,
+                        match member.apparent {
+                            Bytes::Known(value) => Some(value),
+                            _ => None,
+                        },
+                    ))
+                {
+                    member.allocated = Bytes::Known(*value);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Start bounded parallel retries only for observations whose allocation is missing.
+/// The channel closing also cancels work that has not yet been started.
+pub(super) fn retry_allocations(rows: &[CleanupRow]) -> Option<super::AllocationScan> {
+    retry_allocations_with(rows, |member| {
+        observe_file(&member.path)
+            .ok()
+            .map(|(observation, _)| observation)
+            .filter(|observation| {
+                observation.object == Some(member.object)
+                    && observation.kind == member.kind
+                    && observation.created_at == member.created
+                    && observation.modified_at == member.modified
+                    && (member.kind != EntryKind::File
+                        || observation.bytes.apparent == member.apparent)
+            })
+    })
+}
+
+fn retry_allocations_with<F>(rows: &[CleanupRow], observe: F) -> Option<super::AllocationScan>
+where
+    F: Fn(&Member) -> Option<crate::scan::Observation> + Send + Sync + 'static,
+{
+    use std::sync::{Arc, Mutex, mpsc};
+    let mut unique = BTreeMap::new();
+    for row in rows {
+        if let Some(checked) = &row.checked {
+            for (index, member) in checked.members.iter().enumerate() {
+                let missing_allocation = !matches!(member.allocated, Bytes::Known(_));
+                let missing_links = member.kind == EntryKind::File
+                    && checked.links.get(index).copied().flatten().is_none();
+                if missing_allocation || missing_links {
+                    unique
+                        .entry(member.path.clone())
+                        .or_insert_with(|| member.clone());
+                }
+            }
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let pending = unique.keys().cloned().collect();
+    let jobs = Arc::new(Mutex::new(std::collections::VecDeque::from_iter(
+        unique.into_values(),
+    )));
+    let (sender, receiver) = mpsc::channel();
+    let observe = Arc::new(observe);
+    let count = jobs.lock().unwrap().len().min(15);
+    for _ in 0..count {
+        let jobs = Arc::clone(&jobs);
+        let sender = sender.clone();
+        let observe = Arc::clone(&observe);
+        std::thread::spawn(move || {
+            loop {
+                let Some(member) = jobs.lock().unwrap().pop_front() else {
+                    break;
+                };
+                let result = observe(&member);
+                if sender.send((member.path, result)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Some((receiver, pending))
+}
+
+/// Incorporate retries into the frozen review and recalculate deduplicated totals.
+pub(super) fn apply_allocation_retries(
+    rows: &mut [CleanupRow],
+    observations: &BTreeMap<PathBuf, Option<crate::scan::Observation>>,
+) -> Bytes {
+    let mut combined = BTreeMap::<_, Reclaim>::new();
+    for row in rows {
+        let Some(checked) = row.checked.as_mut() else {
+            continue;
+        };
+        for (index, member) in checked.members.iter_mut().enumerate() {
+            if let Some(Some(observation)) = observations.get(&member.path) {
+                if matches!(observation.bytes.allocated, Bytes::Known(_)) {
+                    member.allocated = observation.bytes.allocated;
+                }
+                if checked.links.get(index).copied().flatten().is_none()
+                    && let Some(link) = checked.links.get_mut(index)
+                {
+                    *link = observation.links;
+                }
+            }
+        }
+        let mut standalone = BTreeMap::<_, Reclaim>::new();
+        for (index, member) in checked.members.iter().enumerate() {
+            let key = (member.object.volume, member.object.file);
+            let links = if member.kind == EntryKind::Directory {
+                Some(1)
+            } else {
+                checked.links.get(index).copied().flatten()
+            };
+            for record in [
+                standalone.entry(key).or_default(),
+                combined.entry(key).or_default(),
+            ] {
+                record.allocated = Some(member.allocated);
+                record.links = links;
+                record.selected += 1;
+            }
+        }
+        row.unselected_links = standalone
+            .values()
+            .any(|object| object.links.is_some_and(|links| links > object.selected));
+        row.allocated = estimate(standalone.values().map(|object| Reclaim {
+            allocated: object.allocated,
+            links: Some(object.selected),
+            selected: object.selected,
+        }));
+        row.estimate = estimate(standalone.into_values());
+        for (metadata, member) in row.review_metadata.iter_mut().zip(&checked.members) {
+            metadata.sizes.allocated = member.allocated;
+        }
+        for (slot, member) in row
+            .member_sizes
+            .iter_mut()
+            .zip(checked.members.iter().skip(1))
+        {
+            if matches!(*slot, Bytes::Known(_)) {
+                continue;
+            }
+            if member.kind != EntryKind::Directory {
+                *slot = member.allocated;
+            } else {
+                let mut objects = BTreeMap::<_, Reclaim>::new();
+                for descendant in checked
+                    .members
+                    .iter()
+                    .filter(|other| other.path.starts_with(&member.path))
+                {
+                    let object = objects
+                        .entry((descendant.object.volume, descendant.object.file))
+                        .or_default();
+                    object.allocated = Some(descendant.allocated);
+                    object.selected += 1;
+                }
+                *slot = estimate(objects.into_values().map(|object| Reclaim {
+                    links: Some(object.selected),
+                    ..object
+                }));
+            }
+        }
+    }
+    estimate(combined.into_values())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,6 +981,209 @@ mod tests {
             .map(|entry| (entry.path.as_path(), entry))
             .collect();
         CheckedTarget::capture(snapshot.root(), paths[group.as_path()], &paths).unwrap()
+    }
+
+    #[test]
+    fn allocation_retry_only_observes_missing_members_and_recomputes_totals() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut checked = group_with_manifest(temp.path());
+        let (_, links) = checked.validate().unwrap();
+        checked.links = links;
+        let missing = checked.members[0].path.clone();
+        checked.members[0].allocated = Bytes::Unknown;
+        let row = CleanupRow {
+            target: CleanupTarget::Filesystem(missing.clone()),
+            reasons: Vec::new(),
+            members: checked
+                .members
+                .iter()
+                .skip(1)
+                .map(|member| member.path.clone())
+                .collect(),
+            review_metadata: Vec::new(),
+            member_sizes: checked
+                .members
+                .iter()
+                .skip(1)
+                .map(|member| member.allocated)
+                .collect(),
+            source_root: Some(temp.path().to_path_buf()),
+            coverage: Some(Coverage::Complete),
+            estimate: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+            unselected_links: false,
+            blocked: None,
+            checked: Some(checked),
+            docker_evidence: None,
+        };
+        let mut rows = vec![row];
+        let (receiver, _) = retry_allocations(&rows).expect("missing allocation schedules a retry");
+        let results: BTreeMap<_, _> = receiver.into_iter().collect();
+        assert_eq!(results.len(), 1, "known file allocations are not rescanned");
+        assert!(matches!(
+            results[&missing].as_ref().unwrap().bytes.allocated,
+            Bytes::Known(_)
+        ));
+        assert!(matches!(
+            apply_allocation_retries(&mut rows, &results),
+            Bytes::Known(_)
+        ));
+        assert!(matches!(rows[0].allocated, Bytes::Known(_)));
+        assert!(retry_allocations(&rows).is_none());
+    }
+
+    #[test]
+    fn allocation_retries_run_in_parallel() {
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        let temp = tempfile::tempdir().unwrap();
+        let mut checked = group_with_manifest(temp.path());
+        let (_, links) = checked.validate().unwrap();
+        checked.links = links;
+        checked.links.fill(Some(1));
+        for member in &mut checked.members {
+            if !matches!(member.allocated, Bytes::Known(_)) {
+                member.allocated = Bytes::Known(0);
+            }
+        }
+        let original = checked
+            .members
+            .iter()
+            .find(|member| member.kind == EntryKind::File)
+            .unwrap()
+            .clone();
+        for index in 0..4 {
+            let mut member = original.clone();
+            member.path = temp.path().join(format!("reviewed/pending-{index}"));
+            member.allocated = Bytes::Unknown;
+            checked.members.push(member);
+            checked.links.push(Some(1));
+        }
+        let row = CleanupRow {
+            target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
+            reasons: Vec::new(),
+            members: Vec::new(),
+            review_metadata: Vec::new(),
+            member_sizes: Vec::new(),
+            source_root: None,
+            coverage: Some(Coverage::Complete),
+            estimate: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+            unselected_links: false,
+            blocked: None,
+            checked: Some(checked),
+            docker_evidence: None,
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let (started, starts) = mpsc::channel();
+        let (receiver, pending) = retry_allocations_with(&[row], move |_| {
+            let _ = started.send(());
+            let (lock, ready) = &*worker_gate;
+            let guard = lock.lock().unwrap();
+            drop(ready.wait_while(guard, |released| !*released).unwrap());
+            None
+        })
+        .unwrap();
+        let started_count = (0..4)
+            .take_while(|_| {
+                starts
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok()
+            })
+            .count();
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(receiver.into_iter().count(), 4);
+        assert_eq!(
+            started_count, 4,
+            "all missing items should start concurrently"
+        );
+    }
+
+    #[test]
+    fn known_hard_link_allocation_is_reused_without_a_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut checked = group_with_manifest(temp.path());
+        let (_, links) = checked.validate().unwrap();
+        checked.links = links;
+        let original = checked
+            .members
+            .iter()
+            .position(|member| member.kind == EntryKind::File)
+            .unwrap();
+        let mut alias = checked.members[original].clone();
+        alias.path = temp.path().join("reviewed/alias");
+        alias.allocated = Bytes::Unknown;
+        checked.members.push(alias);
+        checked.links.push(Some(2));
+        checked.links[original] = Some(2);
+        let row = CleanupRow {
+            target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
+            reasons: Vec::new(),
+            members: Vec::new(),
+            review_metadata: Vec::new(),
+            member_sizes: Vec::new(),
+            source_root: None,
+            coverage: Some(Coverage::Complete),
+            estimate: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+            unselected_links: false,
+            blocked: None,
+            checked: Some(checked),
+            docker_evidence: None,
+        };
+        let mut rows = vec![row];
+        assert!(reuse_allocation_evidence(&mut rows));
+        assert!(matches!(
+            rows[0]
+                .checked
+                .as_ref()
+                .unwrap()
+                .members
+                .last()
+                .unwrap()
+                .allocated,
+            Bytes::Known(_)
+        ));
+        assert!(
+            retry_allocations(&rows).is_none(),
+            "already accounted objects are not re-read"
+        );
+    }
+
+    #[test]
+    fn allocation_retry_rejects_changed_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut checked = group_with_manifest(temp.path());
+        let (_, links) = checked.validate().unwrap();
+        checked.links = links;
+        let file = checked
+            .members
+            .iter_mut()
+            .find(|member| member.kind == EntryKind::File)
+            .unwrap();
+        let path = file.path.clone();
+        file.allocated = Bytes::Unknown;
+        file.object.file = file.object.file.wrapping_add(1);
+        let row = CleanupRow {
+            target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
+            reasons: Vec::new(),
+            members: Vec::new(),
+            review_metadata: Vec::new(),
+            member_sizes: Vec::new(),
+            source_root: None,
+            coverage: Some(Coverage::Complete),
+            estimate: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+            unselected_links: false,
+            blocked: None,
+            checked: Some(checked),
+            docker_evidence: None,
+        };
+        let results: BTreeMap<_, _> = retry_allocations(&[row]).unwrap().0.into_iter().collect();
+        assert!(results[&path].is_none());
     }
 
     #[test]

@@ -295,24 +295,22 @@ fn same_age_neighbors_keep_their_labels_boundaries_and_pick_ids() {
             };
             let frame = TerminalFrame::quantize(&layout, metrics, viewport);
             let split = 14 - u16::from(origin_column < 0.0);
-            for (glyphs, border, corner, fill) in [
+            for (glyphs, border, corner, _fill) in [
                 (Glyphs::Ascii, "|", "+", "#"),
                 (Glyphs::Utf8, "│", "┌", "▓"),
             ] {
                 let painted =
                     TerminalText { glyphs }.paint(&snapshot, &layout, &frame, viewport.clip);
-                let label: String = painted[1].iter().map(|cell| cell.symbol.as_ref()).collect();
-                assert!(label.contains(&format!("beta 49 B {fill}")));
-                if origin_column == 0.0 {
-                    assert!(label.contains(&format!("alpha 51 B {fill}{border}{border}")));
-                } else {
-                    assert!(label.contains(&format!("alpha 51 B {border}{border}")));
-                }
+                let names: String = painted[1].iter().map(|cell| cell.symbol.as_ref()).collect();
+                let sizes: String = painted[2].iter().map(|cell| cell.symbol.as_ref()).collect();
+                assert!(names.contains("alpha"));
+                assert!(names.contains("beta"));
+                assert!(sizes.contains("51 B"));
+                assert!(sizes.contains("49 B"));
+                assert!(!sizes.contains(_fill));
                 assert_eq!(painted[0][usize::from(split)].symbol, corner);
                 assert_eq!(painted[2][usize::from(split - 1)].symbol, border);
                 assert_eq!(painted[2][usize::from(split)].symbol, border);
-                assert_eq!(painted[2][usize::from(split - 2)].symbol, fill);
-                assert_eq!(painted[2][usize::from(split + 1)].symbol, fill);
                 assert_eq!(
                     frame.hit_test(split - 1, 2),
                     Some(TileId::Entry(seed::RECENT))
@@ -779,7 +777,7 @@ fn grapheme_labels_fit_and_native_controls_are_escaped() {
         (4, "|e\u{301}…|"),
         (5, "|e\u{301}… |"),
         (6, "|e\u{301}界…|"),
-        (16, "|e\u{301}界abcd 8 B ▓ |"),
+        (16, "|e\u{301}界abcd       |"),
     ] {
         let layout = terminal_map(&snapshot, width, 3, metrics);
         let clip = clip(width, 3);
