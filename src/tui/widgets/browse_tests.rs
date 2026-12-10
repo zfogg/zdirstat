@@ -559,5 +559,5 @@ fn title_tracks_scanned_selection_and_elevation() {
     app.elevated = true;
     assert!(app.terminal_title().starts_with("(!) zdirstat ("));
     assert!(screen(&mut app)[0].contains(" (elevated privileges)"));
-    assert!(screen(&mut app)[1].contains(&tui_path(temp.path(), app.options.glyphs)));
+    assert_eq!(screen(&mut app)[1].trim_end(), "> .");
 }
