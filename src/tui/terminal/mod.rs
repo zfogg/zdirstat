@@ -264,6 +264,7 @@ struct LoopObservation {
     review_attempts: usize,
     page_loading: bool,
     degraded: bool,
+    help_open: bool,
     remote_tree_ready: bool,
     paged_phase: Option<&'static str>,
     paged_connected: bool,
@@ -726,6 +727,12 @@ enum PageTransition {
         directory: crate::snapshot::EntryId,
         revision: Revision,
         promote: bool,
+    },
+    ReadOnlyBrowse {
+        directory: crate::snapshot::EntryId,
+        source: PathBuf,
+        from: crate::snapshot::EntryId,
+        revision: Revision,
     },
     Recover {
         target: crate::snapshot::Entry,
@@ -2392,11 +2399,8 @@ fn update_degraded_epoch<R: FrameSource>(
         begin_untrusted_reset(workspace, app, live, (revision, u64::MAX - 1), dirty);
         return Ok(true);
     }
-    if verified && workspace.degraded_source.as_ref() == Some(&source) {
-        workspace.degraded_source = None;
-        workspace.file_message =
-            Some("Directory identity restored; old marks remain unresolved".into());
-    }
+    // Stay read-only for the rest of this session. A later matching identity
+    // cannot restore authorization lost during this epoch.
     Ok(false)
 }
 
@@ -2628,6 +2632,28 @@ fn accept_paged_view<R: FrameSource>(
     pane: &'static str,
     dirty: &mut bool,
 ) -> Result<bool, FrameError> {
+    if workspace.degraded_source.is_some()
+        && workspace.gap_barrier.is_none()
+        && matches!(
+            workspace.page_transition,
+            Some(PageTransition::ReadOnlyBrowse { .. })
+        )
+        && next.problem.is_some()
+    {
+        let revision = next
+            .observed
+            .or_else(|| app.as_ref().and_then(|map| map.revision))
+            .unwrap_or(Revision(0));
+        begin_untrusted_reset(
+            workspace,
+            app,
+            live_state,
+            (revision, next.transition_epoch),
+            dirty,
+        );
+        workspace.paged_view = next;
+        return Ok(true);
+    }
     if workspace.degraded_source.is_some()
         && workspace.gap_barrier.is_none()
         && let (Some(before), Some(after)) =
@@ -3053,6 +3079,28 @@ fn accept_paged_view<R: FrameSource>(
                         revision,
                         frame.page.watermark,
                     ),
+                    PageTransition::ReadOnlyBrowse {
+                        directory,
+                        ref source,
+                        from,
+                        revision,
+                    } => {
+                        let valid = workspace.degraded_source.as_ref() == Some(source)
+                            && map.state.root() == from
+                            && map.revision == Some(revision)
+                            && frame.page.watermark == revision
+                            && next.observed == Some(revision)
+                            && next.identity_changes.is_empty()
+                            && next.transition_revision.is_none()
+                            && frame.request.directory == Some(directory)
+                            && frame.snapshot.root().path == *source
+                            && frame.page.directory.entry.id == directory;
+                        if valid && map.state.install_untrusted_page(&snapshot, directory) {
+                            Ok(())
+                        } else {
+                            Err(super::HistoryError::InvalidFallback)
+                        }
+                    }
                     PageTransition::Recover {
                         ref target,
                         ref chain,
@@ -3230,7 +3278,12 @@ fn accept_paged_view<R: FrameSource>(
                 });
                 workspace.file_message = Some("Locating saved selection…".into());
             }
-            Err(error) if matches!(&transition, Some(PageTransition::Recover { .. })) => {
+            Err(error)
+                if matches!(
+                    &transition,
+                    Some(PageTransition::Recover { .. } | PageTransition::ReadOnlyBrowse { .. })
+                ) =>
+            {
                 let revision = next.observed.unwrap_or(frame.page.watermark);
                 begin_untrusted_reset(
                     workspace,
@@ -4201,6 +4254,7 @@ where
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
                 degraded: workspace.degraded_source.is_some(),
+                help_open: app.as_ref().is_some_and(|map| map.help.is_open()),
                 remote_tree_ready: app.as_ref().is_some_and(|map| map.remote_tree.is_some()),
                 paged_phase: workspace.paged.as_ref().map(|feed| feed.proof_gate.test_phase()),
                 paged_connected: workspace.paged_view.connected,
@@ -5723,6 +5777,52 @@ where
                 && app.as_ref().is_some_and(|map| {
                     map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
                 });
+            let group_action = plain_map && app.as_ref().is_some_and(|map| {
+                matches!(event, Event::Key(key) if key.modifiers.is_empty() &&
+                    ((key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
+                    || (key.code == KeyCode::Backspace && map.state.group().is_some())))
+            });
+            if plain_map
+                && !group_action
+                && matches!(event, Event::Key(key) if matches!(key.code, KeyCode::Enter | KeyCode::Backspace) && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && let Some(revision) = map.revision
+            {
+                let directory = if key.code == KeyCode::Backspace {
+                    map.snapshot
+                        .entry(map.state.root())
+                        .and_then(|entry| entry.parent)
+                } else {
+                    map.active_entry()
+                        .filter(|entry| entry.kind == crate::snapshot::EntryKind::Directory)
+                        .map(|entry| entry.id)
+                };
+                if let (Some(directory), Some(feed)) = (directory, &workspace.paged) {
+                    let request = crate::api::DirectoryRequest {
+                        root: map.snapshot.root().path.clone(),
+                        directory: Some(directory),
+                        after: None,
+                        before: None,
+                        limit: 256,
+                        watermark: None,
+                    };
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                        directory,
+                        source: map.snapshot.root().path.clone(),
+                        from: map.state.root(),
+                        revision,
+                    });
+                    workspace.page_loading = true;
+                    workspace.file_message = Some("Loading read-only directory...".into());
+                    dirty = true;
+                }
+                continue;
+            }
             if plain_map
                 && matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map)) = (&mut workspace, &app)
@@ -5751,10 +5851,24 @@ where
                 continue;
             }
             let closable = config_open || workspace_modal || map_modal;
-            let safe = matches!(
-                event,
-                Event::Resize(..) | Event::FocusGained | Event::FocusLost
-            ) || matches!(event, Event::Key(key) if key.modifiers.is_empty()
+            let viewport_event = plain_map
+                && matches!(event, Event::Key(key)
+                if (!key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char('+' | '-' | '=')))
+                    || (key.modifiers == crossterm::event::KeyModifiers::SHIFT
+                        && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)));
+            let vim_move = plain_map
+                && app.as_ref().is_some_and(|map| map.input.vim())
+                && matches!(event, Event::Key(key) if key.modifiers.is_empty()
+                    && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l')));
+            let safe = group_action
+                || viewport_event
+                || vim_move
+                || matches!(
+                    event,
+                    Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                )
+                || matches!(event, Event::Key(key) if key.modifiers.is_empty()
                     && ((key.code == KeyCode::Esc && closable)
                         || (key.code == KeyCode::Char('?') && !config_open && !workspace_modal
                             && app.as_ref().is_some_and(|map| map.help.is_open()))
