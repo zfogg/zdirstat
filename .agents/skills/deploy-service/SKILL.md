@@ -1,0 +1,16 @@
+---
+name: deploy-service
+description: Deploy and verify the zdirstat managed index and API on Windows, Linux, or macOS.
+---
+
+# Deploy zdirstat service
+
+Read `docs/service.md` and inspect existing installations, configs, roots, ports and identities before making changes. Build the target-host executable. The service runs the indexer and API in one process. Preserve existing configuration and index data.
+
+Use `zdirstat service install [--user|--system] [--root PATH] [--start=false]`. System is the default and starts after installation. Manage the same scope with `service start`, `stop`, `restart` and `uninstall`; pass `--user` for user scope. Uninstall retains data and configuration. A different existing configuration is not overwritten. Inspect the API on port 8118, process identity, scan progress, committed revision and the printed log path; an active supervisor alone does not establish successful indexing. Test scopes separately unless their configured ports differ.
+
+- Windows: user scope uses a limited at-logon scheduled task. System scope uses SCM and LocalSystem. The default executable is `%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `--system-install-dir` selects a different directory. The system index is under `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`; its config is under the selected user config directory. Prefer `%APPDATA%\zdirstat`, then `%USERPROFILE%\.config\zdirstat`, then `%USERPROFILE%\.zdirstat`, based on existing `config.toml` files. Open an Administrator terminal via Windows+X then A and approve UAC. If enabled, Sudo for Windows can launch the absolute binary with `sudo.exe --new-window`. Logs are in the installing user's `%TEMP%\zdirstat` as `service.PID.log`; CLI and TUI use their own PID files.
+- Linux: user and system scope use their respective systemd managers. Run system operations with sudo, user operations as the intended user. Verify `systemctl --user` or `systemctl`; consider lingering when a user service must survive logout.
+- macOS: user scope uses a LaunchAgent in the signed-in user's GUI domain; system scope uses a root LaunchDaemon. Run system operations with sudo. Inspect the correct `launchctl` domain and account for macOS privacy restrictions.
+
+If privileges, GUI sessions, or ports prevent a requested deployment, report the exact failure and preserve the existing installation. Do not claim a complete index solely from a successful start.

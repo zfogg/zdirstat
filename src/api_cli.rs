@@ -1,9 +1,9 @@
 use std::{
-    env,
     ffi::OsString,
     fs, io,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -17,10 +17,11 @@ use zeroize::Zeroizing;
 
 use zdirstat::{
     api::{
-        self, Api, Client, ClientOverrides, Foreground, ListenerConfig, RefreshPhase, RefreshReply,
+        self, Api, Client, ClientOverrides, ListenerConfig, RefreshPhase, RefreshReply,
         StreamEvent, TlsFiles, TlsPassword, WriterLease,
     },
     config::Config,
+    daemon::{RefreshHandle, Runtime as WatchRuntime, Settings as WatchSettings},
     index::{Index, Revision},
     snapshot::Snapshot,
     tui::FrameError,
@@ -33,6 +34,7 @@ const FIRST_SCAN_IDLE: Duration = Duration::from_secs(60);
 pub(super) fn command() -> Command {
     Command::new("server")
         .about("Serve committed index snapshots and updates in the foreground")
+        .arg(crate::ntfs_flag(true))
         .args([
             Arg::new("address")
                 .long("address")
@@ -66,9 +68,15 @@ pub(super) fn command() -> Command {
                 .requires("tls-key")
                 .help("File containing the encrypted private key's password"),
             path_arg("token-file").help("Require the bearer token from this file"),
-            path_arg("data-dir").help("Directory containing index.sqlite3 and the writer lock"),
+            path_arg("data-dir").help("Directory containing service state and the writer lock"),
+            path_arg("index-file")
+                .help("Use this index database instead of DATA-DIR/index.sqlite3"),
+            Arg::new("index")
+                .long("index")
+                .action(ArgAction::SetTrue)
+                .help("Run the indexer with the server"),
             path_arg("root").action(ArgAction::Append).help(
-                "Directory clients may refresh (repeatable, defaults to the working directory)",
+                "Directory clients may refresh (repeatable; defaults to the filesystem root when elevated, otherwise home)",
             ),
         ])
 }
@@ -80,29 +88,34 @@ fn path_arg(name: &'static str) -> Arg {
         .value_parser(PathBufValueParser::new())
 }
 
-pub(super) fn indexed_args() -> [Arg; 5] {
+pub(super) fn indexed_args() -> [Arg; 6] {
     [
         Arg::new("indexed")
             .long("indexed")
-            .action(ArgAction::SetTrue)
-            .conflicts_with_all(["volumes", "index-file"])
-            .help("Open a committed map from the API and request catch-up"),
+            .value_name("true|false")
+            .value_parser(clap_builder::value_parser!(bool))
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value("true")
+            .conflicts_with("volumes")
+            .help("Use existing indexed data without refreshing; false forces an in-process scan"),
+        Arg::new("server")
+            .long("server")
+            .value_name("HOST_OR_URL")
+            .conflicts_with_all(["endpoint", "index-file", "volumes"])
+            .help("Use the index server at this host or HTTP(S) origin"),
         Arg::new("endpoint")
             .long("endpoint")
             .value_name("URL")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Indexed API origin [default: http://127.0.0.1:8118]"),
         path_arg("api-token-file")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Bearer token for the indexed API"),
         path_arg("api-ca-file")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Trusted PEM CA certificates for the indexed API"),
         path_arg("api-config")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Explicit TOML file for API connection settings"),
     ]
@@ -142,11 +155,13 @@ pub(super) fn server(
             .map(PathBuf::as_path)
             .map(crate::local_input::resolve_directory)
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![crate::local_input::resolve_directory(Path::new("."))?],
+        None => vec![crate::local_input::resolve_directory(
+            &crate::index_cli::default_root()?,
+        )?],
     };
     let data_dir = match matches.get_one::<PathBuf>("data-dir") {
         Some(path) => crate::local_input::expand_home(path)?,
-        None => default_data_dir()?,
+        None => crate::index_cli::default_data_dir()?,
     };
     let listener = ListenerConfig {
         ipv4: matches.get_one("address").copied(),
@@ -171,51 +186,180 @@ pub(super) fn server(
         token_file: matches.get_one::<PathBuf>("token-file").cloned(),
     };
 
-    let _lease = WriterLease::acquire(&data_dir)
-        .map_err(|error| format!("open writer data directory {data_dir:?}: {error}"))?;
-    let index = Index::open(data_dir.join("index.sqlite3"))?;
-    let (foreground, worker) = Foreground::new(roots);
-    let api = Api::new(index.clone(), foreground.clone())?;
+    let database = matches
+        .get_one::<PathBuf>("index-file")
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?
+        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
+    let runs_indexer = matches.get_flag("index");
+    let (lease, database) = if runs_indexer {
+        let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
+        (Some(lease), path)
+    } else {
+        (None, database)
+    };
+    let index = if runs_indexer {
+        Index::open(&database)?
+    } else {
+        Index::open_existing(&database).map_err(|error| {
+            format!("cannot open existing index {database:?}: {error}. Start an indexer or pass --index.")
+        })?
+    };
+    let start_revision = index.read()?.watermark();
+    let refresh = runs_indexer
+        .then(|| RefreshHandle::new_on_demand(roots.clone()))
+        .transpose()?;
+    let bridge = if runs_indexer {
+        None
+    } else {
+        let roots_index = index.clone();
+        Some(api::bridge::proxy::channel_dynamic(move || {
+            roots_index
+                .read()
+                .and_then(|read| read.roots())
+                .unwrap_or_default()
+        }))
+    };
+    let refresh_api: Arc<dyn api::Refresh> = match &refresh {
+        Some(handle) => Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
+        None => bridge.as_ref().expect("standalone bridge").0.clone(),
+    };
+    let api = Api::new(index.clone(), refresh_api)?;
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
-        let worker = thread::Builder::new()
-            .name("zdirstat-refresh".into())
-            .spawn(move || worker.run(index, api))?;
+        let bridge_thread = bridge.map(|(_, commands)| {
+            let bridge_api = api.clone();
+            let bridge_index = index.clone();
+            let disconnect_api = api.clone();
+            let active = Arc::new(std::sync::Mutex::new(None));
+            let disconnect_active = active.clone();
+            let bridge_database = database.clone();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let thread = thread::spawn(move || {
+                let Ok(runtime) = Builder::new_current_thread().enable_all().build() else { return; };
+                runtime.block_on(async move {
+                    tokio::select! {
+                        _ = stopped => {},
+                        _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
+                            use zdirstat::daemon::Preview;
+                            match event {
+                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
+                                StreamEvent::Preview { generation, base, root, snapshot, problem, .. } => {
+                                    let current = bridge_index.read().map(|read| read.watermark());
+                                    if current.ok() != Some(base) { return; }
+                                    if let Some(snapshot) = snapshot {
+                                        let Ok(snapshot) = snapshot.into_snapshot() else { return; };
+                                        if snapshot.root().path != root { return; }
+                                        *active.lock().expect("preview lock") = Some(generation);
+                                        bridge_api.preview(Preview::Snapshot { generation, base, root, snapshot });
+                                    } else if let Some(message) = problem {
+                                        *active.lock().expect("preview lock") = Some(generation);
+                                        bridge_api.preview(Preview::Failed { generation, base, root, message });
+                                    } else {
+                                        bridge_api.preview(Preview::Clear { generation });
+                                        let mut current = active.lock().expect("preview lock");
+                                        if *current == Some(generation) { *current = None; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }, move || {
+                            if let Some(generation) = disconnect_active.lock().expect("preview lock").take() {
+                                disconnect_api.preview(zdirstat::daemon::Preview::Clear { generation });
+                            }
+                        }) => {}
+                    }
+                });
+            });
+            (stop, thread)
+        });
+        let commit_api = api.clone();
+        let progress_api = api.clone();
+        let preview_api = api.clone();
+        let worker = if let Some(refresh) = refresh {
+            let settings = WatchSettings {
+                roots,
+                ntfs_mft: matches
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft"),
+                state_directory: Some(dunce::canonicalize(&data_dir)?),
+                index_file: Some(database.clone()),
+                ..WatchSettings::default()
+            };
+            Some(WatchRuntime::start_revisions_with_preview(
+                index.clone(),
+                settings,
+                refresh,
+                move |revisions| Ok(commit_api.publish_revisions(revisions)?),
+                move |progress| {
+                    let phase = if progress.committing {
+                        RefreshPhase::Committing
+                    } else if progress.active {
+                        RefreshPhase::Scanning
+                    } else if progress.error.is_some() {
+                        RefreshPhase::Failed
+                    } else {
+                        RefreshPhase::Complete
+                    };
+                    progress_api.progress(api::Progress {
+                        root: progress.root,
+                        phase,
+                        observed: progress.observed,
+                        issues: progress.issues,
+                        message: progress.error,
+                    });
+                },
+                move |preview| preview_api.preview(preview),
+            )?)
+        } else {
+            None
+        };
+        let publisher = if runs_indexer {
+            None
+        } else {
+            let api = api.clone();
+            Some(tokio::spawn(async move {
+                let mut cursor = start_revision;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let watermark = match index.read() {
+                        Ok(read) => read.watermark(),
+                        Err(error) => {
+                            eprintln!("zdirstat index follow: {error}");
+                            continue;
+                        }
+                    };
+                    let end = cursor.0.saturating_add(64).min(watermark.0);
+                    if end > cursor.0 {
+                        let revisions: Vec<_> = ((cursor.0 + 1)..=end).map(Revision).collect();
+                        if let Err(error) = api.publish_revisions(&revisions) {
+                            eprintln!("zdirstat index follow: {error}");
+                            break;
+                        }
+                        cursor = Revision(end);
+                    }
+                }
+            }))
+        };
         for address in bound.addresses() {
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
-        foreground.stop();
-        worker
-            .join()
-            .map_err(|_| "foreground refresh worker panicked")?;
+        if let Some(publisher) = publisher {
+            publisher.abort();
+        }
+        if let Some((stop, thread)) = bridge_thread {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+        drop(worker);
+        drop(lease);
         Ok(result?)
     })
 }
 
-fn default_data_dir() -> Result<PathBuf, FrameError> {
-    let home = env::home_dir();
-    let absolute_env = |name| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let state = if cfg!(windows) {
-        absolute_env("LOCALAPPDATA").or_else(|| home.map(|home| home.join("AppData").join("Local")))
-    } else if cfg!(target_os = "macos") {
-        home.map(|home| home.join("Library").join("Application Support"))
-    } else {
-        absolute_env("XDG_STATE_HOME")
-            .or_else(|| home.map(|home| home.join(".local").join("state")))
-    };
-    Ok(state
-        .ok_or("cannot resolve a foreground data directory; specify --data-dir")?
-        .join("zdirstat")
-        .join("foreground"))
-}
-
-struct Interrupt {
+pub(super) struct Interrupt {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -224,7 +368,7 @@ struct Interrupt {
     interrupt: tokio::signal::windows::CtrlC,
 }
 
-fn interrupt_signal() -> io::Result<Interrupt> {
+pub(super) fn interrupt_signal() -> io::Result<Interrupt> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -240,7 +384,7 @@ fn interrupt_signal() -> io::Result<Interrupt> {
 }
 
 impl Interrupt {
-    async fn wait(&mut self) {
+    pub(super) async fn wait(&mut self) {
         #[cfg(unix)]
         tokio::select! {
             _ = self.interrupt.recv() => {}
@@ -251,8 +395,45 @@ impl Interrupt {
     }
 }
 
-fn runtime() -> io::Result<Runtime> {
+pub(super) fn runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
+}
+
+/// Probe the configured service without delaying local scans indefinitely.
+pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Path) -> bool {
+    let Ok(client) = client(config, args) else {
+        return false;
+    };
+    let Ok(root) = crate::local_input::expand_home(requested).and_then(std::path::absolute) else {
+        return false;
+    };
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let Ok(runtime) = runtime() else {
+        return false;
+    };
+    runtime.block_on(async {
+        match tokio::time::timeout(Duration::from_millis(750), client.status()).await {
+            Ok(Ok(status)) => status.roots.iter().any(|entry| {
+                entry.configured != Some(false)
+                    && (dunce::simplified(&entry.root) == dunce::simplified(&root)
+                        || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
+            }),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+fn status_is_live(client: &Client) -> bool {
+    let Ok(runtime) = runtime() else {
+        return false;
+    };
+    runtime.block_on(async {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(750), client.status()).await,
+            Ok(Ok(_))
+        )
+    })
 }
 
 pub(super) fn open(
@@ -260,6 +441,7 @@ pub(super) fn open(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<(Snapshot, Option<CatchUp>), FrameError> {
+    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let mut root = std::path::absolute(&path)?;
@@ -315,8 +497,14 @@ pub(super) fn open(
             }
             _ => {}
         }
-        eprintln!("zdirstat awaiting the first committed scan of {root:?}");
-        first_snapshot(&client, &root, cached.watermark, FIRST_SCAN_IDLE).await
+        first_snapshot(
+            &client,
+            &root,
+            cached.watermark,
+            FIRST_SCAN_IDLE,
+            Some(&tracker),
+        )
+        .await
     })?;
     Ok((snapshot, None))
 }
@@ -359,12 +547,178 @@ impl CatchUp {
 pub(super) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
     config.api_client(
         ClientOverrides {
-            endpoint: args.get_one::<String>("endpoint").cloned(),
+            endpoint: args.get_one::<String>("endpoint").cloned().or_else(|| {
+                args.get_one::<String>("server")
+                    .map(|server| server_endpoint(server))
+            }),
             token_file: args.get_one::<PathBuf>("api-token-file").cloned(),
             ca_file: args.get_one::<PathBuf>("api-ca-file").cloned(),
         },
         args.get_one::<PathBuf>("api-config").map(PathBuf::as_path),
     )
+}
+
+fn server_endpoint(server: &str) -> String {
+    if server.contains("://") {
+        return server.to_owned();
+    }
+    let (authority, local) = if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        let authority = match ip {
+            std::net::IpAddr::V4(_) => format!("{ip}:{}", api::DEFAULT_PORT),
+            std::net::IpAddr::V6(_) => format!("[{ip}]:{}", api::DEFAULT_PORT),
+        };
+        (authority, ip.is_loopback())
+    } else if let Ok(address) = server.parse::<std::net::SocketAddr>() {
+        (server.to_owned(), address.ip().is_loopback())
+    } else {
+        let local = server.eq_ignore_ascii_case("localhost")
+            || server.to_ascii_lowercase().starts_with("localhost:");
+        let authority = if server.contains(':') {
+            server.to_owned()
+        } else {
+            format!("{server}:{}", api::DEFAULT_PORT)
+        };
+        (authority, local)
+    };
+    format!("{}://{}", if local { "http" } else { "https" }, authority)
+}
+
+/// Fetch only the committed snapshot; never request scan admission or catch-up.
+pub(super) fn open_existing(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::SnapshotSource;
+    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+    let client = client(config, args)?;
+    let path = crate::local_input::expand_home(requested)?;
+    let root = std::path::absolute(path)?;
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut source = api::source::RemoteIndexSource {
+        client: client.clone(),
+        requested: root,
+        canonical,
+    };
+    source.load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
+        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()).into())
+}
+
+pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
+    if let Some(path) = args.get_one::<PathBuf>("index-file") {
+        return Ok(crate::local_input::expand_home(path)?);
+    }
+    Ok(crate::index_cli::default_data_dir()?.join("index.sqlite3"))
+}
+
+fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError> {
+    if snapshot.entries().any(|entry| entry.stale) {
+        return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
+    }
+    Ok(snapshot)
+}
+
+/// Scan and commit under the same writer lease used by the local service.
+pub(super) fn open_local_refreshed(
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let root = crate::local_input::resolve_directory(requested)?;
+    let database = local_database(args)?;
+    let parent = database
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
+    let index = Index::open(&database)?;
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let mut progress = crate::local_input::ScanProgress::new(true, unicode);
+    let ntfs_mft = args
+        .get_one::<String>("scan-method")
+        .is_some_and(|value| value == "mft");
+    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+        progress.observe(&event);
+        std::ops::ControlFlow::Continue(())
+    })?;
+    index.commit_revision(&[update])?;
+    let snapshot = index
+        .read()?
+        .snapshot(&root)?
+        .ok_or("refresh produced no committed snapshot")?;
+    require_refreshed_entries(snapshot)
+}
+
+pub(super) fn open_server_refreshed(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&root).unwrap_or(root);
+    let client = client(config, args)?;
+    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(
+        zdirstat::loading::LoadingKind::RemoteIndex,
+    ));
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    let snapshot = runtime()?
+        .block_on(api::stream_forced_refresh(
+            &client,
+            &canonical,
+            |update| match update {
+                api::ForcedRefreshUpdate::Preview(snapshot) => {
+                    let files = snapshot
+                        .entries()
+                        .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+                        .count();
+                    tracker.update(
+                        zdirstat::loading::LoadingKind::RemoteIndex,
+                        files as u64,
+                        None,
+                    );
+                }
+                api::ForcedRefreshUpdate::Clear => tracker.reset(),
+                api::ForcedRefreshUpdate::Problem(_) => {}
+            },
+        ))
+        .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
+    require_refreshed_entries(snapshot)
+}
+
+pub(super) fn open_local_existing(
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::{LoadingKind, SnapshotSource};
+    let database = local_database(args)?;
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let (tracker, _animation) = loading(args, LoadingKind::LocalIndex);
+    let mut source = zdirstat::index::source::LocalIndexSource {
+        database,
+        requested: root,
+    };
+    source.load(tracker.as_ref(), &mut |_| {
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+fn loading(
+    args: &ArgMatches,
+    kind: zdirstat::loading::LoadingKind,
+) -> (
+    Arc<zdirstat::loading::LoadingTracker>,
+    zdirstat::loading::TerminalLoading,
+) {
+    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(kind));
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    (tracker, animation)
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {
@@ -387,6 +741,7 @@ async fn first_snapshot(
     root: &Path,
     mut after: Revision,
     idle_timeout: Duration,
+    tracker: Option<&zdirstat::loading::LoadingTracker>,
 ) -> Result<Snapshot, String> {
     use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -419,6 +774,13 @@ async fn first_snapshot(
                             ) && last_progress.as_ref() != Some(&progress)
                             {
                                 deadline = Instant::now() + idle_timeout;
+                                if let Some(tracker) = tracker {
+                                    tracker.update(
+                                        zdirstat::loading::LoadingKind::RemoteIndex,
+                                        progress.observed,
+                                        None,
+                                    );
+                                }
                                 last_progress = Some(progress);
                             }
                         }
@@ -539,7 +901,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            first_snapshot(&client, &root, Revision(0), Duration::from_secs(1)),
+            first_snapshot(&client, &root, Revision(0), Duration::from_secs(1), None),
         )
         .await
         .expect("the idle deadline survives reconnects")
@@ -550,5 +912,117 @@ mod tests {
         );
         assert!(connections.load(Ordering::Relaxed) > 1);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod automatic_service_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn local_existing_snapshot_does_not_scan_and_refresh_replaces_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"old").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temporary.path().join("chosen.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        fs::write(root.join("file"), b"new content").unwrap();
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+            ])
+            .unwrap();
+        let existing = open_local_existing(&args, &root).unwrap();
+        let original = existing
+            .entries()
+            .find(|entry| entry.path == root.join("file"))
+            .unwrap();
+        assert_eq!(
+            original.subtree_bytes.apparent,
+            zdirstat::snapshot::Bytes::Known(3)
+        );
+        let refreshed = open_local_refreshed(&args, &root).unwrap();
+        let latest = refreshed
+            .entries()
+            .find(|entry| entry.path == root.join("file"))
+            .unwrap();
+        assert_eq!(
+            latest.subtree_bytes.apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+    }
+
+    #[test]
+    fn missing_local_index_is_not_created_by_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let database = temporary.path().join("missing.sqlite3");
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+            ])
+            .unwrap();
+        assert!(open_local_existing(&args, &root).is_err());
+        assert!(!database.exists());
+    }
+
+    #[test]
+    fn server_host_defaults_to_service_port_and_secure_remote() {
+        assert_eq!(server_endpoint("localhost"), "http://localhost:8118");
+        assert_eq!(server_endpoint("127.0.0.1"), "http://127.0.0.1:8118");
+        assert_eq!(server_endpoint("::1"), "http://[::1]:8118");
+        assert_eq!(server_endpoint("example.org"), "https://example.org:8118");
+        assert_eq!(
+            server_endpoint("https://example.org:9999"),
+            "https://example.org:9999"
+        );
+    }
+
+    #[test]
+    fn probe_requires_a_valid_service_status() {
+        for (body, expected) in [
+            (r#"{"pid":1,"watermark":0,"roots":[],"progress":[]}"#, true),
+            (r#"{"not":"zdirstat"}"#, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let size = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /v1/status "));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            assert_eq!(status_is_live(&client), expected);
+            worker.join().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        assert!(!status_is_live(&client));
     }
 }

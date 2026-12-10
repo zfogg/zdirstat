@@ -333,7 +333,7 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut child = Server(
         binary(temp.path())
-            .args(["--indexed", "--endpoint", &endpoint, "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(root)
             .stdout(Stdio::piped())
             .spawn()
@@ -369,6 +369,499 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
     server.abort();
 }
 
+#[test]
+fn server_without_index_does_not_create_missing_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let database = fixture.path().join("missing.sqlite3");
+    let output = binary(fixture.path())
+        .args(["server", "--port", "0", "--index-file"])
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open existing index"));
+    assert!(!database.exists());
+}
+
+#[tokio::test]
+async fn server_without_index_reads_existing_database_and_follows_external_commits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("initial"), b"one").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let initial = client.snapshot(&root).await.unwrap();
+    assert!(initial.snapshot.is_some());
+    let mut stream = client.subscribe(initial.watermark).await.unwrap();
+    assert!(matches!(
+        stream.recv().await.unwrap(),
+        StreamEvent::Ready { .. }
+    ));
+    let (_lease, _) = zdirstat::api::WriterLease::acquire_for_index(
+        &fixture.path().join("other-state"),
+        &database,
+    )
+    .unwrap();
+    fs::write(root.join("new"), b"two").unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let committed = index.commit(&[update]).unwrap().unwrap();
+    let delivered = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv().await.unwrap() {
+                break commit;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(delivered.revision, committed.revision);
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Busy);
+}
+
+#[tokio::test]
+async fn standalone_indexer_and_server_share_a_custom_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("initial"), b"one").unwrap();
+    // The scan must run long enough for a client to receive a live frame.
+    fs::create_dir(root.join("bulk")).unwrap();
+    for number in 0..700 {
+        fs::write(root.join("bulk").join(format!("fixture-{number:04}")), b"x").unwrap();
+    }
+    let root = fs::canonicalize(root).unwrap();
+    let stored_root = dunce::canonicalize(&root).unwrap();
+    let data = fixture.path().join("state");
+    let database = fixture.path().join("custom").join("index.sqlite3");
+    let _indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--index-file")
+            .arg(&database)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&stored_root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("standalone indexer did not commit");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let initial = client.snapshot(&root).await.unwrap();
+    assert!(initial.snapshot.is_some());
+    let page = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 50,
+            watermark: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.children
+            .iter()
+            .any(|child| child.entry.path == stored_root.join("initial"))
+    );
+    let mut stream = client.subscribe(initial.watermark).await.unwrap();
+    fs::write(root.join("new"), b"two").unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv().await.unwrap()
+                && commit.roots.iter().any(|delta| delta.root == stored_root)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("server did not publish the standalone indexer's commit");
+    let snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == stored_root.join("new"))
+    );
+
+    // An independently started server must be able to ask the active writer
+    // for a new scan and forward that scan's provisional frames.
+    let watermark = client.snapshot(&root).await.unwrap().watermark;
+    let mut previews = client.subscribe_preview(watermark).await.unwrap();
+    let ticket = client.force_refresh(&root).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let StreamEvent::Preview {
+                generation,
+                instance,
+                root: source,
+                snapshot: Some(_),
+                ..
+            } = previews.recv().await.unwrap()
+                && generation == ticket.generation
+                && instance == ticket.instance
+                && source == stored_root
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("standalone indexer did not publish the requested preview");
+}
+
+#[tokio::test]
+async fn standalone_fast_refresh_returns_the_committed_snapshot() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"one").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let _indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(fixture.path().join("state"))
+            .arg("--index-file")
+            .arg(&database)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("standalone indexer did not commit");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match zdirstat::api::stream_forced_refresh(&client, &root, |_| {}).await {
+                Ok(snapshot) => break snapshot,
+                Err(error) if error.contains("force_refresh_busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(error) => panic!("forced refresh failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("fast refresh did not finish");
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("file"))
+    );
+}
+
+#[tokio::test]
+async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
+    use zdirstat::{
+        daemon::Preview, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(fixture.path()).unwrap();
+    let index = Index::open(root.join("index.sqlite")).unwrap();
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+
+    api.preview(Preview::Snapshot {
+        generation: 1,
+        base: Revision(0),
+        root: root.clone(),
+        snapshot: snapshot.clone(),
+    });
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if matches!(
+                stream.recv().await.unwrap(),
+                StreamEvent::Preview { generation: 1, .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first preview did not arrive");
+    let first = tokio::time::Instant::now();
+    for generation in 2..=121 {
+        api.preview(Preview::Snapshot {
+            generation,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot: snapshot.clone(),
+        });
+    }
+    let generation = tokio::time::timeout(WAIT, async {
+        loop {
+            if let StreamEvent::Preview { generation, .. } = stream.recv().await.unwrap() {
+                break generation;
+            }
+        }
+    })
+    .await
+    .expect("coalesced preview did not arrive");
+    assert_eq!(generation, 121);
+    assert!(first.elapsed() >= Duration::from_millis(400));
+    server.abort();
+}
+
+#[tokio::test]
+async fn first_scan_streams_bounded_preview_without_advancing_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    for number in 0..250 {
+        fs::write(root.join(format!("file-{number:04}")), b"test").unwrap();
+    }
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+    client.refresh(&root).await.unwrap();
+    let mut frames = Vec::new();
+    let revision = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match stream.recv().await.unwrap() {
+                StreamEvent::Preview {
+                    root: source,
+                    snapshot: Some(data),
+                    ..
+                } if source == root => {
+                    let snapshot = data.into_snapshot().unwrap();
+                    assert_eq!(snapshot.root().path, root);
+                    frames.push((tokio::time::Instant::now(), snapshot.entries().len()));
+                }
+                StreamEvent::Commit { commit }
+                    if commit.roots.iter().any(|delta| delta.root == root) =>
+                {
+                    break commit.revision;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("first scan did not commit");
+    assert!(!frames.is_empty(), "no preview arrived before the commit");
+    for pair in frames.windows(2) {
+        assert!(pair[1].0.duration_since(pair[0].0) >= Duration::from_millis(450));
+    }
+    let committed = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    let ticket = client.force_refresh(&root).await.unwrap();
+    let preview = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let StreamEvent::Preview {
+                root: source,
+                base,
+                generation,
+                instance,
+                snapshot: Some(data),
+                ..
+            } = stream.recv().await.unwrap()
+                && source == root
+                && base == revision
+                && generation == ticket.generation
+                && instance == ticket.instance
+            {
+                break data.into_snapshot().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("refresh did not publish a preview");
+    assert_eq!(preview.root().id, committed.root().id);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = client.force_refresh_status(&ticket).await.unwrap();
+            assert_eq!(status.root, root);
+            match status.state {
+                zdirstat::api::ForceRefreshState::Pending => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                zdirstat::api::ForceRefreshState::Complete { watermark } => {
+                    assert!(watermark >= revision);
+                    break;
+                }
+                zdirstat::api::ForceRefreshState::Failed { message } => {
+                    panic!("forced scan failed: {message}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("forced scan did not complete");
+    let old_instance = zdirstat::api::ForceRefreshTicket {
+        generation: ticket.generation,
+        instance: "old-service-instance".into(),
+    };
+    assert!(matches!(
+        client.force_refresh_status(&old_instance).await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    fs::remove_file(root.join("file-0000")).unwrap();
+    fs::write(root.join("new-file"), b"new").unwrap();
+    let mut saw_fresh_preview = false;
+    let refreshed = tokio::time::timeout(
+        Duration::from_secs(30),
+        zdirstat::api::stream_forced_refresh(&client, &root, |update| {
+            if let zdirstat::api::ForcedRefreshUpdate::Preview(snapshot) = update {
+                assert!(
+                    !snapshot
+                        .entries()
+                        .any(|entry| entry.path == root.join("file-0000"))
+                );
+                saw_fresh_preview = true;
+            }
+        }),
+    )
+    .await
+    .expect("ticketed client refresh timed out")
+    .unwrap();
+    assert!(saw_fresh_preview);
+    assert!(
+        refreshed
+            .entries()
+            .any(|entry| entry.path == root.join("new-file"))
+    );
+    assert!(
+        !refreshed
+            .entries()
+            .any(|entry| entry.path == root.join("file-0000"))
+    );
+    fs::write(root.join("cli-refresh-file"), b"new from cli").unwrap();
+    let command_dir = fixture.path().to_path_buf();
+    let command_root = root.clone();
+    let command_endpoint = endpoint.clone();
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::task::spawn_blocking(move || {
+            binary(&command_dir)
+                .args([
+                    "--server",
+                    &command_endpoint,
+                    "--indexed",
+                    "--refresh-index",
+                ])
+                .arg(command_root)
+                .output()
+                .unwrap()
+        }),
+    )
+    .await
+    .expect("CLI refresh timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli_snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert!(
+        cli_snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("cli-refresh-file"))
+    );
+}
+
 #[tokio::test]
 async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let temp = tempfile::tempdir().unwrap();
@@ -387,7 +880,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let state = dir.join("database");
     let start = |command: &mut Command| {
         command
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(&state)
             .arg("--root")
             .arg(&root);
@@ -428,7 +921,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let config = dir.join("selected.toml");
     fs::write(&config, format!("[api]\nendpoint = {endpoint:?}\n")).unwrap();
     let map = binary(dir)
-        .args(["--indexed", "--api-config"])
+        .args(["--server", &endpoint, "--api-config"])
         .arg(&config)
         .args(["--metric", "apparent", "--color", "never", "--age", "birth"])
         .arg(
@@ -466,8 +959,29 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     // Add a path while no stream is subscribed. A redirected TUI fails the
     // terminal check before starting its live worker.
     fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let observed = client
+                .snapshot(&root)
+                .await
+                .unwrap()
+                .snapshot
+                .and_then(|snapshot| snapshot.into_snapshot().ok())
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+                });
+            if observed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("foreground server did not index the watched file");
     let tui = binary(dir)
-        .args(["--indexed", "--tui", "--endpoint", &endpoint])
+        .args(["--tui", "--server", &endpoint])
         .arg(&root)
         .output()
         .unwrap();
@@ -500,11 +1014,11 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     .await
     .unwrap();
     let latest = client.snapshot(&root).await.unwrap();
-    assert_eq!(latest.watermark, Revision(2));
+    assert!(latest.watermark >= Revision(2));
 
     drop(server);
     let unavailable = binary(dir)
-        .args(["--indexed", "--endpoint", &endpoint])
+        .args(["--server", &endpoint])
         .arg(&root)
         .output()
         .unwrap();
@@ -516,14 +1030,33 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut late = client.subscribe(Revision(0)).await.unwrap();
     assert_eq!(next_commit(&mut late).await.revision, Revision(1));
-    let caught_up = next_commit(&mut late).await;
-    assert_eq!(caught_up.revision, Revision(2));
-    assert!(caught_up.roots[0].entries.iter().any(|delta| {
-        matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
-            if entry.entry.path.ends_with("added-with-no-subscriber"))
-    }));
+    let mut found = false;
+    loop {
+        let caught_up = next_commit(&mut late).await;
+        found |= caught_up
+            .roots
+            .iter()
+            .flat_map(|root| &root.entries)
+            .any(|delta| {
+                matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
+                if entry.entry.path.ends_with("added-with-no-subscriber"))
+            });
+        if caught_up.revision >= latest.watermark {
+            break;
+        }
+    }
+    assert!(found);
     let reopened = client.snapshot(&root).await.unwrap();
-    assert_eq!(reopened, latest);
+    assert!(reopened.watermark >= latest.watermark);
+    assert!(
+        reopened
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap()
+            .entries()
+            .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+    );
 }
 
 #[tokio::test]
@@ -535,7 +1068,7 @@ async fn deferred_stream_acknowledges_only_the_applied_revision() {
     let root = fs::canonicalize(root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
@@ -592,7 +1125,7 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
     let root = fs::canonicalize(&root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
@@ -631,36 +1164,51 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
 
     let updated = next_commit(&mut stream).await;
     assert_eq!(updated.revision, Revision(2));
-    let snapshot = client
-        .snapshot(&root)
-        .await
-        .unwrap()
-        .snapshot
-        .unwrap()
-        .into_snapshot()
-        .unwrap();
-    assert_eq!(snapshot.entries().len(), 2);
-    assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
-    assert!(
-        !snapshot
-            .entries()
-            .any(|entry| entry.path.ends_with("remove-me"))
-    );
-    let children = client
-        .query(&QueryRequest {
-            root: root.clone(),
-            watermark: Some(updated.revision),
-            query: Query::Page {
-                after: None,
-                limit: 1,
-                filter: PageFilter::Children {
-                    directory: snapshot.root().id,
-                },
-            },
-        })
-        .await
-        .unwrap();
-    assert_eq!(children.watermark, updated.revision);
+    // Watcher reconciliation can publish another revision between snapshot
+    // and page requests. Query the snapshot's own watermark, and retry a
+    // changed watermark rather than treating normal concurrent commits as a
+    // cleanup failure.
+    let children = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let response = client.snapshot(&root).await.unwrap();
+            assert!(response.watermark >= updated.revision);
+            let snapshot = response.snapshot.unwrap().into_snapshot().unwrap();
+            assert_eq!(snapshot.entries().len(), 2);
+            assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
+            assert!(
+                !snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("remove-me"))
+            );
+            match client
+                .query(&QueryRequest {
+                    root: root.clone(),
+                    watermark: Some(response.watermark),
+                    query: Query::Page {
+                        after: None,
+                        limit: 1,
+                        filter: PageFilter::Children {
+                            directory: snapshot.root().id,
+                        },
+                    },
+                })
+                .await
+            {
+                Ok(children) => {
+                    assert_eq!(children.watermark, response.watermark);
+                    break children;
+                }
+                Err(Error::Response {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code == "watermark_changed" => tokio::task::yield_now().await,
+                Err(error) => panic!("cleanup page query failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("cleanup index never reached a stable revision");
     assert!(children.next.is_none());
     assert_eq!(children.entries.len(), 1);
     assert_eq!(children.entries[0].entry.path, root.join("keep"));
@@ -885,7 +1433,9 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
             .await
             .is_err()
     );
-    api.publish(std::slice::from_ref(&committed)).unwrap();
+    assert!(api.publish_revisions(&[Revision(3)]).is_err());
+    assert!(api.publish_revisions(&[Revision(2), Revision(2)]).is_err());
+    api.publish_revisions(&[committed.revision]).unwrap();
     api.publish(std::slice::from_ref(&committed)).unwrap();
     assert_eq!(next_commit(&mut stream).await, committed);
     drop(stream);
@@ -1025,7 +1575,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
 
     let tls = |command: &mut Command, state: &str| {
         command
-            .arg("server")
+            .args(["server", "--index"])
             .arg("--data-dir")
             .arg(dir.join(state))
             .arg("--root")
@@ -1108,6 +1658,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--port",
             &address.port().unwrap().to_string(),
             "--data-dir",
@@ -1140,6 +1691,7 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--address",
             "127.0.0.1",
             "--port",
@@ -1159,7 +1711,15 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     if let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
         let port = occupied.local_addr().unwrap().port().to_string();
         let failed = binary(dir)
-            .args(["server", "--address6", "::1", "--port", &port, "--data-dir"])
+            .args([
+                "server",
+                "--index",
+                "--address6",
+                "::1",
+                "--port",
+                &port,
+                "--data-dir",
+            ])
             .arg(dir.join("occupied6"))
             .output()
             .unwrap();
@@ -1188,7 +1748,11 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
             "--does-not-exist",
         ],
     ] {
-        let failed = binary(dir).arg("server").args(command).output().unwrap();
+        let failed = binary(dir)
+            .args(["server", "--index"])
+            .args(command)
+            .output()
+            .unwrap();
         assert!(!failed.status.success());
         assert!(!String::from_utf8_lossy(&failed.stderr).contains("sensitive-value"));
         assert!(failed.stdout.is_empty());
@@ -1355,6 +1919,147 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
         client.scoped_search(&scoped).await,
         Err(Error::Response { status: 409, .. })
     ));
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn indexed_endpoints_accept_equivalent_windows_root_spelling_without_widening_scope() {
+    use zdirstat::{
+        api::{
+            DirectorySort, QueryRequest, ScopedSearchRequest, SortedDirectoryRequest,
+            TypeSessionStart, TypeSummaryRequest,
+        },
+        snapshot::ByteMetric,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.txt"), b"data").unwrap();
+    let alias = dunce::simplified(&root).to_path_buf();
+    assert_ne!(root, alias);
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let browse_id = snapshot.root().id;
+    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    assert!(client.snapshot(&alias).await.unwrap().snapshot.is_some());
+    assert_eq!(
+        client
+            .directory(&zdirstat::api::DirectoryRequest {
+                root: alias.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 10,
+                watermark: Some(Revision(1)),
+            })
+            .await
+            .unwrap()
+            .children
+            .len(),
+        1
+    );
+    let query = |root: PathBuf, path: PathBuf| QueryRequest {
+        root,
+        watermark: Some(Revision(1)),
+        query: Query::ByPath { path },
+    };
+    assert_eq!(
+        client
+            .query(&query(alias.clone(), alias.join("file.txt")))
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert!(matches!(
+        client
+            .query(&query(
+                alias.parent().unwrap().to_path_buf(),
+                alias.join("file.txt")
+            ))
+            .await,
+        Err(Error::Response { status: 404, .. })
+    ));
+    let sorted = SortedDirectoryRequest {
+        root: alias.clone(),
+        directory: browse_id,
+        watermark: Revision(1),
+        sort: DirectorySort::Name,
+        metric: ByteMetric::Apparent,
+        after: None,
+        before: None,
+        last: false,
+        limit: 10,
+    };
+    assert_eq!(
+        client
+            .sorted_directory(&sorted)
+            .await
+            .unwrap()
+            .children
+            .len(),
+        1
+    );
+    let summary = TypeSummaryRequest {
+        root: alias.clone(),
+        browse_id,
+        watermark: Revision(1),
+        after: None,
+        limit: 10,
+    };
+    assert!(
+        !client
+            .type_summary(&summary)
+            .await
+            .unwrap()
+            .cohorts
+            .is_empty()
+    );
+    let session = client
+        .type_session_start(&TypeSessionStart {
+            root: alias.clone(),
+            browse_id,
+            watermark: Revision(1),
+        })
+        .await
+        .unwrap();
+    client
+        .type_session_close(&zdirstat::api::TypeSessionRef {
+            session: session.session,
+        })
+        .await
+        .unwrap();
+    let scoped = ScopedSearchRequest {
+        root: alias,
+        browse_id,
+        watermark: Revision(1),
+        cursor: None,
+        limit: 10,
+        query: zdirstat::query::Query {
+            view: zdirstat::query::View::Search,
+            text: "file".into(),
+            scope: None,
+            metric: ByteMetric::Apparent,
+            filters: Default::default(),
+        },
+    };
+    assert_eq!(client.scoped_search(&scoped).await.unwrap().hits.len(), 1);
     server.abort();
 }
 
@@ -2867,5 +3572,301 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
     assert!(confirmed.execute(|_| Ok(())).await.is_err());
     assert!(selected.path.exists());
     assert!(client.selection_close(&stale_session).await.unwrap());
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_server_indexed_reads_snapshot_without_probe_or_refresh() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cached"), b"1234567").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let response = SnapshotResponse {
+        watermark: Revision(1),
+        snapshot: Some(SnapshotData {
+            root: snapshot.root().id,
+            entries: snapshot.entries().cloned().collect(),
+            times: snapshot.times(),
+            issues: vec![],
+            completed_scan: None,
+            subtree_scans: vec![],
+        }),
+    };
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route("/v1/snapshot", post(move || async move { Json(response) }))
+        .route(
+            "/v1/refresh",
+            post({
+                let unexpected = unexpected.clone();
+                move || {
+                    let unexpected = unexpected.clone();
+                    async move {
+                        unexpected.fetch_add(1, Ordering::SeqCst);
+                        Json(RefreshReply::Queued)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/status",
+            get({
+                let unexpected = unexpected.clone();
+                move || {
+                    let unexpected = unexpected.clone();
+                    async move {
+                        unexpected.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let current = temp.path().to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&current)
+            .args(["--server", &endpoint, "--indexed", "--metric", "apparent"])
+            .arg(root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 7 B"));
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn automatic_index_detection_uses_service_but_explicit_false_never_probes() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::api::{RootStatus, Status};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cached"), b"1234567").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let response = SnapshotResponse {
+        watermark: Revision(1),
+        snapshot: Some(SnapshotData {
+            root: snapshot.root().id,
+            entries: snapshot.entries().cloned().collect(),
+            times: snapshot.times(),
+            issues: vec![],
+            completed_scan: None,
+            subtree_scans: vec![],
+        }),
+    };
+    let status = Status {
+        pid: 1,
+        watermark: Revision(1),
+        roots: vec![RootStatus {
+            root: root.clone(),
+            configured: Some(true),
+            revision: Revision(1),
+            reference_at: None,
+        }],
+        progress: vec![],
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route(
+            "/v1/status",
+            get({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    let status = status.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(status)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/snapshot",
+            post(move || {
+                let response = response.clone();
+                async move { Json(response) }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    fs::write(root.join("cached"), b"new contents").unwrap();
+    let current = temp.path().to_owned();
+    let root1 = root.clone();
+    let endpoint1 = endpoint.clone();
+    let current1 = current.clone();
+    let auto = tokio::task::spawn_blocking(move || {
+        binary(&current1)
+            .env("ZDIRSTAT_ENDPOINT", endpoint1)
+            .args(["--metric", "apparent"])
+            .arg(root1)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(auto.status.success(), "{auto:?}");
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("Apparent: 7 B"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let direct = tokio::task::spawn_blocking(move || {
+        binary(&current)
+            .env("ZDIRSTAT_ENDPOINT", endpoint)
+            .args(["--indexed=false", "--metric", "apparent"])
+            .arg(root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(String::from_utf8_lossy(&direct.stdout).contains("Apparent: 12 B"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn foreground_server_uses_its_selected_index_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let data_dir = temp.path().join("state");
+    let database = temp.path().join("index").join("chosen.sqlite3");
+    let (_server, endpoint) = Server::start(
+        binary(temp.path())
+            .args(["server", "--index", "--port", "0", "--data-dir"])
+            .arg(&data_dir)
+            .arg("--index-file")
+            .arg(&database)
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    next_commit(&mut stream).await;
+    assert!(database.is_file());
+    assert!(!data_dir.join("index.sqlite3").exists());
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+}
+
+#[tokio::test]
+async fn explicit_server_refresh_waits_for_new_committed_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(temp.path())
+            .args(["server", "--index", "--port", "0", "--data-dir"])
+            .arg(temp.path().join("state"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let first = next_commit(&mut stream).await;
+    fs::write(root.join("file"), b"new content").unwrap();
+    let cwd = temp.path().to_owned();
+    let target = root.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args([
+                "--server",
+                &endpoint,
+                "--indexed",
+                "--refresh-index",
+                "--metric",
+                "apparent",
+            ])
+            .arg(target)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Apparent: 11 B"),
+        "{output:?}"
+    );
+    assert!(client.status().await.unwrap().watermark > first.revision);
+}
+
+#[tokio::test]
+async fn explicit_server_indexed_search_does_not_request_catch_up() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let catch_up = Arc::new(AtomicBool::new(true));
+    let routes = Router::new().route(
+        "/v1/search",
+        post({
+            let catch_up = catch_up.clone();
+            move |Json(request): Json<zdirstat::api::SearchRequest>| {
+                let catch_up = catch_up.clone();
+                async move {
+                    catch_up.store(request.catch_up, Ordering::SeqCst);
+                    Json(zdirstat::query::Page {
+                        revision: Revision(1),
+                        reference_at: SystemTime::UNIX_EPOCH,
+                        hits: vec![],
+                        next: None,
+                    })
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args(["--server", &endpoint, "--indexed", "--view", "list"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!catch_up.load(Ordering::SeqCst));
     server.abort();
 }

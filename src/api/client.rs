@@ -96,6 +96,7 @@ type Socket = Box<dyn Transport>;
 #[derive(Clone)]
 pub struct Client {
     identity: Arc<()>,
+    in_process: Option<super::Api>,
     authority: Authority,
     host: String,
     port: u16,
@@ -104,6 +105,14 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connect to an API in this process without opening a network socket.
+    pub fn in_process(api: super::Api) -> Self {
+        let mut client = Self::new("http://127.0.0.1:8118", None, None)
+            .expect("the built-in loopback origin is valid");
+        client.in_process = Some(api);
+        client
+    }
+
     pub fn new(
         endpoint: &str,
         token_file: Option<&Path>,
@@ -149,6 +158,7 @@ impl Client {
         let tls = secure.then(|| build_tls(ca_file)).transpose()?;
         Ok(Self {
             identity: Arc::new(()),
+            in_process: None,
             authority,
             host,
             port,
@@ -417,6 +427,25 @@ impl Client {
             .await
     }
 
+    /// Admit a new scan, even when the committed root is currently fresh.
+    pub async fn force_refresh(&self, root: &Path) -> Result<super::ForceRefreshTicket, Error> {
+        self.post(
+            "/v1/refresh/force",
+            &RootRequest { root: root.into() },
+            false,
+        )
+        .await
+    }
+
+    /// Query a forced scan's terminal outcome. Unknown tickets must be treated
+    /// as invalid after service restart or bounded-history eviction.
+    pub async fn force_refresh_status(
+        &self,
+        ticket: &super::ForceRefreshTicket,
+    ) -> Result<super::ForceRefreshStatus, Error> {
+        self.post("/v1/refresh/force-status", ticket, false).await
+    }
+
     /// Request a full scan after a local mutation and wait for its committed
     /// completion. On a long scan, the server keeps working after reporting
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
@@ -538,16 +567,26 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, false).await
+        self.subscribe_mode(after, false, false).await
+    }
+
+    /// Also receive explicitly provisional scan frames.
+    pub async fn subscribe_preview(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, false, true).await
     }
 
     /// Subscribe with oversized commits announced for bounded semantic replay.
     /// Use `recv_deferred` and acknowledge only after applying each revision.
     pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, true).await
+        self.subscribe_mode(after, true, false).await
     }
 
-    async fn subscribe_mode(&self, after: Revision, semantic: bool) -> Result<Subscription, Error> {
+    async fn subscribe_mode(
+        &self,
+        after: Revision,
+        semantic: bool,
+        preview: bool,
+    ) -> Result<Subscription, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.upgrade",
             &Context::current(),
@@ -557,7 +596,7 @@ impl Client {
         let result = timeout(CONNECT_TIMEOUT, async {
             let scheme = if self.tls.is_some() { "wss" } else { "ws" };
             let mut request = format!(
-                "{scheme}://{}/v1/stream?after={}&semantic={semantic}",
+                "{scheme}://{}/v1/stream?after={}&semantic={semantic}&preview={preview}",
                 self.authority, after.0
             )
             .into_client_request()
@@ -593,6 +632,15 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<Socket, Error> {
+        if let Some(api) = &self.in_process {
+            if api.stopped() {
+                return Err(Error::Disconnected);
+            }
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let routes = api.routes(None);
+            tokio::spawn(super::listener::serve_connection(server, routes));
+            return Ok(Box::new(client));
+        }
         let stream = timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((self.host.as_str(), self.port)),

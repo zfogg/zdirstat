@@ -3,6 +3,1354 @@
 //! sqlc-gen-rust version: v0.1.14
 
 use super::queries::{ReadQuery, TypedQuery, WriteQuery};
+pub struct RememberCommitEntry<'a> {
+    root: &'a [u8],
+    entry: i64,
+    prior: &'a [u8],
+}
+impl TypedQuery for RememberCommitEntry<'_> {
+    const NAME: &'static str = "RememberCommitEntry";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_before(root, entry, prior)
+VALUES (:root, :entry, :prior)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":entry", &self.entry),
+            (":prior", &self.prior),
+        ];
+        params
+    }
+}
+impl WriteQuery for RememberCommitEntry<'_> {}
+impl<'a> RememberCommitEntry<'a> {
+    pub const fn builder() -> RememberCommitEntryBuilder<'a, ((), (), ())> {
+        RememberCommitEntryBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct RememberCommitEntryBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry, Prior> RememberCommitEntryBuilder<'a, ((), Entry, Prior)> {
+    pub fn root(self, root: &'a [u8]) -> RememberCommitEntryBuilder<'a, (&'a [u8], Entry, Prior)> {
+        let ((), entry, prior) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Prior> RememberCommitEntryBuilder<'a, (Root, (), Prior)> {
+    pub fn entry(self, entry: i64) -> RememberCommitEntryBuilder<'a, (Root, i64, Prior)> {
+        let (root, (), prior) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Entry> RememberCommitEntryBuilder<'a, (Root, Entry, ())> {
+    pub fn prior(self, prior: &'a [u8]) -> RememberCommitEntryBuilder<'a, (Root, Entry, &'a [u8])> {
+        let (root, entry, ()) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a> RememberCommitEntryBuilder<'a, (&'a [u8], i64, &'a [u8])> {
+    pub fn build(self) -> RememberCommitEntry<'a> {
+        let (root, entry, prior) = self.fields;
+        RememberCommitEntry { root, entry, prior }
+    }
+}
+pub struct PageCommitEntriesRow {
+    pub entry: i64,
+    pub prior: Vec<u8>,
+}
+impl PageCommitEntriesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            entry: row.get(0)?,
+            prior: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitEntries<'a> {
+    root: &'a [u8],
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitEntries<'_> {
+    const NAME: &'static str = "PageCommitEntries";
+    const SQL: &'static str = r#"SELECT entry, prior FROM commit_before
+WHERE root = :root AND entry > :after
+ORDER BY entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitEntries<'_> {
+    type Row = PageCommitEntriesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitEntriesRow::from_row;
+}
+impl<'a> PageCommitEntries<'a> {
+    pub const fn builder() -> PageCommitEntriesBuilder<'a, ((), (), ())> {
+        PageCommitEntriesBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitEntriesBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Limit> PageCommitEntriesBuilder<'a, ((), After, Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitEntriesBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Limit> PageCommitEntriesBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitEntriesBuilder<'a, (Root, i64, Limit)> {
+        let (root, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After> PageCommitEntriesBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitEntriesBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitEntriesBuilder<'a, (&'a [u8], i64, i64)> {
+    pub fn build(self) -> PageCommitEntries<'a> {
+        let (root, after, limit) = self.fields;
+        PageCommitEntries { root, after, limit }
+    }
+}
+pub struct AddCommitDirty<'a> {
+    root: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for AddCommitDirty<'_> {
+    const NAME: &'static str = "AddCommitDirty";
+    const SQL: &'static str =
+        r#"INSERT OR IGNORE INTO commit_dirty(root, entry) VALUES (:root, :entry)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for AddCommitDirty<'_> {}
+impl<'a> AddCommitDirty<'a> {
+    pub const fn builder() -> AddCommitDirtyBuilder<'a, ((), ())> {
+        AddCommitDirtyBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AddCommitDirtyBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> AddCommitDirtyBuilder<'a, ((), Entry)> {
+    pub fn root(self, root: &'a [u8]) -> AddCommitDirtyBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitDirtyBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> AddCommitDirtyBuilder<'a, (Root, ())> {
+    pub fn entry(self, entry: i64) -> AddCommitDirtyBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitDirtyBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> AddCommitDirtyBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> AddCommitDirty<'a> {
+        let (root, entry) = self.fields;
+        AddCommitDirty { root, entry }
+    }
+}
+pub struct SeedCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for SeedCommitAffected<'_> {
+    const NAME: &'static str = "SeedCommitAffected";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_dirty d ON d.root = e.root AND d.entry = e.id
+WHERE e.root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for SeedCommitAffected<'_> {}
+impl<'a> SeedCommitAffected<'a> {
+    pub const fn builder() -> SeedCommitAffectedBuilder<'a, ((),)> {
+        SeedCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct SeedCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> SeedCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> SeedCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        SeedCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> SeedCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> SeedCommitAffected<'a> {
+        let (root,) = self.fields;
+        SeedCommitAffected { root }
+    }
+}
+pub struct ExpandCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for ExpandCommitAffected<'_> {
+    const NAME: &'static str = "ExpandCommitAffected";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
+SELECT e.root, e.id, e.parent FROM entries e
+JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
+WHERE e.root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for ExpandCommitAffected<'_> {}
+impl<'a> ExpandCommitAffected<'a> {
+    pub const fn builder() -> ExpandCommitAffectedBuilder<'a, ((),)> {
+        ExpandCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ExpandCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ExpandCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> ExpandCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ExpandCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ExpandCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ExpandCommitAffected<'a> {
+        let (root,) = self.fields;
+        ExpandCommitAffected { root }
+    }
+}
+pub struct PageCommitAffectedLeavesRow {
+    pub entry: i64,
+}
+impl PageCommitAffectedLeavesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { entry: row.get(0)? })
+    }
+}
+pub struct PageCommitAffectedLeaves<'a> {
+    root: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageCommitAffectedLeaves<'_> {
+    const NAME: &'static str = "PageCommitAffectedLeaves";
+    const SQL: &'static str = r#"SELECT a.entry FROM commit_affected a
+WHERE a.root = :root AND NOT EXISTS (
+  SELECT 1 FROM commit_affected child
+  WHERE child.root = a.root AND child.parent = a.entry
+)
+ORDER BY a.entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageCommitAffectedLeaves<'_> {
+    type Row = PageCommitAffectedLeavesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitAffectedLeavesRow::from_row;
+}
+impl<'a> PageCommitAffectedLeaves<'a> {
+    pub const fn builder() -> PageCommitAffectedLeavesBuilder<'a, ((), ())> {
+        PageCommitAffectedLeavesBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitAffectedLeavesBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageCommitAffectedLeavesBuilder<'a, ((), Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitAffectedLeavesBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> PageCommitAffectedLeavesBuilder<'a, (Root, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitAffectedLeavesBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitAffectedLeavesBuilder {
+            fields: (root, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> PageCommitAffectedLeaves<'a> {
+        let (root, limit) = self.fields;
+        PageCommitAffectedLeaves { root, limit }
+    }
+}
+pub struct DeleteCommitAffected<'a> {
+    root: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for DeleteCommitAffected<'_> {
+    const NAME: &'static str = "DeleteCommitAffected";
+    const SQL: &'static str =
+        r#"DELETE FROM commit_affected WHERE root = :root AND entry = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for DeleteCommitAffected<'_> {}
+impl<'a> DeleteCommitAffected<'a> {
+    pub const fn builder() -> DeleteCommitAffectedBuilder<'a, ((), ())> {
+        DeleteCommitAffectedBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct DeleteCommitAffectedBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> DeleteCommitAffectedBuilder<'a, ((), Entry)> {
+    pub fn root(self, root: &'a [u8]) -> DeleteCommitAffectedBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        DeleteCommitAffectedBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> DeleteCommitAffectedBuilder<'a, (Root, ())> {
+    pub fn entry(self, entry: i64) -> DeleteCommitAffectedBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        DeleteCommitAffectedBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> DeleteCommitAffectedBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> DeleteCommitAffected<'a> {
+        let (root, entry) = self.fields;
+        DeleteCommitAffected { root, entry }
+    }
+}
+pub struct HasCommitAffectedRow {
+    pub present: i64,
+}
+impl HasCommitAffectedRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            present: row.get(0)?,
+        })
+    }
+}
+pub struct HasCommitAffected<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for HasCommitAffected<'_> {
+    const NAME: &'static str = "HasCommitAffected";
+    const SQL: &'static str = r#"SELECT CAST(EXISTS(SELECT 1 FROM commit_affected WHERE root = :root) AS INTEGER) AS present"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl ReadQuery for HasCommitAffected<'_> {
+    type Row = HasCommitAffectedRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        HasCommitAffectedRow::from_row;
+}
+impl<'a> HasCommitAffected<'a> {
+    pub const fn builder() -> HasCommitAffectedBuilder<'a, ((),)> {
+        HasCommitAffectedBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct HasCommitAffectedBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> HasCommitAffectedBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> HasCommitAffectedBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        HasCommitAffectedBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> HasCommitAffectedBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> HasCommitAffected<'a> {
+        let (root,) = self.fields;
+        HasCommitAffected { root }
+    }
+}
+pub struct AddCommitObject<'a> {
+    root: &'a [u8],
+    object_key: &'a [u8],
+    dirty: i64,
+    needs_refresh: i64,
+}
+impl TypedQuery for AddCommitObject<'_> {
+    const NAME: &'static str = "AddCommitObject";
+    const SQL: &'static str = r#"INSERT INTO commit_object(root, object_key, dirty, needs_refresh)
+VALUES (:root, :object_key, :dirty, :needs_refresh)
+ON CONFLICT(root, object_key) DO UPDATE SET
+  dirty = MAX(commit_object.dirty, excluded.dirty),
+  needs_refresh = MAX(commit_object.needs_refresh, excluded.needs_refresh)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+            (":dirty", &self.dirty),
+            (":needs_refresh", &self.needs_refresh),
+        ];
+        params
+    }
+}
+impl WriteQuery for AddCommitObject<'_> {}
+impl<'a> AddCommitObject<'a> {
+    pub const fn builder() -> AddCommitObjectBuilder<'a, ((), (), (), ())> {
+        AddCommitObjectBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AddCommitObjectBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey, Dirty, NeedsRefresh>
+    AddCommitObjectBuilder<'a, ((), ObjectKey, Dirty, NeedsRefresh)>
+{
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> AddCommitObjectBuilder<'a, (&'a [u8], ObjectKey, Dirty, NeedsRefresh)> {
+        let ((), object_key, dirty, needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Dirty, NeedsRefresh> AddCommitObjectBuilder<'a, (Root, (), Dirty, NeedsRefresh)> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> AddCommitObjectBuilder<'a, (Root, &'a [u8], Dirty, NeedsRefresh)> {
+        let (root, (), dirty, needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, NeedsRefresh>
+    AddCommitObjectBuilder<'a, (Root, ObjectKey, (), NeedsRefresh)>
+{
+    pub fn dirty(
+        self,
+        dirty: i64,
+    ) -> AddCommitObjectBuilder<'a, (Root, ObjectKey, i64, NeedsRefresh)> {
+        let (root, object_key, (), needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, Dirty> AddCommitObjectBuilder<'a, (Root, ObjectKey, Dirty, ())> {
+    pub fn needs_refresh(
+        self,
+        needs_refresh: i64,
+    ) -> AddCommitObjectBuilder<'a, (Root, ObjectKey, Dirty, i64)> {
+        let (root, object_key, dirty, ()) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a> AddCommitObjectBuilder<'a, (&'a [u8], &'a [u8], i64, i64)> {
+    pub fn build(self) -> AddCommitObject<'a> {
+        let (root, object_key, dirty, needs_refresh) = self.fields;
+        AddCommitObject {
+            root,
+            object_key,
+            dirty,
+            needs_refresh,
+        }
+    }
+}
+pub struct PageCommitObjectsRow {
+    pub object_key: Vec<u8>,
+    pub needs_refresh: i64,
+}
+impl PageCommitObjectsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            object_key: row.get(0)?,
+            needs_refresh: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitObjects<'a> {
+    root: &'a [u8],
+    after: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageCommitObjects<'_> {
+    const NAME: &'static str = "PageCommitObjects";
+    const SQL: &'static str = r#"SELECT object_key, needs_refresh FROM commit_object
+WHERE root = :root AND dirty = 1 AND object_key > :after
+ORDER BY object_key LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitObjects<'_> {
+    type Row = PageCommitObjectsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitObjectsRow::from_row;
+}
+impl<'a> PageCommitObjects<'a> {
+    pub const fn builder() -> PageCommitObjectsBuilder<'a, ((), (), ())> {
+        PageCommitObjectsBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitObjectsBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Limit> PageCommitObjectsBuilder<'a, ((), After, Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitObjectsBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Limit> PageCommitObjectsBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: &'a [u8]) -> PageCommitObjectsBuilder<'a, (Root, &'a [u8], Limit)> {
+        let (root, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After> PageCommitObjectsBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitObjectsBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitObjectsBuilder<'a, (&'a [u8], &'a [u8], i64)> {
+    pub fn build(self) -> PageCommitObjects<'a> {
+        let (root, after, limit) = self.fields;
+        PageCommitObjects { root, after, limit }
+    }
+}
+pub struct SetCommitObjectOwner<'a> {
+    owner: Option<i64>,
+    root: &'a [u8],
+    object_key: &'a [u8],
+}
+impl TypedQuery for SetCommitObjectOwner<'_> {
+    const NAME: &'static str = "SetCommitObjectOwner";
+    const SQL: &'static str = r#"UPDATE commit_object SET owner = :owner WHERE root = :root AND object_key = :object_key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":owner", &self.owner),
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+        ];
+        params
+    }
+}
+impl WriteQuery for SetCommitObjectOwner<'_> {}
+impl<'a> SetCommitObjectOwner<'a> {
+    pub const fn builder() -> SetCommitObjectOwnerBuilder<'a, ((), (), ())> {
+        SetCommitObjectOwnerBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct SetCommitObjectOwnerBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Root, ObjectKey> SetCommitObjectOwnerBuilder<'a, ((), Root, ObjectKey)> {
+    pub fn owner(
+        self,
+        owner: Option<i64>,
+    ) -> SetCommitObjectOwnerBuilder<'a, (Option<i64>, Root, ObjectKey)> {
+        let ((), root, object_key) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Owner, ObjectKey> SetCommitObjectOwnerBuilder<'a, (Owner, (), ObjectKey)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> SetCommitObjectOwnerBuilder<'a, (Owner, &'a [u8], ObjectKey)> {
+        let (owner, (), object_key) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Owner, Root> SetCommitObjectOwnerBuilder<'a, (Owner, Root, ())> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> SetCommitObjectOwnerBuilder<'a, (Owner, Root, &'a [u8])> {
+        let (owner, root, ()) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a> SetCommitObjectOwnerBuilder<'a, (Option<i64>, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> SetCommitObjectOwner<'a> {
+        let (owner, root, object_key) = self.fields;
+        SetCommitObjectOwner {
+            owner,
+            root,
+            object_key,
+        }
+    }
+}
+pub struct ReadCommitObjectOwnerRow {
+    pub owner: Option<i64>,
+}
+impl ReadCommitObjectOwnerRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { owner: row.get(0)? })
+    }
+}
+pub struct ReadCommitObjectOwner<'a> {
+    root: &'a [u8],
+    object_key: &'a [u8],
+}
+impl TypedQuery for ReadCommitObjectOwner<'_> {
+    const NAME: &'static str = "ReadCommitObjectOwner";
+    const SQL: &'static str =
+        r#"SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":object_key", &self.object_key)];
+        params
+    }
+}
+impl ReadQuery for ReadCommitObjectOwner<'_> {
+    type Row = ReadCommitObjectOwnerRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCommitObjectOwnerRow::from_row;
+}
+impl<'a> ReadCommitObjectOwner<'a> {
+    pub const fn builder() -> ReadCommitObjectOwnerBuilder<'a, ((), ())> {
+        ReadCommitObjectOwnerBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCommitObjectOwnerBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey> ReadCommitObjectOwnerBuilder<'a, ((), ObjectKey)> {
+    pub fn root(self, root: &'a [u8]) -> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], ObjectKey)> {
+        let ((), object_key) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitObjectOwnerBuilder {
+            fields: (root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> ReadCommitObjectOwnerBuilder<'a, (Root, ())> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> ReadCommitObjectOwnerBuilder<'a, (Root, &'a [u8])> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitObjectOwnerBuilder {
+            fields: (root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> ReadCommitObjectOwner<'a> {
+        let (root, object_key) = self.fields;
+        ReadCommitObjectOwner { root, object_key }
+    }
+}
+pub struct PageCommitObjectAliasesRow {
+    pub id: i64,
+}
+impl PageCommitObjectAliasesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { id: row.get(0)? })
+    }
+}
+pub struct PageCommitObjectAliases<'a> {
+    root: &'a [u8],
+    object_key: Option<&'a [u8]>,
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitObjectAliases<'_> {
+    const NAME: &'static str = "PageCommitObjectAliases";
+    const SQL: &'static str = r#"SELECT id FROM entries
+WHERE root = :root AND object = :object_key AND id > :after
+ORDER BY id LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitObjectAliases<'_> {
+    type Row = PageCommitObjectAliasesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitObjectAliasesRow::from_row;
+}
+impl<'a> PageCommitObjectAliases<'a> {
+    pub const fn builder() -> PageCommitObjectAliasesBuilder<'a, ((), (), (), ())> {
+        PageCommitObjectAliasesBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitObjectAliasesBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey, After, Limit>
+    PageCommitObjectAliasesBuilder<'a, ((), ObjectKey, After, Limit)>
+{
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageCommitObjectAliasesBuilder<'a, (&'a [u8], ObjectKey, After, Limit)> {
+        let ((), object_key, after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After, Limit> PageCommitObjectAliasesBuilder<'a, (Root, (), After, Limit)> {
+    pub fn object_key(
+        self,
+        object_key: Option<&'a [u8]>,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, Option<&'a [u8]>, After, Limit)> {
+        let (root, (), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, Limit> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, (), Limit)> {
+    pub fn after(
+        self,
+        after: i64,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, i64, Limit)> {
+        let (root, object_key, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, After> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, After, ())> {
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, After, i64)> {
+        let (root, object_key, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitObjectAliasesBuilder<'a, (&'a [u8], Option<&'a [u8]>, i64, i64)> {
+    pub fn build(self) -> PageCommitObjectAliases<'a> {
+        let (root, object_key, after, limit) = self.fields;
+        PageCommitObjectAliases {
+            root,
+            object_key,
+            after,
+            limit,
+        }
+    }
+}
+pub struct ClearCommitSubtree<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for ClearCommitSubtree<'_> {
+    const NAME: &'static str = "ClearCommitSubtree";
+    const SQL: &'static str = r#"DELETE FROM commit_subtree WHERE root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for ClearCommitSubtree<'_> {}
+impl<'a> ClearCommitSubtree<'a> {
+    pub const fn builder() -> ClearCommitSubtreeBuilder<'a, ((),)> {
+        ClearCommitSubtreeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ClearCommitSubtreeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ClearCommitSubtreeBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> ClearCommitSubtreeBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ClearCommitSubtreeBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ClearCommitSubtreeBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ClearCommitSubtree<'a> {
+        let (root,) = self.fields;
+        ClearCommitSubtree { root }
+    }
+}
+pub struct SeedCommitSubtree<'a> {
+    root: &'a [u8],
+    entry: i64,
+}
+impl TypedQuery for SeedCommitSubtree<'_> {
+    const NAME: &'static str = "SeedCommitSubtree";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_subtree(root, entry)
+SELECT e.root, e.id FROM entries e WHERE e.root = :root AND e.id = :entry"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":entry", &self.entry)];
+        params
+    }
+}
+impl WriteQuery for SeedCommitSubtree<'_> {}
+impl<'a> SeedCommitSubtree<'a> {
+    pub const fn builder() -> SeedCommitSubtreeBuilder<'a, ((), ())> {
+        SeedCommitSubtreeBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct SeedCommitSubtreeBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry> SeedCommitSubtreeBuilder<'a, ((), Entry)> {
+    pub fn root(self, root: &'a [u8]) -> SeedCommitSubtreeBuilder<'a, (&'a [u8], Entry)> {
+        let ((), entry) = self.fields;
+        let _phantom = self._phantom;
+        SeedCommitSubtreeBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> SeedCommitSubtreeBuilder<'a, (Root, ())> {
+    pub fn entry(self, entry: i64) -> SeedCommitSubtreeBuilder<'a, (Root, i64)> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        SeedCommitSubtreeBuilder {
+            fields: (root, entry),
+            _phantom,
+        }
+    }
+}
+impl<'a> SeedCommitSubtreeBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> SeedCommitSubtree<'a> {
+        let (root, entry) = self.fields;
+        SeedCommitSubtree { root, entry }
+    }
+}
+pub struct ExpandCommitSubtree<'a> {
+    root: &'a [u8],
+}
+impl TypedQuery for ExpandCommitSubtree<'_> {
+    const NAME: &'static str = "ExpandCommitSubtree";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_subtree(root, entry)
+SELECT e.root, e.id FROM entries e
+JOIN commit_subtree parent ON parent.root = e.root AND parent.entry = e.parent
+WHERE e.root = :root"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
+        params
+    }
+}
+impl WriteQuery for ExpandCommitSubtree<'_> {}
+impl<'a> ExpandCommitSubtree<'a> {
+    pub const fn builder() -> ExpandCommitSubtreeBuilder<'a, ((),)> {
+        ExpandCommitSubtreeBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ExpandCommitSubtreeBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> ExpandCommitSubtreeBuilder<'a, ((),)> {
+    pub fn root(self, root: &'a [u8]) -> ExpandCommitSubtreeBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        ExpandCommitSubtreeBuilder {
+            fields: (root,),
+            _phantom,
+        }
+    }
+}
+impl<'a> ExpandCommitSubtreeBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> ExpandCommitSubtree<'a> {
+        let (root,) = self.fields;
+        ExpandCommitSubtree { root }
+    }
+}
+pub struct PageCommitSubtreeRow {
+    pub entry: i64,
+}
+impl PageCommitSubtreeRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { entry: row.get(0)? })
+    }
+}
+pub struct PageCommitSubtree<'a> {
+    root: &'a [u8],
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitSubtree<'_> {
+    const NAME: &'static str = "PageCommitSubtree";
+    const SQL: &'static str = r#"SELECT entry FROM commit_subtree
+WHERE root = :root AND entry > :after
+ORDER BY entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitSubtree<'_> {
+    type Row = PageCommitSubtreeRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitSubtreeRow::from_row;
+}
+impl<'a> PageCommitSubtree<'a> {
+    pub const fn builder() -> PageCommitSubtreeBuilder<'a, ((), (), ())> {
+        PageCommitSubtreeBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitSubtreeBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Limit> PageCommitSubtreeBuilder<'a, ((), After, Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitSubtreeBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitSubtreeBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Limit> PageCommitSubtreeBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitSubtreeBuilder<'a, (Root, i64, Limit)> {
+        let (root, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitSubtreeBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After> PageCommitSubtreeBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitSubtreeBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitSubtreeBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitSubtreeBuilder<'a, (&'a [u8], i64, i64)> {
+    pub fn build(self) -> PageCommitSubtree<'a> {
+        let (root, after, limit) = self.fields;
+        PageCommitSubtree { root, after, limit }
+    }
+}
+pub struct InsertCommitDelta<'a> {
+    root: &'a [u8],
+    kind: i64,
+    entry: i64,
+    data: &'a [u8],
+}
+impl TypedQuery for InsertCommitDelta<'_> {
+    const NAME: &'static str = "InsertCommitDelta";
+    const SQL: &'static str =
+        r#"INSERT INTO commit_delta(root, kind, entry, data) VALUES (:root, :kind, :entry, :data)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":kind", &self.kind),
+            (":entry", &self.entry),
+            (":data", &self.data),
+        ];
+        params
+    }
+}
+impl WriteQuery for InsertCommitDelta<'_> {}
+impl<'a> InsertCommitDelta<'a> {
+    pub const fn builder() -> InsertCommitDeltaBuilder<'a, ((), (), (), ())> {
+        InsertCommitDeltaBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct InsertCommitDeltaBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Kind, Entry, Data> InsertCommitDeltaBuilder<'a, ((), Kind, Entry, Data)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> InsertCommitDeltaBuilder<'a, (&'a [u8], Kind, Entry, Data)> {
+        let ((), kind, entry, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Entry, Data> InsertCommitDeltaBuilder<'a, (Root, (), Entry, Data)> {
+    pub fn kind(self, kind: i64) -> InsertCommitDeltaBuilder<'a, (Root, i64, Entry, Data)> {
+        let (root, (), entry, data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Data> InsertCommitDeltaBuilder<'a, (Root, Kind, (), Data)> {
+    pub fn entry(self, entry: i64) -> InsertCommitDeltaBuilder<'a, (Root, Kind, i64, Data)> {
+        let (root, kind, (), data) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Entry> InsertCommitDeltaBuilder<'a, (Root, Kind, Entry, ())> {
+    pub fn data(
+        self,
+        data: &'a [u8],
+    ) -> InsertCommitDeltaBuilder<'a, (Root, Kind, Entry, &'a [u8])> {
+        let (root, kind, entry, ()) = self.fields;
+        let _phantom = self._phantom;
+        InsertCommitDeltaBuilder {
+            fields: (root, kind, entry, data),
+            _phantom,
+        }
+    }
+}
+impl<'a> InsertCommitDeltaBuilder<'a, (&'a [u8], i64, i64, &'a [u8])> {
+    pub fn build(self) -> InsertCommitDelta<'a> {
+        let (root, kind, entry, data) = self.fields;
+        InsertCommitDelta {
+            root,
+            kind,
+            entry,
+            data,
+        }
+    }
+}
+pub struct PageCommitDeltaRow {
+    pub entry: i64,
+    pub data: Vec<u8>,
+}
+impl PageCommitDeltaRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            entry: row.get(0)?,
+            data: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitDelta<'a> {
+    root: &'a [u8],
+    kind: i64,
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitDelta<'_> {
+    const NAME: &'static str = "PageCommitDelta";
+    const SQL: &'static str = r#"SELECT entry, data FROM commit_delta
+WHERE root = :root AND kind = :kind AND entry > :after
+ORDER BY entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":kind", &self.kind),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitDelta<'_> {
+    type Row = PageCommitDeltaRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitDeltaRow::from_row;
+}
+impl<'a> PageCommitDelta<'a> {
+    pub const fn builder() -> PageCommitDeltaBuilder<'a, ((), (), (), ())> {
+        PageCommitDeltaBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitDeltaBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Kind, After, Limit> PageCommitDeltaBuilder<'a, ((), Kind, After, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageCommitDeltaBuilder<'a, (&'a [u8], Kind, After, Limit)> {
+        let ((), kind, after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After, Limit> PageCommitDeltaBuilder<'a, (Root, (), After, Limit)> {
+    pub fn kind(self, kind: i64) -> PageCommitDeltaBuilder<'a, (Root, i64, After, Limit)> {
+        let (root, (), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, Limit> PageCommitDeltaBuilder<'a, (Root, Kind, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitDeltaBuilder<'a, (Root, Kind, i64, Limit)> {
+        let (root, kind, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Kind, After> PageCommitDeltaBuilder<'a, (Root, Kind, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitDeltaBuilder<'a, (Root, Kind, After, i64)> {
+        let (root, kind, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitDeltaBuilder {
+            fields: (root, kind, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitDeltaBuilder<'a, (&'a [u8], i64, i64, i64)> {
+    pub fn build(self) -> PageCommitDelta<'a> {
+        let (root, kind, after, limit) = self.fields;
+        PageCommitDelta {
+            root,
+            kind,
+            after,
+            limit,
+        }
+    }
+}
 pub struct MigrationEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,
@@ -755,109 +2103,6 @@ impl<'a> PagePreviousChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
             root,
             directory,
             before,
-            limit,
-        }
-    }
-}
-pub struct ListAliasesRow {
-    pub id: i64,
-    pub path: Vec<u8>,
-    pub parent: Option<i64>,
-    pub data: Vec<u8>,
-}
-impl ListAliasesRow {
-    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            path: row.get(1)?,
-            parent: row.get(2)?,
-            data: row.get(3)?,
-        })
-    }
-}
-pub struct ListAliases<'a> {
-    root: &'a [u8],
-    object: Option<&'a [u8]>,
-    limit: i64,
-}
-impl TypedQuery for ListAliases<'_> {
-    const NAME: &'static str = "ListAliases";
-    const SQL: &'static str = r#"SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND object = :object
-LIMIT :limit"#;
-
-    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
-            (":root", &self.root),
-            (":object", &self.object),
-            (":limit", &self.limit),
-        ];
-        params
-    }
-}
-impl ReadQuery for ListAliases<'_> {
-    type Row = ListAliasesRow;
-
-    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = ListAliasesRow::from_row;
-}
-impl<'a> ListAliases<'a> {
-    pub const fn builder() -> ListAliasesBuilder<'a, ((), (), ())> {
-        ListAliasesBuilder {
-            fields: ((), (), ()),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-pub struct ListAliasesBuilder<'a, Fields = ((), (), ())> {
-    fields: Fields,
-    _phantom: std::marker::PhantomData<&'a ()>,
-}
-impl<'a, Object, Limit> ListAliasesBuilder<'a, ((), Object, Limit)> {
-    pub fn root(self, root: &'a [u8]) -> ListAliasesBuilder<'a, (&'a [u8], Object, Limit)> {
-        let ((), object, limit) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a, Root, Limit> ListAliasesBuilder<'a, (Root, (), Limit)> {
-    pub fn object(
-        self,
-        object: Option<&'a [u8]>,
-    ) -> ListAliasesBuilder<'a, (Root, Option<&'a [u8]>, Limit)> {
-        let (root, (), limit) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a, Root, Object> ListAliasesBuilder<'a, (Root, Object, ())> {
-    pub fn limit(self, limit: i64) -> ListAliasesBuilder<'a, (Root, Object, i64)> {
-        let (root, object, ()) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a> ListAliasesBuilder<'a, (&'a [u8], Option<&'a [u8]>, i64)> {
-    pub fn build(self) -> ListAliases<'a> {
-        let (root, object, limit) = self.fields;
-        ListAliases {
-            root,
-            object,
             limit,
         }
     }
@@ -4013,18 +5258,22 @@ impl<'a> HasSubtreeScanBuilder<'a, (&'a [u8], i64, &'a [u8])> {
 pub struct AppendScanNode<'a> {
     position: i64,
     pending: i64,
+    path: &'a [u8],
+    path_order: &'a [u8],
     node: &'a [u8],
 }
 impl TypedQuery for AppendScanNode<'_> {
     const NAME: &'static str = "AppendScanNode";
-    const SQL: &'static str = r#"INSERT INTO scan_nodes(position, pending, node)
+    const SQL: &'static str = r#"INSERT INTO scan_nodes(position, pending, path, path_order, node)
 VALUES
-  (:position, :pending, :node)"#;
+  (:position, :pending, :path, :path_order, :node)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+        let params: [(&str, &dyn rusqlite::ToSql); 5] = [
             (":position", &self.position),
             (":pending", &self.pending),
+            (":path", &self.path),
+            (":path_order", &self.path_order),
             (":node", &self.node),
         ];
         params
@@ -4032,55 +5281,230 @@ VALUES
 }
 impl WriteQuery for AppendScanNode<'_> {}
 impl<'a> AppendScanNode<'a> {
-    pub const fn builder() -> AppendScanNodeBuilder<'a, ((), (), ())> {
+    pub const fn builder() -> AppendScanNodeBuilder<'a, ((), (), (), (), ())> {
         AppendScanNodeBuilder {
-            fields: ((), (), ()),
+            fields: ((), (), (), (), ()),
             _phantom: std::marker::PhantomData,
         }
     }
 }
-pub struct AppendScanNodeBuilder<'a, Fields = ((), (), ())> {
+pub struct AppendScanNodeBuilder<'a, Fields = ((), (), (), (), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
-impl<'a, Pending, Node> AppendScanNodeBuilder<'a, ((), Pending, Node)> {
-    pub fn position(self, position: i64) -> AppendScanNodeBuilder<'a, (i64, Pending, Node)> {
-        let ((), pending, node) = self.fields;
+impl<'a, Pending, Path, PathOrder, Node>
+    AppendScanNodeBuilder<'a, ((), Pending, Path, PathOrder, Node)>
+{
+    pub fn position(
+        self,
+        position: i64,
+    ) -> AppendScanNodeBuilder<'a, (i64, Pending, Path, PathOrder, Node)> {
+        let ((), pending, path, path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a, Position, Node> AppendScanNodeBuilder<'a, (Position, (), Node)> {
-    pub fn pending(self, pending: i64) -> AppendScanNodeBuilder<'a, (Position, i64, Node)> {
-        let (position, (), node) = self.fields;
+impl<'a, Position, Path, PathOrder, Node>
+    AppendScanNodeBuilder<'a, (Position, (), Path, PathOrder, Node)>
+{
+    pub fn pending(
+        self,
+        pending: i64,
+    ) -> AppendScanNodeBuilder<'a, (Position, i64, Path, PathOrder, Node)> {
+        let (position, (), path, path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a, Position, Pending> AppendScanNodeBuilder<'a, (Position, Pending, ())> {
-    pub fn node(self, node: &'a [u8]) -> AppendScanNodeBuilder<'a, (Position, Pending, &'a [u8])> {
-        let (position, pending, ()) = self.fields;
+impl<'a, Position, Pending, PathOrder, Node>
+    AppendScanNodeBuilder<'a, (Position, Pending, (), PathOrder, Node)>
+{
+    pub fn path(
+        self,
+        path: &'a [u8],
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, &'a [u8], PathOrder, Node)> {
+        let (position, pending, (), path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a> AppendScanNodeBuilder<'a, (i64, i64, &'a [u8])> {
+impl<'a, Position, Pending, Path, Node>
+    AppendScanNodeBuilder<'a, (Position, Pending, Path, (), Node)>
+{
+    pub fn path_order(
+        self,
+        path_order: &'a [u8],
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, Path, &'a [u8], Node)> {
+        let (position, pending, path, (), node) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, path, path_order, node),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Pending, Path, PathOrder>
+    AppendScanNodeBuilder<'a, (Position, Pending, Path, PathOrder, ())>
+{
+    pub fn node(
+        self,
+        node: &'a [u8],
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, Path, PathOrder, &'a [u8])> {
+        let (position, pending, path, path_order, ()) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, path, path_order, node),
+            _phantom,
+        }
+    }
+}
+impl<'a> AppendScanNodeBuilder<'a, (i64, i64, &'a [u8], &'a [u8], &'a [u8])> {
     pub fn build(self) -> AppendScanNode<'a> {
-        let (position, pending, node) = self.fields;
+        let (position, pending, path, path_order, node) = self.fields;
         AppendScanNode {
             position,
             pending,
+            path,
+            path_order,
             node,
         }
+    }
+}
+pub struct FindScanNodeByPathRow {
+    pub position: i64,
+    pub node: Vec<u8>,
+}
+impl FindScanNodeByPathRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            node: row.get(1)?,
+        })
+    }
+}
+pub struct FindScanNodeByPath<'a> {
+    path: &'a [u8],
+}
+impl TypedQuery for FindScanNodeByPath<'_> {
+    const NAME: &'static str = "FindScanNodeByPath";
+    const SQL: &'static str = r#"SELECT position, node FROM scan_nodes WHERE path = :path"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
+        params
+    }
+}
+impl ReadQuery for FindScanNodeByPath<'_> {
+    type Row = FindScanNodeByPathRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        FindScanNodeByPathRow::from_row;
+}
+impl<'a> FindScanNodeByPath<'a> {
+    pub const fn builder() -> FindScanNodeByPathBuilder<'a, ((),)> {
+        FindScanNodeByPathBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct FindScanNodeByPathBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> FindScanNodeByPathBuilder<'a, ((),)> {
+    pub fn path(self, path: &'a [u8]) -> FindScanNodeByPathBuilder<'a, (&'a [u8],)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        FindScanNodeByPathBuilder {
+            fields: (path,),
+            _phantom,
+        }
+    }
+}
+impl<'a> FindScanNodeByPathBuilder<'a, (&'a [u8],)> {
+    pub fn build(self) -> FindScanNodeByPath<'a> {
+        let (path,) = self.fields;
+        FindScanNodeByPath { path }
+    }
+}
+pub struct PageScanNodesByPathRow {
+    pub path_order: Vec<u8>,
+    pub node: Vec<u8>,
+}
+impl PageScanNodesByPathRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path_order: row.get(0)?,
+            node: row.get(1)?,
+        })
+    }
+}
+pub struct PageScanNodesByPath<'a> {
+    after: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageScanNodesByPath<'_> {
+    const NAME: &'static str = "PageScanNodesByPath";
+    const SQL: &'static str = r#"SELECT path_order, node FROM scan_nodes WHERE path_order > :after ORDER BY path_order LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageScanNodesByPath<'_> {
+    type Row = PageScanNodesByPathRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageScanNodesByPathRow::from_row;
+}
+impl<'a> PageScanNodesByPath<'a> {
+    pub const fn builder() -> PageScanNodesByPathBuilder<'a, ((), ())> {
+        PageScanNodesByPathBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageScanNodesByPathBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageScanNodesByPathBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: &'a [u8]) -> PageScanNodesByPathBuilder<'a, (&'a [u8], Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesByPathBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageScanNodesByPathBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageScanNodesByPathBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesByPathBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageScanNodesByPathBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> PageScanNodesByPath<'a> {
+        let (after, limit) = self.fields;
+        PageScanNodesByPath { after, limit }
     }
 }
 pub struct ReadScanNodeRow {
@@ -5690,4 +7114,807 @@ impl<'a> FindCandidateStageIssueBuilder<'a, (&'a [u8],)> {
         let (path,) = self.fields;
         FindCandidateStageIssue { path }
     }
+}
+pub struct MftInsertRecord<'a> {
+    number: i64,
+    reference: i64,
+    directory: i64,
+    reparse: i64,
+    observation: &'a [u8],
+}
+impl TypedQuery for MftInsertRecord<'_> {
+    const NAME: &'static str = "MftInsertRecord";
+    const SQL: &'static str = r#"INSERT INTO mft_records(number,reference,directory,reparse,observation) VALUES (:number,:reference,:directory,:reparse,:observation)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 5] = [
+            (":number", &self.number),
+            (":reference", &self.reference),
+            (":directory", &self.directory),
+            (":reparse", &self.reparse),
+            (":observation", &self.observation),
+        ];
+        params
+    }
+}
+impl WriteQuery for MftInsertRecord<'_> {}
+impl<'a> MftInsertRecord<'a> {
+    pub const fn builder() -> MftInsertRecordBuilder<'a, ((), (), (), (), ())> {
+        MftInsertRecordBuilder {
+            fields: ((), (), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftInsertRecordBuilder<'a, Fields = ((), (), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Reference, Directory, Reparse, Observation>
+    MftInsertRecordBuilder<'a, ((), Reference, Directory, Reparse, Observation)>
+{
+    pub fn number(
+        self,
+        number: i64,
+    ) -> MftInsertRecordBuilder<'a, (i64, Reference, Directory, Reparse, Observation)> {
+        let ((), reference, directory, reparse, observation) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertRecordBuilder {
+            fields: (number, reference, directory, reparse, observation),
+            _phantom,
+        }
+    }
+}
+impl<'a, Number, Directory, Reparse, Observation>
+    MftInsertRecordBuilder<'a, (Number, (), Directory, Reparse, Observation)>
+{
+    pub fn reference(
+        self,
+        reference: i64,
+    ) -> MftInsertRecordBuilder<'a, (Number, i64, Directory, Reparse, Observation)> {
+        let (number, (), directory, reparse, observation) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertRecordBuilder {
+            fields: (number, reference, directory, reparse, observation),
+            _phantom,
+        }
+    }
+}
+impl<'a, Number, Reference, Reparse, Observation>
+    MftInsertRecordBuilder<'a, (Number, Reference, (), Reparse, Observation)>
+{
+    pub fn directory(
+        self,
+        directory: i64,
+    ) -> MftInsertRecordBuilder<'a, (Number, Reference, i64, Reparse, Observation)> {
+        let (number, reference, (), reparse, observation) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertRecordBuilder {
+            fields: (number, reference, directory, reparse, observation),
+            _phantom,
+        }
+    }
+}
+impl<'a, Number, Reference, Directory, Observation>
+    MftInsertRecordBuilder<'a, (Number, Reference, Directory, (), Observation)>
+{
+    pub fn reparse(
+        self,
+        reparse: i64,
+    ) -> MftInsertRecordBuilder<'a, (Number, Reference, Directory, i64, Observation)> {
+        let (number, reference, directory, (), observation) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertRecordBuilder {
+            fields: (number, reference, directory, reparse, observation),
+            _phantom,
+        }
+    }
+}
+impl<'a, Number, Reference, Directory, Reparse>
+    MftInsertRecordBuilder<'a, (Number, Reference, Directory, Reparse, ())>
+{
+    pub fn observation(
+        self,
+        observation: &'a [u8],
+    ) -> MftInsertRecordBuilder<'a, (Number, Reference, Directory, Reparse, &'a [u8])> {
+        let (number, reference, directory, reparse, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertRecordBuilder {
+            fields: (number, reference, directory, reparse, observation),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftInsertRecordBuilder<'a, (i64, i64, i64, i64, &'a [u8])> {
+    pub fn build(self) -> MftInsertRecord<'a> {
+        let (number, reference, directory, reparse, observation) = self.fields;
+        MftInsertRecord {
+            number,
+            reference,
+            directory,
+            reparse,
+            observation,
+        }
+    }
+}
+pub struct MftInsertLink<'a> {
+    parent: i64,
+    record: i64,
+    name: &'a [u8],
+}
+impl TypedQuery for MftInsertLink<'_> {
+    const NAME: &'static str = "MftInsertLink";
+    const SQL: &'static str =
+        r#"INSERT OR IGNORE INTO mft_links(parent,record,name) VALUES (:parent,:record,:name)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":parent", &self.parent),
+            (":record", &self.record),
+            (":name", &self.name),
+        ];
+        params
+    }
+}
+impl WriteQuery for MftInsertLink<'_> {}
+impl<'a> MftInsertLink<'a> {
+    pub const fn builder() -> MftInsertLinkBuilder<'a, ((), (), ())> {
+        MftInsertLinkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftInsertLinkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Record, Name> MftInsertLinkBuilder<'a, ((), Record, Name)> {
+    pub fn parent(self, parent: i64) -> MftInsertLinkBuilder<'a, (i64, Record, Name)> {
+        let ((), record, name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Name> MftInsertLinkBuilder<'a, (Parent, (), Name)> {
+    pub fn record(self, record: i64) -> MftInsertLinkBuilder<'a, (Parent, i64, Name)> {
+        let (parent, (), name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Record> MftInsertLinkBuilder<'a, (Parent, Record, ())> {
+    pub fn name(self, name: &'a [u8]) -> MftInsertLinkBuilder<'a, (Parent, Record, &'a [u8])> {
+        let (parent, record, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftInsertLinkBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> MftInsertLink<'a> {
+        let (parent, record, name) = self.fields;
+        MftInsertLink {
+            parent,
+            record,
+            name,
+        }
+    }
+}
+pub struct MftGetRecordRow {
+    pub reference: i64,
+    pub directory: i64,
+    pub reparse: i64,
+    pub observation: Vec<u8>,
+}
+impl MftGetRecordRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            reference: row.get(0)?,
+            directory: row.get(1)?,
+            reparse: row.get(2)?,
+            observation: row.get(3)?,
+        })
+    }
+}
+pub struct MftGetRecord {
+    number: i64,
+}
+impl TypedQuery for MftGetRecord {
+    const NAME: &'static str = "MftGetRecord";
+    const SQL: &'static str =
+        r#"SELECT reference,directory,reparse,observation FROM mft_records WHERE number = :number"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":number", &self.number)];
+        params
+    }
+}
+impl ReadQuery for MftGetRecord {
+    type Row = MftGetRecordRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = MftGetRecordRow::from_row;
+}
+impl MftGetRecord {
+    pub const fn builder() -> MftGetRecordBuilder<'static, ((),)> {
+        MftGetRecordBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftGetRecordBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> MftGetRecordBuilder<'a, ((),)> {
+    pub fn number(self, number: i64) -> MftGetRecordBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        MftGetRecordBuilder {
+            fields: (number,),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftGetRecordBuilder<'a, (i64,)> {
+    pub fn build(self) -> MftGetRecord {
+        let (number,) = self.fields;
+        MftGetRecord { number }
+    }
+}
+pub struct MftHasRecordRow {
+    pub number: i64,
+}
+impl MftHasRecordRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            number: row.get(0)?,
+        })
+    }
+}
+pub struct MftHasRecord {
+    number: i64,
+}
+impl TypedQuery for MftHasRecord {
+    const NAME: &'static str = "MftHasRecord";
+    const SQL: &'static str = r#"SELECT number FROM mft_records WHERE number = :number"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":number", &self.number)];
+        params
+    }
+}
+impl ReadQuery for MftHasRecord {
+    type Row = MftHasRecordRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = MftHasRecordRow::from_row;
+}
+impl MftHasRecord {
+    pub const fn builder() -> MftHasRecordBuilder<'static, ((),)> {
+        MftHasRecordBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftHasRecordBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> MftHasRecordBuilder<'a, ((),)> {
+    pub fn number(self, number: i64) -> MftHasRecordBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        MftHasRecordBuilder {
+            fields: (number,),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftHasRecordBuilder<'a, (i64,)> {
+    pub fn build(self) -> MftHasRecord {
+        let (number,) = self.fields;
+        MftHasRecord { number }
+    }
+}
+pub struct MftInsertPath<'a> {
+    position: i64,
+    record: i64,
+    path: &'a [u8],
+    parent: Option<i64>,
+}
+impl TypedQuery for MftInsertPath<'_> {
+    const NAME: &'static str = "MftInsertPath";
+    const SQL: &'static str = r#"INSERT INTO mft_paths(position,record,path,parent) VALUES (:position,:record,:path,:parent)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":position", &self.position),
+            (":record", &self.record),
+            (":path", &self.path),
+            (":parent", &self.parent),
+        ];
+        params
+    }
+}
+impl WriteQuery for MftInsertPath<'_> {}
+impl<'a> MftInsertPath<'a> {
+    pub const fn builder() -> MftInsertPathBuilder<'a, ((), (), (), ())> {
+        MftInsertPathBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftInsertPathBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Record, Path, Parent> MftInsertPathBuilder<'a, ((), Record, Path, Parent)> {
+    pub fn position(self, position: i64) -> MftInsertPathBuilder<'a, (i64, Record, Path, Parent)> {
+        let ((), record, path, parent) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertPathBuilder {
+            fields: (position, record, path, parent),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Path, Parent> MftInsertPathBuilder<'a, (Position, (), Path, Parent)> {
+    pub fn record(self, record: i64) -> MftInsertPathBuilder<'a, (Position, i64, Path, Parent)> {
+        let (position, (), path, parent) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertPathBuilder {
+            fields: (position, record, path, parent),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Record, Parent> MftInsertPathBuilder<'a, (Position, Record, (), Parent)> {
+    pub fn path(
+        self,
+        path: &'a [u8],
+    ) -> MftInsertPathBuilder<'a, (Position, Record, &'a [u8], Parent)> {
+        let (position, record, (), parent) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertPathBuilder {
+            fields: (position, record, path, parent),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Record, Path> MftInsertPathBuilder<'a, (Position, Record, Path, ())> {
+    pub fn parent(
+        self,
+        parent: Option<i64>,
+    ) -> MftInsertPathBuilder<'a, (Position, Record, Path, Option<i64>)> {
+        let (position, record, path, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertPathBuilder {
+            fields: (position, record, path, parent),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftInsertPathBuilder<'a, (i64, i64, &'a [u8], Option<i64>)> {
+    pub fn build(self) -> MftInsertPath<'a> {
+        let (position, record, path, parent) = self.fields;
+        MftInsertPath {
+            position,
+            record,
+            path,
+            parent,
+        }
+    }
+}
+pub struct MftNextPathRow {
+    pub position: i64,
+    pub record: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+}
+impl MftNextPathRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            record: row.get(1)?,
+            path: row.get(2)?,
+            parent: row.get(3)?,
+        })
+    }
+}
+pub struct MftNextPath;
+impl TypedQuery for MftNextPath {
+    const NAME: &'static str = "MftNextPath";
+    const SQL: &'static str = r#"SELECT position,record,path,parent FROM mft_paths WHERE expanded = 0 ORDER BY position LIMIT 1"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
+        params
+    }
+}
+impl ReadQuery for MftNextPath {
+    type Row = MftNextPathRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = MftNextPathRow::from_row;
+}
+pub struct MftFinishPath {
+    position: i64,
+}
+impl TypedQuery for MftFinishPath {
+    const NAME: &'static str = "MftFinishPath";
+    const SQL: &'static str = r#"UPDATE mft_paths SET expanded = 1 WHERE position = :position"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":position", &self.position)];
+        params
+    }
+}
+impl WriteQuery for MftFinishPath {}
+impl MftFinishPath {
+    pub const fn builder() -> MftFinishPathBuilder<'static, ((),)> {
+        MftFinishPathBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftFinishPathBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> MftFinishPathBuilder<'a, ((),)> {
+    pub fn position(self, position: i64) -> MftFinishPathBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        MftFinishPathBuilder {
+            fields: (position,),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftFinishPathBuilder<'a, (i64,)> {
+    pub fn build(self) -> MftFinishPath {
+        let (position,) = self.fields;
+        MftFinishPath { position }
+    }
+}
+pub struct MftVisitDirectory {
+    reference: i64,
+}
+impl TypedQuery for MftVisitDirectory {
+    const NAME: &'static str = "MftVisitDirectory";
+    const SQL: &'static str = r#"INSERT INTO mft_seen_dirs(reference) VALUES (:reference)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":reference", &self.reference)];
+        params
+    }
+}
+impl WriteQuery for MftVisitDirectory {}
+impl MftVisitDirectory {
+    pub const fn builder() -> MftVisitDirectoryBuilder<'static, ((),)> {
+        MftVisitDirectoryBuilder {
+            fields: ((),),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftVisitDirectoryBuilder<'a, Fields = ((),)> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> MftVisitDirectoryBuilder<'a, ((),)> {
+    pub fn reference(self, reference: i64) -> MftVisitDirectoryBuilder<'a, (i64,)> {
+        let ((),) = self.fields;
+        let _phantom = self._phantom;
+        MftVisitDirectoryBuilder {
+            fields: (reference,),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftVisitDirectoryBuilder<'a, (i64,)> {
+    pub fn build(self) -> MftVisitDirectory {
+        let (reference,) = self.fields;
+        MftVisitDirectory { reference }
+    }
+}
+pub struct MftPageLinksRow {
+    pub record: i64,
+    pub name: Vec<u8>,
+}
+impl MftPageLinksRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            record: row.get(0)?,
+            name: row.get(1)?,
+        })
+    }
+}
+pub struct MftPageLinks<'a> {
+    parent: i64,
+    after_record: i64,
+    after_name: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for MftPageLinks<'_> {
+    const NAME: &'static str = "MftPageLinks";
+    const SQL: &'static str = r#"SELECT record,name FROM mft_links WHERE parent = :parent AND (record > :after_record OR (record = :after_record AND name > :after_name)) ORDER BY record,name LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":parent", &self.parent),
+            (":after_record", &self.after_record),
+            (":after_name", &self.after_name),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for MftPageLinks<'_> {
+    type Row = MftPageLinksRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = MftPageLinksRow::from_row;
+}
+impl<'a> MftPageLinks<'a> {
+    pub const fn builder() -> MftPageLinksBuilder<'a, ((), (), (), ())> {
+        MftPageLinksBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftPageLinksBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, AfterRecord, AfterName, Limit>
+    MftPageLinksBuilder<'a, ((), AfterRecord, AfterName, Limit)>
+{
+    pub fn parent(
+        self,
+        parent: i64,
+    ) -> MftPageLinksBuilder<'a, (i64, AfterRecord, AfterName, Limit)> {
+        let ((), after_record, after_name, limit) = self.fields;
+        let _phantom = self._phantom;
+        MftPageLinksBuilder {
+            fields: (parent, after_record, after_name, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, AfterName, Limit> MftPageLinksBuilder<'a, (Parent, (), AfterName, Limit)> {
+    pub fn after_record(
+        self,
+        after_record: i64,
+    ) -> MftPageLinksBuilder<'a, (Parent, i64, AfterName, Limit)> {
+        let (parent, (), after_name, limit) = self.fields;
+        let _phantom = self._phantom;
+        MftPageLinksBuilder {
+            fields: (parent, after_record, after_name, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, AfterRecord, Limit> MftPageLinksBuilder<'a, (Parent, AfterRecord, (), Limit)> {
+    pub fn after_name(
+        self,
+        after_name: &'a [u8],
+    ) -> MftPageLinksBuilder<'a, (Parent, AfterRecord, &'a [u8], Limit)> {
+        let (parent, after_record, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        MftPageLinksBuilder {
+            fields: (parent, after_record, after_name, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, AfterRecord, AfterName>
+    MftPageLinksBuilder<'a, (Parent, AfterRecord, AfterName, ())>
+{
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> MftPageLinksBuilder<'a, (Parent, AfterRecord, AfterName, i64)> {
+        let (parent, after_record, after_name, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftPageLinksBuilder {
+            fields: (parent, after_record, after_name, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftPageLinksBuilder<'a, (i64, i64, &'a [u8], i64)> {
+    pub fn build(self) -> MftPageLinks<'a> {
+        let (parent, after_record, after_name, limit) = self.fields;
+        MftPageLinks {
+            parent,
+            after_record,
+            after_name,
+            limit,
+        }
+    }
+}
+pub struct MftPagePathsRow {
+    pub position: i64,
+    pub record: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+}
+impl MftPagePathsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position: row.get(0)?,
+            record: row.get(1)?,
+            path: row.get(2)?,
+            parent: row.get(3)?,
+        })
+    }
+}
+pub struct MftPagePaths {
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for MftPagePaths {
+    const NAME: &'static str = "MftPagePaths";
+    const SQL: &'static str = r#"SELECT position,record,path,parent FROM mft_paths WHERE position > :after ORDER BY position LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for MftPagePaths {
+    type Row = MftPagePathsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = MftPagePathsRow::from_row;
+}
+impl MftPagePaths {
+    pub const fn builder() -> MftPagePathsBuilder<'static, ((), ())> {
+        MftPagePathsBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftPagePathsBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> MftPagePathsBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: i64) -> MftPagePathsBuilder<'a, (i64, Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        MftPagePathsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> MftPagePathsBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> MftPagePathsBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftPagePathsBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftPagePathsBuilder<'a, (i64, i64)> {
+    pub fn build(self) -> MftPagePaths {
+        let (after, limit) = self.fields;
+        MftPagePaths { after, limit }
+    }
+}
+pub struct MftInsertExpectedLink<'a> {
+    parent: i64,
+    record: i64,
+    name: &'a [u8],
+}
+impl TypedQuery for MftInsertExpectedLink<'_> {
+    const NAME: &'static str = "MftInsertExpectedLink";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO mft_expected_links(parent,record,name) VALUES (:parent,:record,:name)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":parent", &self.parent),
+            (":record", &self.record),
+            (":name", &self.name),
+        ];
+        params
+    }
+}
+impl WriteQuery for MftInsertExpectedLink<'_> {}
+impl<'a> MftInsertExpectedLink<'a> {
+    pub const fn builder() -> MftInsertExpectedLinkBuilder<'a, ((), (), ())> {
+        MftInsertExpectedLinkBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct MftInsertExpectedLinkBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Record, Name> MftInsertExpectedLinkBuilder<'a, ((), Record, Name)> {
+    pub fn parent(self, parent: i64) -> MftInsertExpectedLinkBuilder<'a, (i64, Record, Name)> {
+        let ((), record, name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Name> MftInsertExpectedLinkBuilder<'a, (Parent, (), Name)> {
+    pub fn record(self, record: i64) -> MftInsertExpectedLinkBuilder<'a, (Parent, i64, Name)> {
+        let (parent, (), name) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a, Parent, Record> MftInsertExpectedLinkBuilder<'a, (Parent, Record, ())> {
+    pub fn name(
+        self,
+        name: &'a [u8],
+    ) -> MftInsertExpectedLinkBuilder<'a, (Parent, Record, &'a [u8])> {
+        let (parent, record, ()) = self.fields;
+        let _phantom = self._phantom;
+        MftInsertExpectedLinkBuilder {
+            fields: (parent, record, name),
+            _phantom,
+        }
+    }
+}
+impl<'a> MftInsertExpectedLinkBuilder<'a, (i64, i64, &'a [u8])> {
+    pub fn build(self) -> MftInsertExpectedLink<'a> {
+        let (parent, record, name) = self.fields;
+        MftInsertExpectedLink {
+            parent,
+            record,
+            name,
+        }
+    }
+}
+pub struct MftFindMissingExpectedLinkRow {
+    pub record: i64,
+}
+impl MftFindMissingExpectedLinkRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            record: row.get(0)?,
+        })
+    }
+}
+pub struct MftFindMissingExpectedLink;
+impl TypedQuery for MftFindMissingExpectedLink {
+    const NAME: &'static str = "MftFindMissingExpectedLink";
+    const SQL: &'static str = r#"SELECT e.record FROM mft_expected_links AS e JOIN mft_seen_dirs AS d ON d.reference=e.parent LEFT JOIN mft_links AS l ON l.parent=e.parent AND l.record=e.record AND l.name=e.name WHERE l.record IS NULL LIMIT 1"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
+        params
+    }
+}
+impl ReadQuery for MftFindMissingExpectedLink {
+    type Row = MftFindMissingExpectedLinkRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        MftFindMissingExpectedLinkRow::from_row;
 }

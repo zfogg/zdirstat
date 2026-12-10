@@ -6,14 +6,20 @@ use std::{
 
 use bincode::Options;
 use rusqlite::Connection;
-use serde::de::DeserializeOwned;
+use serde::{
+    Serialize, Serializer,
+    de::DeserializeOwned,
+    ser::{Error as _, SerializeSeq, SerializeStruct},
+};
 
 use super::{EntryDelta, storage::Stamp};
 use super::{
     Error,
-    generated::{InsertCommit, InsertCommitChunk, ReadCommitChunk},
+    generated::{InsertCommit, InsertCommitChunk, PageCommitDelta, ReadCommitChunk},
     queries::{ReadQuery, WriteQuery},
-    storage::{JournalRoot, MAX_PAYLOAD_BYTES, NativePath, Record, decode_issue_kind},
+    storage::{
+        JournalRoot, MAX_PAYLOAD_BYTES, NativePath, Record, StagedJournalRoot, decode_issue_kind,
+    },
 };
 use crate::snapshot::{EntryId, ScanIssue, SnapshotTimes};
 
@@ -539,10 +545,27 @@ impl SemanticCursor {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write(
     connection: &Connection,
     revision: i64,
     roots: &[JournalRoot],
+) -> Result<(), Error> {
+    write_serialized(connection, revision, roots)
+}
+
+pub(super) fn write_staged(
+    connection: &Connection,
+    revision: i64,
+    roots: &[StagedJournalRoot],
+) -> Result<(), Error> {
+    write_serialized(connection, revision, &StagedJournal { connection, roots })
+}
+
+fn write_serialized<T: Serialize + ?Sized>(
+    connection: &Connection,
+    revision: i64,
+    roots: &T,
 ) -> Result<(), Error> {
     let size = i64::try_from(bincode::serialized_size(roots)?)
         .map_err(|_| Error::Invalid("commit journal exceeds SQLite integer range"))?;
@@ -563,6 +586,105 @@ pub(super) fn write(
         .flush()
         .map_err(|error| Error::Encoding(Box::new(bincode::ErrorKind::Io(error))))?;
     Ok(())
+}
+
+struct StagedJournal<'a> {
+    connection: &'a Connection,
+    roots: &'a [StagedJournalRoot],
+}
+
+impl Serialize for StagedJournal<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.roots.len()))?;
+        for root in self.roots {
+            sequence.serialize_element(&StagedRoot {
+                connection: self.connection,
+                root,
+            })?;
+        }
+        sequence.end()
+    }
+}
+
+struct StagedRoot<'a> {
+    connection: &'a Connection,
+    root: &'a StagedJournalRoot,
+}
+
+impl Serialize for StagedRoot<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serializer.serialize_struct("JournalRoot", 6)?;
+        value.serialize_field("root", &self.root.root)?;
+        value.serialize_field(
+            "upsert",
+            &StagedDelta {
+                connection: self.connection,
+                root: &self.root.root,
+                kind: 1,
+                count: self.root.upsert_count,
+            },
+        )?;
+        value.serialize_field(
+            "removed",
+            &StagedDelta {
+                connection: self.connection,
+                root: &self.root.root,
+                kind: 0,
+                count: self.root.removed_count,
+            },
+        )?;
+        value.serialize_field("reference", &self.root.reference)?;
+        value.serialize_field("scan", &self.root.scan)?;
+        value.serialize_field("subtree_scans", &self.root.subtree_scans)?;
+        value.end()
+    }
+}
+
+struct StagedDelta<'a> {
+    connection: &'a Connection,
+    root: &'a NativePath,
+    kind: i64,
+    count: usize,
+}
+
+impl Serialize for StagedDelta<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.count))?;
+        let mut after = 0_i64;
+        let mut visited = 0;
+        loop {
+            let page = PageCommitDelta::builder()
+                .root(&self.root.0)
+                .kind(self.kind)
+                .after(after)
+                .limit(512)
+                .build()
+                .map(self.connection, Ok::<_, rusqlite::Error>)
+                .map_err(S::Error::custom)?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                after = item.entry;
+                visited += 1;
+                if visited > self.count {
+                    return Err(S::Error::custom("staged commit has extra entries"));
+                }
+                if self.kind == 0 {
+                    let id = u64::try_from(item.entry).map_err(S::Error::custom)?;
+                    sequence.serialize_element(&EntryId(id))?;
+                } else {
+                    let record: Record =
+                        bincode::deserialize(&item.data).map_err(S::Error::custom)?;
+                    sequence.serialize_element(&record)?;
+                }
+            }
+        }
+        if visited != self.count {
+            return Err(S::Error::custom("staged commit is incomplete"));
+        }
+        sequence.end()
+    }
 }
 
 struct ChunkWriter<'a> {
@@ -789,6 +911,81 @@ mod tests {
             decoded,
             SemanticEvent::Entry(EntryDelta::Remove(EntryId(42)))
         ));
+    }
+
+    #[test]
+    fn staged_journal_matches_legacy_bincode_across_pages() {
+        use crate::index::{Index, generated::InsertCommitDelta, queries::WriteQuery};
+        use std::{fs, ops::ControlFlow};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index
+            .prepare_scan_mode(&root, None, 1, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let key = NativePath::new(&root);
+        let template = super::super::storage::by_path(&read.connection, &key, &key)
+            .unwrap()
+            .unwrap();
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("../../sql/commit_before.sql"))
+            .unwrap();
+        let mut upsert = Vec::new();
+        for value in 1..=600_u64 {
+            let mut record = template.clone();
+            record.id = EntryId(value);
+            let bytes = bincode::serialize(&record).unwrap();
+            InsertCommitDelta::builder()
+                .root(&key.0)
+                .kind(1)
+                .entry(value as i64)
+                .data(&bytes)
+                .build()
+                .execute(&connection)
+                .unwrap();
+            upsert.push(record);
+        }
+        let removed = vec![EntryId(601), EntryId(602)];
+        for id in &removed {
+            InsertCommitDelta::builder()
+                .root(&key.0)
+                .kind(0)
+                .entry(id.0 as i64)
+                .data(&[])
+                .build()
+                .execute(&connection)
+                .unwrap();
+        }
+        let reference = Stamp(123);
+        let legacy = vec![JournalRoot {
+            root: key.clone(),
+            upsert,
+            removed,
+            reference,
+            scan: None,
+            subtree_scans: Vec::new(),
+        }];
+        let staged = [StagedJournalRoot {
+            root: key,
+            upsert_count: 600,
+            removed_count: 2,
+            reference,
+            scan: None,
+            subtree_scans: Vec::new(),
+        }];
+        assert_eq!(
+            bincode::serialize(&legacy).unwrap(),
+            bincode::serialize(&StagedJournal {
+                connection: &connection,
+                roots: &staged
+            })
+            .unwrap()
+        );
     }
 
     mod extensive {

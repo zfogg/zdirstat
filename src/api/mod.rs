@@ -1,14 +1,18 @@
 //! Versioned local API and shared foreground/managed listener. See docs/api.md.
 
+pub mod bridge;
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
+mod forced_refresh;
 mod foreground;
 mod listener;
+mod local_index;
 mod scoped_search;
 mod selection;
 mod server;
 mod sorted_directory;
+pub mod source;
 mod type_sessions;
 pub(crate) mod type_summary;
 pub use scoped_search::{ScopedSearchHit, ScopedSearchPage, ScopedSearchRequest};
@@ -34,8 +38,10 @@ pub use candidate_sessions::{
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
 pub use client::{Client, Error, Subscription};
+pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
+pub use local_index::{LocalDirectory, LocalIndex};
 pub use server::{Api, PublishError};
 
 use std::{
@@ -68,6 +74,10 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    /// Queue a new root scan after admission and return its unique preview generation.
+    fn force(&self, _root: &Path, _completion: ReconcileCompletion) -> Option<u64> {
+        None
+    }
     fn reconcile_path(&self, _root: &Path, _path: &Path, _completion: ReconcileCompletion) -> bool {
         false
     }
@@ -77,6 +87,36 @@ pub trait Refresh: Send + Sync + 'static {
 }
 
 pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceRefreshTicket {
+    pub generation: u64,
+    pub instance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ForceRefreshState {
+    Pending,
+    /// The scan attempt and publication finished. Coverage and staleness still
+    /// need to be checked in the resulting snapshot.
+    Complete {
+        watermark: Revision,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceRefreshStatus {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub generation: u64,
+    pub instance: String,
+    #[serde(flatten)]
+    pub state: ForceRefreshState,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,7 +233,7 @@ impl SnapshotData {
 }
 
 impl SnapshotData {
-    pub(super) fn from_snapshot(
+    pub(crate) fn from_snapshot(
         snapshot: Snapshot,
         completed_scan: Option<CompletedScan>,
         subtree_scans: Vec<CompletedSubtreeScan>,
@@ -332,11 +372,33 @@ pub struct SearchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
-    Ready { watermark: Revision },
-    Commit { commit: Commit },
-    CommitPaged { revision: Revision },
-    Progress { roots: Vec<Progress> },
-    Resnapshot { watermark: Revision, reason: Gap },
+    Ready {
+        watermark: Revision,
+    },
+    Commit {
+        commit: Commit,
+    },
+    CommitPaged {
+        revision: Revision,
+    },
+    Progress {
+        roots: Vec<Progress>,
+    },
+    /// Ephemeral scan data. It is not a committed revision and cannot authorize mutations.
+    Preview {
+        generation: u64,
+        instance: String,
+        base: Revision,
+        #[serde(with = "codec::path")]
+        root: PathBuf,
+        snapshot: Option<Box<SnapshotData>>,
+        #[serde(default)]
+        problem: Option<String>,
+    },
+    Resnapshot {
+        watermark: Revision,
+        reason: Gap,
+    },
 }
 
 #[derive(Serialize, Deserialize)]

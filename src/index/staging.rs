@@ -7,8 +7,8 @@ use crate::scan::Node;
 
 use super::{
     generated::{
-        AppendScanNode, NextScanDirectory, PageScanNodes, ReadScanNode, RewindScanNodes,
-        StoreScannedDirectory,
+        AppendScanNode, FindScanNodeByPath, NextScanDirectory, PageScanNodes, PageScanNodesByPath,
+        ReadScanNode, RewindScanNodes, StoreScannedDirectory,
     },
     queries::{self, ReadQuery, WriteQuery},
 };
@@ -21,6 +21,8 @@ pub(crate) struct DiskTree {
     connection: Connection,
     _file: TempPath,
     len: usize,
+    internal_names: Vec<std::ffi::OsString>,
+    canonical_directory: Option<std::path::PathBuf>,
 }
 
 impl DiskTree {
@@ -31,6 +33,17 @@ impl DiskTree {
             .tempfile_in(directory)?
             .into_temp_path();
         let connection = Connection::open(&file).map_err(io::Error::other)?;
+        let stage_path: &Path = file.as_ref();
+        let base = stage_path
+            .file_name()
+            .ok_or_else(|| io::Error::other("scan stage has no filename"))?;
+        let mut internal_names = vec![base.to_os_string()];
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut name = base.to_os_string();
+            name.push(suffix);
+            internal_names.push(name);
+        }
+        let canonical_directory = dunce::canonicalize(directory).ok();
         queries::batch(
             &connection,
             "CreateScanStage",
@@ -47,6 +60,30 @@ impl DiskTree {
             connection,
             _file: file,
             len: 0,
+            internal_names,
+            canonical_directory,
+        })
+    }
+
+    pub(crate) fn owns_path(&self, path: &Path) -> bool {
+        if !path
+            .file_name()
+            .is_some_and(|name| self.internal_names.iter().any(|internal| internal == name))
+        {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let stage_path: &Path = self._file.as_ref();
+        if stage_path
+            .parent()
+            .is_some_and(|directory| dunce::simplified(directory) == dunce::simplified(parent))
+        {
+            return true;
+        }
+        self.canonical_directory.as_ref().is_some_and(|directory| {
+            dunce::canonicalize(parent).is_ok_and(|parent| &parent == directory)
         })
     }
 
@@ -59,6 +96,8 @@ impl DiskTree {
         AppendScanNode::builder()
             .position(self.len as i64)
             .pending(i64::from(pending))
+            .path(&super::storage::NativePath::new(node.path()).0)
+            .path_order(&path_order(node.path()))
             .node(&bytes)
             .build()
             .execute(&self.connection)
@@ -82,6 +121,20 @@ impl DiskTree {
             .one(&self.connection)
             .map_err(io::Error::other)?;
         bincode::deserialize(&row.node).map_err(io::Error::other)
+    }
+
+    pub(crate) fn find(&self, path: &Path) -> io::Result<Option<(usize, Node)>> {
+        FindScanNodeByPath::builder()
+            .path(&super::storage::NativePath::new(path).0)
+            .build()
+            .optional(&self.connection)
+            .map_err(io::Error::other)?
+            .map(|row| {
+                let position = usize::try_from(row.position).map_err(io::Error::other)?;
+                let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
+                Ok((position, node))
+            })
+            .transpose()
     }
 
     pub(crate) fn next_directory(&self) -> io::Result<Option<(usize, Node)>> {
@@ -116,25 +169,82 @@ impl DiskTree {
         Ok(())
     }
 
-    // The existing snapshot and merge contracts consume an owned tree.
-    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
-        let mut nodes = Vec::with_capacity(self.len);
+    /// Visit the staged observations in traversal order without loading the
+    /// entire stage into memory. The visitor may stop on its first error.
+    pub(crate) fn visit_nodes(&self, visit: impl FnMut(Node) -> io::Result<()>) -> io::Result<()> {
+        self.try_visit_nodes(visit)
+    }
+
+    pub(crate) fn try_visit_nodes<E: From<io::Error>>(
+        &self,
+        mut visit: impl FnMut(Node) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut visited = 0;
         let mut after = -1;
-        while nodes.len() < self.len {
+        while visited < self.len {
             let page = PageScanNodes::builder()
                 .after(after)
                 .limit(STAGE_BATCH as i64)
                 .build()
                 .map(&self.connection, Ok::<_, rusqlite::Error>)
                 .map_err(io::Error::other)?;
-            for row in &page {
-                after = row.position;
-                nodes.push(bincode::deserialize(&row.node).map_err(io::Error::other)?);
-            }
             if page.is_empty() {
-                return Err(io::Error::other("incomplete index scan staging data"));
+                return Err(io::Error::other("incomplete index scan staging data").into());
+            }
+            for row in page {
+                after = row.position;
+                visit(bincode::deserialize(&row.node).map_err(io::Error::other)?)?;
+                visited += 1;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn visit_nodes_by_path<E: From<io::Error>>(
+        &self,
+        mut visit: impl FnMut(Node) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut visited = 0;
+        let mut after = Vec::new();
+        while visited < self.len {
+            let page = PageScanNodesByPath::builder()
+                .after(&after)
+                .limit(STAGE_BATCH as i64)
+                .build()
+                .map(&self.connection, Ok::<_, rusqlite::Error>)
+                .map_err(io::Error::other)?;
+            if page.is_empty() {
+                return Err(io::Error::other("incomplete index scan path index").into());
+            }
+            for row in page {
+                after = row.path_order;
+                visit(bincode::deserialize(&row.node).map_err(io::Error::other)?)?;
+                visited += 1;
+            }
+        }
+        Ok(())
+    }
+
+    // Existing snapshot consumers still need the complete tree. Index writers
+    // can instead consume `visit_nodes` directly in bounded pages.
+    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
+        let mut nodes = Vec::with_capacity(self.len);
+        self.visit_nodes(|node| {
+            nodes.push(node);
+            Ok(())
+        })?;
         Ok(nodes)
     }
+}
+
+// A component terminator sorts a directory and its descendants before a
+// sibling whose name merely shares that directory's prefix. Filesystem path
+// components cannot contain NUL, so the encoding remains unambiguous.
+fn path_order(path: &Path) -> Vec<u8> {
+    let mut key = Vec::new();
+    for component in path.components() {
+        key.extend_from_slice(component.as_os_str().as_encoded_bytes());
+        key.push(0);
+    }
+    key
 }

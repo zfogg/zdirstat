@@ -22,6 +22,67 @@ struct Fixture {
     index: Index,
 }
 
+mod extensive {
+    use super::*;
+
+    #[test]
+    #[ignore = "extensive"]
+    fn indexed_scan_above_previous_entry_limit_can_refresh_and_page() {
+        let f = Fixture::new();
+        // Spread the names across directories so the test exercises both a large
+        // root and bounded child pages without relying on one huge directory.
+        for directory in 0..101 {
+            let path = f.root.join(format!("dir-{directory:03}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..1000 {
+                fs::write(path.join(format!("file-{file:04}")), b"x").unwrap();
+            }
+        }
+        let update = f
+            .index
+            .scan(&f.root, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let first = f.index.commit(&[update]).unwrap().unwrap().revision;
+        let read = f.index.read().unwrap();
+        let root = read.by_path(&f.root, &f.root).unwrap().unwrap();
+        assert_eq!(root.entry.descendants.files, 101_000);
+        let mut count = 0usize;
+        let mut cursor = None;
+        loop {
+            let page = read.entries_after(&f.root, cursor, 512).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            count += page.len();
+            cursor = page.last().map(|entry| entry.entry.id);
+        }
+        assert_eq!(count, 101_102);
+        drop(read);
+        fs::remove_file(f.root.join("dir-000/file-0000")).unwrap();
+        let update = f
+            .index
+            .scan(&f.root, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let second = f.index.commit(&[update]).unwrap().unwrap().revision;
+        assert!(second > first);
+        let read = f.index.read().unwrap();
+        assert!(
+            read.by_path(&f.root, &f.root.join("dir-000/file-0000"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read.by_path(&f.root, &f.root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            100_999
+        );
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -815,6 +876,117 @@ fn pipeline_isolates_stale_and_invalid_producers_and_retries_io_without_publishi
             "{absent}"
         );
     }
+}
+
+#[test]
+fn same_root_updates_keep_the_first_preimage_across_a_batch() {
+    let f = Fixture::new();
+    let initial = f.commit(vec![f.directory(""), f.file("target", 7, 10, 11, 1)]);
+    let changed = f.update(vec![f.file("target", 7, 20, 11, 1)]);
+    let restored = f.update(vec![f.file("target", 7, 10, 11, 1)]);
+    assert!(f.index.commit(&[changed, restored]).unwrap().is_none());
+    let read = f.index.read().unwrap();
+    assert_eq!(read.watermark(), initial);
+    assert_eq!(
+        read.by_path(&f.root, &f.root.join("target"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(10)
+    );
+}
+
+#[test]
+fn revision_only_commit_keeps_the_full_durable_journal() {
+    let f = Fixture::new();
+    let update = f.update(vec![f.directory(""), f.file("file", 7, 10, 11, 1)]);
+    let revision = f.index.commit_revision(&[update]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let commits = read.commits_after(Revision(0), 4).unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].revision, revision);
+    assert!(commits[0].roots.iter().flat_map(|root| &root.entries).any(|entry| {
+        matches!(entry, EntryDelta::Upsert(value) if value.entry.path == f.root.join("file"))
+    }));
+    assert_eq!(
+        read.by_path(&f.root, &f.root)
+            .unwrap()
+            .unwrap()
+            .entry
+            .subtree_bytes
+            .apparent,
+        Bytes::Known(10)
+    );
+}
+
+#[test]
+fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory(""), f.directory("a"), f.directory("a/sub")];
+    changes.extend(
+        (0..1100).map(|index| f.file(&format!("a/sub/file-{index:04}"), index + 1, 1, 11, 1)),
+    );
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    for path in [&f.root, &f.root.join("a"), &f.root.join("a/sub")] {
+        let entry = read.by_path(&f.root, path).unwrap().unwrap().entry;
+        assert_eq!(entry.descendants.files, 1100);
+        assert_eq!(entry.subtree_bytes.apparent, Bytes::Known(1100));
+    }
+    drop(read);
+    f.commit(vec![f.remove("a", 30)]);
+    let read = f.index.read().unwrap();
+    assert!(
+        read.by_path(&f.root, &f.root.join("a/sub/file-1099"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read.by_path(&f.root, &f.root)
+            .unwrap()
+            .unwrap()
+            .entry
+            .descendants
+            .files,
+        0
+    );
+}
+
+#[test]
+fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];
+    for directory in ["a", "b"] {
+        changes.extend(
+            (0..150).map(|index| f.file(&format!("{directory}/file-{index:03}"), 7, 10, 11, 1)),
+        );
+    }
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    let a = read
+        .by_path(&f.root, &f.root.join("a"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    let b = read
+        .by_path(&f.root, &f.root.join("b"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(a.subtree_bytes.apparent, Bytes::Known(10));
+    assert_eq!(b.subtree_bytes.apparent, Bytes::Known(0));
+    drop(read);
+    f.commit(vec![f.remove("a", 30)]);
+    let read = f.index.read().unwrap();
+    let b = read
+        .by_path(&f.root, &f.root.join("b"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(b.descendants.files, 150);
+    assert_eq!(b.subtree_bytes.apparent, Bytes::Known(10));
 }
 
 #[test]

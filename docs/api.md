@@ -1,16 +1,19 @@
 # Indexed API and foreground server
 
 ```sh
-zdirstat server --root /path/to/tree --data-dir /path/to/state
-zdirstat --indexed /path/to/tree --metric apparent
-zdirstat --indexed --tui /path/to/tree
+zdirstat server --index --root /path/to/tree --data-dir /path/to/state
+zdirstat --server 127.0.0.1 /path/to/tree --metric apparent
+zdirstat --server 127.0.0.1 --tui /path/to/tree
+zdirstat --server 127.0.0.1 --indexed /path/to/tree
 ```
+
+Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer; it cannot request scans itself. Use `--index-file PATH` to select the database. Provisional scan frames are currently available only when the indexer and server run together.
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
 and asks the server to catch up. An open without a cached snapshot waits for the first committed scan.
 The indexed TUI opens the same committed map. Live redraw is covered by [#14](https://github.com/zfogg/zdirstat/issues/14).
-Ordinary positional opens use the local scanner. Ctrl+C stops the foreground listener.
+Ordinary opens first check the configured service for the requested root and fall back to an in-process scan if it is unavailable. `--indexed` without `--server` reads an existing local database without refreshing; add `--index-file PATH` to choose that database. Without `--indexed`, `--index-file PATH` scans and updates the selected local database. With `--server`, `--indexed` reads the server's existing snapshot without refreshing. `--indexed --refresh-index` forces a full refresh before using the new committed data. Ctrl+C stops the foreground listener.
 
 The foreground state directory defaults to `$XDG_STATE_HOME/zdirstat/foreground` (or
 `~/.local/state/zdirstat/foreground`) on Linux, `~/Library/Application Support/zdirstat/foreground`
@@ -167,6 +170,22 @@ current progress view. Reconnect from your last applied revision after disconnec
 missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB in the journal
 or on the wire and bounded semantic replay is unavailable. Open a fresh
 snapshot in those cases. Also resnapshot if the client observes a nonconsecutive revision.
+
+To request a new full-root scan even when the existing index is fresh, send the usual root
+request to `POST /v1/refresh/force`. A successful 202 response contains a `generation` and service `instance` ticket;
+429 means no forced scan could be admitted. Subscribe with `preview=true` before making the
+request and show only provisional frames with that generation and instance. Each frame has a base revision;
+discard it if the applied revision differs. A `snapshot: null` frame invalidates that preview,
+including on fallback or failure. Poll `POST /v1/refresh/force-status` with the ticket until it
+reports `complete` with a watermark or `failed` with a message. Completion means the scan
+attempt and commit finished; inspect snapshot coverage and staleness before treating it as
+complete filesystem evidence. Tickets are held in bounded memory, can expire after later
+requests, and are invalid after service restart. Revalidate the ticket before accepting preview
+frames after reconnecting; a missing ticket requires a new request.
+
+Preview frames are optional, bounded, and provisional. They do not advance the journal or
+authorize cleanup. Clients that omit `preview=true` continue to receive the original committed
+stream. A preview limit or unavailable preview is reported separately from scan failure.
 
 The SQLite journal carries replay without an in-memory payload queue per client. A stream pauses
 delivery at eight unacknowledged revisions or once unacknowledged frame bytes reach 512 KiB.

@@ -319,6 +319,34 @@ impl Snapshot {
         self.entries.get(&id)
     }
 
+    /// Copy an already-accounted indexed subtree and retain its age evidence.
+    pub(crate) fn subtree(&self, root: EntryId) -> Option<Self> {
+        let root_path = self.entry(root)?.path.clone();
+        let mut pending = vec![root];
+        let mut entries = Vec::new();
+        let mut ages = BTreeMap::new();
+        while let Some(id) = pending.pop() {
+            let mut entry = self.entry(id)?.clone();
+            pending.extend(self.children(id).map(|child| child.id));
+            if id == root {
+                entry.parent = None;
+            }
+            if let Some(age) = self.indexed_ages.get(&id) {
+                ages.insert(id, *age);
+            }
+            entries.push(entry);
+        }
+        let issues = self
+            .issues
+            .iter()
+            .filter(|issue| issue.path.starts_with(&root_path))
+            .cloned()
+            .collect();
+        let mut result = Self::new(root, entries, self.times, self.attribution, issues).ok()?;
+        result.indexed_ages = ages;
+        Some(result)
+    }
+
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
         self.entries.values()
     }

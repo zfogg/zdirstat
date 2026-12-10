@@ -11,7 +11,8 @@ use crate::{
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Debug)]
 pub(super) enum Changes {
@@ -25,88 +26,229 @@ pub(super) struct Refresh {
     subtree: Option<EntryId>,
     parent: Option<EntryId>,
     scan: Scan,
-    entries: Vec<RefreshedEntry>,
-    removed: Vec<Record>,
+    entries: tempfile::NamedTempFile,
+    entry_count: usize,
+    removed_count: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct RefreshedEntry {
-    id: EntryId,
-    parent: Option<EntryId>,
+    parent: Option<NativePath>,
     path: NativePath,
     metadata: Metadata,
     previous: Option<Record>,
 }
 
 impl Refresh {
-    pub fn prepare(
-        old: Vec<Record>,
-        snapshot: &Snapshot,
-        observations: &HashMap<EntryId, (Coverage, Option<u64>)>,
+    pub fn prepare_staged(
+        staged: crate::scan::StagedScan,
+        read: &Read,
+        root: &Path,
+        path: &Path,
         subtree: Option<EntryId>,
         parent: Option<EntryId>,
-    ) -> Self {
-        let mut old: HashMap<_, _> = old
-            .into_iter()
-            .map(|record| (record.path.clone(), record))
-            .collect();
-        let mut children: HashMap<EntryId, Vec<&Entry>> = HashMap::new();
-        for entry in snapshot.entries() {
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry);
-            }
+        staging_directory: &Path,
+    ) -> Result<Self, Error> {
+        let crate::scan::StagedScan {
+            stage,
+            issues,
+            failed_paths,
+            root_error,
+            times,
+        } = staged;
+        let root_key = NativePath::new(root);
+        let scan_key = NativePath::new(path);
+        let missing_root = stage.find(path)?.is_none();
+        if missing_root && by_path(&read.connection, &root_key, &scan_key)?.is_none() {
+            return Err(
+                root_error.map_or_else(|| Error::Invalid("scan root is missing"), Error::Scan)
+            );
         }
-        let mut entries = Vec::with_capacity(snapshot.entries().len());
-        let mut pending = vec![snapshot.root()];
-        while let Some(entry) = pending.pop() {
-            if let Some(children) = children.remove(&entry.id) {
-                pending.extend(children.into_iter().rev());
-            }
-            let path = NativePath::new(&entry.path);
-            let previous = old.remove(&path);
-            let (direct, observed_links) = observations
-                .get(&entry.id)
-                .copied()
-                .unwrap_or((entry.coverage, None));
-            let links = if entry.stale {
-                previous
-                    .as_ref()
-                    .and_then(|record| record.data.metadata.links)
-            } else {
-                observed_links
-            };
+        let mut entries = tempfile::Builder::new()
+            .prefix("zdirstat-refresh-")
+            .tempfile_in(staging_directory)?;
+        let mut output = BufWriter::new(entries.as_file_mut());
+        let mut entry_count = 0;
+        stage.visit_nodes_by_path::<Error>(|node| {
+            let entry = &node.entry;
+            let key = NativePath::new(&entry.path);
+            let previous = by_path(&read.connection, &root_key, &key)?;
+            let parent_path = node
+                .parent
+                .map(|position| {
+                    stage
+                        .get(position)
+                        .map(|parent| NativePath::new(&parent.entry.path))
+                })
+                .transpose()?;
             let metadata = Metadata {
                 kind: entry.kind,
                 object: entry.object,
-                links,
+                links: node.links,
                 bytes: entry.observed_bytes,
                 observed: entry.observed_at.map(Stamp::from),
                 object_observed: entry.observed_at.map(Stamp::from),
                 modified: entry.modified_at.map(Stamp::from),
                 created: entry.created_at.map(Stamp::from),
-                stale: entry.stale,
-                direct: if entry.stale {
-                    Coverage::Unobserved
-                } else {
-                    direct
-                },
+                stale: false,
+                direct: entry.coverage,
             };
-            entries.push(RefreshedEntry {
-                id: entry.id,
-                parent: entry.parent,
-                path,
-                metadata,
-                previous,
-            });
-        }
-        Self {
-            path: snapshot.root().path.clone(),
+            bincode::serialize_into(
+                &mut output,
+                &RefreshedEntry {
+                    parent: parent_path,
+                    path: key,
+                    metadata,
+                    previous,
+                },
+            )?;
+            entry_count += 1;
+            Ok(())
+        })?;
+
+        visit_prior_records(read, &root_key, path, |record| {
+            let native_path = record.path.decode()?;
+            if stage.find(&native_path)?.is_none()
+                && retain_staged_prior(
+                    &stage,
+                    read,
+                    &root_key,
+                    path,
+                    &failed_paths,
+                    missing_root,
+                    &record,
+                )?
+            {
+                let parent_path = if native_path == path {
+                    None
+                } else {
+                    record
+                        .parent
+                        .map(|id| {
+                            by_id(&read.connection, &root_key, id).and_then(|entry| {
+                                entry
+                                    .map(|entry| entry.path)
+                                    .ok_or(Error::Invalid("retained entry parent is missing"))
+                            })
+                        })
+                        .transpose()?
+                };
+                let mut metadata = record.data.metadata.clone();
+                metadata.stale = true;
+                metadata.direct = Coverage::Unobserved;
+                bincode::serialize_into(
+                    &mut output,
+                    &RefreshedEntry {
+                        parent: parent_path,
+                        path: record.path.clone(),
+                        metadata,
+                        previous: Some(record),
+                    },
+                )?;
+                entry_count += 1;
+            }
+            Ok(())
+        })?;
+        let mut removed_count = 0;
+        visit_prior_records(read, &root_key, path, |record| {
+            let native_path = record.path.decode()?;
+            if stage.find(&native_path)?.is_none()
+                && !retain_staged_prior(
+                    &stage,
+                    read,
+                    &root_key,
+                    path,
+                    &failed_paths,
+                    missing_root,
+                    &record,
+                )?
+            {
+                bincode::serialize_into(&mut output, &record)?;
+                removed_count += 1;
+            }
+            Ok(())
+        })?;
+        output.flush()?;
+        drop(output);
+        Ok(Self {
+            path: path.to_path_buf(),
             subtree,
             parent,
-            scan: Scan::new(snapshot.times(), snapshot.issues()),
+            scan: Scan::new(times, &issues),
             entries,
-            removed: old.into_values().collect(),
+            entry_count,
+            removed_count,
+        })
+    }
+}
+
+fn visit_prior_records(
+    read: &Read,
+    root: &NativePath,
+    scope: &Path,
+    mut visit: impl FnMut(Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = 0_i64;
+    loop {
+        let page = PageEntries::builder()
+            .root(&root.0)
+            .after(after)
+            .limit(512)
+            .build()
+            .map(&read.connection, Ok::<_, rusqlite::Error>)?;
+        if page.is_empty() {
+            return Ok(());
         }
+        for row in page {
+            after = row.id;
+            let item = record(row.id, row.path, row.parent, &row.data)?;
+            if item.path.decode()?.starts_with(scope) {
+                visit(item)?;
+            }
+        }
+    }
+}
+
+fn retain_staged_prior(
+    stage: &super::staging::DiskTree,
+    read: &Read,
+    root: &NativePath,
+    scope: &Path,
+    failed_paths: &HashSet<PathBuf>,
+    missing_root: bool,
+    record: &Record,
+) -> Result<bool, Error> {
+    let mut current = record.clone();
+    loop {
+        let current_path = current.path.decode()?;
+        if current_path == scope {
+            return Ok(missing_root);
+        }
+        let Some(parent_id) = current.parent else {
+            return Ok(false);
+        };
+        let Some(parent) = by_id(&read.connection, root, parent_id)? else {
+            return Ok(false);
+        };
+        let parent_path = parent.path.decode()?;
+        if current_path.parent() != Some(parent_path.as_path()) {
+            return Err(Error::Invalid("invalid retained entry ancestry"));
+        }
+        if let Some((_, observed)) = stage.find(&parent_path)? {
+            let compatible = parent
+                .data
+                .metadata
+                .object
+                .zip(observed.entry.object)
+                .is_none_or(|(old, new)| old == new);
+            return Ok(observed.entry.kind == EntryKind::Directory
+                && compatible
+                && (observed.retain_missing || failed_paths.contains(&current_path)));
+        }
+        if parent.data.metadata.kind != EntryKind::Directory {
+            return Ok(false);
+        }
+        current = parent;
     }
 }
 
@@ -118,22 +260,61 @@ static REVISION: Level = Level::new("zdirstat.index.revision", "{revision}");
 
 type CommitResult = Result<(Option<Commit>, Vec<super::RejectedUpdate>), Error>;
 
+struct Committed {
+    revision: Revision,
+    full: Option<Commit>,
+}
+
+type InternalCommitResult = Result<(Option<Committed>, Vec<super::RejectedUpdate>), Error>;
+
 pub(super) fn commit<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> CommitResult {
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, true)?;
+    let commit = committed
+        .map(|value| {
+            value
+                .full
+                .ok_or(Error::Invalid("full commit was not materialized"))
+        })
+        .transpose()?;
+    Ok((commit, rejected))
+}
+
+pub(super) fn commit_revision<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, false)?;
+    Ok((committed.map(|value| value.revision), rejected))
+}
+
+fn commit_inner<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    materialize: bool,
+) -> InternalCommitResult {
     measured("sqlite.commit", || {
         let mut connection = connect(database, true, false)?;
+        queries::batch(
+            &connection,
+            "CommitTempStore",
+            include_str!("../../sql/commit_temp_store.sql"),
+        )?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !telemetry::enabled() {
-            return commit_transaction(tx, updates, isolate_rejections);
+            return commit_transaction(tx, updates, isolate_rejections, materialize);
         }
         let mut count = 0;
         let result = commit_transaction(
             tx,
             updates.into_iter().inspect(|_| count += 1),
             isolate_rejections,
+            materialize,
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -176,7 +357,13 @@ fn commit_transaction<'a>(
     tx: Transaction<'_>,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
-) -> CommitResult {
+    materialize: bool,
+) -> InternalCommitResult {
+    queries::batch(
+        &tx,
+        "CreateCommitBefore",
+        include_str!("../../sql/commit_before.sql"),
+    )?;
     let mut writers = BTreeMap::new();
     let mut rejected = Vec::new();
     for (ticket, update) in updates {
@@ -254,10 +441,18 @@ fn commit_transaction<'a>(
             .build()
             .execute(&tx)?;
     }
-    super::replay::write(&tx, next, &journal)?;
-    let result = commit_record(revision, journal)?;
+    super::replay::write_staged(&tx, next, &journal)?;
+    let full = if materialize {
+        let journal = journal
+            .into_iter()
+            .map(|root| materialize_staged_root(&tx, root))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Some(commit_record(revision, journal)?)
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok((Some(result), rejected))
+    Ok((Some(Committed { revision, full }), rejected))
 }
 
 fn prepare_update<'a>(
@@ -303,10 +498,6 @@ fn prepare_update<'a>(
 struct Writer<'a> {
     db: &'a Connection,
     root: NativePath,
-    before: BTreeMap<EntryId, Option<Record>>,
-    dirty: HashSet<EntryId>,
-    objects: HashSet<ObjectId>,
-    refresh_objects: HashSet<ObjectId>,
     scan: Option<Scan>,
     subtree_scans: Vec<StoredSubtreeScan>,
     refresh_paths: Vec<PathBuf>,
@@ -318,10 +509,6 @@ impl<'a> Writer<'a> {
         Self {
             db,
             root,
-            before: BTreeMap::new(),
-            dirty: HashSet::new(),
-            objects: HashSet::new(),
-            refresh_objects: HashSet::new(),
             scan: None,
             subtree_scans: Vec::new(),
             refresh_paths: Vec::new(),
@@ -330,12 +517,6 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
-        for (id, prior) in next.before {
-            self.before.entry(id).or_insert(prior);
-        }
-        self.dirty.extend(next.dirty);
-        self.objects.extend(next.objects);
-        self.refresh_objects.extend(next.refresh_objects);
         self.subtree_scans.extend(next.subtree_scans);
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;
@@ -491,12 +672,13 @@ impl<'a> Writer<'a> {
                 if self.note_replacement(&key, previous.as_ref(), &metadata, at)?
                     && let Some(record) = &previous
                 {
-                    for descendant in subtree(self.db, &self.root, record.id)? {
+                    self.visit_subtree(record.id, |writer, descendant| {
                         if descendant.id != record.id {
-                            self.stamp(&descendant.path, at)?;
-                            self.delete(descendant)?;
+                            writer.stamp(&descendant.path, at)?;
+                            writer.delete(descendant)?;
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 self.sync_alias_metadata(&key, &mut metadata)?;
                 self.put(key, self.parent(&path)?, metadata, previous)?;
@@ -519,13 +701,14 @@ impl<'a> Writer<'a> {
                 self.check_ancestry(&path, at)?;
                 self.stamp(&NativePath::new(&path), at)?;
                 if let Some(root) = self.get(&path)? {
-                    for record in subtree(self.db, &self.root, root.id)? {
-                        self.stamp(&record.path, at)?;
+                    self.visit_subtree(root.id, |writer, record| {
+                        writer.stamp(&record.path, at)?;
                         let mut metadata = record.data.metadata.clone();
                         metadata.direct = Coverage::Unobserved;
                         metadata.stale = true;
-                        self.put(record.path.clone(), record.parent, metadata, Some(record))?;
-                    }
+                        writer.put(record.path.clone(), record.parent, metadata, Some(record))?;
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -537,10 +720,11 @@ impl<'a> Writer<'a> {
         self.stamp(&key, at)?;
         self.record_incarnation(&key, at)?;
         if let Some(record) = self.get(path)? {
-            for descendant in subtree(self.db, &self.root, record.id)? {
-                self.stamp(&descendant.path, at)?;
-                self.delete(descendant)?;
-            }
+            self.visit_subtree(record.id, |writer, descendant| {
+                writer.stamp(&descendant.path, at)?;
+                writer.delete(descendant)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -553,22 +737,32 @@ impl<'a> Writer<'a> {
         let Some(object) = file_object(metadata) else {
             return Ok(());
         };
-        let aliases = aliases(self.db, &self.root, object)?;
-        if let Some(latest) = aliases
-            .iter()
-            .map(|record| &record.data.metadata)
-            .filter(|alias| alias.object_observed > metadata.object_observed)
-            .max_by_key(|alias| alias.object_observed)
-        {
+        let key = bincode::serialize(&object)?;
+        let root = self.root.clone();
+        let db = self.db;
+        let mut latest: Option<Metadata> = None;
+        visit_object_aliases(db, &root, &key, |alias| {
+            let candidate = alias.data.metadata;
+            if candidate.object_observed > metadata.object_observed
+                && latest
+                    .as_ref()
+                    .is_none_or(|current| candidate.object_observed >= current.object_observed)
+            {
+                latest = Some(candidate);
+            }
+            Ok(())
+        })?;
+        if let Some(latest) = &latest {
             copy_object_metadata(latest, metadata);
         }
-        for alias in aliases {
+        visit_object_aliases(db, &root, &key, |alias| {
             if &alias.path != path {
                 let mut current = alias.data.metadata.clone();
                 copy_object_metadata(metadata, &mut current);
                 self.put(alias.path.clone(), alias.parent, current, Some(alias))?;
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -594,12 +788,12 @@ impl<'a> Writer<'a> {
         self.remove_tree(to, at)?;
         self.stamp(&source.path, at)?;
         self.record_incarnation(&source.path, at)?;
-        for mut record in subtree(self.db, &self.root, source.id)? {
+        self.visit_subtree(source.id, |writer, mut record| {
             let old_path = record.path.decode()?;
-            self.stamp(&record.path, at)?;
-            self.remember(&record);
+            writer.stamp(&record.path, at)?;
+            writer.remember(&record)?;
             if record.data.metadata.kind == EntryKind::Directory {
-                self.forget_subtree_scan(record.id)?;
+                writer.forget_subtree_scan(record.id)?;
             }
             let id = record.id;
             let new_path = if id == source.id {
@@ -613,11 +807,56 @@ impl<'a> Writer<'a> {
                 )
             };
             record.path = NativePath::new(&new_path);
-            self.stamp(&record.path, at)?;
-            self.dirty.insert(id);
-            self.save(&record)?;
-        }
+            writer.stamp(&record.path, at)?;
+            writer.mark_dirty(id)?;
+            writer.save(&record)?;
+            Ok(())
+        })?;
         Ok(())
+    }
+
+    fn visit_subtree(
+        &mut self,
+        entry: EntryId,
+        mut visit: impl FnMut(&mut Self, Record) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        ClearCommitSubtree::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        SeedCommitSubtree::builder()
+            .root(&self.root.0)
+            .entry(entry.0 as i64)
+            .build()
+            .execute(self.db)?;
+        while ExpandCommitSubtree::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?
+            != 0
+        {}
+        let mut after = 0_i64;
+        loop {
+            let page = PageCommitSubtree::builder()
+                .root(&self.root.0)
+                .after(after)
+                .limit(256)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for item in page {
+                after = item.entry;
+                let id = EntryId(
+                    u64::try_from(item.entry)
+                        .map_err(|_| Error::Invalid("invalid subtree entry ID"))?,
+                );
+                let record = by_id(self.db, &self.root, id)?
+                    .ok_or(Error::Invalid("indexed subtree entry is missing"))?;
+                visit(self, record)?;
+            }
+        }
     }
 
     fn forget_subtree_scan(&self, entry: EntryId) -> Result<(), Error> {
@@ -630,32 +869,40 @@ impl<'a> Writer<'a> {
     }
 
     fn refresh(&mut self, refresh: &Refresh) -> Result<(), Error> {
-        let mut ids = HashMap::with_capacity(refresh.entries.len());
+        let mut input = BufReader::new(refresh.entries.reopen()?);
         let finished = refresh.scan.reference();
-        for entry in &refresh.entries {
-            let parent = entry.parent.map_or(refresh.parent, |id| Some(ids[&id]));
+        for _ in 0..refresh.entry_count {
+            let entry: RefreshedEntry = bincode::deserialize_from(&mut input)?;
+            let parent = match &entry.parent {
+                Some(path) => Some(
+                    by_path(self.db, &self.root, path)?
+                        .ok_or(Error::Invalid("refresh parent is missing"))?
+                        .id,
+                ),
+                None => refresh.parent,
+            };
             if !entry.metadata.stale {
                 let at = entry.metadata.observed.unwrap_or(finished);
                 self.stamp(&entry.path, at)?;
                 self.note_replacement(&entry.path, entry.previous.as_ref(), &entry.metadata, at)?;
                 if refresh.subtree.is_some() {
-                    self.refresh_objects.extend(file_object(&entry.metadata));
+                    self.stage_object(&entry.metadata, false, true)?;
                 }
             }
-            let id = self.put(
+            self.put(
                 entry.path.clone(),
                 parent,
                 entry.metadata.clone(),
                 entry.previous.clone(),
             )?;
-            ids.insert(entry.id, id);
         }
-        for record in &refresh.removed {
+        for _ in 0..refresh.removed_count {
+            let record: Record = bincode::deserialize_from(&mut input)?;
             self.stamp(&record.path, finished)?;
             if record.data.metadata.kind == EntryKind::Directory {
                 self.record_incarnation(&record.path, finished)?;
             }
-            self.delete(record.clone())?;
+            self.delete(record)?;
         }
         self.refresh_paths.push(refresh.path.clone());
         if let Some(entry) = refresh.subtree {
@@ -696,16 +943,16 @@ impl<'a> Writer<'a> {
     ) -> Result<EntryId, Error> {
         if let Some(mut record) = previous {
             if record.data.metadata != metadata || record.parent != parent {
-                self.remember(&record);
+                self.remember(&record)?;
                 record.parent = parent;
                 record.data.metadata = metadata;
-                self.note_object(&record.data.metadata);
-                self.dirty.insert(record.id);
+                self.stage_object(&record.data.metadata, true, false)?;
+                self.mark_dirty(record.id)?;
                 self.save(&record)?;
             }
             return Ok(record.id);
         }
-        self.note_object(&metadata);
+        self.stage_object(&metadata, true, false)?;
         let object = file_object(&metadata)
             .map(|object| bincode::serialize(&object))
             .transpose()?;
@@ -723,25 +970,54 @@ impl<'a> Writer<'a> {
             .build()
             .execute(self.db)?;
         let id = EntryId(self.db.last_insert_rowid() as u64);
-        self.before.insert(id, None);
-        self.dirty.insert(id);
+        self.remember_before(id, None)?;
+        self.mark_dirty(id)?;
         Ok(id)
     }
 
-    fn note_object(&mut self, metadata: &Metadata) {
-        self.objects.extend(file_object(metadata));
+    fn stage_object(&self, metadata: &Metadata, dirty: bool, refresh: bool) -> Result<(), Error> {
+        if let Some(object) = file_object(metadata) {
+            AddCommitObject::builder()
+                .root(&self.root.0)
+                .object_key(&bincode::serialize(&object)?)
+                .dirty(i64::from(dirty))
+                .needs_refresh(i64::from(refresh))
+                .build()
+                .execute(self.db)?;
+        }
+        Ok(())
     }
 
-    fn remember(&mut self, record: &Record) {
-        self.before
-            .entry(record.id)
-            .or_insert_with(|| Some(record.clone()));
-        self.dirty.extend(record.parent);
-        self.note_object(&record.data.metadata);
+    fn mark_dirty(&self, id: EntryId) -> Result<(), Error> {
+        AddCommitDirty::builder()
+            .root(&self.root.0)
+            .entry(id.0 as i64)
+            .build()
+            .execute(self.db)?;
+        Ok(())
+    }
+
+    fn remember_before(&self, id: EntryId, prior: Option<&Record>) -> Result<(), Error> {
+        RememberCommitEntry::builder()
+            .root(&self.root.0)
+            .entry(id.0 as i64)
+            .prior(&bincode::serialize(&prior)?)
+            .build()
+            .execute(self.db)?;
+        Ok(())
+    }
+
+    fn remember(&mut self, record: &Record) -> Result<(), Error> {
+        self.remember_before(record.id, Some(record))?;
+        if let Some(parent) = record.parent {
+            self.mark_dirty(parent)?;
+        }
+        self.stage_object(&record.data.metadata, true, false)?;
+        Ok(())
     }
 
     fn delete(&mut self, record: Record) -> Result<(), Error> {
-        self.remember(&record);
+        self.remember(&record)?;
         DeleteEntry::builder()
             .id(record.id.0 as i64)
             .build()
@@ -766,97 +1042,171 @@ impl<'a> Writer<'a> {
     }
 
     fn roll_up(&mut self) -> Result<(), Error> {
-        let mut owners = HashMap::new();
-        for object in std::mem::take(&mut self.objects) {
-            let mut aliases = aliases(self.db, &self.root, object)?;
-            if self.refresh_objects.contains(&object) {
-                self.refresh_aliases(&mut aliases)?;
+        let mut cursor = Vec::new();
+        loop {
+            let objects = PageCommitObjects::builder()
+                .root(&self.root.0)
+                .after(&cursor)
+                .limit(256)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if objects.is_empty() {
+                break;
             }
-            let mut owner = None;
-            for alias in aliases {
-                self.dirty.insert(alias.id);
-                let key = (alias.data.metadata.stale, alias.path.decode()?, alias.id);
-                if owner.as_ref().is_none_or(|best| &key < best) {
-                    owner = Some(key);
+            for object in objects {
+                cursor = object.object_key;
+                let mut owner = None;
+                let mut latest: Option<Metadata> = None;
+                self.visit_object_aliases(&cursor, |alias| {
+                    self.mark_dirty(alias.id)?;
+                    let key = (alias.data.metadata.stale, alias.path.decode()?, alias.id);
+                    if owner.as_ref().is_none_or(|best| &key < best) {
+                        owner = Some(key);
+                    }
+                    if object.needs_refresh != 0
+                        && latest.as_ref().is_none_or(|current| {
+                            alias.data.metadata.object_observed >= current.object_observed
+                        })
+                    {
+                        latest = Some(alias.data.metadata);
+                    }
+                    Ok(())
+                })?;
+                SetCommitObjectOwner::builder()
+                    .root(&self.root.0)
+                    .object_key(&cursor)
+                    .owner(owner.map(|(_, _, id)| id.0 as i64))
+                    .build()
+                    .execute(self.db)?;
+                if let Some(latest) = latest {
+                    self.visit_object_aliases(&cursor, |mut alias| {
+                        self.refresh_alias(&mut alias, &latest)
+                    })?;
                 }
             }
-            if let Some((_, _, id)) = owner {
-                owners.insert(object, id);
-            }
         }
-        let mut pending: Vec<_> = self.dirty.drain().collect();
-        let mut affected = HashMap::new();
-        while let Some(id) = pending.pop() {
-            if affected.contains_key(&id) {
-                continue;
+        SeedCommitAffected::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        while ExpandCommitAffected::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?
+            != 0
+        {}
+        loop {
+            let leaves = PageCommitAffectedLeaves::builder()
+                .root(&self.root.0)
+                .limit(1024)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if leaves.is_empty() {
+                if HasCommitAffected::builder()
+                    .root(&self.root.0)
+                    .build()
+                    .one(self.db)?
+                    .present
+                    != 0
+                {
+                    return Err(Error::Invalid("cycle in indexed parent relationships"));
+                }
+                break;
             }
-            if let Some(record) = by_id(self.db, &self.root, id)? {
-                pending.extend(record.parent);
-                affected.insert(id, record);
-            }
-        }
-        let mut order = affected
-            .into_values()
-            .map(|record| Ok((record.path.decode()?.components().count(), record)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        order.sort_unstable_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-        for (_, mut record) in order {
-            let rollup = fold(self.db, &self.root, &record, &owners)?;
-            if record.data.rollup != rollup {
-                self.before
-                    .entry(record.id)
-                    .or_insert_with(|| Some(record.clone()));
-                record.data.rollup = rollup;
-                self.save(&record)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn refresh_aliases(&mut self, aliases: &mut [Record]) -> Result<(), Error> {
-        let Some(latest) = aliases
-            .iter()
-            .map(|alias| &alias.data.metadata)
-            .max_by_key(|metadata| metadata.object_observed)
-            .cloned()
-        else {
-            return Ok(());
-        };
-        for alias in aliases {
-            let mut metadata = alias.data.metadata.clone();
-            copy_object_metadata(&latest, &mut metadata);
-            // Keep an otherwise unchanged alias out of the journal. The source
-            // alias already records the newer observation of this object.
-            if (
-                metadata.bytes,
-                metadata.modified,
-                metadata.created,
-                metadata.links,
-            ) != (
-                alias.data.metadata.bytes,
-                alias.data.metadata.modified,
-                alias.data.metadata.created,
-                alias.data.metadata.links,
-            ) {
-                self.before
-                    .entry(alias.id)
-                    .or_insert_with(|| Some(alias.clone()));
-                alias.data.metadata = metadata;
-                self.save(alias)?;
+            for leaf in leaves {
+                let id = EntryId(
+                    u64::try_from(leaf.entry)
+                        .map_err(|_| Error::Invalid("invalid affected entry ID"))?,
+                );
+                let mut record = by_id(self.db, &self.root, id)?
+                    .ok_or(Error::Invalid("affected index entry is missing"))?;
+                let rollup = fold(self.db, &self.root, &record)?;
+                if record.data.rollup != rollup {
+                    self.remember_before(record.id, Some(&record))?;
+                    record.data.rollup = rollup;
+                    self.save(&record)?;
+                }
+                DeleteCommitAffected::builder()
+                    .root(&self.root.0)
+                    .entry(leaf.entry)
+                    .build()
+                    .execute(self.db)?;
             }
         }
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Option<JournalRoot>, Error> {
-        let mut upsert = Vec::new();
-        let mut removed = Vec::new();
-        for (id, before) in std::mem::take(&mut self.before) {
-            let after = by_id(self.db, &self.root, id)?;
-            if before != after {
-                match after {
-                    Some(record) => upsert.push(record),
-                    None => removed.push(id),
+    fn visit_object_aliases(
+        &self,
+        object: &[u8],
+        visit: impl FnMut(Record) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        visit_object_aliases(self.db, &self.root, object, visit)
+    }
+
+    fn refresh_alias(&self, alias: &mut Record, latest: &Metadata) -> Result<(), Error> {
+        let mut metadata = alias.data.metadata.clone();
+        copy_object_metadata(latest, &mut metadata);
+        // Keep an otherwise unchanged alias out of the journal. The source
+        // alias already records the newer observation of this object.
+        if (
+            metadata.bytes,
+            metadata.modified,
+            metadata.created,
+            metadata.links,
+        ) != (
+            alias.data.metadata.bytes,
+            alias.data.metadata.modified,
+            alias.data.metadata.created,
+            alias.data.metadata.links,
+        ) {
+            self.remember_before(alias.id, Some(alias))?;
+            alias.data.metadata = metadata;
+            self.save(alias)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Option<StagedJournalRoot>, Error> {
+        let mut upsert_count = 0;
+        let mut removed_count = 0;
+        let mut cursor = 0_i64;
+        loop {
+            let page = PageCommitEntries::builder()
+                .root(&self.root.0)
+                .after(cursor)
+                .limit(1024)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                cursor = item.entry;
+                let id = EntryId(
+                    u64::try_from(item.entry)
+                        .map_err(|_| Error::Invalid("invalid commit entry ID"))?,
+                );
+                let before: Option<Record> = bincode::deserialize(&item.prior)?;
+                let after = by_id(self.db, &self.root, id)?;
+                if before != after {
+                    let (kind, data) = match after {
+                        Some(record) => {
+                            upsert_count += 1;
+                            (1_i64, bincode::serialize(&record)?)
+                        }
+                        None => {
+                            removed_count += 1;
+                            (0_i64, Vec::new())
+                        }
+                    };
+                    InsertCommitDelta::builder()
+                        .root(&self.root.0)
+                        .kind(kind)
+                        .entry(item.entry)
+                        .data(&data)
+                        .build()
+                        .execute(self.db)?;
                 }
             }
         }
@@ -874,17 +1224,17 @@ impl<'a> Writer<'a> {
                 subtree_scans.push(scan);
             }
         }
-        if upsert.is_empty()
-            && removed.is_empty()
+        if upsert_count == 0
+            && removed_count == 0
             && self.scan.is_none()
             && subtree_scans.is_empty()
         {
             return Ok(None);
         }
-        Ok(Some(JournalRoot {
+        Ok(Some(StagedJournalRoot {
             root: self.root.clone(),
-            upsert,
-            removed,
+            upsert_count,
+            removed_count,
             reference: self
                 .scan
                 .as_ref()
@@ -895,6 +1245,51 @@ impl<'a> Writer<'a> {
             subtree_scans,
         }))
     }
+}
+
+fn materialize_staged_root(
+    connection: &Connection,
+    staged: StagedJournalRoot,
+) -> Result<JournalRoot, Error> {
+    let mut upsert = Vec::with_capacity(staged.upsert_count);
+    let mut removed = Vec::with_capacity(staged.removed_count);
+    for kind in [0_i64, 1_i64] {
+        let mut after = 0_i64;
+        loop {
+            let page = PageCommitDelta::builder()
+                .root(&staged.root.0)
+                .kind(kind)
+                .after(after)
+                .limit(512)
+                .build()
+                .map(connection, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                after = item.entry;
+                if kind == 0 {
+                    removed.push(EntryId(
+                        u64::try_from(item.entry)
+                            .map_err(|_| Error::Invalid("invalid removed entry ID"))?,
+                    ));
+                } else {
+                    upsert.push(bincode::deserialize(&item.data)?);
+                }
+            }
+        }
+    }
+    if upsert.len() != staged.upsert_count || removed.len() != staged.removed_count {
+        return Err(Error::Invalid("incomplete staged commit delta"));
+    }
+    Ok(JournalRoot {
+        root: staged.root,
+        upsert,
+        removed,
+        reference: staged.reference,
+        scan: staged.scan,
+        subtree_scans: staged.subtree_scans,
+    })
 }
 
 fn file_object(metadata: &Metadata) -> Option<ObjectId> {
@@ -913,12 +1308,37 @@ fn copy_object_metadata(from: &Metadata, to: &mut Metadata) {
     to.links = from.links;
 }
 
-fn fold(
+fn visit_object_aliases(
     connection: &Connection,
     root: &NativePath,
-    record: &Record,
-    owners: &HashMap<ObjectId, EntryId>,
-) -> Result<Rollup, Error> {
+    object: &[u8],
+    mut visit: impl FnMut(Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = 0_i64;
+    loop {
+        let page = PageCommitObjectAliases::builder()
+            .root(&root.0)
+            .object_key(Some(object))
+            .after(after)
+            .limit(256)
+            .build()
+            .map(connection, Ok::<_, rusqlite::Error>)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for item in page {
+            after = item.id;
+            let id = EntryId(
+                u64::try_from(item.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?,
+            );
+            let alias =
+                by_id(connection, root, id)?.ok_or(Error::Invalid("index alias is missing"))?;
+            visit(alias)?;
+        }
+    }
+}
+
+fn fold(connection: &Connection, root: &NativePath, record: &Record) -> Result<Rollup, Error> {
     let metadata = &record.data.metadata;
     let mut rollup = Rollup {
         coverage: metadata.direct,
@@ -928,8 +1348,19 @@ fn fold(
         rollup.newest = metadata.modified;
         rollup.earliest = metadata.created;
         rollup.contribution = match metadata.object {
-            Some(object) if owners.get(&object) == Some(&record.id) => Some(metadata.bytes),
-            Some(_) => None,
+            Some(object) => {
+                let owner = ReadCommitObjectOwner::builder()
+                    .root(&root.0)
+                    .object_key(&bincode::serialize(&object)?)
+                    .build()
+                    .optional(connection)?
+                    .and_then(|row| row.owner);
+                if owner == Some(record.id.0 as i64) {
+                    Some(metadata.bytes)
+                } else {
+                    None
+                }
+            }
             None => Some(incomplete(metadata.bytes)),
         };
     }

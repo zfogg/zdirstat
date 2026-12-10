@@ -96,13 +96,7 @@ impl Fixture {
     fn indexed_stdout(&self, endpoint: &str) -> Output {
         Command::new(BINARY)
             .args([
-                "--indexed",
-                "--endpoint",
-                endpoint,
-                "--metric",
-                "apparent",
-                "--color",
-                "never",
+                "--server", endpoint, "--metric", "apparent", "--color", "never",
             ])
             .arg(&self.root)
             .env_remove("ZDIRSTAT_ENDPOINT")

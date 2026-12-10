@@ -166,7 +166,7 @@ impl SourceProofs {
                     "source proof cancelled",
                 ));
             }
-            let feed = PagedFeed::start_with_canonical(
+            let feed = PagedFeed::start_read_only(
                 client.clone(),
                 input.saved.frame.request.clone(),
                 None,

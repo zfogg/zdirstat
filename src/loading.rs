@@ -1,0 +1,270 @@
+//! Shared progress model for scans, local index reads and remote loading.
+use crate::flow::{InputFlowThrottle, TimedGate};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadingKind {
+    Files,
+    Mft,
+    LocalIndex,
+    RemoteIndex,
+}
+impl LoadingKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Scanning files",
+            Self::Mft => "Scanning MFT",
+            Self::LocalIndex => "Loading index",
+            Self::RemoteIndex => "Loading index from server",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadingProgress {
+    pub kind: LoadingKind,
+    pub completed: u64,
+    pub total: Option<u64>,
+}
+
+/// Render one bounded animation frame for CLI and TUI progress surfaces.
+pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> String {
+    let icons = if unicode {
+        ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"]
+    } else {
+        [">...", "> ..", ". >.", ".. >"]
+    };
+    let total = progress
+        .total
+        .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    let bar = if progress.kind == LoadingKind::Files {
+        progress
+            .total
+            .map(|found| {
+                let filled = if found == 0 {
+                    0
+                } else {
+                    ((u128::from(progress.completed.min(found)) * 10) / u128::from(found)) as usize
+                };
+                format!(
+                    " [{}{}] sized/found",
+                    "#".repeat(filled),
+                    ".".repeat(10 - filled)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{} {}/{}{}  {}",
+        progress.kind.label(),
+        progress.completed,
+        total,
+        bar,
+        icons[frame % icons.len()]
+    )
+}
+
+/// Implemented by every producer that can report work in progress.
+pub trait LoadingSource: Send + Sync {
+    fn progress(&self) -> LoadingProgress;
+}
+
+/// Receives progress without tying a producer to a particular terminal or UI.
+pub trait LoadingReporter: Send + Sync {
+    fn advance(&self, count: u64);
+    fn finish(&self);
+}
+
+/// A source can load a snapshot and optionally emit provisional snapshots.
+pub trait SnapshotSource: Send {
+    fn load(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        publish: &mut dyn FnMut(crate::snapshot::Snapshot) -> std::ops::ControlFlow<()>,
+    ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// A small, lock-free progress source shared with a worker thread.
+pub struct LoadingTracker {
+    kind: AtomicU8,
+    completed: AtomicU64,
+    total: AtomicU64,
+}
+impl LoadingTracker {
+    pub fn new(kind: LoadingKind) -> Self {
+        Self {
+            kind: AtomicU8::new(kind as u8),
+            completed: AtomicU64::new(0),
+            total: AtomicU64::new(u64::MAX),
+        }
+    }
+    pub fn advance(&self, count: u64) {
+        self.completed.fetch_add(count, Ordering::Relaxed);
+    }
+    pub fn reset(&self) {
+        self.completed.store(0, Ordering::Relaxed);
+        self.total.store(u64::MAX, Ordering::Relaxed);
+    }
+    pub fn update(&self, kind: LoadingKind, completed: u64, total: Option<u64>) {
+        self.kind.store(kind as u8, Ordering::Relaxed);
+        self.completed.store(completed, Ordering::Relaxed);
+        self.total
+            .store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+    pub fn finish(&self) {
+        self.total
+            .store(self.completed.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+impl LoadingSource for LoadingTracker {
+    fn progress(&self) -> LoadingProgress {
+        let total = self.total.load(Ordering::Relaxed);
+        LoadingProgress {
+            kind: match self.kind.load(Ordering::Relaxed) {
+                1 => LoadingKind::Mft,
+                2 => LoadingKind::LocalIndex,
+                3 => LoadingKind::RemoteIndex,
+                _ => LoadingKind::Files,
+            },
+            completed: self.completed.load(Ordering::Relaxed),
+            total: (total != u64::MAX).then_some(total),
+        }
+    }
+}
+
+impl LoadingReporter for LoadingTracker {
+    fn advance(&self, count: u64) {
+        Self::advance(self, count);
+    }
+    fn finish(&self) {
+        Self::finish(self);
+    }
+}
+
+/// A terminal animation owns its worker and restores the status line on drop.
+pub struct TerminalLoading {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+impl TerminalLoading {
+    pub fn start(source: Arc<dyn LoadingSource>, enabled: bool, unicode: bool) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let worker = if enabled && io::stderr().is_terminal() {
+            thread::Builder::new()
+                .name("zdirstat-loading".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    let mut data_gate = TimedGate::new(Duration::from_millis(500), start);
+                    let mut view = source.progress();
+                    let mut frame = 0usize;
+                    let mut shown = false;
+                    loop {
+                        let now = Instant::now();
+                        data_gate.changed();
+                        if data_gate.take_ready(now) {
+                            view = source.progress();
+                        }
+                        if now.duration_since(start) >= Duration::from_millis(150) {
+                            let mut stderr = io::stderr().lock();
+                            let _ =
+                                write!(stderr, "\r\x1b[2K{}", progress_line(view, frame, unicode));
+                            let _ = stderr.flush();
+                            shown = true;
+                            frame += 1;
+                        }
+                        if stopped.recv_timeout(Duration::from_millis(100)).is_ok() {
+                            break;
+                        }
+                    }
+                    if shown {
+                        let mut stderr = io::stderr().lock();
+                        let _ = write!(stderr, "\r\x1b[2K");
+                        let _ = stderr.flush();
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            stop: Some(stop),
+            worker,
+        }
+    }
+}
+impl Drop for TerminalLoading {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unknown_totals_remain_unknown_until_work_finishes() {
+        let tracker = LoadingTracker::new(LoadingKind::Files);
+        tracker.advance(3);
+        assert_eq!(
+            tracker.progress(),
+            LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 3,
+                total: None
+            }
+        );
+        tracker.finish();
+        assert_eq!(tracker.progress().total, Some(3));
+    }
+
+    #[test]
+    fn animation_shows_the_phase_and_progress_in_both_glyph_modes() {
+        let progress = LoadingProgress {
+            kind: LoadingKind::Mft,
+            completed: 12,
+            total: Some(100),
+        };
+        let first = progress_line(progress, 0, true);
+        let second = progress_line(progress, 1, true);
+        assert!(first.contains("Scanning MFT 12/100"));
+        assert_ne!(first, second);
+        assert!(progress_line(progress, 0, false).is_ascii());
+        let files = progress_line(
+            LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 3,
+                total: Some(6),
+            },
+            0,
+            false,
+        );
+        assert!(files.contains("3/6 [#####.....] sized/found"));
+        assert!(
+            progress_line(
+                LoadingProgress {
+                    total: None,
+                    ..progress
+                },
+                0,
+                false
+            )
+            .contains("12/?")
+        );
+    }
+}

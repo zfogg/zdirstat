@@ -38,7 +38,8 @@ use crate::telemetry;
 /// An advisory lock retained by the foreground or managed writer for its lifetime.
 /// The lock file stays in place so every contender locks the same file identity.
 pub struct WriterLease {
-    _file: File,
+    _files: Vec<File>,
+    _database: Option<File>,
 }
 
 impl WriterLease {
@@ -58,7 +59,10 @@ impl WriterLease {
             .truncate(false)
             .open(data_dir.join("writer.lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                _files: vec![file],
+                _database: None,
+            }),
             Err(TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("another zdirstat writer owns {data_dir:?}"),
@@ -66,6 +70,84 @@ impl WriterLease {
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+
+    /// Lock both the state directory and the database's canonical parent.
+    /// Writers must open the returned path, so SQLite uses one WAL path.
+    pub fn acquire_for_index(data_dir: &Path, database: &Path) -> io::Result<(Self, PathBuf)> {
+        fs::create_dir_all(data_dir)?;
+        let data_dir = dunce::canonicalize(data_dir)?;
+        let parent = database
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let parent = dunce::canonicalize(parent)?;
+        let name = database.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "index file needs a filename")
+        })?;
+        let candidate = parent.join(name);
+        let resolved = match fs::symlink_metadata(&candidate) {
+            Ok(_) => dunce::canonicalize(&candidate)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => candidate.clone(),
+            Err(error) => return Err(error),
+        };
+        let db_parent = resolved.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "index file needs a parent directory",
+            )
+        })?;
+        let mut dirs = vec![data_dir, db_parent.to_path_buf()];
+        dirs.sort();
+        dirs.dedup();
+        let mut files = Vec::new();
+        for dir in dirs {
+            files.extend(Self::acquire(&dir)?._files);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&resolved)?;
+        if dunce::canonicalize(&candidate)? != resolved {
+            return Err(io::Error::other(
+                "index file changed while acquiring its writer lease",
+            ));
+        }
+        if link_count(&file)? > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "index database has multiple hard links; remove the aliases before opening it",
+            ));
+        }
+        Ok((
+            Self {
+                _files: files,
+                _database: Some(file),
+            },
+            resolved,
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn link_count(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count(file: &File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
 }
 
 pub struct ListenerConfig {
@@ -397,7 +479,7 @@ async fn accept_optional(listener: Option<&TcpListener>) -> io::Result<(TcpStrea
     }
 }
 
-async fn serve_connection(
+pub(super) async fn serve_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     routes: Router,
 ) {
@@ -410,4 +492,49 @@ async fn serve_connection(
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(routes))
         .with_upgrades()
         .await;
+}
+
+#[cfg(test)]
+mod writer_lease_tests {
+    use super::*;
+
+    #[test]
+    fn shared_database_parent_excludes_other_writers_and_preserves_state_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let database = temp.path().join("db").join("index.sqlite3");
+        let (lease, canonical) = WriterLease::acquire_for_index(&first, &database).unwrap();
+        assert_eq!(canonical, dunce::canonicalize(&database).unwrap());
+        let index = crate::index::Index::open(&canonical).unwrap();
+        assert_eq!(
+            WriterLease::acquire(&first).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            WriterLease::acquire_for_index(&second, &database)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let independent = temp.path().join("other").join("index.sqlite3");
+        let (_other, _) = WriterLease::acquire_for_index(&second, &independent).unwrap();
+        drop(index);
+        drop(lease);
+    }
+
+    #[test]
+    fn hard_linked_databases_are_rejected_without_truncating_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let alias = temp.path().join("alias.sqlite3");
+        fs::write(&database, b"keep me").unwrap();
+        fs::hard_link(&database, &alias).unwrap();
+        let error = WriterLease::acquire_for_index(&temp.path().join("state"), &database)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(alias).unwrap(), b"keep me");
+    }
 }

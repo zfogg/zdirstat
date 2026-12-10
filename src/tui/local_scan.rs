@@ -1,0 +1,1007 @@
+use crate::{
+    loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker},
+    scan::{
+        ScanEvent,
+        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
+        progressive::{LoadingEvent, LoadingScan},
+    },
+    snapshot::{
+        ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
+        SnapshotTimes,
+    },
+};
+use std::{
+    io,
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use tokio::sync::watch;
+
+const PREVIEW_LIMIT: usize = 100_000;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub(super) struct LocalScanView {
+    pub snapshot: Option<Arc<Snapshot>>,
+    pub progress: LoadingProgress,
+    pub active: bool,
+    pub following: bool,
+    pub problem: Option<String>,
+}
+
+impl LocalScanView {
+    fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
+        self.snapshot = initial;
+        self.problem = Some(message);
+    }
+}
+
+pub(super) struct LocalScanFeed {
+    pub view: watch::Receiver<LocalScanView>,
+    stop: Arc<AtomicBool>,
+}
+
+impl LocalScanFeed {
+    #[cfg(test)]
+    pub fn fixture(initial: LocalScanView) -> (Self, watch::Sender<LocalScanView>) {
+        let (sender, view) = watch::channel(initial);
+        (
+            Self {
+                view,
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+            sender,
+        )
+    }
+    /// Consume the last value even when the producer has already exited.
+    pub fn poll(&mut self) -> (Option<LocalScanView>, bool) {
+        let changed = self.view.has_changed();
+        let closed = changed.is_err();
+        let latest = changed
+            .as_ref()
+            .copied()
+            .unwrap_or(true)
+            .then(|| self.view.borrow_and_update().clone());
+        (latest, closed)
+    }
+
+    /// Show only the observations from one admitted remote refresh.
+    pub fn start_remote_refresh(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        let placeholder = Self::placeholder(&root)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            progress: LoadingProgress {
+                kind: LoadingKind::RemoteIndex,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new().name("zdirstat-remote-refresh".into()).spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); });
+                    return;
+                }
+            };
+            let result = runtime.block_on(async {
+                tokio::select! {
+                    result = crate::api::stream_forced_refresh(&client, &root, |update| {
+                        updates.send_modify(|state| match update {
+                            crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
+                                let files = snapshot.entries().filter(|entry| entry.kind == EntryKind::File).count();
+                                state.progress.completed = files as u64;
+                                state.snapshot = Some(Arc::new(snapshot));
+                                state.problem = None;
+                            }
+                            crate::api::ForcedRefreshUpdate::Clear => {
+                                state.snapshot = Some(placeholder.clone());
+                                state.progress.completed = 0;
+                            }
+                            crate::api::ForcedRefreshUpdate::Problem(problem) => state.problem = Some(problem),
+                        });
+                    }) => Some(result),
+                    _ = async {
+                        while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; }
+                    } => None,
+                }
+            });
+            if let Some(result) = result {
+                updates.send_modify(|state| {
+                    state.active = false;
+                    match result {
+                        Ok(snapshot) if !snapshot.entries().any(|entry| entry.stale) => {
+                            state.snapshot = Some(Arc::new(snapshot));
+                            state.problem = None;
+                        }
+                        Ok(_) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                        }
+                        Err(error) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.problem = Some(error);
+                        }
+                    }
+                });
+            }
+        })?;
+        Ok(Self { view, stop })
+    }
+
+    pub fn placeholder(root: &std::path::Path) -> io::Result<Arc<Snapshot>> {
+        let started = SystemTime::now();
+        let placeholder = Snapshot::new(
+            EntryId(1),
+            [Entry {
+                id: EntryId(1),
+                parent: None,
+                path: root.to_path_buf(),
+                kind: EntryKind::Directory,
+                object: None,
+                observed_bytes: ByteSizes {
+                    apparent: Bytes::Unknown,
+                    allocated: Bytes::Unknown,
+                },
+                subtree_bytes: ByteSizes {
+                    apparent: Bytes::Unknown,
+                    allocated: Bytes::Unknown,
+                },
+                descendants: Counts::default(),
+                observed_at: None,
+                modified_at: None,
+                created_at: None,
+                coverage: Coverage::Unobserved,
+                stale: false,
+            }],
+            SnapshotTimes {
+                started_at: started,
+                finished_at: started,
+                reference_at: started,
+            },
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .map_err(io::Error::other)?;
+        Ok(Arc::new(placeholder))
+    }
+
+    pub fn start(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
+        let initial = LocalScanView {
+            snapshot: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 0,
+                total: Some(0),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new()
+            .name("zdirstat-local-scan".into())
+            .spawn(move || {
+                let mut state = updates.borrow().clone();
+                let initial = Self::placeholder(&root).ok();
+                let scan = LoadingScan::start(root, ntfs_mft, 4096);
+                let mut preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                let mut next = Instant::now();
+                let mut generation = 0;
+                let mut found = 0u64;
+                let mut sized = 0u64;
+                let mut denied = None;
+                loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        scan.cancel();
+                        return;
+                    }
+                    let event = match scan.try_recv() {
+                        Ok(event) => event,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            state.active = false;
+                            state.problem = Some("scan worker stopped before completion".into());
+                            updates.send_replace(state);
+                            return;
+                        }
+                    };
+                    let borrowed = match &event {
+                        LoadingEvent::Reset {
+                            generation: next_generation,
+                        } => {
+                            generation = *next_generation;
+                            found = 0;
+                            sized = 0;
+                            preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                            state.snapshot = initial.clone();
+                            state.problem = None;
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: 0,
+                                total: Some(0),
+                            };
+                            None
+                        }
+                        LoadingEvent::Started { .. } => {
+                            state.progress.kind = LoadingKind::Files;
+                            None
+                        }
+                        LoadingEvent::Records {
+                            completed, total, ..
+                        } => {
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Mft,
+                                completed: *completed,
+                                total: *total,
+                            };
+                            None
+                        }
+                        LoadingEvent::FileFound {
+                            generation: current,
+                        } if *current == generation => {
+                            found += 1;
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: sized,
+                                total: Some(found),
+                            };
+                            None
+                        }
+                        LoadingEvent::DiscoveryFinished {
+                            generation: current,
+                        } if *current == generation => {
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: sized,
+                                total: Some(found),
+                            };
+                            None
+                        }
+                        LoadingEvent::Observation {
+                            generation: current,
+                            observation,
+                        } if *current == generation => {
+                            if observation.kind == EntryKind::File {
+                                sized += 1;
+                            }
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: sized,
+                                total: Some(found),
+                            };
+                            Some(ScanEvent::Observed(observation))
+                        }
+                        LoadingEvent::Issue {
+                            generation: current,
+                            issue,
+                        } if *current == generation => {
+                            if issue.kind == io::ErrorKind::PermissionDenied {
+                                denied = Some(format!(
+                                    "Permission denied while scanning {:?}: {}",
+                                    issue.path, issue.message
+                                ));
+                                scan.cancel();
+                            }
+                            Some(ScanEvent::Issue(issue))
+                        }
+                        LoadingEvent::DirectoryFinished {
+                            generation: current,
+                            path,
+                            coverage,
+                        } if *current == generation => Some(ScanEvent::DirectoryFinished {
+                            path,
+                            coverage: *coverage,
+                        }),
+                        LoadingEvent::Finished {
+                            generation: current,
+                            ..
+                        } if *current == generation => None,
+                        _ => None,
+                    };
+                    if let Some(event) = borrowed
+                        && let Some(builder) = &mut preview
+                        && let Err(error) = builder.accept(event)
+                    {
+                        state.problem = Some(error.to_string());
+                        preview = None;
+                    }
+                    if let LoadingEvent::Finished {
+                        generation: current,
+                        result,
+                    } = event
+                        && current == generation
+                    {
+                        state.active = false;
+                        state.progress = LoadingProgress {
+                            kind: LoadingKind::Files,
+                            completed: sized,
+                            total: Some(found.max(sized)),
+                        };
+                        match (denied, result) {
+                            (Some(error), _) => {
+                                state.fail_generation(initial.clone(), error);
+                            }
+                            (None, Ok(snapshot)) => {
+                                state.snapshot = Some(Arc::new(snapshot));
+                                state.problem = None;
+                            }
+                            (None, Err(error)) => {
+                                state.fail_generation(initial.clone(), error.to_string());
+                            }
+                        }
+                        updates.send_replace(state);
+                        return;
+                    }
+                    if denied.is_some() {
+                        state.active = false;
+                        state.snapshot = initial.clone();
+                        state.problem = denied;
+                        updates.send_replace(state);
+                        return;
+                    }
+                    if Instant::now() >= next {
+                        if let Some(builder) = &mut preview {
+                            match builder.snapshot() {
+                                Ok(Some(snapshot)) => state.snapshot = Some(Arc::new(snapshot)),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    state.problem = Some(error.to_string());
+                                    preview = None;
+                                }
+                            }
+                        }
+                        updates.send_replace(state.clone());
+                        next = Instant::now() + PREVIEW_INTERVAL;
+                    }
+                }
+            })?;
+        Ok(Self { view, stop })
+    }
+
+    /// Refresh a local index while publishing only observations from this scan.
+    pub fn start_local_refresh(
+        root: PathBuf,
+        database: PathBuf,
+        ntfs_mft: bool,
+    ) -> io::Result<Self> {
+        let placeholder = Self::placeholder(&root)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 0,
+                total: Some(0),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new()
+            .name("zdirstat-local-index-refresh".into())
+            .spawn(move || {
+                let mut state = updates.borrow().clone();
+                let result = (|| -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+                    let parent = database
+                        .parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(std::path::Path::new("."));
+                    let (_lease, database) =
+                        crate::api::WriterLease::acquire_for_index(parent, &database)?;
+                    let index = crate::index::Index::open(&database)?;
+                    let mut builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                    let mut found = 0_u64;
+                    let mut sized = 0_u64;
+                    let mut denied = None;
+                    let mut next = Instant::now();
+                    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+                        if cancelled.load(Ordering::Acquire) {
+                            return ControlFlow::Break(());
+                        }
+                        match &event {
+                            ScanEvent::MftProgress {
+                                processed, total, ..
+                            } => {
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Mft,
+                                    completed: *processed,
+                                    total: Some(*total),
+                                };
+                            }
+                            ScanEvent::Started(_) => state.progress.kind = LoadingKind::Files,
+                            ScanEvent::FileFound => {
+                                found += 1;
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: sized,
+                                    total: Some(found),
+                                };
+                            }
+                            ScanEvent::Observed(observation)
+                                if observation.kind == EntryKind::File =>
+                            {
+                                sized += 1;
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: sized,
+                                    total: Some(found.max(sized)),
+                                };
+                            }
+                            ScanEvent::Fallback => {
+                                found = 0;
+                                sized = 0;
+                                builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                                state.snapshot = Some(placeholder.clone());
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: 0,
+                                    total: Some(0),
+                                };
+                                state.problem = None;
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::Issue(issue)
+                                if issue.kind == io::ErrorKind::PermissionDenied =>
+                            {
+                                denied = Some(format!(
+                                    "Permission denied while scanning {:?}: {}",
+                                    issue.path, issue.message
+                                ));
+                                return ControlFlow::Break(());
+                            }
+                            _ => {}
+                        }
+                        if let Some(preview) = &mut builder
+                            && let Err(error) = preview.accept(event)
+                        {
+                            state.problem = Some(error.to_string());
+                            builder = None;
+                        }
+                        if Instant::now() >= next {
+                            if let Some(preview) = &mut builder {
+                                match preview.snapshot() {
+                                    Ok(Some(snapshot)) => state.snapshot = Some(Arc::new(snapshot)),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        state.problem = Some(error.to_string());
+                                        builder = None;
+                                    }
+                                }
+                            }
+                            updates.send_replace(state.clone());
+                            next = Instant::now() + PREVIEW_INTERVAL;
+                        }
+                        ControlFlow::Continue(())
+                    });
+                    if let Some(error) = denied {
+                        return Err(error.into());
+                    }
+                    let update = update?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("refresh cancelled".into());
+                    }
+                    index.commit(&[update])?;
+                    let snapshot = index
+                        .read()?
+                        .snapshot(&root)?
+                        .ok_or("refresh produced no committed snapshot")?;
+                    if snapshot.entries().any(|entry| entry.stale) {
+                        return Err(
+                            "refresh retained stale entries; a refreshed-only view is unavailable"
+                                .into(),
+                        );
+                    }
+                    Ok(snapshot)
+                })();
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                state.active = false;
+                let should_follow = result.is_ok();
+                state.following = should_follow;
+                match result {
+                    Ok(snapshot) => {
+                        state.snapshot = Some(Arc::new(snapshot));
+                        state.problem = None;
+                        state.progress.total = Some(state.progress.completed);
+                    }
+                    Err(error) => {
+                        state.snapshot = Some(placeholder);
+                        state.problem = Some(error.to_string());
+                    }
+                }
+                updates.send_replace(state.clone());
+                if should_follow {
+                    match Self::start_index(root, database) {
+                        Ok(mut follower) => {
+                            while !cancelled.load(Ordering::Acquire) {
+                                let (latest, closed) = follower.poll();
+                                if let Some(latest) = latest {
+                                    updates.send_replace(latest);
+                                }
+                                if closed {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        Err(error) => {
+                            state.following = false;
+                            state.problem = Some(error.to_string());
+                            updates.send_replace(state);
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { view, stop })
+    }
+
+    /// Load and follow a locally readable committed index without the API.
+    pub fn start_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
+        use crate::loading::SnapshotSource;
+        let tracker = Arc::new(LoadingTracker::new(LoadingKind::LocalIndex));
+        let initial = LocalScanView {
+            snapshot: None,
+            progress: tracker.progress(),
+            active: true,
+            following: true,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let sampler_stop = stop.clone();
+        let sampler_tracker = tracker.clone();
+        let sampler_updates = updates.clone();
+        thread::Builder::new()
+            .name("zdirstat-index-progress".into())
+            .spawn(move || {
+                while !sampler_stop.load(Ordering::Acquire) {
+                    thread::sleep(PREVIEW_INTERVAL);
+                    sampler_updates.send_if_modified(|state| {
+                        if !state.active {
+                            return false;
+                        }
+                        state.progress = sampler_tracker.progress();
+                        true
+                    });
+                }
+            })?;
+        thread::Builder::new()
+            .name("zdirstat-local-index".into())
+            .spawn(move || {
+                let mut last = None;
+                while !cancelled.load(Ordering::Acquire) {
+                    let revision =
+                        crate::index::Index::read_existing(&database).map(|read| read.watermark());
+                    match revision {
+                        Ok(revision) if last != Some(revision) => {
+                            tracker.reset();
+                            updates.send_modify(|state| {
+                                state.active = true;
+                                state.problem = None;
+                            });
+                            let mut source = crate::index::source::LocalIndexSource {
+                                database: database.clone(),
+                                requested: root.clone(),
+                            };
+                            let result =
+                                source.load(tracker.as_ref(), &mut |_| ControlFlow::Continue(()));
+                            updates.send_modify(|state| {
+                                state.active = false;
+                                state.progress = tracker.progress();
+                                match result {
+                                    Ok(snapshot) => {
+                                        state.snapshot = Some(Arc::new(snapshot));
+                                        state.problem = None;
+                                    }
+                                    Err(error) => state.problem = Some(error.to_string()),
+                                }
+                            });
+                            last = Some(revision);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            updates.send_modify(|state| {
+                                state.active = false;
+                                state.problem = Some(error.to_string());
+                            });
+                        }
+                    }
+                    thread::sleep(PREVIEW_INTERVAL);
+                }
+            })?;
+        Ok(Self { view, stop })
+    }
+}
+impl Drop for LocalScanFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_generation_discards_provisional_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = LocalScanFeed::placeholder(root.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let provisional = LocalScanFeed::placeholder(other.path()).unwrap();
+        let mut view = LocalScanView {
+            snapshot: Some(provisional),
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 1,
+                total: Some(1),
+            },
+            active: false,
+            following: false,
+            problem: None,
+        };
+        view.fail_generation(Some(initial.clone()), "scan failed".into());
+        assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &initial));
+        assert_eq!(view.problem.as_deref(), Some("scan failed"));
+    }
+
+    #[test]
+    fn closed_feed_delivers_its_final_value() {
+        let tracker = LoadingTracker::new(LoadingKind::Files);
+        let initial = LocalScanView {
+            snapshot: None,
+            progress: tracker.progress(),
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (sender, view) = watch::channel(initial.clone());
+        let mut feed = LocalScanFeed {
+            view,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let mut finished = initial;
+        finished.active = false;
+        sender.send_replace(finished);
+        drop(sender);
+        let (latest, closed) = feed.poll();
+        assert!(closed);
+        assert!(!latest.unwrap().active);
+    }
+
+    #[test]
+    fn filesystem_feed_finishes_with_discovered_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), b"one").unwrap();
+        std::fs::write(dir.path().join("two"), b"two").unwrap();
+        let feed = LocalScanFeed::start(dir.path().to_path_buf(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                assert_eq!(state.progress.completed, 2);
+                assert_eq!(state.progress.total, Some(2));
+                assert_eq!(
+                    state
+                        .snapshot
+                        .unwrap()
+                        .entries()
+                        .filter(|e| e.kind == EntryKind::File)
+                        .count(),
+                    2
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "local scan did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn local_index_feed_reads_committed_data_without_refreshing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"old").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        std::fs::write(root.join("file"), b"new contents").unwrap();
+        let feed = LocalScanFeed::start_index(root.clone(), database).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(snapshot) = state.snapshot {
+                let entry = snapshot
+                    .entries()
+                    .find(|entry| entry.path == root.join("file"))
+                    .unwrap();
+                assert_eq!(entry.subtree_bytes.apparent, Bytes::Known(3));
+                break;
+            }
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            assert!(Instant::now() < deadline, "local index did not load");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_refresh_shows_only_new_generation_and_clears_on_failure() {
+        use crate::{
+            api::{Api, Client, ListenerConfig, ReconcileCompletion, Refresh, RefreshReply},
+            daemon::Preview,
+            index::{Index, Revision},
+            snapshot::LocalSnapshotProvider,
+        };
+        use std::{path::Path, sync::Mutex};
+
+        struct Pending {
+            root: PathBuf,
+            completion: Mutex<Option<ReconcileCompletion>>,
+        }
+        impl Refresh for Pending {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Queued
+            }
+            fn force(&self, _: &Path, completion: ReconcileCompletion) -> Option<u64> {
+                *self.completion.lock().unwrap() = Some(completion);
+                Some(77)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let base = index.read().unwrap().watermark();
+        let old_snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        assert!(base > Revision(0));
+        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        let pending = Arc::new(Pending {
+            root: root.clone(),
+            completion: Mutex::new(None),
+        });
+        let api = Api::new(index, pending.clone()).unwrap();
+        let listener = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let server = tokio::spawn(listener.serve(std::future::pending()));
+        let mut feed = LocalScanFeed::start_remote_refresh(client, root.clone()).unwrap();
+        assert!(
+            !feed
+                .view
+                .borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path.ends_with("old"))
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pending.completion.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        api.preview(Preview::Snapshot {
+            generation: 76,
+            base,
+            root: root.clone(),
+            snapshot: old_snapshot,
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !feed
+                .view
+                .borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path.ends_with("old"))
+        );
+        let fresh = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        api.preview(Preview::Snapshot {
+            generation: 77,
+            base,
+            root: root.clone(),
+            snapshot: fresh,
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("fresh"))
+                }) {
+                    assert!(
+                        !state
+                            .snapshot
+                            .unwrap()
+                            .entries()
+                            .any(|entry| entry.path.ends_with("old"))
+                    );
+                    break;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        pending
+            .completion
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Err("test failure".into()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if !state.active {
+                    assert!(state.problem.unwrap().contains("test failure"));
+                    assert!(
+                        !state
+                            .snapshot
+                            .unwrap()
+                            .entries()
+                            .any(|entry| entry.path.ends_with("fresh"))
+                    );
+                    break;
+                }
+                if feed.view.changed().await.is_err() {
+                    continue;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(feed);
+        server.abort();
+    }
+
+    #[test]
+    fn local_refresh_never_displays_old_committed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        drop(index);
+        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        let feed =
+            LocalScanFeed::start_local_refresh(root.clone(), database.clone(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(snapshot) = &state.snapshot {
+                assert!(!snapshot.entries().any(|entry| entry.path.ends_with("old")));
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                assert!(
+                    state
+                        .snapshot
+                        .unwrap()
+                        .entries()
+                        .any(|entry| entry.path.ends_with("fresh"))
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "local refresh did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let committed = crate::index::Index::read_existing(&database)
+            .unwrap()
+            .snapshot(&root)
+            .unwrap()
+            .unwrap();
+        assert!(
+            committed
+                .entries()
+                .any(|entry| entry.path.ends_with("fresh"))
+        );
+        std::fs::write(root.join("later"), b"later").unwrap();
+        let (_lease, canonical) =
+            crate::api::WriterLease::acquire_for_index(dir.path(), &database).unwrap();
+        let index = crate::index::Index::open(canonical).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("later"))
+            }) {
+                assert!(state.following);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "local refresh did not follow the later commit"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn local_refresh_reports_writer_contention_without_old_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let (_lease, _) =
+            crate::api::WriterLease::acquire_for_index(dir.path(), &database).unwrap();
+        let feed = LocalScanFeed::start_local_refresh(root, database, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = feed.view.borrow().clone();
+            if !state.active {
+                assert!(state.problem.unwrap().contains("another zdirstat writer"));
+                assert_eq!(state.snapshot.unwrap().entries().len(), 1);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "writer contention was not reported"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

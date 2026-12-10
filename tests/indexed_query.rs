@@ -964,3 +964,15 @@ fn conventional_scope_and_locate_resolve_verbatim_index_paths() {
         1
     );
 }
+
+#[test]
+fn explicit_indexed_query_uses_the_selected_local_database() {
+    let fixture = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["--indexed", "--view", "list", "--index-file"])
+        .arg(&fixture.db)
+        .env("ZDIRSTAT_ENDPOINT", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

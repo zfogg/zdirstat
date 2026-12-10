@@ -16,7 +16,7 @@ use std::{
 use super::{Api, Progress, ReconcileCompletion, Refresh, RefreshPhase, RefreshReply};
 use crate::{
     daemon::QUEUE_WAIT,
-    index::{self, Index, IndexWriter, Submission},
+    index::{self, Index, RevisionIndexWriter, Submission},
     operation_metrics::{Count, InFlight},
     scan::ScanEvent,
     telemetry::{self, Context, KeyValue, Outcome},
@@ -121,7 +121,7 @@ pub struct ForegroundWorker {
 impl ForegroundWorker {
     pub fn run(self, index: Index, api: Api) {
         let one = NonZeroUsize::MIN;
-        let mut writer = IndexWriter::new(index.clone(), one, one);
+        let mut writer = RevisionIndexWriter::new(index.clone(), one, one);
         while !self.runtime.stop.load(Ordering::Relaxed) {
             let Request {
                 root,
@@ -170,7 +170,7 @@ impl ForegroundWorker {
     fn refresh(
         &self,
         index: &Index,
-        writer: &mut IndexWriter,
+        writer: &mut RevisionIndexWriter,
         api: &Api,
         root: &Path,
         path: Option<&Path>,
@@ -204,7 +204,7 @@ impl ForegroundWorker {
     fn scan(
         &self,
         index: &Index,
-        writer: &mut IndexWriter,
+        writer: &mut RevisionIndexWriter,
         api: &Api,
         progress: &mut Progress,
         path: Option<&Path>,
@@ -258,14 +258,15 @@ impl ForegroundWorker {
         // after the durable write without a second full collection window.
         while let Some(deadline) = writer.next_deadline() {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let result = writer.drive(Instant::now, |commits| api.publish(commits));
+            let result = writer.drive(Instant::now, |commits| api.publish_revisions(commits));
             if let Some(rejected) = result.rejected.into_iter().next() {
                 return Err(rejected.error);
             }
             if let Some(Err(error)) = result.stages.commit {
                 // The pipeline retains this failed batch. Drop just this writer
                 // to abandon it and let the next refresh reconcile from the DB.
-                *writer = IndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
+                *writer =
+                    RevisionIndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
                 return Err(error);
             }
             if let Some(Err(error)) = result.stages.publish {
