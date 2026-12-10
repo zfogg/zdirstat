@@ -700,6 +700,14 @@ fn drain_writer(writer: &mut IndexWriter, publish: &impl Fn(&[Commit]) -> RunRes
     Ok(())
 }
 
+fn reconcile_ready(state: &RootState, now: Instant) -> bool {
+    !state.active && (state.queued_reconcile.is_some() || state.reconcile_at <= now)
+}
+
+fn reconcile_class(requested: bool) -> &'static str {
+    if requested { "requested" } else { "reconcile" }
+}
+
 fn sample_state(shared: &Shared, now: Instant) {
     if !telemetry::enabled() {
         return;
@@ -715,7 +723,7 @@ fn sample_state(shared: &Shared, now: Instant) {
         .sum();
     let reconciliation = states
         .values()
-        .filter(|state| !state.active && state.reconcile_at <= now)
+        .filter(|state| reconcile_ready(state, now))
         .count() as u64;
     QUEUE_DEPTH.record(pending, &[KeyValue::new("queue.kind", "pending")]);
     QUEUE_DEPTH.record(retry, &[KeyValue::new("queue.kind", "retry")]);
@@ -852,6 +860,7 @@ fn take_job(
         ScanClass::Reconcile => {
             let mut path = root.clone();
             let mut ready_at = state.reconcile_at;
+            let kind = reconcile_class(state.queued_reconcile.is_some());
             if let Some(request) = state.queued_reconcile.take() {
                 state.active_reconcile = Some(request.completion);
                 state.request_parent = request.parent;
@@ -867,11 +876,6 @@ fn take_job(
                 }
             }
             state.pending.retain(|pending| !pending.starts_with(&path));
-            let kind = if state.active_reconcile.is_some() {
-                "requested"
-            } else {
-                "reconcile"
-            };
             (path, ready_at, kind)
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
@@ -1151,6 +1155,170 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_reconciliation_exports_queue_depth_and_requested_class() {
+        use opentelemetry_proto::tonic::{
+            collector::metrics::v1::ExportMetricsServiceRequest,
+            common::v1::any_value::Value,
+            metrics::v1::{metric, number_data_point},
+        };
+        use prost::Message;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        const CHILD: &str = "ZDIRSTAT_TEST_RECONCILE_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = telemetry::initialize(
+                telemetry::Mode::Daemon,
+                &crate::util::env::Environment::capture(),
+            );
+            assert!(runtime.is_some());
+            let fixture = tempfile::tempdir().unwrap();
+            let handle = RefreshHandle::new(vec![fixture.path().canonicalize().unwrap()]).unwrap();
+            let root = handle.roots().remove(0);
+            let now = Instant::now();
+            handle
+                .0
+                .roots
+                .lock()
+                .unwrap()
+                .get_mut(&root)
+                .unwrap()
+                .reconcile_at = now + Duration::from_secs(3600);
+            let (completion, _receiver) = tokio::sync::oneshot::channel();
+            assert!(handle.reconcile_after_mutation(&root, completion));
+            sample_state(&handle.0, now);
+            assert!(take_job(&handle.0, None, now, ScanClass::Reconcile).is_some());
+            telemetry::shutdown(runtime);
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for OTLP export"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("OTLP collector accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/metrics "));
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(
+                    reader.read_line(&mut line).unwrap(),
+                    0,
+                    "incomplete OTLP headers"
+                );
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            ExportMetricsServiceRequest::decode(&body[..]).unwrap()
+        });
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("OTEL_")
+            {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .args([
+                "--exact",
+                "daemon::tests::explicit_reconciliation_exports_queue_depth_and_requested_class",
+            ])
+            .env(CHILD, "1")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{address}"))
+            .env("OTEL_TRACES_EXPORTER", "none")
+            .env("OTEL_LOGS_EXPORTER", "none")
+            .env("NO_PROXY", "*")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metrics = worker
+            .join()
+            .unwrap()
+            .resource_metrics
+            .into_iter()
+            .flat_map(|batch| batch.scope_metrics)
+            .flat_map(|scope| scope.metrics)
+            .collect::<Vec<_>>();
+        let has_attribute = |attributes: &[opentelemetry_proto::tonic::common::v1::KeyValue],
+                             name: &str,
+                             expected: &str| {
+            attributes.iter().any(|item| item.key == name
+                && matches!(item.value.as_ref().and_then(|value| value.value.as_ref()), Some(Value::StringValue(value)) if value == expected))
+        };
+        assert!(metrics.iter().any(|metric| metric.name == "zdirstat.daemon.queue.depth"
+            && matches!(&metric.data, Some(metric::Data::Gauge(gauge)) if gauge.data_points.iter().any(|point|
+                has_attribute(&point.attributes, "queue.kind", "reconcile")
+                    && point.value == Some(number_data_point::Value::AsInt(1))))));
+        assert!(metrics.iter().any(|metric| metric.name == "zdirstat.daemon.jobs"
+            && matches!(&metric.data, Some(metric::Data::Sum(sum)) if sum.data_points.iter().any(|point|
+                has_attribute(&point.attributes, "refresh.runtime", "daemon")
+                    && has_attribute(&point.attributes, "refresh.class", "requested")
+                    && point.value == Some(number_data_point::Value::AsInt(1))))));
+    }
+
+    #[test]
+    fn explicit_reconciliation_is_counted_before_the_periodic_deadline() {
+        let fixture = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![fixture.path().canonicalize().unwrap()]).unwrap();
+        let root = handle.roots().remove(0);
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.reconcile_at = now + Duration::from_secs(3600);
+            assert!(!reconcile_ready(state, now));
+        }
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.reconcile_after_mutation(&root, completion));
+        let states = handle.0.roots.lock().unwrap();
+        assert!(reconcile_ready(states.get(&root).unwrap(), now));
+    }
+
+    #[test]
+    fn requested_reconciliation_has_its_own_metric_class() {
+        assert_eq!(reconcile_class(true), "requested");
+        assert_eq!(reconcile_class(false), "reconcile");
+    }
 
     #[test]
     fn restart_preserves_offline_volume_then_reconciles_the_returning_volume() {
