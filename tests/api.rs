@@ -369,6 +369,69 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
     server.abort();
 }
 
+#[test]
+fn server_without_index_does_not_create_missing_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let database = fixture.path().join("missing.sqlite3");
+    let output = binary(fixture.path())
+        .args(["server", "--port", "0", "--index-file"])
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open existing index"));
+    assert!(!database.exists());
+}
+
+#[tokio::test]
+async fn server_without_index_reads_existing_database_and_follows_external_commits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("initial"), b"one").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let initial = client.snapshot(&root).await.unwrap();
+    assert!(initial.snapshot.is_some());
+    let mut stream = client.subscribe(initial.watermark).await.unwrap();
+    assert!(matches!(
+        stream.recv().await.unwrap(),
+        StreamEvent::Ready { .. }
+    ));
+    let (_lease, _) = zdirstat::api::WriterLease::acquire_for_index(
+        &fixture.path().join("other-state"),
+        &database,
+    )
+    .unwrap();
+    fs::write(root.join("new"), b"two").unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let committed = index.commit(&[update]).unwrap().unwrap();
+    let delivered = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv().await.unwrap() {
+                break commit;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(delivered.revision, committed.revision);
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Busy);
+}
+
 #[tokio::test]
 async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     let fixture = tempfile::tempdir().unwrap();
@@ -382,6 +445,7 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
         binary(fixture.path())
             .args([
                 "server",
+                "--index",
                 "--scan-method",
                 "walk",
                 "--port",
@@ -502,7 +566,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let state = dir.join("database");
     let start = |command: &mut Command| {
         command
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(&state)
             .arg("--root")
             .arg(&root);
@@ -690,7 +754,7 @@ async fn deferred_stream_acknowledges_only_the_applied_revision() {
     let root = fs::canonicalize(root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
@@ -747,7 +811,7 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
     let root = fs::canonicalize(&root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(fixture.path().join("index"))
             .arg("--root")
             .arg(&root),
@@ -1180,7 +1244,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
 
     let tls = |command: &mut Command, state: &str| {
         command
-            .arg("server")
+            .args(["server", "--index"])
             .arg("--data-dir")
             .arg(dir.join(state))
             .arg("--root")
@@ -1263,6 +1327,7 @@ async fn encrypted_tls_startup_authentication_and_trust_use_the_real_binary() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--port",
             &address.port().unwrap().to_string(),
             "--data-dir",
@@ -1295,6 +1360,7 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     let failed = binary(dir)
         .args([
             "server",
+            "--index",
             "--address",
             "127.0.0.1",
             "--port",
@@ -1314,7 +1380,15 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
     if let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
         let port = occupied.local_addr().unwrap().port().to_string();
         let failed = binary(dir)
-            .args(["server", "--address6", "::1", "--port", &port, "--data-dir"])
+            .args([
+                "server",
+                "--index",
+                "--address6",
+                "::1",
+                "--port",
+                &port,
+                "--data-dir",
+            ])
             .arg(dir.join("occupied6"))
             .output()
             .unwrap();
@@ -1343,7 +1417,11 @@ fn explicit_bind_failures_and_argument_errors_are_actionable() {
             "--does-not-exist",
         ],
     ] {
-        let failed = binary(dir).arg("server").args(command).output().unwrap();
+        let failed = binary(dir)
+            .args(["server", "--index"])
+            .args(command)
+            .output()
+            .unwrap();
         assert!(!failed.status.success());
         assert!(!String::from_utf8_lossy(&failed.stderr).contains("sensitive-value"));
         assert!(failed.stdout.is_empty());
@@ -3190,7 +3268,7 @@ async fn foreground_server_uses_its_selected_index_file() {
     let database = temp.path().join("index").join("chosen.sqlite3");
     let (_server, endpoint) = Server::start(
         binary(temp.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(&data_dir)
             .arg("--index-file")
             .arg(&database)
@@ -3215,7 +3293,7 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
     let root = fs::canonicalize(root).unwrap();
     let (_server, endpoint) = Server::start(
         binary(temp.path())
-            .args(["server", "--port", "0", "--data-dir"])
+            .args(["server", "--index", "--port", "0", "--data-dir"])
             .arg(temp.path().join("state"))
             .arg("--root")
             .arg(&root),

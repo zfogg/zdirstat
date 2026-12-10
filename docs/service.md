@@ -46,7 +46,7 @@ The service identity must be able to create and write the selected index file an
 
 `ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
 also be overridden with `zdirstat daemon --scan-method walk|mft` or
-`zdirstat server --scan-method walk|mft`. The foreground server starts
+`zdirstat server --index --scan-method walk|mft`. The foreground indexer starts
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 

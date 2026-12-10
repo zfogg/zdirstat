@@ -343,6 +343,15 @@ impl Index {
         storage::open(database.as_ref())
     }
 
+    /// Open an existing index for readers without creating or migrating it.
+    pub fn open_existing(database: impl AsRef<Path>) -> Result<Self, Error> {
+        let database = database.as_ref();
+        drop(storage::read(database)?);
+        Ok(Self {
+            database: database.to_owned(),
+        })
+    }
+
     /// Open a committed reader without creating, migrating or writing the index.
     pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
         storage::read(database.as_ref())

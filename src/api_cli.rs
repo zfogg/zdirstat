@@ -72,6 +72,10 @@ pub(super) fn command() -> Command {
             path_arg("data-dir").help("Directory containing service state and the writer lock"),
             path_arg("index-file")
                 .help("Use this index database instead of DATA-DIR/index.sqlite3"),
+            Arg::new("index")
+                .long("index")
+                .action(ArgAction::SetTrue)
+                .help("Run the indexer with the server"),
             path_arg("root").action(ArgAction::Append).help(
                 "Directory clients may refresh (repeatable, defaults to the working directory)",
             ),
@@ -186,59 +190,125 @@ pub(super) fn server(
         .map(|path| crate::local_input::expand_home(path))
         .transpose()?
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let (_lease, database) = WriterLease::acquire_for_index(&data_dir, &database)?;
-    let index = Index::open(&database)?;
-    let refresh = RefreshHandle::new_on_demand(roots.clone())?;
-    let api = Api::new(
-        index.clone(),
-        Arc::new(crate::daemon_cli::ManagedRefresh(refresh.clone())),
-    )?;
-    let settings = WatchSettings {
-        roots,
-        ntfs_mft: matches
-            .get_one::<String>("scan-method")
-            .is_some_and(|v| v == "mft"),
-        state_directory: Some(dunce::canonicalize(&data_dir)?),
-        ..WatchSettings::default()
+    let runs_indexer = matches.get_flag("index");
+    let (lease, database) = if runs_indexer {
+        let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
+        (Some(lease), path)
+    } else {
+        (None, database)
     };
+    let index = if runs_indexer {
+        Index::open(&database)?
+    } else {
+        Index::open_existing(&database).map_err(|error| {
+            format!("cannot open existing index {database:?}: {error}. Start an indexer or pass --index.")
+        })?
+    };
+    let start_revision = index.read()?.watermark();
+    let refresh = runs_indexer
+        .then(|| RefreshHandle::new_on_demand(roots.clone()))
+        .transpose()?;
+    let refresh_api: Arc<dyn api::Refresh> = match &refresh {
+        Some(handle) => Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
+        None => Arc::new(ReadOnlyRefresh(index.clone())),
+    };
+    let api = Api::new(index.clone(), refresh_api)?;
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
         let commit_api = api.clone();
         let progress_api = api.clone();
         let preview_api = api.clone();
-        let worker = WatchRuntime::start_with_preview(
-            index,
-            settings,
-            refresh,
-            move |commits| Ok(commit_api.publish(commits)?),
-            move |progress| {
-                let phase = if progress.committing {
-                    RefreshPhase::Committing
-                } else if progress.active {
-                    RefreshPhase::Scanning
-                } else if progress.error.is_some() {
-                    RefreshPhase::Failed
-                } else {
-                    RefreshPhase::Complete
-                };
-                progress_api.progress(api::Progress {
-                    root: progress.root,
-                    phase,
-                    observed: progress.observed,
-                    issues: progress.issues,
-                    message: progress.error,
-                });
-            },
-            move |preview| preview_api.preview(preview),
-        )?;
+        let worker = if let Some(refresh) = refresh {
+            let settings = WatchSettings {
+                roots,
+                ntfs_mft: matches
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft"),
+                state_directory: Some(dunce::canonicalize(&data_dir)?),
+                index_file: Some(database.clone()),
+                ..WatchSettings::default()
+            };
+            Some(WatchRuntime::start_with_preview(
+                index.clone(),
+                settings,
+                refresh,
+                move |commits| Ok(commit_api.publish(commits)?),
+                move |progress| {
+                    let phase = if progress.committing {
+                        RefreshPhase::Committing
+                    } else if progress.active {
+                        RefreshPhase::Scanning
+                    } else if progress.error.is_some() {
+                        RefreshPhase::Failed
+                    } else {
+                        RefreshPhase::Complete
+                    };
+                    progress_api.progress(api::Progress {
+                        root: progress.root,
+                        phase,
+                        observed: progress.observed,
+                        issues: progress.issues,
+                        message: progress.error,
+                    });
+                },
+                move |preview| preview_api.preview(preview),
+            )?)
+        } else {
+            None
+        };
+        let publisher = if runs_indexer {
+            None
+        } else {
+            let api = api.clone();
+            Some(tokio::spawn(async move {
+                let mut cursor = start_revision;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let commits = match index.read().and_then(|read| read.commits_after(cursor, 64))
+                    {
+                        Ok(commits) => commits,
+                        Err(error) => {
+                            eprintln!("zdirstat index follow: {error}");
+                            continue;
+                        }
+                    };
+                    if !commits.is_empty() {
+                        if let Err(error) = api.publish(&commits) {
+                            eprintln!("zdirstat index follow: {error}");
+                            break;
+                        }
+                        cursor = commits.last().expect("nonempty commits").revision;
+                    }
+                }
+            }))
+        };
         for address in bound.addresses() {
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
+        if let Some(publisher) = publisher {
+            publisher.abort();
+        }
         drop(worker);
+        drop(lease);
         Ok(result?)
     })
+}
+
+struct ReadOnlyRefresh(Index);
+
+impl api::Refresh for ReadOnlyRefresh {
+    fn roots(&self) -> Vec<PathBuf> {
+        self.0
+            .read()
+            .and_then(|read| read.roots())
+            .unwrap_or_default()
+    }
+
+    fn request(&self, _root: &Path) -> RefreshReply {
+        RefreshReply::Busy
+    }
 }
 
 fn default_data_dir() -> Result<PathBuf, FrameError> {
