@@ -420,25 +420,35 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_open_directory_recovers_to_verified_parent_without_input() {
-        removed_open_directory(false, false, false).await;
+        removed_open_directory(false, false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_promoted_root_recovers_to_verified_parent_without_input() {
-        removed_open_directory(true, false, false).await;
+        removed_open_directory(true, false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replaced_open_directory_recovers_to_verified_parent_without_input() {
-        removed_open_directory(false, true, false).await;
+        removed_open_directory(false, true, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn second_revision_during_ancestor_fetch_does_not_restore_stale_state() {
-        removed_open_directory(false, false, true).await;
+        removed_open_directory(false, false, true, false).await;
     }
 
-    async fn removed_open_directory(promote: bool, replace: bool, second: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_recovery_target_during_fetch_never_rebinds_marks() {
+        removed_open_directory(false, false, true, true).await;
+    }
+
+    async fn removed_open_directory(
+        promote: bool,
+        replace: bool,
+        second: bool,
+        replace_target: bool,
+    ) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
         struct Fresh(PathBuf);
@@ -587,6 +597,7 @@ mod paged_host_races {
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let change = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[change]).unwrap();
+        let expected_scale = std::cell::Cell::new(None);
         if second {
             assert_eq!(
                 fetch_seen
@@ -603,11 +614,37 @@ mod paged_host_races {
                     false
                 }
             });
+            let old_scale = std::cell::Cell::new(None);
+            wait(&|state| {
+                if state.page_loading {
+                    old_scale.set(state.viewport_scale_bits);
+                    true
+                } else {
+                    false
+                }
+            });
+            events
+                .send(key(KeyCode::Char('+'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                if state.page_loading && state.viewport_scale_bits != old_scale.get() {
+                    expected_scale.set(state.viewport_scale_bits);
+                    true
+                } else {
+                    false
+                }
+            });
             events
                 .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
                 .unwrap();
             wait(&|state| state.processed_inputs > inputs_before.get());
-            fs::write(branch.join("second"), b"new revision").unwrap();
+            if replace_target {
+                fs::rename(&branch, root.join("old-branch")).unwrap();
+                fs::create_dir_all(&child).unwrap();
+                fs::write(&marked, b"new target").unwrap();
+            } else {
+                fs::write(branch.join("second"), b"new revision").unwrap();
+            }
             let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
             api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
                 .unwrap();
@@ -623,10 +660,16 @@ mod paged_host_races {
                     "stale recovery page installed"
                 );
             }
-            state.directory.as_ref() == Some(if promote { &root } else { &branch })
+            state.directory.as_ref()
+                == Some(if promote || replace_target {
+                    &root
+                } else {
+                    &branch
+                })
                 && state.revision == Some(Revision(if second { 3 } else { 2 }))
                 && state.marks == 1
                 && state.quarantined == 1
+                && (!second || replace_target || state.viewport_scale_bits == expected_scale.get())
         });
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
@@ -638,7 +681,7 @@ mod paged_host_races {
                 .is_some_and(|text| text.contains("unresolved history"))
                 && !state.capture_open
         });
-        if !promote {
+        if !promote && !replace_target {
             events
                 .send(key(KeyCode::Backspace, KeyModifiers::NONE))
                 .unwrap();
@@ -651,6 +694,9 @@ mod paged_host_races {
         }
         if replace {
             assert_eq!(fs::read(&marked).unwrap(), b"replacement");
+        }
+        if replace_target {
+            assert_eq!(fs::read(&marked).unwrap(), b"new target");
         }
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
