@@ -1532,7 +1532,12 @@ mod paged_host_races {
         if time::timeout(Duration::from_secs(10), async {
             loop {
                 let view = feed_view.borrow_and_update().clone();
-                if view.connected && view.interest_ready.is_some() {
+                let current_token = workspace.paged.as_ref().unwrap().interest_token();
+                if view.connected
+                    && view.observed == Some(Revision(1))
+                    && current_token.is_some()
+                    && view.interest_ready == current_token
+                {
                     break;
                 }
                 feed_view.changed().await.unwrap();
@@ -1543,10 +1548,12 @@ mod paged_host_races {
         {
             let view = feed_view.borrow().clone();
             panic!(
-                "initial interest not ready: phase={}, observed={:?}, connected={}, problem={:?}",
+                "initial interest not ready: phase={}, observed={:?}, connected={}, ready={:?}, current={:?}, problem={:?}",
                 gate.test_phase(),
                 view.observed,
                 view.connected,
+                view.interest_ready,
+                workspace.paged.as_ref().unwrap().interest_token(),
                 view.problem
             );
         }
