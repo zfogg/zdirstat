@@ -418,6 +418,250 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_open_directory_recovers_to_verified_parent_without_input() {
+        removed_open_directory(false, false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_promoted_root_recovers_to_verified_parent_without_input() {
+        removed_open_directory(true, false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_open_directory_recovers_to_verified_parent_without_input() {
+        removed_open_directory(false, true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_revision_during_ancestor_fetch_does_not_restore_stale_state() {
+        removed_open_directory(false, false, true).await;
+    }
+
+    async fn removed_open_directory(promote: bool, replace: bool, second: bool) {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::Index;
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch/child")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let child = branch.join("child");
+        let marked = child.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let branch_id = client
+            .directory(&request)
+            .await
+            .unwrap()
+            .children
+            .into_iter()
+            .find(|entry| entry.entry.path == branch)
+            .unwrap()
+            .entry
+            .id;
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let fetch_gate = Arc::clone(&feed.proof_gate);
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("event loop observation");
+                if predicate(&state) {
+                    break;
+                }
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&branch));
+        events
+            .send(key(
+                KeyCode::Enter,
+                if promote {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                },
+            ))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&branch));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&child));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&child));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        let (fetch_entered, fetch_seen) = std::sync::mpsc::channel();
+        let (fetch_release, fetch_released) = tokio::sync::oneshot::channel();
+        if second {
+            fetch_gate.pause_fetch_for_test(branch_id, fetch_entered, fetch_released);
+        }
+        if replace {
+            // Rename first so the replacement cannot reuse the original inode.
+            fs::rename(&child, branch.join("old-child")).unwrap();
+            fs::create_dir(&child).unwrap();
+            fs::write(&marked, b"replacement").unwrap();
+        } else {
+            fs::remove_dir_all(if promote { &branch } else { &child }).unwrap();
+        }
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let change = db.commit(&[scan]).unwrap().unwrap();
+        api.publish(&[change]).unwrap();
+        if second {
+            assert_eq!(
+                fetch_seen
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("recovery fetch completed"),
+                Revision(2)
+            );
+            let inputs_before = std::cell::Cell::new(0);
+            wait(&|state| {
+                if state.page_loading && state.quarantined == 1 {
+                    inputs_before.set(state.processed_inputs);
+                    true
+                } else {
+                    false
+                }
+            });
+            events
+                .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.processed_inputs > inputs_before.get());
+            fs::write(branch.join("second"), b"new revision").unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+                .unwrap();
+            wait(&|state| state.observed == Some(Revision(3)) && state.page_loading);
+            fetch_release.send(()).unwrap();
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        }
+        wait(&|state| {
+            if second {
+                assert_ne!(
+                    state.revision,
+                    Some(Revision(2)),
+                    "stale recovery page installed"
+                );
+            }
+            state.directory.as_ref() == Some(if promote { &root } else { &branch })
+                && state.revision == Some(Revision(if second { 3 } else { 2 }))
+                && state.marks == 1
+                && state.quarantined == 1
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|text| text.contains("unresolved history"))
+                && !state.capture_open
+        });
+        if !promote {
+            events
+                .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.directory.as_ref() == Some(&root)
+                    && state.revision == Some(Revision(if second { 3 } else { 2 }))
+                    && state.marks == 1
+                    && state.quarantined == 1
+            });
+        }
+        if replace {
+            assert_eq!(fs::read(&marked).unwrap(), b"replacement");
+        }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
     #[test]
     fn untrusted_tree_cursor_cannot_authorize_global_actions() {
         use crate::tui::{

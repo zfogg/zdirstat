@@ -813,6 +813,87 @@ impl MapState {
         self.views.entry(self.root).or_default();
     }
 
+    /// Move to a previously displayed ancestor after its identity was proven by
+    /// ordered index replay. Never remap an evicted or invalidated identity by path.
+    pub(super) fn recover_ancestor(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        target: &Entry,
+        invalidated: &std::collections::HashSet<EntryId>,
+    ) -> bool {
+        let same = |old: &Entry, new: &Entry| {
+            old.id == new.id
+                && old.path == new.path
+                && old.kind == new.kind
+                && old.object.is_some()
+                && old.object == new.object
+                && old
+                    .created_at
+                    .zip(new.created_at)
+                    .is_none_or(|(a, b)| a == b)
+                && !old.stale
+                && !new.stale
+                && !invalidated.contains(&old.id)
+        };
+        if target.kind != EntryKind::Directory
+            || !std::iter::successors(Some(self.root), |id| before.entry(*id)?.parent)
+                .any(|id| id == target.id)
+            || !before
+                .entry(target.id)
+                .is_some_and(|entry| same(target, entry))
+            || !after
+                .entry(target.id)
+                .is_some_and(|entry| same(target, entry))
+            || !same(before.root(), after.root())
+        {
+            return false;
+        }
+        let viewport = self.viewport();
+        let old_selected = self.selection();
+        self.promotions.retain(|promotion| {
+            before
+                .entry(promotion.root)
+                .zip(after.entry(promotion.root))
+                .is_some_and(|(old, new)| same(old, new) && target.path.starts_with(&new.path))
+                && before
+                    .entry(promotion.previous_view)
+                    .zip(after.entry(promotion.previous_view))
+                    .is_some_and(|(old, new)| same(old, new))
+        });
+        self.views.retain(|id, _| {
+            before
+                .entry(*id)
+                .zip(after.entry(*id))
+                .is_some_and(|(old, new)| same(old, new))
+        });
+        self.scan_root = after.root().id;
+        self.root = target.id;
+        self.group = None;
+        self.group_view = DirectoryView::default();
+        self.previous.clear();
+        self.next.clear();
+        let selected = match old_selected {
+            Some(TileId::Entry(id)) => before
+                .entry(id)
+                .zip(after.entry(id))
+                .filter(|(old, new)| same(old, new) && new.parent == Some(target.id))
+                .map(|(_, entry)| entry.id),
+            _ => None,
+        }
+        .or_else(|| {
+            after
+                .children(target.id)
+                .filter(|entry| !invalidated.contains(&entry.id))
+                .min_by_key(|entry| &entry.path)
+                .map(|entry| entry.id)
+        });
+        let view = self.views.entry(target.id).or_default();
+        view.viewport = viewport;
+        view.selected = selected.map(TileId::Entry);
+        true
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.current().selected = None;
     }
@@ -1300,6 +1381,53 @@ mod paged_history_tests {
                 .validate(&page([before]))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn ancestor_recovery_preserves_verified_unrelated_indexed_history() {
+        use crate::tui::paged_projection::IdentityChange;
+        let a = entry(2, Some(1), "root/a", EntryKind::Directory);
+        let b = entry(3, Some(2), "root/a/b", EntryKind::Directory);
+        let old = page([a.clone(), b.clone()]);
+        let new = page([a.clone()]);
+        let mut state = MapState::new(&old);
+        let mut history = PagedHistory::default();
+        state.select(TileId::Entry(a.id));
+        history
+            .install(&mut state, &old, &old, a.id, Revision(7), Revision(7))
+            .unwrap();
+        state.select(TileId::Entry(b.id));
+        history
+            .install(&mut state, &old, &old, b.id, Revision(7), Revision(7))
+            .unwrap();
+        let invalidated = std::collections::HashSet::from([b.id]);
+        assert!(state.recover_ancestor(&old, &new, &a, &invalidated));
+        let change = IdentityChange {
+            id: b.id,
+            disappeared: true,
+            replaced: false,
+            moved: false,
+            unresolved: false,
+        };
+        let evidence: Vec<_> = new.entries().cloned().collect();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &evidence, &[change]),
+            1
+        );
+        let target = history.target(HistoryDirection::Back, Revision(8)).unwrap();
+        assert_eq!(target.directory, new.root().id);
+        history
+            .restore(
+                &mut state,
+                &new,
+                &new,
+                HistoryDirection::Back,
+                &target,
+                Revision(8),
+            )
+            .unwrap();
+        assert_eq!(state.root(), new.root().id);
+        assert_eq!(state.selection(), Some(TileId::Entry(a.id)));
     }
 
     #[test]

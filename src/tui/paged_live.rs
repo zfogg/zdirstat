@@ -1567,7 +1567,7 @@ pub(super) async fn follow(
     fence: InterestFence,
     stages: StageSender,
     updates: watch::Sender<PagedView>,
-    proof_gate: &super::paged_proof::PagedProofGate,
+    proof_gate: &Arc<super::paged_proof::PagedProofGate>,
     canonical: Option<PathBuf>,
     interval: Duration,
 ) {
@@ -1609,13 +1609,13 @@ pub(super) async fn follow(
                 }
                 result = async {
                     time::sleep_until(next_load).await;
-                    match fetch(&client, request.clone()).await {
+                    match fetch_for_feed(&client, request.clone(), proof_gate).await {
                         Err(error) if request.directory.is_none()
                             && error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "invalid_request"))
                             && canonical.as_ref().is_some_and(|path| path != &request.root) => {
                                 let mut fallback = request.clone();
                                 fallback.root = canonical.clone().unwrap();
-                                fetch(&client, fallback).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
+                                fetch_for_feed(&client, fallback, proof_gate).await.map(|frame| (frame, Some((request.root, canonical.clone().unwrap()))))
                             }
                         result => result.map(|frame| (frame, None)),
                     }
@@ -1855,7 +1855,8 @@ pub(super) async fn follow(
                     request.watermark = None;
                     let client = client.clone();
                     let context = telemetry::Context::current();
-                    loading = Some(tokio::spawn(async move { fetch(&client, request).with_context(context).await }));
+                    let fetch_gate = Arc::clone(proof_gate);
+                    loading = Some(tokio::spawn(async move { fetch_for_feed(&client, request, &fetch_gate).with_context(context).await }));
                     continue;
                 }
                 result = async {
@@ -2145,6 +2146,19 @@ pub(super) async fn follow(
         }
         retained = Some((reducer, observed, refresh_root, baseline_request));
     }
+}
+
+async fn fetch_for_feed(
+    client: &Client,
+    request: DirectoryRequest,
+    _gate: &super::paged_proof::PagedProofGate,
+) -> Result<PagedSnapshot, FrameError> {
+    let result = fetch(client, request).await;
+    #[cfg(test)]
+    if let Ok(frame) = &result {
+        _gate.wait_fetch_for_test(frame).await;
+    }
+    result
 }
 
 pub(super) async fn fetch(

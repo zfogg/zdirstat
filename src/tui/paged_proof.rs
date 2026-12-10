@@ -26,6 +26,15 @@ pub(super) struct PagedProofGate {
     publications: (Mutex<bool>, std::sync::Condvar),
     #[cfg(test)]
     phase: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    fetch_pause: Mutex<Option<TestFetchPause>>,
+}
+
+#[cfg(test)]
+struct TestFetchPause {
+    directory: crate::snapshot::EntryId,
+    entered: std::sync::mpsc::Sender<crate::index::Revision>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 impl Default for PagedProofGate {
     fn default() -> Self {
@@ -39,6 +48,8 @@ impl Default for PagedProofGate {
             publications: (Mutex::new(false), std::sync::Condvar::new()),
             #[cfg(test)]
             phase: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fetch_pause: Mutex::new(None),
         }
     }
 }
@@ -55,6 +66,39 @@ impl DisplayGuard<'_> {
 impl PagedProofGate {
     pub fn display_guard(&self) -> DisplayGuard<'_> {
         DisplayGuard(self.state.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_fetch_for_test(
+        &self,
+        directory: crate::snapshot::EntryId,
+        entered: std::sync::mpsc::Sender<crate::index::Revision>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.fetch_pause.lock().unwrap() = Some(TestFetchPause {
+            directory,
+            entered,
+            release,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_fetch_for_test(&self, frame: &super::paged_live::PagedSnapshot) {
+        let pause = {
+            let mut slot = self.fetch_pause.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|pause| frame.request.directory == Some(pause.directory))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(frame.page.watermark);
+            let _ = pause.release.await;
+        }
     }
 
     #[cfg(test)]
