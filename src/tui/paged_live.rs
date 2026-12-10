@@ -1179,10 +1179,6 @@ pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
     pub(super) proof_gate: Arc<super::paged_proof::PagedProofGate>,
     request: watch::Sender<DirectoryRequest>,
-    #[allow(
-        dead_code,
-        reason = "Host integration of fresh root baselines is pending"
-    )]
     fresh_root_generation: Arc<AtomicU64>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
@@ -1400,10 +1396,6 @@ impl PagedFeed {
 
     /// Request a new root baseline after the host has quarantined every old
     /// identity. Only a frame carrying the returned generation is eligible.
-    #[allow(
-        dead_code,
-        reason = "Host integration of fresh root baselines is pending"
-    )]
     pub fn fresh_root_after_quarantine(&self) -> Option<(DirectoryRequest, u64)> {
         let old = self
             .fresh_root_generation

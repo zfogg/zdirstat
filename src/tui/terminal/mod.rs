@@ -156,6 +156,7 @@ struct Workspace {
     multi_ui_pause: Option<TestUiPause>,
     interest_blocked: bool,
     degraded_source: Option<PathBuf>,
+    degraded_generation: Option<u64>,
     flags_changed: bool,
     file_message: Option<String>,
     edit_refresh: Option<Job<EditRefresh>>,
@@ -2333,9 +2334,24 @@ fn begin_untrusted_reset<R: FrameSource>(
         }
         live_state.snapshot = None;
         live_state.revision = None;
-        workspace.pending_page = workspace.paged.as_ref().map(PagedFeed::reset_to_root);
-        workspace.page_loading = workspace.pending_page.is_some();
-        workspace.file_message = Some("Index history unavailable; reloading the root".into());
+        workspace.degraded_generation = None;
+        workspace.pending_page = if workspace.degraded_source.is_some() {
+            workspace.paged.as_ref().and_then(|feed| {
+                let (request, generation) = feed.fresh_root_after_quarantine()?;
+                workspace.degraded_generation = Some(generation);
+                Some(request)
+            })
+        } else {
+            workspace.paged.as_ref().map(PagedFeed::reset_to_root)
+        };
+        workspace.page_loading = workspace.paged.is_some();
+        workspace.file_message = Some(
+            if workspace.degraded_source.is_some() && workspace.degraded_generation.is_none() {
+                "Cannot start a fresh read-only root; restart the indexed view".into()
+            } else {
+                "Index history unavailable; reloading the root".into()
+            },
+        );
         workspace.gap_barrier = Some(token);
         *dirty = true;
     }
@@ -2847,11 +2863,33 @@ fn accept_paged_view<R: FrameSource>(
     {
         feed.acknowledge_identities(revision, next.transition_epoch);
     }
-    let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
-        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-        (None, None) => false,
-        _ => true,
-    };
+    let degraded_baseline =
+        if workspace.degraded_source.is_some() && workspace.gap_barrier.is_some() {
+            workspace.degraded_generation.is_some()
+                && next.fresh_root_generation == workspace.degraded_generation
+                && next.identity_changes.is_empty()
+                && next.transition_revision.is_none()
+                && next.frame.as_ref().is_some_and(|frame| {
+                    workspace.pending_page.as_ref() == Some(&frame.request)
+                        && next.observed == Some(frame.page.watermark)
+                        && workspace
+                            .gap_barrier
+                            .is_some_and(|(minimum, _)| frame.page.watermark >= minimum)
+                })
+        } else {
+            false
+        };
+    if workspace.degraded_source.is_some() && workspace.gap_barrier.is_some() && !degraded_baseline
+    {
+        workspace.paged_view = next;
+        return Ok(true);
+    }
+    let changed_frame = degraded_baseline
+        || match (&workspace.paged_view.frame, &next.frame) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
     if changed_frame
         && let Some(frame) = &next.frame
         && workspace.page_seek.is_none()
@@ -3152,6 +3190,7 @@ fn accept_paged_view<R: FrameSource>(
                     }
                 }
                 workspace.gap_barrier = None;
+                workspace.degraded_generation = None;
                 workspace.page_loading = false;
                 workspace.pending_page = None;
                 if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
