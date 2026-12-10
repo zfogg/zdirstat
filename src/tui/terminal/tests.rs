@@ -5256,6 +5256,17 @@ mod paged_host_races {
             assert_eq!(map.type_recovery.unresolved_count(), 1);
             assert_eq!(fresh.marked_keys().count(), 0);
             assert!(fresh.review_selection([]).is_none());
+            assert_eq!(
+                fresh.action(
+                    Action::ClearUnresolvedTypeMarks,
+                    false,
+                    Rect::new(0, 0, 50, 20)
+                ),
+                crate::tui::types::TypeIntent::ClearUnresolvedTypeMarks
+            );
+            map.type_recovery.clear_unresolved(&mut fresh);
+            assert_eq!(map.type_recovery.unresolved_count(), 0);
+            assert_eq!(fresh.marked_keys().count(), 0);
         }
     }
 

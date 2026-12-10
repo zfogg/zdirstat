@@ -6078,6 +6078,43 @@ where
                     dirty = true;
                 }
             }
+            Outcome::ClearUnresolvedTypeMarks => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    let discarded = map.type_recovery.unresolved_keys();
+                    let live = map
+                        .types
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(super::types::TypePanel::marked_scopes)
+                        .map(|(source, browse, key)| {
+                            (source.to_owned(), browse.to_owned(), key.clone())
+                        })
+                        .collect();
+                    match workspace.type_marks.discard_recovered(&discarded, &live) {
+                        Ok(()) => {
+                            if let Some(panel) = &mut map.types {
+                                map.type_recovery.clear_unresolved(panel);
+                            }
+                            workspace.summary_job = None;
+                            workspace.summary_failed = None;
+                            map.pending_remote_selection(
+                                &workspace.selection,
+                                workspace.type_marks.len(),
+                            );
+                            workspace.file_message = Some(format!(
+                                "Cleared {} unresolved file-type marks",
+                                discarded.len()
+                            ));
+                        }
+                        Err(error) => {
+                            workspace.file_message = Some(format!(
+                                "Could not clear unresolved file-type marks: {error}"
+                            ))
+                        }
+                    }
+                    dirty = true;
+                }
+            }
             Outcome::OpenNative => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
                     workspace.open_native(map)?;
