@@ -503,7 +503,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
-        .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
+        .chain((vim && context == Editor(Mode::Normal)).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
 
@@ -649,11 +649,15 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        self.bindings(context).map(|(group, row)| Shortcut {
+        self.bindings(context).map(move |(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
-            vim: if self.vim { row.vim.label } else { "" },
+            vim: if self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless)) {
+                row.vim.label
+            } else {
+                ""
+            },
             label: row.label,
         })
     }

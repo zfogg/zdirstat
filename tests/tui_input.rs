@@ -100,6 +100,38 @@ fn navigation_aliases_resolve_to_the_same_actions_and_hint_rows() {
 }
 
 #[test]
+fn editor_help_only_advertises_vim_commands_in_normal_mode() {
+    let mut input = Input::new(true);
+    for mode in [Mode::Insert, Mode::Modeless] {
+        let context = Context::Editor(mode);
+        assert!(input.shortcuts(context).all(|row| row.vim.is_empty()));
+        assert!(
+            !input
+                .shortcuts(context)
+                .any(|row| row.action == Action::InsertMode)
+        );
+        assert_eq!(
+            input.resolve(char_key('h'), context),
+            Some(Action::InsertChar('h'))
+        );
+        assert_eq!(
+            input.resolve(char_key('i'), context),
+            Some(Action::InsertChar('i'))
+        );
+    }
+    let normal = Context::Editor(Mode::Normal);
+    assert_eq!(input.vim_label(normal, Action::Move(Direction::Left)), "h");
+    assert_eq!(
+        input.resolve(char_key('h'), normal),
+        Some(Action::Move(Direction::Left))
+    );
+    assert_eq!(
+        input.resolve(char_key('i'), normal),
+        Some(Action::InsertMode)
+    );
+}
+
+#[test]
 fn pending_sequences_clear_on_context_focus_modal_and_setting_changes() {
     let mut input = Input::new(true);
     let context = Context::Config;
