@@ -73,6 +73,14 @@ mod type_marks;
 mod type_replay;
 
 #[cfg(test)]
+#[derive(Default)]
+struct TestSummaryJob {
+    rejected: AtomicBool,
+    closed: std::sync::atomic::AtomicUsize,
+}
+#[cfg(test)]
+type TestHostStageProbe = Arc<dyn Fn(bool, Arc<TestSummaryJob>) + Send + Sync>;
+#[cfg(test)]
 type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
 #[cfg(test)]
 type TestDockerRemove =
@@ -127,6 +135,14 @@ struct Workspace {
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    summary_result_probe: Option<Arc<dyn Fn(Arc<TestSummaryJob>) + Send + Sync>>,
+    #[cfg(test)]
+    summary_stage_probe: Option<TestHostStageProbe>,
+    #[cfg(test)]
+    test_hold_summary_start: Arc<AtomicBool>,
+    #[cfg(test)]
     multi_execution_probe: Option<TestExecutionProbe>,
     #[cfg(test)]
     multi_docker_remove: Option<TestDockerRemove>,
@@ -173,11 +189,18 @@ struct Workspace {
     summary_failed: Option<(SelectionKey, u64)>,
     summary_retry_at: Option<Instant>,
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
+    invalidated_group_selection: Option<(
+        crate::map::TileId,
+        Vec<crate::snapshot::EntryId>,
+        crate::snapshot::EntryId,
+    )>,
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
     observed_path: Option<PathBuf>,
     #[cfg(test)]
     observer: Option<std::sync::mpsc::Sender<LoopObservation>>,
+    #[cfg(test)]
+    observer_last: Arc<std::sync::Mutex<Option<LoopObservation>>>,
     #[cfg(test)]
     after_flag: Option<(
         std::sync::mpsc::SyncSender<()>,
@@ -240,6 +263,8 @@ struct LoopObservation {
     review_targets: Option<u64>,
     selection_counts: Option<String>,
     selection_apparent: Option<String>,
+    summary_active: bool,
+    summary_phase: Option<&'static str>,
     types_ready: bool,
     type_mark_feed_ready: bool,
     type_pending: bool,
@@ -462,6 +487,20 @@ fn has_prior_type_marks<R: FrameSource>(map: &MapApp<'_, R>) -> bool {
             .is_some_and(super::types::TypePanel::has_noncurrent_mark)
 }
 
+fn start_ranked_worker(
+    client: Client,
+    #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
+) -> io::Result<crate::file_type::RankedTypeWorker> {
+    #[cfg(test)]
+    {
+        crate::file_type::RankedTypeWorker::start_tracked(client, running)
+    }
+    #[cfg(not(test))]
+    {
+        crate::file_type::RankedTypeWorker::start(client)
+    }
+}
+
 fn start_selection_proof<R: FrameSource>(
     workspace: &mut Workspace,
     map: &MapApp<'_, R>,
@@ -545,6 +584,18 @@ fn start_selection_proof<R: FrameSource>(
         Duration::from_secs(30),
         #[cfg(test)]
         workspace.selection_jobs_running.clone(),
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_result_probe.clone()
+        } else {
+            None
+        },
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_stage_probe.clone()
+        } else {
+            None
+        },
     )
 }
 
@@ -1002,6 +1053,10 @@ impl Workspace {
         {
             self.review_attempts += 1;
         }
+        // Summary proofs are read-only and can restart after the modal.
+        // Cancel them before cleanup proof feeds start; teardown is asynchronous.
+        self.summary_job = None;
+        map.pending_remote_selection(&self.selection, self.type_marks.len());
         if self.interest_blocked {
             self.file_message =
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
@@ -1097,7 +1152,11 @@ impl Workspace {
         }
         let worker = match &mut self.type_worker {
             Some(worker) => worker,
-            slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+            slot @ None => slot.insert(start_ranked_worker(
+                client,
+                #[cfg(test)]
+                self.ranked_jobs_running.clone(),
+            )?),
         };
         let generation = worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
             directory: std::env::temp_dir(),
@@ -1318,7 +1377,11 @@ impl Workspace {
         let types_generation = if let Some(types) = types {
             let type_worker = match &mut self.type_worker {
                 Some(worker) => worker,
-                slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+                slot @ None => slot.insert(start_ranked_worker(
+                    client,
+                    #[cfg(test)]
+                    self.ranked_jobs_running.clone(),
+                )?),
             };
             Some(
                 type_worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
@@ -2227,6 +2290,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.summary_failed = None;
         workspace.summary_retry_at = None;
         workspace.invalidated_page_ids.clear();
+        workspace.invalidated_group_selection = None;
         workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
         workspace.flags_changed = true;
         if let Some(map) = app.as_mut() {
@@ -2509,6 +2573,11 @@ fn accept_paged_view<R: FrameSource>(
         && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
         && workspace.invalidated_page_ids.contains(&selected)
     {
+        if let Some((group, members)) = map.state.group()
+            && members.contains(&selected)
+        {
+            workspace.invalidated_group_selection = Some((group, members.to_vec(), selected));
+        }
         map.state.clear_selection();
         *dirty = true;
     }
@@ -2549,6 +2618,11 @@ fn accept_paged_view<R: FrameSource>(
                     && (change.disappeared || change.replaced || change.moved || change.unresolved)
             })
         {
+            if let Some((group, members)) = map.state.group()
+                && members.contains(&selected)
+            {
+                workspace.invalidated_group_selection = Some((group, members.to_vec(), selected));
+            }
             map.state.clear_selection();
             *dirty = true;
         }
@@ -2592,7 +2666,20 @@ fn accept_paged_view<R: FrameSource>(
             let pending = workspace.refresh_page.take();
             let plan = pending.as_ref().map(|pending| &pending.plan);
             let owned_plan = if plan.is_none() {
-                PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark)
+                PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark).map(
+                    |mut plan| {
+                        if map.state.selection().is_none()
+                            && let Some((group, members, selected)) =
+                                &workspace.invalidated_group_selection
+                            && map.state.group().is_some_and(|(id, current)| {
+                                id == *group && current == members.as_slice()
+                            })
+                        {
+                            plan.set_group_fallback_pivot(*selected);
+                        }
+                        plan
+                    },
+                )
             } else {
                 None
             };
@@ -2607,7 +2694,11 @@ fn accept_paged_view<R: FrameSource>(
                 });
             let decision = plan
                 .filter(|plan| plan.still_matches(&map.state, &map.snapshot))
-                .map(|plan| plan.decide(&snapshot, frame.page.watermark, evidence));
+                .map(|plan| {
+                    plan.decide_with_invalidated(&snapshot, frame.page.watermark, evidence, |id| {
+                        workspace.invalidated_page_ids.contains(&id)
+                    })
+                });
             match decision {
                 Some(RefreshDecision::Apply) => {
                     workspace.refresh_blocked = None;
@@ -2616,6 +2707,11 @@ fn accept_paged_view<R: FrameSource>(
                 Some(RefreshDecision::ApplyWithoutSelection) => {
                     workspace.refresh_blocked = None;
                     map.state.clear_selection();
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                }
+                Some(RefreshDecision::ApplyOutsideGroup { selection }) => {
+                    workspace.refresh_blocked = None;
+                    map.state.leave_group_for_refresh(selection);
                     map.replace_paged_snapshot(Arc::clone(&snapshot));
                 }
                 Some(RefreshDecision::Seek {
@@ -2777,6 +2873,7 @@ fn accept_paged_view<R: FrameSource>(
                 live_state.revision = Some(frame.page.watermark);
                 workspace.displayed_page = Some(Arc::clone(frame));
                 workspace.invalidated_page_ids.clear();
+                workspace.invalidated_group_selection = None;
                 if workspace.gap_barrier.is_some()
                     && let (Some(search), Some(client)) = (&mut workspace.search, &workspace.client)
                 {
@@ -3746,6 +3843,7 @@ where
                     .is_ok(),
                 capture_open: workspace.indexed_capture.is_some()
                     || workspace.multi_capture.is_some(),
+
                 capture_phase: workspace.multi_capture.as_ref().map(|capture| format!(
                     "source_pending={} source_phase={:?} current_type_pending={} retained_type_pending={}",
                     capture.worker.is_some() && capture.proven_scopes.is_none(),
@@ -3755,6 +3853,7 @@ where
                 )).or_else(|| workspace.indexed_capture.as_ref().map(|_| "single capture".to_owned())),
                 review_source_admission_busy: workspace.proof_admission.is_busy(),
                 summary_source_admission_busy: workspace.summary_source_admission.is_busy(),
+
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
@@ -3765,6 +3864,8 @@ where
                     .and_then(|modal| modal.host.terminal_test_target_count()),
                 selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
                 selection_apparent: app.as_ref().and_then(MapApp::selection_test_apparent),
+                summary_active: workspace.summary_job.is_some(),
+                summary_phase: workspace.summary_job.as_ref().map(|job| job.proof.test_phase()),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
                 type_mark_feed_ready: workspace
                     .displayed_page
@@ -3842,6 +3943,10 @@ where
             {
                 previous_observation = Some(observation.clone());
                 next_observation = Instant::now() + Duration::from_millis(100);
+                *workspace
+                    .observer_last
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(observation.clone());
                 let _ = observer.send(observation);
             }
         }
@@ -4482,9 +4587,11 @@ where
                         };
                         let worker = match &mut workspace.type_worker {
                             Some(worker) => worker,
-                            slot @ None => {
-                                slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
-                            }
+                            slot @ None => slot.insert(start_ranked_worker(
+                                client,
+                                #[cfg(test)]
+                                workspace.ranked_jobs_running.clone(),
+                            )?),
                         };
                         let generation = if !current && same_scope {
                             if let Some(preferred) = navigation.preferred.clone() {
@@ -4529,6 +4636,10 @@ where
                         browse_object: browse.object,
                     });
             let ready = !workspace.flags_changed
+                && workspace.indexed_capture.is_none()
+                && workspace.multi_capture.is_none()
+                && workspace.indexed_review.is_none()
+                && workspace.review.is_none()
                 && workspace.gap_barrier.is_none()
                 && !workspace.page_loading
                 && workspace.source_jump.is_none()
@@ -4543,6 +4654,8 @@ where
                             multi_feed_ready(feed, &feed.view.borrow(), fence.revision, frame)
                         })
                 });
+            #[cfg(test)]
+            let ready = ready && !workspace.test_hold_summary_start.load(Ordering::Acquire);
             let stale = workspace.summary_job.as_ref().is_some_and(|job| {
                 !has_marks
                     || !ready
@@ -5557,6 +5670,14 @@ where
                 Outcome::Redraw
             })
         })?;
+        if let (Some(workspace), Some(before), Some(map)) =
+            (&mut workspace, previous_state.as_ref(), app.as_ref())
+            && (before.selection() != map.state.selection()
+                || before.root() != map.state.root()
+                || before.group() != map.state.group())
+        {
+            workspace.invalidated_group_selection = None;
+        }
         if let (Some(workspace), Some(map), Some((generation, scope, before))) =
             (&mut workspace, &mut app, previous_type_marks)
             && let Some(panel) = map.types.as_ref()

@@ -11,6 +11,23 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{io, path::Path};
 
+#[cfg(test)]
+pub(super) type TestStageProbe = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+#[cfg(test)]
+thread_local! { static TEST_STAGE_PROBE: std::cell::RefCell<Option<TestStageProbe>> = std::cell::RefCell::new(None); }
+#[cfg(test)]
+pub(super) fn set_test_stage_probe(probe: Option<TestStageProbe>) {
+    TEST_STAGE_PROBE.with(|slot| *slot.borrow_mut() = probe);
+}
+#[cfg(test)]
+fn test_stage(open: bool) {
+    TEST_STAGE_PROBE.with(|slot| {
+        if let Some(probe) = slot.borrow().as_ref() {
+            probe(open);
+        }
+    });
+}
+
 fn merge_charge(a: Bytes, b: Bytes) -> Bytes {
     match (a, b) {
         (Bytes::Known(x), Bytes::Known(y)) if x != 0 && y != 0 && x != y => {
@@ -121,6 +138,8 @@ async fn resolve_scope(
         SESSION_TIMEOUT,
     )
     .await?;
+    #[cfg(test)]
+    test_stage(true);
     let result: io::Result<(Option<IndexedScopeMarks>, u64)> = async {
         let mut offset = 0;
         loop {
@@ -216,6 +235,10 @@ async fn resolve_scope(
     }
     .await;
     let close = close_session(client, &session, SESSION_TIMEOUT).await;
+    #[cfg(test)]
+    if close.is_ok() {
+        test_stage(false);
+    }
     match (result, close) {
         (Ok(result), Ok(_)) => Ok(result),
         (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),

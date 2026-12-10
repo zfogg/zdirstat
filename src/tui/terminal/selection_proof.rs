@@ -39,6 +39,10 @@ pub(super) struct SummaryProof {
     complete: bool,
     #[cfg(test)]
     running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    result_probe: Option<Arc<dyn Fn(Arc<super::TestSummaryJob>) + Send + Sync>>,
+    #[cfg(test)]
+    stage_probe: Option<super::TestHostStageProbe>,
 }
 
 impl SummaryProof {
@@ -54,6 +58,8 @@ impl SummaryProof {
         interval: Duration,
         timeout: Duration,
         #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
+        #[cfg(test)] result_probe: Option<Arc<dyn Fn(Arc<super::TestSummaryJob>) + Send + Sync>>,
+        #[cfg(test)] stage_probe: Option<super::TestHostStageProbe>,
     ) -> io::Result<Self> {
         let source = inputs
             .map(|inputs| {
@@ -100,7 +106,26 @@ impl SummaryProof {
             complete: false,
             #[cfg(test)]
             running,
+            #[cfg(test)]
+            result_probe,
+            #[cfg(test)]
+            stage_probe,
         })
+    }
+
+    #[cfg(test)]
+    pub fn test_phase(&self) -> &'static str {
+        if self.complete {
+            "result computed"
+        } else if self.job.is_some() {
+            "summarizing or closing sessions"
+        } else if self.source_scopes.is_none() {
+            "source proof pending"
+        } else if self.type_scopes.is_none() {
+            "type proof pending"
+        } else {
+            "proof handoff"
+        }
     }
 
     pub fn is_installed(&self) -> bool {
@@ -243,9 +268,29 @@ impl SummaryProof {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             super::TestSelectionJob(self.running.clone())
         };
+        #[cfg(test)]
+        let probe = self.result_probe.take();
+        #[cfg(test)]
+        let job_rejected = Arc::new(super::TestSummaryJob::default());
+        #[cfg(test)]
+        let stage_probe = self.stage_probe.clone();
         self.job = Some(Job::start(move || {
             #[cfg(test)]
             let _running = running;
+            #[cfg(test)]
+            {
+                let token = job_rejected.clone();
+                crate::tui::selection_union::set_test_stage_probe(stage_probe.map(|probe| {
+                    Arc::new(move |open: bool| {
+                        if !open {
+                            token
+                                .closed
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        probe(open, token.clone())
+                    }) as crate::tui::selection_union::TestStageProbe
+                }));
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -255,7 +300,19 @@ impl SummaryProof {
                 scopes,
                 &mut cancel,
             ));
+            #[cfg(test)]
+            if result.is_ok()
+                && let Some(probe) = probe
+            {
+                probe(job_rejected.clone());
+            }
             let cancelled = receiver_cancelled(&cancel);
+            #[cfg(test)]
+            if cancelled {
+                job_rejected
+                    .rejected
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             if cancelled
                 || source.as_ref().is_some_and(|proof| !proof.valid())
                 || types.as_ref().is_some_and(|proof| !proof.valid())

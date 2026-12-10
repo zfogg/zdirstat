@@ -980,6 +980,18 @@ impl MapState {
         self.group_view = DirectoryView::default();
     }
 
+    pub(super) fn leave_group_for_refresh(&mut self, selection: Option<EntryId>) {
+        let viewport = self.group_view.viewport;
+        if let Some((group, _)) = self.group.take() {
+            let keep = |page: &Page| page.group.as_ref().is_none_or(|(id, _)| *id != group);
+            self.previous.retain(keep);
+            self.next.retain(keep);
+        }
+        let view = self.views.entry(self.root).or_default();
+        view.viewport = viewport;
+        view.selected = selection.map(TileId::Entry);
+    }
+
     fn page(&self) -> Page {
         Page {
             root: self.root,
