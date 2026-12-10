@@ -23,6 +23,7 @@ pub enum Context {
     Map,
     Tree,
     Types,
+    UnresolvedTypes,
     CleanupReview,
     IndexedCleanupReview,
     CleanupConfirm,
@@ -311,6 +312,10 @@ const ROOTS: &[Binding] = &[
     binding!(PreviousRoot, "Previous scan root", "[" => [key(Char('['))]),
     binding!(NextRoot, "Next scan root", "]" => [key(Char(']'))]),
 ];
+const UNRESOLVED_TYPES: &[Binding] = &[
+    binding!(ToggleMark, "Remove unavailable mark", "Space" => [key(Char(' '))]),
+    binding!(ToggleTypes, "Close unavailable marks", "F3" => [key(KeyCode::F(3))]),
+];
 const MAP: &[Binding] = &[
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
@@ -396,6 +401,14 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, PANELS),
             (Group::Map, PANE_ACTIONS),
             (Group::Global, &[OPEN_CANDIDATES, OPEN_VOLUMES]),
+        ],
+        UnresolvedTypes => &[
+            (
+                Group::Navigation,
+                &[MOVE_LEFT, MOVE_RIGHT, MOVE_UP, MOVE_DOWN],
+            ),
+            (Group::Navigation, SCROLL),
+            (Group::Map, UNRESOLVED_TYPES),
         ],
         CleanupReview => &[
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN]),
@@ -628,7 +641,11 @@ impl Input {
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
             ToggleMark | ReviewCleanup | PermanentlyDeleteSelection => {
-                workspace || matches!(context, Context::Map | Context::Tree | Context::Types)
+                workspace
+                    || matches!(
+                        context,
+                        Context::Map | Context::Tree | Context::Types | Context::UnresolvedTypes
+                    )
             }
             _ => true,
         })

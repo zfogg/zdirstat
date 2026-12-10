@@ -164,6 +164,7 @@ struct Workspace {
     interest_blocked: bool,
     degraded_source: Option<PathBuf>,
     degraded_generation: Option<u64>,
+    unresolved_types: Option<UnresolvedTypes>,
     flags_changed: bool,
     file_message: Option<String>,
     edit_refresh: Option<Job<EditRefresh>>,
@@ -238,6 +239,95 @@ struct Workspace {
 /// outlive resources owned by the session.
 struct RetiredPaged(Option<std::thread::JoinHandle<()>>);
 
+struct UnresolvedTypes {
+    rows: Vec<super::types::UnresolvedTypeMark>,
+    selected: usize,
+    horizontal: u16,
+    message: Option<String>,
+    input: Input,
+    help: ShortcutHelp,
+}
+
+fn draw_unresolved_types(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    view: &UnresolvedTypes,
+    glyphs: super::Glyphs,
+) {
+    let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
+    frame.render_widget(Paragraph::new("Unavailable file-type marks"), header);
+    if area.height < 2 {
+        return;
+    }
+    let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    let footer_text = format!(
+        "{} Unmark  {} Select  Left/Right Scroll  {} Back  ? Help",
+        view.input
+            .key_label(Context::UnresolvedTypes, Action::ToggleMark),
+        view.input
+            .key_label(Context::UnresolvedTypes, Action::Move(super::Direction::Up)),
+        view.input
+            .key_label(Context::UnresolvedTypes, Action::Escape)
+    );
+    frame.render_widget(
+        Paragraph::new(view.message.as_deref().unwrap_or(&footer_text)),
+        footer,
+    );
+    let height = area.height.saturating_sub(2);
+    if height == 0 {
+        return;
+    }
+    let list = Rect::new(area.x, area.y + 1, area.width, height);
+    let start = view
+        .selected
+        .saturating_sub(usize::from(height).saturating_sub(1));
+    if view.rows.is_empty() {
+        frame.render_widget(Paragraph::new("No unavailable file-type marks"), list);
+        return;
+    }
+    for (line, (index, row)) in view
+        .rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(usize::from(height))
+        .enumerate()
+    {
+        let y = list.y + line as u16;
+        let marker = Rect::new(list.x, y, list.width.min(2), 1);
+        frame.render_widget(
+            Paragraph::new(if index == view.selected { "> " } else { "  " }),
+            marker,
+        );
+        if list.width <= 2 {
+            continue;
+        }
+        let text_area = Rect::new(list.x + 2, y, list.width - 2, 1);
+        let kind = match &row.key {
+            crate::file_type::TypeKey::NoExtension => "(no extension)".to_owned(),
+            crate::file_type::TypeKey::Extension(value) => {
+                format!(".{}", crate::map::escape_label(value, glyphs))
+            }
+        };
+        let (source_id, browse_id) = row.identities();
+        let identity = |id: Option<crate::snapshot::ObjectId>| {
+            id.map_or_else(
+                || "?".to_owned(),
+                |id| format!("{:x}:{:x}", id.volume, id.file),
+            )
+        };
+        let text = format!(
+            "{}  {}  [{}]  scope {} / {}",
+            kind,
+            crate::map::escape_label(row.browse().as_os_str(), glyphs),
+            crate::map::escape_label(row.source().as_os_str(), glyphs),
+            identity(source_id),
+            identity(browse_id)
+        );
+        frame.render_widget(Paragraph::new(text).scroll((0, view.horizontal)), text_area);
+    }
+}
+
 impl Drop for RetiredPaged {
     fn drop(&mut self) {
         if let Some(worker) = self.0.take() {
@@ -269,6 +359,8 @@ type TestMultiHandoff = (
 struct LoopObservation {
     processed_inputs: u64,
     source_root_count: usize,
+    unresolved_types_open: bool,
+    unresolved_types_help_open: bool,
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
@@ -2453,7 +2545,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         // Empty interests let the worker advance the read-only stream while
         // the terminal keeps all old marks quarantined.
         workspace.interest_blocked = true;
-        workspace.file_message = Some("Directory identity unavailable; read-only root view".into());
+        workspace.file_message = Some(if map.type_recovery.unresolved_count() > 0 {
+            "Directory identity unavailable; read-only view · F3 unavailable types".into()
+        } else {
+            "Directory identity unavailable; read-only root view".into()
+        });
         let _ = feed.update_interest(
             root.path.clone(),
             revision,
@@ -4278,6 +4374,8 @@ where
             let observation = LoopObservation {
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
+                unresolved_types_open: workspace.unresolved_types.is_some(),
+                unresolved_types_help_open: workspace.unresolved_types.as_ref().is_some_and(|view| view.help.is_open()),
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -5694,7 +5792,12 @@ where
                             frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
                         }
                     }
-                    if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
+                    if let Some(view) = workspace.as_mut().and_then(|workspace| workspace.unresolved_types.as_mut()) {
+                        draw_unresolved_types(frame, body, view, options.glyphs);
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        view.help.draw(body, frame.buffer_mut(), style, &view.input, Context::UnresolvedTypes);
+                        Ok(())
+                    } else if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
                         modal.host.draw(body, frame.buffer_mut(), style, options.glyphs);
                         modal.help.draw(body, frame.buffer_mut(), style, &modal.input, modal.host.context());
@@ -5821,6 +5924,129 @@ where
             reader.as_mut().expect("reader active").request()?;
         }
         let kind = metrics::event_kind(&event);
+        if let Some(workspace) = &mut workspace
+            && let Some(mut view) = workspace.unresolved_types.take()
+        {
+            use super::Direction;
+            use crossterm::event::{MouseButton, MouseEventKind};
+            if view
+                .help
+                .event(&mut view.input, &event, Context::UnresolvedTypes)
+                .is_some()
+            {
+                workspace.unresolved_types = Some(view);
+                dirty = true;
+                continue;
+            }
+            let mut close = false;
+            let action = match &event {
+                Event::Key(key) => view.input.resolve(*key, Context::UnresolvedTypes),
+                Event::Mouse(mouse)
+                    if options.mouse
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && body.height >= 2
+                        && mouse.row == body.bottom() - 1
+                        && mouse.column >= body.x
+                        && mouse.column < body.right()
+                        && usize::from(mouse.column - body.x)
+                            < unicode_width::UnicodeWidthStr::width(
+                                format!(
+                                    "{} Unmark",
+                                    view.input
+                                        .key_label(Context::UnresolvedTypes, Action::ToggleMark)
+                                )
+                                .as_str(),
+                            ) =>
+                {
+                    Some(Action::ToggleMark)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                match action {
+                    Action::Escape | Action::ToggleTypes => close = true,
+                    Action::Move(Direction::Up) => view.selected = view.selected.saturating_sub(1),
+                    Action::Move(Direction::Down) => {
+                        view.selected = (view.selected + 1).min(view.rows.len().saturating_sub(1))
+                    }
+                    Action::PageUp => {
+                        view.selected = view
+                            .selected
+                            .saturating_sub(usize::from(body.height.saturating_sub(2)).max(1))
+                    }
+                    Action::PageDown => {
+                        view.selected = view
+                            .selected
+                            .saturating_add(usize::from(body.height.saturating_sub(2)).max(1))
+                            .min(view.rows.len().saturating_sub(1))
+                    }
+                    Action::Move(Direction::Left) => {
+                        view.horizontal = view.horizontal.saturating_sub(4)
+                    }
+                    Action::Move(Direction::Right) => {
+                        view.horizontal = view.horizontal.saturating_add(4)
+                    }
+                    Action::First => view.selected = 0,
+                    Action::Last => view.selected = view.rows.len().saturating_sub(1),
+                    Action::ToggleMark => {
+                        if let (Some(row), Some(map)) = (view.rows.get(view.selected), &mut app) {
+                            let duplicates = map
+                                .type_recovery
+                                .marked_scopes()
+                                .filter(|(source, browse, key)| {
+                                    *source == row.source()
+                                        && *browse == row.browse()
+                                        && *key == &row.key
+                                })
+                                .count();
+                            let result = if duplicates <= 1 {
+                                workspace
+                                    .type_marks
+                                    .forget(row.source(), row.browse(), &row.key)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(error) = result {
+                                view.message = Some(format!("Could not remove mark: {error}"));
+                            } else if map.type_recovery.remove_unresolved(row) {
+                                view.rows.remove(view.selected);
+                                view.selected =
+                                    view.selected.min(view.rows.len().saturating_sub(1));
+                                workspace.flags_changed = true;
+                                workspace.selection_generation =
+                                    workspace.selection_generation.wrapping_add(1);
+                                workspace.summary_job = None;
+                                view.message = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Event::Mouse(mouse) = event
+                && options.mouse
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && mouse.column >= body.x
+                && mouse.column < body.right()
+                && mouse.row > body.y
+                && mouse.row < body.bottom().saturating_sub(1)
+            {
+                let height = usize::from(body.height.saturating_sub(2));
+                let start = view.selected.saturating_sub(height.saturating_sub(1));
+                let index = start.saturating_add(usize::from(mouse.row - body.y - 1));
+                if index < view.rows.len() {
+                    view.selected = index;
+                }
+            }
+            if close {
+                if let Some(map) = &mut app {
+                    map.reset_input();
+                }
+            } else {
+                workspace.unresolved_types = Some(view);
+            }
+            dirty = true;
+            continue;
+        }
         if workspace
             .as_ref()
             .is_some_and(|workspace| workspace.degraded_source.is_some())
@@ -5848,6 +6074,25 @@ where
                 && app.as_ref().is_some_and(|map| {
                     map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
                 });
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::F(3) && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            {
+                let mut input = Input::new(vim);
+                input.set_types_available(true);
+                let rows = map.type_recovery.unresolved_rows();
+                map.reset_input();
+                workspace.unresolved_types = Some(UnresolvedTypes {
+                    rows,
+                    selected: 0,
+                    horizontal: 0,
+                    message: None,
+                    input,
+                    help: ShortcutHelp::default(),
+                });
+                dirty = true;
+                continue;
+            }
             if plain_map
                 && let Event::Mouse(mouse) = event
                 && let Some(map) = &mut app

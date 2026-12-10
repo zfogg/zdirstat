@@ -732,32 +732,42 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_stays_read_only_and_tracks_new_commits() {
-        objectless_root(None, false, false, false).await;
+        objectless_root(None, false, false, false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_tree_focus() {
-        objectless_root(Some(KeyCode::F(2)), false, false, false).await;
+        objectless_root(Some(KeyCode::F(2)), false, false, false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_types_focus() {
-        objectless_root(Some(KeyCode::F(3)), false, false, false).await;
+        objectless_root(Some(KeyCode::F(3)), false, false, false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_replacement_cannot_restore_native_actions() {
-        objectless_root(None, true, false, false).await;
+        objectless_root(None, true, false, false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_pages_without_reauthorizing_marks() {
-        objectless_root(None, false, true, false).await;
+        objectless_root(None, false, true, false, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_switches_sources_without_reauthorizing_marks() {
-        objectless_root(None, false, false, true).await;
+        objectless_root(None, false, false, true, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_removing_unresolved_type_marks() {
+        objectless_root(None, false, false, false, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_mouse_removal_of_unresolved_type_mark() {
+        objectless_root(None, false, false, false, 2).await;
     }
 
     async fn objectless_root(
@@ -765,6 +775,7 @@ mod paged_host_races {
         replace_root: bool,
         paginate: bool,
         switch_source: bool,
+        mark_type: u8,
     ) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
@@ -910,6 +921,16 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
+        if mark_type != 0 {
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.types_ready && state.type_mark_feed_ready);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.type_mark_revisions == vec![Some(Revision(1))]);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.input_context.as_deref() == Some("Map"));
+        }
         if let Some(keycode) = prior_focus {
             if keycode == KeyCode::F(2) {
                 wait(&|state| state.remote_tree_ready);
@@ -1036,7 +1057,42 @@ mod paged_host_races {
                 && state.quarantined == 1
                 && state.directory.as_ref() == Some(&root)
         });
-        if switch_source {
+        if mark_type != 0 {
+            wait(&|state| state.degraded && state.type_mark_revisions == vec![None]);
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open);
+            events
+                .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_help_open);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open && !state.unresolved_types_help_open);
+            if mark_type == 1 {
+                events
+                    .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                    .unwrap();
+            } else {
+                events
+                    .send(Event::Mouse(crossterm::event::MouseEvent {
+                        kind: crossterm::event::MouseEventKind::Down(
+                            crossterm::event::MouseButton::Left,
+                        ),
+                        column: 0,
+                        row: 39,
+                        modifiers: KeyModifiers::NONE,
+                    }))
+                    .unwrap();
+            }
+            wait(&|state| {
+                state.unresolved_types_open
+                    && state.type_mark_revisions.is_empty()
+                    && state.marks == 1
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                !state.unresolved_types_open && state.marks == 1 && state.quarantined == 1
+            });
+        } else if switch_source {
             wait(&|state| state.degraded && state.source_root_count == 2 && !state.page_loading);
             events
                 .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
@@ -7728,6 +7784,45 @@ mod paged_host_races {
         requests.borrow_and_update();
         retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
         assert!(!requests.has_changed().unwrap());
+    }
+
+    #[test]
+    fn unresolved_type_view_keeps_selection_visible_when_narrow_and_scrolled() {
+        let mut recovery = crate::tui::types::TypeRecovery::default();
+        recovery.insert_unresolved_for_test(
+            "source".into(),
+            "long-directory-tail".into(),
+            crate::file_type::TypeKey::Extension("txt".into()),
+        );
+        let mut view = UnresolvedTypes {
+            rows: recovery.unresolved_rows(),
+            selected: 0,
+            horizontal: 0,
+            message: None,
+            input: Input::new(false),
+            help: ShortcutHelp::default(),
+        };
+        for width in [16, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
+            terminal
+                .draw(|frame| draw_unresolved_types(frame, frame.area(), &view, Glyphs::Ascii))
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
+            view.horizontal = 15;
+            terminal
+                .draw(|frame| draw_unresolved_types(frame, frame.area(), &view, Glyphs::Ascii))
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("tail"));
+            view.horizontal = 0;
+        }
     }
 
     #[test]

@@ -70,12 +70,31 @@ pub struct TypePaint {
     pub focus: Style,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct MarkScope {
     source: PathBuf,
     source_object: Option<ObjectId>,
     browse_path: PathBuf,
     browse_object: Option<ObjectId>,
+}
+
+/// A single quarantined cohort, including the original scope incarnation.
+#[derive(Clone)]
+pub(super) struct UnresolvedTypeMark {
+    scope: std::sync::Arc<MarkScope>,
+    pub(super) key: TypeKey,
+}
+
+impl UnresolvedTypeMark {
+    pub(super) fn source(&self) -> &std::path::Path {
+        &self.scope.source
+    }
+    pub(super) fn browse(&self) -> &std::path::Path {
+        &self.scope.browse_path
+    }
+    pub(super) fn identities(&self) -> (Option<ObjectId>, Option<ObjectId>) {
+        (self.scope.source_object, self.scope.browse_object)
+    }
 }
 
 /// Sparse marks captured before an irrecoverable history gap. They need
@@ -93,6 +112,62 @@ struct TypeDraft {
 }
 
 impl TypeRecovery {
+    #[cfg(test)]
+    pub(super) fn insert_unresolved_for_test(
+        &mut self,
+        source: PathBuf,
+        browse_path: PathBuf,
+        key: TypeKey,
+    ) {
+        let scope = MarkScope {
+            source,
+            source_object: None,
+            browse_path,
+            browse_object: None,
+        };
+        self.unresolved.entry(scope).or_default().insert(key);
+    }
+    pub(super) fn unresolved_rows(&self) -> Vec<UnresolvedTypeMark> {
+        let mut scopes: Vec<_> = self.unresolved.iter().collect();
+        scopes.sort_by(|(a, _), (b, _)| {
+            let object = |value: Option<ObjectId>| value.map(|id| (id.volume, id.file));
+            (
+                &a.source,
+                &a.browse_path,
+                object(a.source_object),
+                object(a.browse_object),
+            )
+                .cmp(&(
+                    &b.source,
+                    &b.browse_path,
+                    object(b.source_object),
+                    object(b.browse_object),
+                ))
+        });
+        let mut rows = Vec::new();
+        for (scope, keys) in scopes {
+            let scope = std::sync::Arc::new(scope.clone());
+            rows.extend(keys.iter().cloned().map(|key| UnresolvedTypeMark {
+                scope: scope.clone(),
+                key,
+            }));
+        }
+        rows
+    }
+
+    pub(super) fn remove_unresolved(&mut self, row: &UnresolvedTypeMark) -> bool {
+        let Some(keys) = self.unresolved.get_mut(row.scope.as_ref()) else {
+            return false;
+        };
+        if !keys.remove(&row.key) {
+            return false;
+        }
+        if keys.is_empty() {
+            self.unresolved.remove(row.scope.as_ref());
+        }
+        true
+    }
+
     pub(super) fn suspend(&mut self, panel: TypePanel) {
         let key = panel.mark_scope();
         let TypePanel {
@@ -728,5 +803,33 @@ fn display_metric(index: &FileTypeIndex, metric: ByteMetric) -> ByteMetric {
         ByteMetric::Apparent
     } else {
         metric
+    }
+}
+
+#[cfg(test)]
+mod unresolved_tests {
+    use super::*;
+
+    #[test]
+    fn removing_one_incarnation_keeps_an_identical_path_and_key_quarantined() {
+        let scope = |file| MarkScope {
+            source: "root".into(),
+            source_object: Some(ObjectId { volume: 1, file }),
+            browse_path: "root".into(),
+            browse_object: Some(ObjectId { volume: 1, file }),
+        };
+        let key = TypeKey::Extension("txt".into());
+        let mut recovery = TypeRecovery::default();
+        recovery
+            .unresolved
+            .insert(scope(1), BTreeSet::from([key.clone()]));
+        recovery.unresolved.insert(scope(2), BTreeSet::from([key]));
+        let rows = recovery.unresolved_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(recovery.remove_unresolved(&rows[0]));
+        assert!(!recovery.remove_unresolved(&rows[0]));
+        assert_eq!(recovery.unresolved_count(), 1);
+        assert!(recovery.remove_unresolved(&rows[1]));
+        assert_eq!(recovery.unresolved_count(), 0);
     }
 }

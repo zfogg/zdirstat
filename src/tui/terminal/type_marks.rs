@@ -348,6 +348,24 @@ impl TypeMarks {
         self.marks.len()
     }
 
+    /// Explicitly discard an unresolved cohort without rebuilding evidence.
+    pub(super) fn forget(
+        &mut self,
+        source: &std::path::Path,
+        browse: &std::path::Path,
+        key: &TypeKey,
+    ) -> io::Result<()> {
+        let mark = (source.to_owned(), browse.to_owned(), key.clone());
+        if self.marks.contains_key(&mark) {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+            self.marks.remove(&mark);
+        }
+        Ok(())
+    }
+
     /// Reject missing and duplicate ledger entries, including an old
     /// quarantined mark and a new mark with the same visible path/key.
     #[allow(dead_code, reason = "Wired when the replay coordinator is activated")]
