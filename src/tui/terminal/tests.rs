@@ -161,6 +161,58 @@ mod paged_host_races {
         })
     }
 
+    #[test]
+    fn verified_type_mark_rejects_missing_ancestor_or_object() {
+        let root = std::path::Path::new("root");
+        let empty = std::collections::BTreeSet::new();
+        let selected = std::collections::BTreeSet::from([crate::file_type::TypeKey::NoExtension]);
+        let valid = frame(&snapshot(false), EntryId(2), 1);
+        let mut marks = super::super::type_marks::TypeMarks::default();
+        assert!(
+            marks
+                .update_verified(
+                    root,
+                    root.join("dir").as_path(),
+                    &empty,
+                    &selected,
+                    Some(&valid),
+                    EntryId(999)
+                )
+                .is_err()
+        );
+        let mut root_entry = entry(1, None, "root", EntryKind::Directory);
+        root_entry.object = None;
+        let dir = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let incomplete = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                vec![root_entry, dir],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let missing_object = frame(&incomplete, EntryId(2), 1);
+        assert!(
+            marks
+                .update_verified(
+                    root,
+                    root.join("dir").as_path(),
+                    &empty,
+                    &selected,
+                    Some(&missing_object),
+                    EntryId(2)
+                )
+                .is_err()
+        );
+        assert!(!marks.has_unresolved());
+    }
+
     fn view(frame: Arc<paged_live::PagedSnapshot>) -> PagedView {
         PagedView {
             frame: Some(frame),
@@ -2224,6 +2276,11 @@ mod paged_host_races {
         indexed_root_review_case(8).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transport_disconnect_stops_confirmed_union_before_mutation() {
+        indexed_root_review_case(9).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2313,6 +2370,7 @@ mod paged_host_races {
             .find(|address| address.is_ipv4())
             .unwrap();
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown = Some(shutdown);
         let server = tokio::spawn(async move {
             bound
                 .serve(async {
@@ -2387,7 +2445,7 @@ mod paged_host_races {
                             let _ = execution_finished.send(());
                             return;
                         }
-                        if (injection == 7 && scope.is_none())
+                        if ((injection == 7 || injection == 9) && scope.is_none())
                             || (injection == 8 && scope == Some(1))
                         {
                             ui_pause_for_probe.store(true, Ordering::Release);
@@ -2466,7 +2524,7 @@ mod paged_host_races {
                     && state
                         .message
                         .as_deref()
-                        .is_some_and(|message| message.contains("Index is catching up"))
+                        .is_some_and(|message| message.contains("Index evidence is unavailable"))
             });
             mark_blocked.store(false, Ordering::Release);
             events
@@ -2594,7 +2652,9 @@ mod paged_host_races {
             .await
             .unwrap();
             refresh.api.lock().unwrap().take();
-            shutdown.send(()).unwrap();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(10), server)
                 .await
                 .unwrap()
@@ -2684,7 +2744,9 @@ mod paged_host_races {
             .await
             .unwrap();
             refresh.api.lock().unwrap().take();
-            shutdown.send(()).unwrap();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(10), server)
                 .await
                 .unwrap()
@@ -2770,7 +2832,9 @@ mod paged_host_races {
             .await
             .unwrap();
             refresh.api.lock().unwrap().take();
-            shutdown.send(()).unwrap();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(10), server)
                 .await
                 .unwrap()
@@ -2820,10 +2884,15 @@ mod paged_host_races {
                     .recv_timeout(Duration::from_secs(15))
                     .expect("UI must pause before stream invalidation");
                 assert!(!invalidator_fired.load(Ordering::Acquire));
-                fs::write(b.join("external-change.tmp"), b"outside").unwrap();
-                let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
-                let commit = db.commit(&[scan]).unwrap().unwrap();
-                api.publish(&[commit]).unwrap();
+                if injection == 9 {
+                    // Stop the real listener; the API closes its WebSocket streams.
+                    shutdown.take().unwrap().send(()).unwrap();
+                } else {
+                    fs::write(b.join("external-change.tmp"), b"outside").unwrap();
+                    let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
+                    let commit = db.commit(&[scan]).unwrap().unwrap();
+                    api.publish(&[commit]).unwrap();
+                }
                 let deadline = Instant::now() + Duration::from_secs(15);
                 while !invalidator_fired.load(Ordering::Acquire) {
                     assert!(
@@ -2836,7 +2905,7 @@ mod paged_host_races {
                 execution_done
                     .recv_timeout(Duration::from_secs(15))
                     .expect("cleanup worker must finish before UI resumes");
-                if injection == 7 {
+                if injection == 7 || injection == 9 {
                     assert!(
                         marked.exists() && a.join("marked").exists() && b.join("other").exists()
                     );
@@ -2848,7 +2917,7 @@ mod paged_host_races {
                 }
                 assert_eq!(docker_calls.load(Ordering::SeqCst), 0);
                 ui_resume.send(()).unwrap();
-                if injection == 7 {
+                if injection == 7 || injection == 9 {
                     wait(&|state| state.review_closed);
                 } else {
                     wait(&|state| state.review_results_ready);
@@ -2887,7 +2956,9 @@ mod paged_host_races {
             .await
             .unwrap();
             refresh.api.lock().unwrap().take();
-            shutdown.send(()).unwrap();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(10), server)
                 .await
                 .unwrap()
@@ -2972,7 +3043,9 @@ mod paged_host_races {
         .await
         .expect("selection workers did not stop");
         refresh.api.lock().unwrap().take();
-        shutdown.send(()).unwrap();
+        if let Some(shutdown) = shutdown.take() {
+            shutdown.send(()).unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("server did not stop")

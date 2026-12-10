@@ -126,6 +126,32 @@ impl TypeMarks {
         Ok(())
     }
 
+    /// Record a new mark only when its original identity evidence was captured.
+    pub(super) fn update_verified(
+        &mut self,
+        source: &std::path::Path,
+        browse: &std::path::Path,
+        before: &BTreeSet<TypeKey>,
+        after: &BTreeSet<TypeKey>,
+        frame: Option<&Arc<PagedSnapshot>>,
+        browse_id: EntryId,
+    ) -> io::Result<()> {
+        let mut staged = self.clone();
+        staged.update_inner(source, browse, before, after, frame, browse_id)?;
+        if after.difference(before).any(|key| {
+            !staged
+                .marks
+                .get(&(source.to_owned(), browse.to_owned(), key.clone()))
+                .is_some_and(Option::is_some)
+        }) {
+            return Err(io::Error::other(
+                "Index evidence is unavailable; retry marking the file type",
+            ));
+        }
+        *self = staged;
+        Ok(())
+    }
+
     fn update_inner(
         &mut self,
         source: &std::path::Path,
@@ -513,6 +539,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(marks.marks.len(), MAX_TRACKED);
+    }
+
+    #[test]
+    fn verified_addition_requires_evidence_and_preserves_unresolved_marks() {
+        let mut marks = TypeMarks::default();
+        let root = std::path::Path::new("/root");
+        let empty = BTreeSet::new();
+        let old = BTreeSet::from([TypeKey::NoExtension]);
+        let mut both = old.clone();
+        both.insert(TypeKey::Extension("tmp".into()));
+        marks
+            .update(root, root, &empty, &old, None, EntryId(1))
+            .unwrap();
+        assert!(
+            marks
+                .update_verified(root, root, &old, &both, None, EntryId(1))
+                .is_err()
+        );
+        assert_eq!(marks.revisions(), vec![None]);
+        marks
+            .update_verified(root, root, &old, &empty, None, EntryId(1))
+            .unwrap();
+        assert!(!marks.has_unresolved());
     }
 
     #[test]
