@@ -55,6 +55,27 @@ impl LiveFeed {
         canonical: PathBuf,
         interval: Duration,
     ) -> io::Result<Self> {
+        Self::start_mode(client, root, canonical, interval, false, false)
+    }
+
+    /// Show only first-scan previews until the paged committed view is ready.
+    pub fn start_initial(
+        client: Client,
+        root: PathBuf,
+        canonical: PathBuf,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, root, canonical, interval, true, false)
+    }
+
+    fn start_mode(
+        client: Client,
+        root: PathBuf,
+        canonical: PathBuf,
+        interval: Duration,
+        initial_only: bool,
+        request_refresh: bool,
+    ) -> io::Result<Self> {
         let endpoint = client.endpoint();
         let (updates, view) = watch::channel(LiveView::default());
         let (stop, mut stopped) = watch::channel(());
@@ -67,7 +88,7 @@ impl LiveFeed {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped.changed() => {}
-                        _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates) => {}
+                        _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates, initial_only, request_refresh) => {}
                     }
                 }.with_context(operation.context().clone()));
                 metrics::connected(false);
@@ -97,6 +118,8 @@ async fn follow(
     canonical: PathBuf,
     interval: Duration,
     updates: watch::Sender<LiveView>,
+    initial_only: bool,
+    request_refresh: bool,
 ) {
     let mut state = LiveView::default();
     let mut replica = Replica::default();
@@ -113,8 +136,15 @@ async fn follow(
                 .await;
             if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
                 operation.finish_result(&response);
+                if initial_only {
+                    return std::future::pending().await;
+                }
                 state.snapshot_limit = true;
                 updates.send_replace(state);
+                return std::future::pending().await;
+            }
+            if initial_only && matches!(&response, Ok(response) if response.snapshot.is_some()) {
+                operation.finish_result(&response);
                 return std::future::pending().await;
             }
             let result = response
@@ -181,7 +211,7 @@ async fn follow(
             }
         };
         tokio::pin!(refresh);
-        let mut admitted = false;
+        let mut admitted = initial_only || !request_refresh;
         loop {
             let event = stream.recv();
             tokio::pin!(event);
@@ -275,6 +305,13 @@ async fn follow(
                     }
                 }
                 Ok(StreamEvent::Commit { commit }) => {
+                    if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
+                        state.snapshot = None;
+                        state.preview = None;
+                        state.revision = None;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
+                    }
                     // A preview is based on the global watermark, so any commit
                     // invalidates it, including one for another configured root.
                     if state.preview.take().is_some() {
@@ -313,6 +350,13 @@ async fn follow(
                 }
                 Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })
                 | Err(Error::UnexpectedRevision { .. }) => {
+                    if initial_only {
+                        state.snapshot = None;
+                        state.preview = None;
+                        state.revision = None;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
+                    }
                     disconnected(
                         &mut state,
                         &updates,
@@ -436,6 +480,9 @@ impl LiveView {
                 }
                 RefreshPhase::Complete => {}
             }
+        }
+        if self.preview.is_some() {
+            return caption("Scanning · provisional");
         }
         if let Some(snapshot) = &self.snapshot {
             if self.catching_up {

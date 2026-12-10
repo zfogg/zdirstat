@@ -78,6 +78,172 @@ fn provisional_snapshot_changes_the_rendered_map() {
     assert_ne!(&before, terminal.backend().buffer());
 }
 
+#[tokio::test]
+async fn initial_feed_displays_preview_without_requesting_a_refresh() {
+    use crate::snapshot::LocalSnapshotProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Queued
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"fresh observation").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            requests: requests.clone(),
+        }),
+    )
+    .unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    api.preview(crate::daemon::Preview::Snapshot {
+        generation: 44,
+        base: Revision(0),
+        root: root.clone(),
+        snapshot,
+    });
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("fresh"))
+            }) {
+                assert_eq!(state.revision, None);
+                assert!(state.status(None).contains("provisional"));
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    api.preview(crate::daemon::Preview::Clear { generation: 44 });
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().snapshot.is_none() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
+async fn paged_read_only_feed_does_not_request_a_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Queued
+        }
+    }
+    let (_temp, root, index, _) = indexed_tree();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            requests: requests.clone(),
+        }),
+    )
+    .unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start_read_only(
+        client,
+        request,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let terminal = feed.drive_test_terminal();
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state.frame.is_some() && state.connected && !state.refreshing {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    drop(terminal);
+    drop(feed);
+    server.abort();
+}
+
 #[test]
 fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     let root = PathBuf::from("root");

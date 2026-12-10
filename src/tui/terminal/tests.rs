@@ -234,6 +234,35 @@ mod paged_host_races {
         map
     }
 
+    #[test]
+    fn initial_preview_handoff_installs_the_committed_page_and_keeps_selection() {
+        let provisional = snapshot(true);
+        let committed = snapshot(true);
+        let mut map = app(provisional.clone());
+        map.revision = None;
+        map.state.select(crate::map::TileId::Entry(EntryId(2)));
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            initial_preview_feed: true,
+            ..Workspace::default()
+        };
+        let mut live = LiveView {
+            snapshot: Some(provisional.clone()),
+            preview: Some((5, provisional)),
+            ..LiveView::default()
+        };
+        let next = view(frame(&committed, EntryId(1), 7));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        let map = app.unwrap();
+        assert_eq!(map.revision, Some(Revision(7)));
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        assert!(!workspace.initial_preview_feed);
+        assert!(live.snapshot.is_none());
+    }
+
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
