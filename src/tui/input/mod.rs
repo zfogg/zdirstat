@@ -77,6 +77,7 @@ pub enum Action {
     ToggleAge,
     Details,
     Parent,
+    HistoryBack,
     HistoryForward,
     PreviousRoot,
     NextRoot,
