@@ -91,20 +91,8 @@ pub fn inspect_records_cancellable(
     records: &MftRecords,
     mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
 ) -> io::Result<Vec<MftEvidence>> {
-    let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
-        .map_err(io::Error::other)?
-        .resolve_extensions(true);
-    let reader = std::io::BufReader::with_capacity(
-        1024 * 1024,
-        mft.byte_reader().map_err(io::Error::other)?,
-    );
-    let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    let mut inspector = MftInspector::new(mft)?;
     let mut output = Vec::with_capacity(records.entries.len());
-    let mut raw_reader = mft
-        .byte_reader()
-        .ok()
-        .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader));
-    let mut raw_record = vec![0u8; mft.file_record_size()];
     for (index, entry) in records.entries.iter().enumerate() {
         if index % 256 == 0 && progress(index as u64, records.entries.len() as u64).is_break() {
             return Err(io::Error::new(
@@ -112,7 +100,42 @@ pub fn inspect_records_cancellable(
                 "NTFS scan cancelled",
             ));
         }
-        output.push(match stream.read_record(entry.record_number) {
+        output.push(inspector.inspect(entry));
+    }
+    Ok(output)
+}
+
+/// Reuses independent MFT readers across random record inspections. This permits
+/// scoped directory discovery to validate only records in the selected subtree.
+pub(crate) struct MftInspector {
+    stream: ntfs_mft::MftStream<std::io::BufReader<ntfs_mft::MftByteReader>>,
+    raw_reader: Option<std::io::BufReader<ntfs_mft::MftByteReader>>,
+    raw_record: Vec<u8>,
+    cluster_size: u64,
+}
+
+impl MftInspector {
+    pub(crate) fn new(mft: &RawMft<'_>) -> io::Result<Self> {
+        let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
+            .map_err(io::Error::other)?
+            .resolve_extensions(true);
+        let reader = std::io::BufReader::with_capacity(
+            1024 * 1024,
+            mft.byte_reader().map_err(io::Error::other)?,
+        );
+        Ok(Self {
+            stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
+            raw_reader: mft
+                .byte_reader()
+                .ok()
+                .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader)),
+            raw_record: vec![0; mft.file_record_size()],
+            cluster_size: mft.cluster_size(),
+        })
+    }
+
+    pub(crate) fn inspect(&mut self, entry: &RawMftEntry) -> MftEvidence {
+        match self.stream.read_record(entry.record_number) {
             Ok(inspected) => {
                 let current = &inspected.entry;
                 let changed = entry.file_reference != current.file_reference
@@ -132,15 +155,17 @@ pub fn inspect_records_cancellable(
                         ntfs_mft::MftFieldState::Present { complete: true }
                     ) {
                     use std::io::{Read, Seek, SeekFrom};
-                    raw_reader.as_mut().and_then(|reader| {
-                        let offset = entry.record_number.checked_mul(raw_record.len() as u64)?;
+                    self.raw_reader.as_mut().and_then(|reader| {
+                        let offset = entry
+                            .record_number
+                            .checked_mul(self.raw_record.len() as u64)?;
                         reader.seek(SeekFrom::Start(offset)).ok()?;
-                        reader.read_exact(&mut raw_record).ok()?;
+                        reader.read_exact(&mut self.raw_record).ok()?;
                         super::ntfs_alloc::physical_allocation(
-                            &raw_record,
+                            &self.raw_record,
                             entry.sequence_number,
                             entry.real_size,
-                            mft.cluster_size(),
+                            self.cluster_size,
                         )
                     })
                 } else {
@@ -157,9 +182,8 @@ pub fn inspect_records_cancellable(
                 changed_or_unreadable: true,
                 physical_allocation: None,
             },
-        });
+        }
     }
-    Ok(output)
 }
 
 fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {

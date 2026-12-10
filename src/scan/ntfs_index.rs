@@ -160,6 +160,60 @@ impl<R: Read + Seek> DirectoryIndex<R> {
             }
         }
     }
+    /// Walk directories with a bounded queue. The visitor owns each observation
+    /// and decides whether to descend by returning a token for the child. A
+    /// full queue is an error: silently skipping a subtree would claim false
+    /// completeness. Tokens allow callers to retain their own path or node IDs.
+    pub fn walk<T>(
+        &mut self,
+        root: u64,
+        root_token: T,
+        max_pending: usize,
+        mut cancelled: impl FnMut() -> bool,
+        mut visit: impl FnMut(&T, Child) -> io::Result<Option<T>>,
+    ) -> io::Result<()> {
+        if max_pending == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory queue bound must be nonzero",
+            ));
+        }
+        let mut pending = std::collections::VecDeque::from([(root, root_token)]);
+        while let Some((parent, token)) = pending.pop_front() {
+            let mut failure = None;
+            self.visit_children(parent, &mut cancelled, |child| {
+                let reference = child.reference;
+                let directory = child.directory;
+                match visit(&token, child) {
+                    Ok(Some(_next)) if !directory => {
+                        failure = Some(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "cannot descend into a file",
+                        ));
+                        ControlFlow::Break(())
+                    }
+                    Ok(Some(next)) if pending.len() == max_pending => {
+                        drop(next);
+                        failure = Some(io::Error::other("NTFS directory queue limit exceeded"));
+                        ControlFlow::Break(())
+                    }
+                    Ok(Some(next)) => {
+                        pending.push_back((reference, next));
+                        ControlFlow::Continue(())
+                    }
+                    Ok(None) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        failure = Some(error);
+                        ControlFlow::Break(())
+                    }
+                }
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

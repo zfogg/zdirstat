@@ -103,6 +103,55 @@ fn directory_index_streams_scoped_sequence_verified_children() {
     );
     assert_eq!(hello, hardlink);
     assert!(hello.is_some());
+    let mut paths = Vec::new();
+    index
+        .walk(
+            sample,
+            String::new(),
+            8,
+            || false,
+            |parent, child| {
+                if child.namespace == Namespace::Dos {
+                    return Ok(None);
+                }
+                let name = String::from_utf16(&child.name).unwrap();
+                let path = if parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                paths.push(path.clone());
+                Ok(child.directory.then_some(path))
+            },
+        )
+        .unwrap();
+    assert!(paths.iter().any(|path| path == "hello.txt"));
+    assert!(paths.iter().any(|path| path == "sub/hardlink.txt"));
+    let overflow = index
+        .walk(
+            root,
+            (),
+            1,
+            || false,
+            |_, child| Ok(child.directory.then_some(())),
+        )
+        .unwrap_err();
+    assert!(overflow.to_string().contains("queue limit"));
+    assert_eq!(
+        index
+            .walk(sample, (), 0, || false, |_, _| Ok(None))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        index
+            .walk(sample, (), 8, || true, |_, _| Ok(None))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+
     assert_eq!(
         index
             .visit_children(sample, || false, |_| ControlFlow::Break(()))
