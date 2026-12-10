@@ -55,7 +55,9 @@ fn geometry(volume: &ntfs_mft::Volume) -> ntfs_mft::MftResult<MftGeometry> {
 pub struct MftRecords {
     pub entries: Vec<RawMftEntry>,
     /// Bitmap-used slots that were neither returned nor verified as extensions.
+    /// The list retains at most 4096 examples; see `unaccounted_count` for the total.
     pub unaccounted_slots: Vec<u64>,
+    pub unaccounted_count: u64,
     /// Slots without allocation evidence; their absence cannot prove deletion.
     pub unknown_bitmap_slots: u64,
 }
@@ -363,8 +365,29 @@ pub fn read_records_cancellable(
             ntfs_mft::ScanError::Consumer(error) => error,
         })?;
 
-    let returned: HashSet<u64> = entries.iter().map(|entry| entry.record_number).collect();
+    let bitmap_bytes = usize::try_from(total.div_ceil(8))
+        .map_err(|_| io::Error::other("NTFS record bitmap is too large"))?;
+    if bitmap_bytes > 128 * 1024 * 1024 {
+        return Err(io::Error::other(
+            "NTFS record bitmap exceeds the scan limit",
+        ));
+    }
+    let mut returned = Vec::new();
+    returned
+        .try_reserve_exact(bitmap_bytes)
+        .map_err(io::Error::other)?;
+    returned.resize(bitmap_bytes, 0u8);
+    for entry in &entries {
+        if entry.record_number >= total {
+            return Err(io::Error::other(
+                "NTFS reader returned an out-of-range record",
+            ));
+        }
+        let number = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+        returned[number / 8] |= 1 << (number % 8);
+    }
     let mut unaccounted_slots = Vec::new();
+    let mut unaccounted_count = 0u64;
     let mut unknown_bitmap_slots = 0;
     for number in 0..total {
         if number % 8192 == 0 && progress(total, total).is_break() {
@@ -374,10 +397,17 @@ pub fn read_records_cancellable(
             ));
         }
         match mft.bitmap_usage(number) {
-            Some(true) if !returned.contains(&number) => match mft.read_record(number) {
-                Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some() => {}
-                _ => unaccounted_slots.push(number),
-            },
+            Some(true) if returned[(number / 8) as usize] & (1 << (number % 8)) == 0 => {
+                match mft.read_record(number) {
+                    Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some() => {}
+                    _ => {
+                        unaccounted_count += 1;
+                        if unaccounted_slots.len() < 4096 {
+                            unaccounted_slots.push(number);
+                        }
+                    }
+                }
+            }
             None => unknown_bitmap_slots += 1,
             _ => {}
         }
@@ -385,6 +415,7 @@ pub fn read_records_cancellable(
     Ok(MftRecords {
         entries,
         unaccounted_slots,
+        unaccounted_count,
         unknown_bitmap_slots,
     })
 }

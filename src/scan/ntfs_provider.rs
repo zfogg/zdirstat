@@ -228,7 +228,7 @@ pub(super) fn scan(
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
     }
-    let incomplete = !records.unaccounted_slots.is_empty()
+    let incomplete = records.unaccounted_count != 0
         || records.unknown_bitmap_slots != 0
         || records
             .entries

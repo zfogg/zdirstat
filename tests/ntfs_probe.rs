@@ -211,6 +211,38 @@ fn sparse_file_uses_physical_mft_run_allocation() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and its compressed-fixture"]
+fn compressed_file_uses_physical_mft_run_allocation() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap())
+        .join("compressed-fixture");
+    let file = root.join("compressed.bin");
+    let native = std::fs::metadata(&file).unwrap();
+    let mut used_mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used_mft);
+    let entry = snapshot.entries().find(|entry| entry.path == file).unwrap();
+    assert_eq!(
+        entry.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(native.len())
+    );
+    assert_eq!(
+        entry.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(native.blocks() * 512)
+    );
+    assert_eq!(
+        entry.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(65536)
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE pointing to a disposable NTFS image"]
