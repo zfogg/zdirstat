@@ -21,6 +21,8 @@ pub(crate) struct DiskTree {
     connection: Connection,
     _file: TempPath,
     len: usize,
+    internal_names: Vec<std::ffi::OsString>,
+    canonical_directory: Option<std::path::PathBuf>,
 }
 
 impl DiskTree {
@@ -31,6 +33,17 @@ impl DiskTree {
             .tempfile_in(directory)?
             .into_temp_path();
         let connection = Connection::open(&file).map_err(io::Error::other)?;
+        let stage_path: &Path = file.as_ref();
+        let base = stage_path
+            .file_name()
+            .ok_or_else(|| io::Error::other("scan stage has no filename"))?;
+        let mut internal_names = vec![base.to_os_string()];
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut name = base.to_os_string();
+            name.push(suffix);
+            internal_names.push(name);
+        }
+        let canonical_directory = dunce::canonicalize(directory).ok();
         queries::batch(
             &connection,
             "CreateScanStage",
@@ -47,6 +60,30 @@ impl DiskTree {
             connection,
             _file: file,
             len: 0,
+            internal_names,
+            canonical_directory,
+        })
+    }
+
+    pub(crate) fn owns_path(&self, path: &Path) -> bool {
+        if !path
+            .file_name()
+            .is_some_and(|name| self.internal_names.iter().any(|internal| internal == name))
+        {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let stage_path: &Path = self._file.as_ref();
+        if stage_path
+            .parent()
+            .is_some_and(|directory| dunce::simplified(directory) == dunce::simplified(parent))
+        {
+            return true;
+        }
+        self.canonical_directory.as_ref().is_some_and(|directory| {
+            dunce::canonicalize(parent).is_ok_and(|parent| &parent == directory)
         })
     }
 

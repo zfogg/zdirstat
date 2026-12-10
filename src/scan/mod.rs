@@ -888,11 +888,19 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             for _ in 0..BATCH_SIZE {
                 match children.next() {
                     Some(Ok(child)) => {
+                        let child_path = path.join(&child.name);
+                        if self
+                            .stage
+                            .as_ref()
+                            .is_some_and(|stage| stage.owns_path(&child_path))
+                        {
+                            continue;
+                        }
                         let found = child.is_file == Some(true);
                         if found {
                             self.emit(ScanEvent::FileFound);
                         }
-                        paths.push((path.join(child.name), found, child.metadata));
+                        paths.push((child_path, found, child.metadata));
                     }
                     Some(Err(error)) => {
                         coverage = Coverage::Partial;
@@ -1256,6 +1264,26 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted);
+    }
+
+    #[test]
+    fn staged_walk_excludes_only_its_own_database_and_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let user_file = root.join("zdirstat-scan-user.sqlite");
+        std::fs::write(&user_file, b"keep").unwrap();
+        let scan = NativeSnapshotProvider
+            .scan_walk_staged(&root, &[], 2, &root, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(scan.stage.find(&user_file).unwrap().is_some());
+        let mut paths = Vec::new();
+        scan.stage
+            .visit_nodes(|node| {
+                paths.push(node.entry.path);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(paths.len(), 2, "unexpected staged entries: {paths:?}");
     }
 
     #[test]
