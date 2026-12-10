@@ -42,18 +42,19 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// check the cancellation flag during long operations. An error or cancelled
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
-pub(super) fn run<J, O, D, W, P>(
+pub(super) fn run<J, O, D, F, W, P>(
     capacity: usize,
     workers: usize,
     discover: D,
-    process: W,
+    make_worker: F,
     mut publish: P,
 ) -> io::Result<()>
 where
     J: Send,
     O: Send,
     D: FnOnce(&mut dyn FnMut(J) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
-    W: Fn(J, &AtomicBool) -> io::Result<O> + Sync,
+    F: Fn() -> io::Result<W> + Sync,
+    W: FnMut(J, &AtomicBool) -> io::Result<O>,
     P: FnMut(O) -> ControlFlow<()>,
 {
     let capacity = capacity.max(1);
@@ -61,7 +62,7 @@ where
     let cancelled = AtomicBool::new(false);
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, J)>(capacity);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
-    let (results_tx, results_rx) = mpsc::sync_channel::<(usize, io::Result<O>)>(capacity);
+    let (results_tx, results_rx) = mpsc::sync_channel::<(Option<usize>, io::Result<O>)>(capacity);
     let (credits_tx, credits_rx) = mpsc::sync_channel::<()>(capacity);
     for _ in 0..capacity {
         credits_tx.send(()).expect("credit receiver exists");
@@ -92,8 +93,27 @@ where
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs_rx);
             let results = results_tx.clone();
-            let process = &process;
+            let make_worker = &make_worker;
             scope.spawn(move || {
+                let mut process =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_worker)) {
+                        Ok(Ok(worker)) => worker,
+                        Ok(Err(error)) => {
+                            let _ = send(&results, cancel, (None, Err(error)));
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = send(
+                                &results,
+                                cancel,
+                                (
+                                    None,
+                                    Err(io::Error::other("scan worker initialization panicked")),
+                                ),
+                            );
+                            return;
+                        }
+                    };
                 loop {
                     if cancel.load(Ordering::Acquire) {
                         break;
@@ -109,7 +129,7 @@ where
                                     process(job, cancel)
                                 }))
                                 .unwrap_or_else(|_| Err(io::Error::other("scan worker panicked")));
-                            if send(&results, cancel, (sequence, result)).is_err() {
+                            if send(&results, cancel, (Some(sequence), result)).is_err() {
                                 break;
                             }
                         }
@@ -125,6 +145,13 @@ where
         let mut next = 0usize;
         let mut outcome = Ok(());
         while let Ok((sequence, result)) = results_rx.recv() {
+            let Some(sequence) = sequence else {
+                outcome = Err(result
+                    .err()
+                    .unwrap_or_else(|| io::Error::other("invalid worker initialization result")));
+                cancel.store(true, Ordering::Release);
+                break;
+            };
             pending.insert(sequence, result);
             while let Some(result) = pending.remove(&next) {
                 match result {
@@ -172,11 +199,13 @@ mod tests {
                 }
                 Ok(())
             },
-            |n, _| {
-                if n == 0 {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Ok(n)
+            || {
+                Ok(|n, _: &AtomicBool| {
+                    if n == 0 {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(n)
+                })
             },
             |n| {
                 seen.push(n);
@@ -197,7 +226,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |n, _| Ok(n),
+            || Ok(|n, _: &AtomicBool| Ok(n)),
             |_| ControlFlow::Break(()),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -215,12 +244,14 @@ mod tests {
                 }
                 Ok(())
             },
-            |n, _| {
-                if n == 1 {
-                    Err(io::Error::other("verification failed"))
-                } else {
-                    Ok(n)
-                }
+            || {
+                Ok(|n, _: &AtomicBool| {
+                    if n == 1 {
+                        Err(io::Error::other("verification failed"))
+                    } else {
+                        Ok(n)
+                    }
+                })
             },
             |n| {
                 seen.push(n);
@@ -242,9 +273,28 @@ mod tests {
                 }
                 Ok(())
             },
-            |_, _| -> io::Result<()> { panic!("worker failed") },
+            || Ok(|_, _: &AtomicBool| -> io::Result<()> { panic!("worker failed") }),
             |_| ControlFlow::Continue(()),
         );
         assert_eq!(result.unwrap_err().to_string(), "scan worker panicked");
+    }
+
+    #[test]
+    fn worker_initialization_error_unblocks_discovery() {
+        let result = run(
+            1,
+            2,
+            |submit, _| {
+                for n in 0..1000 {
+                    submit(n)?;
+                }
+                Ok(())
+            },
+            || -> io::Result<fn(u32, &AtomicBool) -> io::Result<u32>> {
+                Err(io::Error::other("cannot open inspector"))
+            },
+            |_| ControlFlow::Continue(()),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "cannot open inspector");
     }
 }
