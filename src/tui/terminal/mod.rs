@@ -4995,6 +4995,15 @@ where
                 }
                 workspace.flags_changed = false;
             }
+            if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+                && workspace
+                    .summary_job
+                    .as_ref()
+                    .is_some_and(|job| job.proof.is_installed() && !job.proof.valid())
+            {
+                workspace.summary_job = None;
+                map.pending_remote_selection(&workspace.selection, workspace.type_marks.len());
+            }
             metrics::render(pane, || {
                 terminal.try_draw(|frame| -> io::Result<()> {
                 let current = frame.area();

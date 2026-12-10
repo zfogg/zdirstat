@@ -96,6 +96,10 @@ impl SummaryProof {
         })
     }
 
+    pub fn is_installed(&self) -> bool {
+        self.complete
+    }
+
     pub fn valid(&self) -> bool {
         !*self.cancel.borrow()
             && self.source.as_ref().is_none_or(SourceProofLease::valid)
