@@ -473,10 +473,55 @@ fn scans_mounted_ntfs_directory_from_records() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+#[ignore = "requires ZDIRSTAT_NTFS_BASE_IMAGE, ntfs-3g, and mount permission"]
 fn unfenced_mft_scan_retains_missing_prior_entries() {
     use std::{io::Write, ops::ControlFlow};
-    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    // Keep this mutating regression isolated: a mounted ntfs-3g filesystem
+    // can retain raw MFT changes in userspace after a file is removed, which
+    // would otherwise contaminate later tests using the shared image.
+    struct ScratchMount {
+        directory: Option<tempfile::TempDir>,
+        mount: std::path::PathBuf,
+    }
+    impl Drop for ScratchMount {
+        fn drop(&mut self) {
+            let unmounted = std::process::Command::new("umount")
+                .arg(&self.mount)
+                .status()
+                .is_ok_and(|status| status.success());
+            if !unmounted {
+                if let Some(directory) = self.directory.take() {
+                    eprintln!(
+                        "could not unmount NTFS test fixture; retained {:?}",
+                        directory.keep()
+                    );
+                }
+            }
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("volume.img");
+    let mount = directory.path().join("mount");
+    std::fs::copy(
+        std::env::var_os("ZDIRSTAT_NTFS_BASE_IMAGE")
+            .expect("set ZDIRSTAT_NTFS_BASE_IMAGE to an unmounted NTFS fixture"),
+        &image,
+    )
+    .unwrap();
+    std::fs::create_dir(&mount).unwrap();
+    assert!(
+        std::process::Command::new("mount")
+            .args(["-t", "ntfs-3g", "-o", "loop"])
+            .arg(&image)
+            .arg(&mount)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _scratch = ScratchMount {
+        directory: Some(directory),
+        mount: mount.clone(),
+    };
     let temp = tempfile::tempdir_in(mount).unwrap();
     let path = temp.path().join("previous.txt");
     let mut file = std::fs::File::create(&path).unwrap();
