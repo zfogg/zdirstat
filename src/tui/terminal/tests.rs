@@ -371,7 +371,10 @@ mod paged_host_races {
             let state = output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| panic!("local indexed view did not reach the requested directory: {error}; last={last:?}"));
-            if state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&browse) {
+            if state.revision == Some(Revision(1))
+                && state.directory.as_ref() == Some(&browse)
+                && state.browse_root.as_ref() == Some(&browse)
+            {
                 break;
             }
             last = Some(state);

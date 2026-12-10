@@ -602,6 +602,7 @@ struct LoopObservation {
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
+    browse_root: Option<PathBuf>,
     active: Option<PathBuf>,
     selected_tile: String,
     selected_tile_id: Option<crate::map::TileId>,
@@ -5025,6 +5026,10 @@ where
                     .as_ref()
                     .and_then(|map| map.snapshot.entry(map.state.root()))
                     .map(|entry| entry.path.clone()),
+                browse_root: app
+                    .as_ref()
+                    .and_then(|map| map.snapshot.entry(map.state.browse_root()))
+                    .map(|entry| entry.path.clone()),
                 active: app
                     .as_ref()
                     .and_then(MapApp::active_entry)
@@ -6296,8 +6301,7 @@ where
                     {
                         let directory = initial.directory.id;
                         let snapshot = map.shared_snapshot();
-                        if directory != map.state.root()
-                            && !map.state.open_directory(&snapshot, directory)
+                        if directory != map.state.root() && !map.state.promote(&snapshot, directory)
                         {
                             return Err("the requested indexed directory is unavailable".into());
                         }
