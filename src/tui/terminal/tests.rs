@@ -5119,6 +5119,12 @@ mod paged_host_races {
                 map.event(edit, Rect::new(0, 0, 80, 24), 2.0).unwrap();
                 assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draftx");
                 map.tree.editor = None;
+                assert!(page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::F(3), KeyModifiers::NONE)
+                ));
+                map.tree.review = None;
                 assert!(!page_input_blocked(
                     Some(&workspace),
                     Some(map),
