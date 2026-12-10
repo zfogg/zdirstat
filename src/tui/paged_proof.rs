@@ -24,6 +24,8 @@ pub(super) struct PagedProofGate {
     state: Mutex<State>,
     #[cfg(test)]
     publications: (Mutex<bool>, std::sync::Condvar),
+    #[cfg(test)]
+    phase: std::sync::atomic::AtomicUsize,
 }
 impl Default for PagedProofGate {
     fn default() -> Self {
@@ -35,10 +37,49 @@ impl Default for PagedProofGate {
             }),
             #[cfg(test)]
             publications: (Mutex::new(false), std::sync::Condvar::new()),
+            #[cfg(test)]
+            phase: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
+pub(super) struct DisplayGuard<'a>(std::sync::MutexGuard<'a, State>);
+impl DisplayGuard<'_> {
+    pub fn is_valid(&self) -> bool {
+        matches!(self.0.phase, Phase::Armed(_)) && !self.0.in_flight
+    }
+    pub fn is_quiescent(&self) -> bool {
+        !self.0.in_flight
+    }
+}
+
 impl PagedProofGate {
+    pub fn display_guard(&self) -> DisplayGuard<'_> {
+        DisplayGuard(self.state.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_phase(&self, phase: usize) {
+        self.phase
+            .store(phase, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_phase(&self) -> &'static str {
+        match self.phase.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => "reconnect loop",
+            2 => "initial page fetch",
+            3 => "waiting for interests",
+            4 => "replaying interest",
+            5 => "opening websocket",
+            6 => "waiting for websocket event",
+            7 => "applying commit",
+            8 => "fetching replacement page",
+            9 => "waiting for identity acknowledgement",
+            10 => "stopping",
+            _ => "not started",
+        }
+    }
+
     /// Must be used for every publication by the feed owner.
     pub fn publish(&self, updates: &watch::Sender<PagedView>, view: PagedView) {
         #[cfg(test)]

@@ -486,6 +486,14 @@ impl SourceProofLease {
         valid
     }
 
+    pub fn display_gates(&self) -> Option<&[Arc<crate::tui::paged_proof::PagedProofGate>]> {
+        self.gates.as_deref()
+    }
+
+    pub fn display_running(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire)
+    }
+
     pub fn valid(&self) -> bool {
         self.alive.load(Ordering::Acquire)
             && !self.cancel.load(Ordering::Acquire)

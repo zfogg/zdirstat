@@ -441,16 +441,33 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .saturating_sub(self.flags.len()),
         );
         self.selection_summary = if self.remote_tree.is_some() {
-            SelectionSummary::pending(selection)
+            SelectionSummary::pending(selection, 0)
         } else {
             SelectionSummary::new(&self.snapshot, selection, &self.flags)
         };
         self.flags_dirty = false;
     }
 
+    pub(super) fn pending_remote_selection(
+        &mut self,
+        selection: &CleanupSelection,
+        type_groups: usize,
+    ) {
+        self.sync_selection(selection);
+        if self.remote_tree.is_some() {
+            self.selection_summary = SelectionSummary::pending(selection, type_groups);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn selection_test_counts(&self) -> Option<String> {
         self.selection_summary.map(SelectionSummary::counts)
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_test_apparent(&self) -> Option<String> {
+        self.selection_summary
+            .map(|summary| summary.size(ByteMetric::Apparent, false))
     }
 
     pub(super) fn install_remote_selection(

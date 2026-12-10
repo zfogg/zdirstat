@@ -40,6 +40,7 @@ pub(super) struct TypeMarkBaseline {
 #[derive(Clone, Default)]
 pub(super) struct TypeMarks {
     marks: BTreeMap<MarkKey, Option<TypeMarkBaseline>>,
+    generation: u64,
 }
 
 /// All scope ancestors offered together for one source and mark-time revision.
@@ -161,6 +162,12 @@ impl TypeMarks {
         frame: Option<&Arc<PagedSnapshot>>,
         browse_id: EntryId,
     ) -> io::Result<()> {
+        if before != after {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+        }
         let additions: Vec<_> = after.difference(before).collect();
         if additions.iter().any(|key| {
             self.marks
@@ -313,6 +320,17 @@ impl TypeMarks {
             chain,
             revision,
         }))
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.marks.len()
     }
 
     /// Reject missing and duplicate ledger entries, including an old

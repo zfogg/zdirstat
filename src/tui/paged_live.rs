@@ -15,14 +15,17 @@ use tokio::{runtime::Builder, sync::watch, time};
 use crate::{
     api::{
         Client, DirectoryPage, DirectoryRequest, DirectorySort, Progress, Query, QueryRequest,
-        RefreshReply, ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
-        SemanticReplayRequest, SortedDirectoryRequest, StreamEvent, Subscription,
+        RefreshReply, ScopedSearchRequest, SemanticReplayRequest, SortedDirectoryRequest,
+        StreamEvent, Subscription,
     },
     index::{IndexedEntry, Revision},
     operation_metrics::{Count, Distribution, Level, Size},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
     telemetry::{self, KeyValue},
 };
+
+#[cfg(test)]
+use crate::api::{SelectionAppend, SelectionPageRequest, SelectionStart};
 
 use super::{
     FrameError,
@@ -638,6 +641,7 @@ pub(super) async fn paged_search_jump(
 
 /// Stage the exact frozen marks for summary accounting. This result is not a
 /// cleanup plan; its identities must be resolved again during review.
+#[cfg(test)]
 pub(super) async fn selection_summary(
     client: &Client,
     root: &crate::snapshot::Entry,
@@ -1581,6 +1585,8 @@ pub(super) async fn follow(
     let mut reducer_interest = None::<InterestSnapshot>;
     let mut replay_failures = 0u8;
     'reconnect: loop {
+        #[cfg(test)]
+        proof_gate.set_test_phase(1);
         let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
             && request.root == *alias
@@ -1591,6 +1597,10 @@ pub(super) async fn follow(
         view.refreshing = true;
         proof_gate.publish(&updates, view.clone());
         let saved = retained.take();
+        #[cfg(test)]
+        if saved.is_none() {
+            proof_gate.set_test_phase(2);
+        }
         let result = if saved.is_none() {
             Some(tokio::select! {
                 changed = requests.changed() => {
@@ -1667,6 +1677,8 @@ pub(super) async fn follow(
         // consume a revision until it has supplied identity evidence for that
         // frame. In particular, a newer worker page cannot supply evidence for
         // an older cursor.
+        #[cfg(test)]
+        proof_gate.set_test_phase(3);
         let interest = loop {
             let current = interests.borrow_and_update().clone();
             if let Some(ref current) = current
@@ -1683,6 +1695,8 @@ pub(super) async fn follow(
                         && current.displayed == frame.page.watermark
                         && current.page == frame.request
                 }) {
+                    #[cfg(test)]
+                    proof_gate.set_test_phase(9);
                     if !unresolved_barrier(
                         &mut view,
                         &mut reducer,
@@ -1706,6 +1720,8 @@ pub(super) async fn follow(
                 changed = requests.changed() => if changed.is_err() { return; },
             }
         };
+        #[cfg(test)]
+        proof_gate.set_test_phase(4);
         if reducer_interest.as_ref() != Some(&interest) {
             view.interest_ready = None;
             proof_gate.publish(&updates, view.clone());
@@ -1747,6 +1763,8 @@ pub(super) async fn follow(
             continue;
         }
         reducer_interest = Some(interest.clone());
+        #[cfg(test)]
+        proof_gate.set_test_phase(5);
         let mut stream = match client.subscribe_semantic(revision).await {
             Ok(stream) => stream,
             Err(error) => {
@@ -1782,6 +1800,8 @@ pub(super) async fn follow(
         let mut restart_after_frame = false;
         let mut replay_interests = false;
         loop {
+            #[cfg(test)]
+            proof_gate.set_test_phase(if loading.is_some() { 8 } else { 6 });
             let event = tokio::select! {
                 changed = interests.changed() => {
                     if changed.is_err() { return; }
@@ -1907,6 +1927,8 @@ pub(super) async fn follow(
                     proof_gate.publish(&updates, view.clone());
                 }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
+                    #[cfg(test)]
+                    proof_gate.set_test_phase(7);
                     let staged = StagedRevision {
                         source: interest.source.clone(),
                         displayed: interest.displayed,
@@ -2075,6 +2097,8 @@ pub(super) async fn follow(
         // including intentional interest changes and page/reducer restarts.
         // Earlier error paths may have disconnected already; the helper does
         // not increment twice for the same stream.
+        #[cfg(test)]
+        proof_gate.set_test_phase(10);
         mark_disconnected(&mut view);
         proof_gate.publish(&updates, view.clone());
         if let Some(task) = loading {

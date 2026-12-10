@@ -460,7 +460,7 @@ async fn evicted_paged_baseline_enters_unresolved_recovery() {
         .await
         .unwrap_or_else(|error| {
             let view = feed.view.borrow().clone();
-            panic!("page {page_index}: interest replay timed out: {error}; displayed={:?}; observed={:?}; ready={:?}; token={:?}; connected={}; refreshing={}; problem={:?}; transition={:?}; pending_stage={}", frame.request, view.observed, view.interest_ready, feed.interest_token(), view.connected, view.refreshing, view.problem, view.transition_revision, feed.stage_pending())
+            panic!("page {page_index}: interest replay timed out: {error}; displayed={:?}; observed={:?}; ready={:?}; token={:?}; connected={}; refreshing={}; problem={:?}; transition={:?}; pending_stage={}; phase={}", frame.request, view.observed, view.interest_ready, feed.interest_token(), view.connected, view.refreshing, view.problem, view.transition_revision, feed.stage_pending(), feed.proof_gate.test_phase())
         });
         let mut next = frame.request.clone();
         next.after = Some(frame.page.next.expect("more pages in fixture"));
