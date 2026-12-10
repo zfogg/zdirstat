@@ -122,6 +122,21 @@ fn scan_method_accepts_walk_and_mft() {
 }
 
 #[test]
+fn managed_commands_expose_the_same_scan_methods() {
+    for command in ["server", "daemon"] {
+        let help = zdirstat().args([command, "--help"]).output().unwrap();
+        assert_success(&help);
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("--scan-method"), "{help}");
+        assert!(!help.contains("--ntfs-mft"), "{help}");
+        for invalid in ["--scan-method=stat", "--ntfs-mft"] {
+            let output = zdirstat().args([command, invalid]).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command} {invalid}");
+        }
+    }
+}
+
+#[test]
 fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("tree")).unwrap();
