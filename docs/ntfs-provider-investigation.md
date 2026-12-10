@@ -41,6 +41,16 @@ record and allocation evidence, reports MFT progress, handles cancellation,
 and translates records into snapshot observations. This is a static
 assessment, not independent validation of correctness.
 
+The project owner subsequently prioritized the fastest suitable libraries over
+the specific `dirstats-ntfs` dependency. Continue evaluating the alternative
+provider on that basis. Its initial parallel scan is followed by serial record
+inspection, so measure both stages on a representative Windows volume before
+choosing an optimization. WinDirStat reads MFT extents using aligned 4 MiB
+buffers and overlapped I/O, parsing records as they arrive; see its
+[scanner implementation](https://github.com/windirstat/windirstat/blob/master/windirstat/FinderNtfs.cpp).
+Different evidence and accounting make published timings insufficient for a
+library speed ranking; compare equivalent outputs and report discrepancies.
+
 The published metadata declares `ntfs-mft` MIT and `ntfs-reader` MIT OR
 Apache-2.0. Those declarations do not resolve zdirstat's own unspecified
 distribution license or replace a transitive dependency and provenance review.
