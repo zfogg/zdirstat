@@ -531,19 +531,16 @@ impl Index {
             ntfs_mft,
             staging,
             |event| {
-                match &event {
-                    ScanEvent::Issue(_) => {
-                        if issues == storage::MAX_SCAN_ISSUES {
-                            limit_error = Some(Error::limit(
-                                "indexed scan",
-                                storage::MAX_SCAN_ISSUES,
-                                "issues",
-                            ));
-                            return ControlFlow::Break(());
-                        }
-                        issues += 1;
+                if let ScanEvent::Issue(_) = &event {
+                    if issues == storage::MAX_SCAN_ISSUES {
+                        limit_error = Some(Error::limit(
+                            "indexed scan",
+                            storage::MAX_SCAN_ISSUES,
+                            "issues",
+                        ));
+                        return ControlFlow::Break(());
                     }
-                    _ => {}
+                    issues += 1;
                 }
                 progress(event)
             },

@@ -267,7 +267,7 @@ impl MftStage {
             .after(after)
             .limit(PAGE)
             .build()
-            .map(&self.connection, |row| Ok::<_, rusqlite::Error>(row))
+            .map(&self.connection, Ok::<_, rusqlite::Error>)
             .map_err(io::Error::other)?
             .into_iter()
             .map(|row| Self::decode_path(row.position, row.record, row.path, row.parent))

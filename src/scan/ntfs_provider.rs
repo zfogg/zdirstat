@@ -1200,12 +1200,10 @@ pub(super) fn scan_staged(
             }
             match mft.bitmap_usage(number) {
                 Some(true)
-                    if !staged.has_record(i64::try_from(number).map_err(io::Error::other)?)? =>
+                    if !staged.has_record(i64::try_from(number).map_err(io::Error::other)?)?
+                        && !matches!(mft.read_record(number), Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some()) =>
                 {
-                    if !matches!(mft.read_record(number), Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some())
-                    {
-                        incomplete = true;
-                    }
+                    incomplete = true;
                 }
                 None => incomplete = true,
                 _ => {}

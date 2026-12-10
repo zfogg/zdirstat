@@ -827,9 +827,12 @@ impl Pacer {
     }
 }
 
+type CommitPublication = Box<dyn Fn(&[Commit]) -> RunResult + Send>;
+type RevisionPublication = Box<dyn Fn(&[Revision]) -> RunResult + Send>;
+
 enum Publication {
-    Full(Box<dyn Fn(&[Commit]) -> RunResult + Send>),
-    Revisions(Box<dyn Fn(&[Revision]) -> RunResult + Send>),
+    Full(CommitPublication),
+    Revisions(RevisionPublication),
 }
 
 enum RuntimeWriter {
