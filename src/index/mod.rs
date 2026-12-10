@@ -379,6 +379,16 @@ impl Index {
         self.prepare_scan(root, None, usize::MAX, progress)
     }
 
+    /// Prepare a refresh using the selected filesystem provider.
+    pub fn scan_with_method(
+        &self,
+        root: &Path,
+        ntfs_mft: bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode(root, None, usize::MAX, ntfs_mft, progress)
+    }
+
     /// Scan an indexed directory within an existing root and prepare a scoped
     /// update. The revision captured before scanning protects the scoped merge.
     pub fn scan_subtree(

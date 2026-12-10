@@ -416,6 +416,7 @@ pub(super) fn open(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<(Snapshot, Option<CatchUp>), FrameError> {
+    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let mut root = std::path::absolute(&path)?;
@@ -471,8 +472,14 @@ pub(super) fn open(
             }
             _ => {}
         }
-        eprintln!("zdirstat awaiting the first committed scan of {root:?}");
-        first_snapshot(&client, &root, cached.watermark, FIRST_SCAN_IDLE).await
+        first_snapshot(
+            &client,
+            &root,
+            cached.watermark,
+            FIRST_SCAN_IDLE,
+            Some(&tracker),
+        )
+        .await
     })?;
     Ok((snapshot, None))
 }
@@ -557,27 +564,19 @@ pub(super) fn open_existing(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::SnapshotSource;
+    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let root = std::path::absolute(path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let result = runtime()?
-        .block_on(async {
-            match client.snapshot(&root).await {
-                Err(api::Error::Response { status, code, .. })
-                    if canonical != root && (status == 404 || code == "invalid_request") =>
-                {
-                    client.snapshot(&canonical).await
-                }
-                result => result,
-            }
-        })
-        .map_err(|error| connect_error(&client, error))?;
-    result
-        .snapshot
-        .ok_or_else(|| format!("no committed index exists for {}", root.display()))?
-        .into_snapshot()
-        .map_err(Into::into)
+    let mut source = api::source::RemoteIndexSource {
+        client: client.clone(),
+        requested: root,
+        canonical,
+    };
+    source.load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
+        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()).into())
 }
 
 pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
@@ -612,15 +611,15 @@ pub(super) fn open_local_refreshed(
         .unwrap_or_else(|| Path::new("."));
     let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
-    let mut count = 0usize;
-    eprintln!("zdirstat: refreshing local index for {}", root.display());
-    let update = index.scan(&root, |event| {
-        if matches!(event, zdirstat::scan::ScanEvent::Observed(_)) {
-            count += 1;
-            if count.is_multiple_of(100_000) {
-                eprintln!("zdirstat: scanned {count} entries");
-            }
-        }
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let mut progress = crate::local_input::ScanProgress::new(true, unicode);
+    let ntfs_mft = args
+        .get_one::<String>("scan-method")
+        .is_some_and(|value| value == "mft");
+    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+        progress.observe(&event);
         std::ops::ControlFlow::Continue(())
     })?;
     index.commit(&[update])?;
@@ -672,23 +671,32 @@ pub(super) fn open_local_existing(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::{LoadingKind, SnapshotSource};
     let database = local_database(args)?;
-    let read = Index::read_existing(&database)?;
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
-    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let snapshot = match read.snapshot(&root)? {
-        Some(snapshot) => Some(snapshot),
-        None if canonical != root => read.snapshot(&canonical)?,
-        None => None,
+    let (tracker, _animation) = loading(args, LoadingKind::LocalIndex);
+    let mut source = zdirstat::index::source::LocalIndexSource {
+        database,
+        requested: root,
     };
-    snapshot.ok_or_else(|| {
-        format!(
-            "no committed index exists for {} in {}",
-            root.display(),
-            database.display()
-        )
-        .into()
+    source.load(tracker.as_ref(), &mut |_| {
+        std::ops::ControlFlow::Continue(())
     })
+}
+
+fn loading(
+    args: &ArgMatches,
+    kind: zdirstat::loading::LoadingKind,
+) -> (
+    Arc<zdirstat::loading::LoadingTracker>,
+    zdirstat::loading::TerminalLoading,
+) {
+    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(kind));
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    (tracker, animation)
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {
@@ -711,6 +719,7 @@ async fn first_snapshot(
     root: &Path,
     mut after: Revision,
     idle_timeout: Duration,
+    tracker: Option<&zdirstat::loading::LoadingTracker>,
 ) -> Result<Snapshot, String> {
     use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -743,10 +752,13 @@ async fn first_snapshot(
                             ) && last_progress.as_ref() != Some(&progress)
                             {
                                 deadline = Instant::now() + idle_timeout;
-                                eprintln!(
-                                    "zdirstat: {:?}, {} entries",
-                                    progress.phase, progress.observed
-                                );
+                                if let Some(tracker) = tracker {
+                                    tracker.update(
+                                        zdirstat::loading::LoadingKind::RemoteIndex,
+                                        progress.observed,
+                                        None,
+                                    );
+                                }
                                 last_progress = Some(progress);
                             }
                         }
@@ -867,7 +879,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            first_snapshot(&client, &root, Revision(0), Duration::from_secs(1)),
+            first_snapshot(&client, &root, Revision(0), Duration::from_secs(1), None),
         )
         .await
         .expect("the idle deadline survives reconnects")
