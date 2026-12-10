@@ -43,6 +43,7 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
 pub(super) fn run<J, O, D, F, W, P>(
+    cancelled: &AtomicBool,
     capacity: usize,
     workers: usize,
     discover: D,
@@ -59,7 +60,6 @@ where
 {
     let capacity = capacity.max(1);
     let workers = workers.max(1);
-    let cancelled = AtomicBool::new(false);
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, J)>(capacity);
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
     let (results_tx, results_rx) = mpsc::sync_channel::<(Option<usize>, io::Result<O>)>(capacity);
@@ -68,7 +68,7 @@ where
         credits_tx.send(()).expect("credit receiver exists");
     }
     thread::scope(|scope| {
-        let cancel = &cancelled;
+        let cancel = cancelled;
         let producer = scope.spawn(move || {
             let mut sequence = 0usize;
             let mut submit = |job| {
@@ -144,7 +144,16 @@ where
         let mut pending = BTreeMap::new();
         let mut next = 0usize;
         let mut outcome = Ok(());
-        while let Ok((sequence, result)) = results_rx.recv() {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                outcome = Err(interrupted());
+                break;
+            }
+            let (sequence, result) = match results_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let Some(sequence) = sequence else {
                 outcome = Err(result
                     .err()
@@ -195,6 +204,7 @@ mod tests {
     fn preserves_discovery_order_with_out_of_order_workers() {
         let mut seen = Vec::new();
         run(
+            &AtomicBool::new(false),
             3,
             3,
             |submit, _| {
@@ -222,6 +232,7 @@ mod tests {
     #[test]
     fn cancelling_publication_releases_full_queues() {
         let result = run(
+            &AtomicBool::new(false),
             1,
             2,
             |submit, _| {
@@ -240,6 +251,7 @@ mod tests {
     fn worker_error_stops_discovery_without_publishing_later_results() {
         let mut seen = Vec::new();
         let result = run(
+            &AtomicBool::new(false),
             2,
             2,
             |submit, _| {
@@ -269,6 +281,7 @@ mod tests {
     #[test]
     fn worker_panic_unblocks_a_backpressured_producer() {
         let result = run(
+            &AtomicBool::new(false),
             1,
             1,
             |submit, _| {
@@ -286,6 +299,7 @@ mod tests {
     #[test]
     fn worker_initialization_error_unblocks_discovery() {
         let result = run(
+            &AtomicBool::new(false),
             1,
             2,
             |submit, _| {
@@ -305,6 +319,7 @@ mod tests {
     #[test]
     fn publication_panic_unblocks_workers_and_discovery() {
         let result = run(
+            &AtomicBool::new(false),
             1,
             2,
             |submit, _| {
@@ -317,5 +332,32 @@ mod tests {
             |_| -> ControlFlow<()> { panic!("publication failed") },
         );
         assert_eq!(result.unwrap_err().to_string(), "scan publication panicked");
+    }
+
+    #[test]
+    fn external_cancellation_interrupts_inflight_processing() {
+        let cancelled = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                cancelled.store(true, Ordering::Release);
+            });
+            let result = run(
+                &cancelled,
+                1,
+                1,
+                |submit, _| submit(()),
+                || {
+                    Ok(|(), stop: &AtomicBool| -> io::Result<()> {
+                        while !stop.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                        Err(interrupted())
+                    })
+                },
+                |_| ControlFlow::Continue(()),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        });
     }
 }
