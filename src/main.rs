@@ -803,7 +803,10 @@ fn dispatch(
         Ok(mode) => mode,
         Err(error) => return finish(Err(error.into()), appearance),
     };
-    if options.get_flag("tui") && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+    if options.get_flag("tui")
+        && mode == ScanMode::ServerExisting
+        && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+    {
         return finish(
             Err("the disk map requires an interactive terminal".into()),
             appearance,

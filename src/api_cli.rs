@@ -498,6 +498,13 @@ fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
     })
 }
 
+fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError> {
+    if snapshot.entries().any(|entry| entry.stale) {
+        return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
+    }
+    Ok(snapshot)
+}
+
 /// Scan and commit under the same writer lease used by the local service.
 pub(super) fn open_local_refreshed(
     args: &ArgMatches,
@@ -522,10 +529,11 @@ pub(super) fn open_local_refreshed(
         std::ops::ControlFlow::Continue(())
     })?;
     index.commit(&[update])?;
-    index
+    let snapshot = index
         .read()?
         .snapshot(&root)?
-        .ok_or_else(|| "refresh produced no committed snapshot".into())
+        .ok_or("refresh produced no committed snapshot")?;
+    require_refreshed_entries(snapshot)
 }
 
 pub(super) fn open_server_refreshed(
@@ -562,7 +570,7 @@ pub(super) fn open_server_refreshed(
             }
         }
     }).map_err(|error| connect_error(&client, error))?;
-    open_existing(config, args, &canonical)
+    require_refreshed_entries(open_existing(config, args, &canonical)?)
 }
 
 pub(super) fn open_local_existing(
@@ -826,6 +834,23 @@ mod automatic_service_tests {
             latest.subtree_bytes.apparent,
             zdirstat::snapshot::Bytes::Known(11)
         );
+    }
+
+    #[test]
+    fn missing_local_index_is_not_created_by_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let database = temporary.path().join("missing.sqlite3");
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+            ])
+            .unwrap();
+        assert!(open_local_existing(&args, &root).is_err());
+        assert!(!database.exists());
     }
 
     #[test]
