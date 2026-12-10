@@ -1045,9 +1045,6 @@ impl IndexedCleanupReview {
             };
             summary.push(format!("Source: {source}"));
         }
-        if self.page.is_some() {
-            summary.push(format!("  {:>12}  Path", "Size (alloc)"));
-        }
         if let Some(blocked) = &self.blocked {
             summary.push(format!(
                 "Blocked: {}",
@@ -1062,17 +1059,28 @@ impl IndexedCleanupReview {
         if let Some(message) = &self.message {
             summary.push(escape_label(message.as_ref(), glyphs));
         }
+        if self.page.is_some() {
+            summary.push(super::table_header(true));
+        }
         let mut y = inner.y;
         for line in &summary {
             if y >= footer_top.saturating_sub(1) {
                 break;
+            }
+            if line == &super::table_header(true) && y.saturating_add(2) < footer_top {
+                y += 1;
             }
             Line::raw(line.as_str())
                 .style(accent)
                 .render(Rect::new(inner.x, y, inner.width, 1), buf);
             y += 1;
         }
-        if y.saturating_add(1) < footer_top && !summary.is_empty() {
+        if y.saturating_add(1) < footer_top
+            && !summary.is_empty()
+            && !summary
+                .iter()
+                .any(|line| line == &super::table_header(true))
+        {
             y += 1;
         }
         let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));

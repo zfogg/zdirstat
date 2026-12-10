@@ -349,12 +349,30 @@ impl CleanupReview {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
+            let is_header = line == &table_header(false);
+            if is_header && y.saturating_add(2) < footer_top {
+                y += 1;
+            }
+            let line_style = if self.choice.is_some() && line.ends_with('?') {
+                question_style(style)
+            } else {
+                accent
+            };
+            if self.choice.is_some() && line.ends_with('?') {
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), line_style);
+            }
             Line::raw(line.as_str())
-                .style(accent)
+                .style(line_style)
                 .render(Rect::new(inner.x, y, inner.width, 1), buf);
             y += 1;
         }
-        if y.saturating_add(1) < footer_top && !display.summary.is_empty() {
+        if y.saturating_add(1) < footer_top
+            && !display.summary.is_empty()
+            && !display
+                .summary
+                .iter()
+                .any(|line| line == &table_header(false))
+        {
             y += 1;
         }
         let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
@@ -509,7 +527,7 @@ impl CleanupReview {
                 lines.push("No eligible marked or focused paths.".into());
             }
             if !plan.rows().is_empty() {
-                summary.push(format!("{:>12}  Path", "Size (alloc)"));
+                summary.push(table_header(false));
             }
             let mut current_root: Option<&Path> = None;
             for row in plan.rows() {
@@ -536,15 +554,17 @@ impl CleanupReview {
                     lines.push(format!("  Blocked  {reason}"));
                 }
                 if let Some(coverage) = row.coverage {
-                    lines.push(format!(
-                        "  {} | reclaim {} | {} descendants",
-                        coverage.as_str(),
-                        crate::util::format::format_byte_measure(
-                            row.estimate,
-                            crate::util::format::ByteUnits::Iec
-                        ),
-                        row.members.len()
-                    ));
+                    if coverage.as_str() != "complete" {
+                        lines.push(format!(
+                            "  {} | reclaim {} | {} descendants",
+                            coverage.as_str(),
+                            crate::util::format::format_byte_measure(
+                                row.estimate,
+                                crate::util::format::ByteUnits::Iec
+                            ),
+                            row.members.len()
+                        ));
+                    }
                     if row.unselected_links {
                         lines.push("  Other hard links exist; this target alone cannot reclaim shared space.".into());
                     }
@@ -568,6 +588,22 @@ impl CleanupReview {
             summary.insert(0, message.into());
         }
         (header, summary, lines)
+    }
+}
+
+fn table_header(indexed: bool) -> String {
+    format!(
+        "{}{:>12}  Item",
+        if indexed { "  " } else { "" },
+        "Allocated"
+    )
+}
+
+fn question_style(style: Style) -> Style {
+    if matches!(style.fg, None | Some(Color::Reset)) {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style.fg(Color::Black).bg(Color::Rgb(255, 191, 64))
     }
 }
 
@@ -833,7 +869,7 @@ mod provider_preview_tests {
         assert!(
             summary
                 .iter()
-                .any(|line| line.contains("Size") && line.contains("Path"))
+                .any(|line| line.contains("Allocated") && line.contains("Item"))
         );
         assert_eq!(
             lines
