@@ -509,12 +509,13 @@ impl<'a> Writer<'a> {
                 if self.note_replacement(&key, previous.as_ref(), &metadata, at)?
                     && let Some(record) = &previous
                 {
-                    for descendant in subtree(self.db, &self.root, record.id)? {
+                    self.visit_subtree(record.id, |writer, descendant| {
                         if descendant.id != record.id {
-                            self.stamp(&descendant.path, at)?;
-                            self.delete(descendant)?;
+                            writer.stamp(&descendant.path, at)?;
+                            writer.delete(descendant)?;
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 self.sync_alias_metadata(&key, &mut metadata)?;
                 self.put(key, self.parent(&path)?, metadata, previous)?;
@@ -537,13 +538,14 @@ impl<'a> Writer<'a> {
                 self.check_ancestry(&path, at)?;
                 self.stamp(&NativePath::new(&path), at)?;
                 if let Some(root) = self.get(&path)? {
-                    for record in subtree(self.db, &self.root, root.id)? {
-                        self.stamp(&record.path, at)?;
+                    self.visit_subtree(root.id, |writer, record| {
+                        writer.stamp(&record.path, at)?;
                         let mut metadata = record.data.metadata.clone();
                         metadata.direct = Coverage::Unobserved;
                         metadata.stale = true;
-                        self.put(record.path.clone(), record.parent, metadata, Some(record))?;
-                    }
+                        writer.put(record.path.clone(), record.parent, metadata, Some(record))?;
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -555,10 +557,11 @@ impl<'a> Writer<'a> {
         self.stamp(&key, at)?;
         self.record_incarnation(&key, at)?;
         if let Some(record) = self.get(path)? {
-            for descendant in subtree(self.db, &self.root, record.id)? {
-                self.stamp(&descendant.path, at)?;
-                self.delete(descendant)?;
-            }
+            self.visit_subtree(record.id, |writer, descendant| {
+                writer.stamp(&descendant.path, at)?;
+                writer.delete(descendant)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -622,12 +625,12 @@ impl<'a> Writer<'a> {
         self.remove_tree(to, at)?;
         self.stamp(&source.path, at)?;
         self.record_incarnation(&source.path, at)?;
-        for mut record in subtree(self.db, &self.root, source.id)? {
+        self.visit_subtree(source.id, |writer, mut record| {
             let old_path = record.path.decode()?;
-            self.stamp(&record.path, at)?;
-            self.remember(&record)?;
+            writer.stamp(&record.path, at)?;
+            writer.remember(&record)?;
             if record.data.metadata.kind == EntryKind::Directory {
-                self.forget_subtree_scan(record.id)?;
+                writer.forget_subtree_scan(record.id)?;
             }
             let id = record.id;
             let new_path = if id == source.id {
@@ -641,11 +644,56 @@ impl<'a> Writer<'a> {
                 )
             };
             record.path = NativePath::new(&new_path);
-            self.stamp(&record.path, at)?;
-            self.mark_dirty(id)?;
-            self.save(&record)?;
-        }
+            writer.stamp(&record.path, at)?;
+            writer.mark_dirty(id)?;
+            writer.save(&record)?;
+            Ok(())
+        })?;
         Ok(())
+    }
+
+    fn visit_subtree(
+        &mut self,
+        entry: EntryId,
+        mut visit: impl FnMut(&mut Self, Record) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        ClearCommitSubtree::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        SeedCommitSubtree::builder()
+            .root(&self.root.0)
+            .entry(entry.0 as i64)
+            .build()
+            .execute(self.db)?;
+        while ExpandCommitSubtree::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?
+            != 0
+        {}
+        let mut after = 0_i64;
+        loop {
+            let page = PageCommitSubtree::builder()
+                .root(&self.root.0)
+                .after(after)
+                .limit(256)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for item in page {
+                after = item.entry;
+                let id = EntryId(
+                    u64::try_from(item.entry)
+                        .map_err(|_| Error::Invalid("invalid subtree entry ID"))?,
+                );
+                let record = by_id(self.db, &self.root, id)?
+                    .ok_or(Error::Invalid("indexed subtree entry is missing"))?;
+                visit(self, record)?;
+            }
+        }
     }
 
     fn forget_subtree_scan(&self, entry: EntryId) -> Result<(), Error> {

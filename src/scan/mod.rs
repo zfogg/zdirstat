@@ -379,6 +379,12 @@ impl NativeSnapshotProvider {
             scan.issue(&root, &error);
             root_error = Some(error);
         }
+        if root_error.is_none()
+            && let Some(stage) = &scan.stage
+            && stage.find(&root)?.is_none()
+        {
+            return Err(io::Error::other("scan staging is missing its root"));
+        }
         let previous = previous.load()?;
         if previous.is_none()
             && let Some(error) = root_error
@@ -411,6 +417,12 @@ pub(crate) struct Node {
     links: Option<u64>,
     parent: Option<usize>,
     retain_missing: bool,
+}
+
+impl Node {
+    pub(crate) fn path(&self) -> &Path {
+        &self.entry.path
+    }
 }
 
 type StatResult = (PathBuf, bool, io::Result<(Observation, Vec<io::Error>)>);
@@ -1031,6 +1043,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 2050);
+        assert_eq!(stage.find(Path::new("file-1025")).unwrap().unwrap().0, 1025);
+        assert!(stage.find(Path::new("missing")).unwrap().is_none());
         let mut visited = 0;
         let error = stage
             .visit_nodes(|_| {
@@ -1043,6 +1057,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(visited, 1100);
+        let stage = scan.stage.as_mut().unwrap();
+        stage.rewind(1024).unwrap();
+        assert!(stage.find(Path::new("file-1025")).unwrap().is_none());
+        let mut replacement = stage.get(0).unwrap();
+        replacement.entry.path = PathBuf::from("file-1025");
+        stage.append(&replacement, false).unwrap();
+        assert_eq!(stage.find(Path::new("file-1025")).unwrap().unwrap().0, 1024);
     }
 
     #[test]

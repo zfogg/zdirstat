@@ -59,6 +59,24 @@ SELECT id FROM entries
 WHERE root = :root AND object = :object_key AND id > :after
 ORDER BY id LIMIT :limit;
 
+-- name: ClearCommitSubtree :exec
+DELETE FROM commit_subtree WHERE root = :root;
+
+-- name: SeedCommitSubtree :exec
+INSERT OR IGNORE INTO commit_subtree(root, entry)
+SELECT e.root, e.id FROM entries e WHERE e.root = :root AND e.id = :entry;
+
+-- name: ExpandCommitSubtree :exec
+INSERT OR IGNORE INTO commit_subtree(root, entry)
+SELECT e.root, e.id FROM entries e
+JOIN commit_subtree parent ON parent.root = e.root AND parent.entry = e.parent
+WHERE e.root = :root;
+
+-- name: PageCommitSubtree :many
+SELECT entry FROM commit_subtree
+WHERE root = :root AND entry > :after
+ORDER BY entry LIMIT :limit;
+
 -- name: MigrationEntries :many
 SELECT
   id,
@@ -553,9 +571,12 @@ SELECT
 ) AS present;
 
 -- name: AppendScanNode :exec
-INSERT INTO scan_nodes(position, pending, node)
+INSERT INTO scan_nodes(position, pending, path, node)
 VALUES
-  (:position, :pending, :node);
+  (:position, :pending, :path, :node);
+
+-- name: FindScanNodeByPath :one
+SELECT position, node FROM scan_nodes WHERE path = :path;
 
 -- name: ReadScanNode :one
 SELECT

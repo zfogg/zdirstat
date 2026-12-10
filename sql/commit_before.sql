@@ -24,3 +24,8 @@ CREATE TEMP TABLE commit_object(
   owner INTEGER,
   PRIMARY KEY(root, object_key)
 ) WITHOUT ROWID;
+CREATE TEMP TABLE commit_subtree(
+  root BLOB NOT NULL,
+  entry INTEGER NOT NULL,
+  PRIMARY KEY(root, entry)
+) WITHOUT ROWID;

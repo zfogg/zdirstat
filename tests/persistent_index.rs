@@ -912,6 +912,23 @@ fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
         assert_eq!(entry.descendants.files, 1100);
         assert_eq!(entry.subtree_bytes.apparent, Bytes::Known(1100));
     }
+    drop(read);
+    f.commit(vec![f.remove("a", 30)]);
+    let read = f.index.read().unwrap();
+    assert!(
+        read.by_path(&f.root, &f.root.join("a/sub/file-1099"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read.by_path(&f.root, &f.root)
+            .unwrap()
+            .unwrap()
+            .entry
+            .descendants
+            .files,
+        0
+    );
 }
 
 #[test]

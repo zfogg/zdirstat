@@ -7,8 +7,8 @@ use crate::scan::Node;
 
 use super::{
     generated::{
-        AppendScanNode, NextScanDirectory, PageScanNodes, ReadScanNode, RewindScanNodes,
-        StoreScannedDirectory,
+        AppendScanNode, FindScanNodeByPath, NextScanDirectory, PageScanNodes, ReadScanNode,
+        RewindScanNodes, StoreScannedDirectory,
     },
     queries::{self, ReadQuery, WriteQuery},
 };
@@ -59,6 +59,7 @@ impl DiskTree {
         AppendScanNode::builder()
             .position(self.len as i64)
             .pending(i64::from(pending))
+            .path(&super::storage::NativePath::new(node.path()).0)
             .node(&bytes)
             .build()
             .execute(&self.connection)
@@ -82,6 +83,20 @@ impl DiskTree {
             .one(&self.connection)
             .map_err(io::Error::other)?;
         bincode::deserialize(&row.node).map_err(io::Error::other)
+    }
+
+    pub(crate) fn find(&self, path: &Path) -> io::Result<Option<(usize, Node)>> {
+        FindScanNodeByPath::builder()
+            .path(&super::storage::NativePath::new(path).0)
+            .build()
+            .optional(&self.connection)
+            .map_err(io::Error::other)?
+            .map(|row| {
+                let position = usize::try_from(row.position).map_err(io::Error::other)?;
+                let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
+                Ok((position, node))
+            })
+            .transpose()
     }
 
     pub(crate) fn next_directory(&self) -> io::Result<Option<(usize, Node)>> {
