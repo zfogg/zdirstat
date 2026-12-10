@@ -1194,6 +1194,16 @@ mod paged_host_races {
                     && state.snapshot_children.contains("item-259")
                     && state.quarantined == 1
             });
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.unresolved_types_open && state.marks == 0 && state.quarantined == 0
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.unresolved_types_open);
             events
                 .send(key(KeyCode::PageUp, KeyModifiers::NONE))
                 .unwrap();
@@ -1202,14 +1212,8 @@ mod paged_host_races {
                     && state.revision == Some(Revision(3))
                     && !state.page_loading
                     && state.snapshot_children.contains("item-000")
-                    && state.quarantined == 1
+                    && state.quarantined == 0
             });
-            events
-                .send(key(KeyCode::Right, KeyModifiers::NONE))
-                .unwrap();
-            wait(&|state| state.active.as_ref() == Some(&marked));
-            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-            wait(&|state| state.marks == 0 && state.quarantined == 0);
         } else if replace_root {
             let old_root = temp.path().join("old-root");
             fs::rename(&root, &old_root).unwrap();
