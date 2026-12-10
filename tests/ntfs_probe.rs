@@ -138,6 +138,53 @@ fn scans_mounted_ntfs_directory_from_records() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
+    use std::time::{Duration, Instant};
+    use zdirstat::scan::progressive::{LoadingEvent, LoadingScan};
+    use zdirstat::snapshot::EntryKind;
+
+    let root = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap())
+        .join("sample");
+    let scan = LoadingScan::start(root, true, 2);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut records, mut found, mut sized, mut discovery) = (false, 0, 0, false);
+    loop {
+        match scan.try_recv() {
+            Ok(LoadingEvent::Records { generation: 0, .. }) => records = true,
+            Ok(LoadingEvent::Reset { .. }) => panic!("MFT scan fell back"),
+            Ok(LoadingEvent::FileFound { generation: 0 }) => {
+                assert!(!discovery);
+                found += 1;
+            }
+            Ok(LoadingEvent::DiscoveryFinished { generation: 0 }) => {
+                assert_eq!(found, 2);
+                discovery = true;
+            }
+            Ok(LoadingEvent::Observation { observation, .. })
+                if observation.kind == EntryKind::File =>
+            {
+                assert!(discovery);
+                sized += 1;
+            }
+            Ok(LoadingEvent::Finished { result, .. }) => {
+                result.unwrap();
+                break;
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("scan stream ended early: {error}"),
+        }
+    }
+    assert!(records && discovery);
+    assert_eq!((found, sized), (2, 2));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
 fn indexer_scans_mounted_ntfs_from_records() {
     use std::time::{Duration, Instant};
     use zdirstat::daemon::{RefreshHandle, Runtime, Settings};
