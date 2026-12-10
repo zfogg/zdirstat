@@ -137,7 +137,7 @@ async fn app_review_preserves_confirmed_targets_and_reports_reconciliation_outco
         )
         .unwrap();
         wait(&mut review, &mut marks).await;
-        assert!(content(&mut review).contains("Trash | 1 targets"));
+        assert!(content(&mut review).contains("Trash  |  1 target"));
         fs::write(root.join("later.txt"), b"later").unwrap();
         review.event(&key(KeyCode::Char('p'))).unwrap();
         review.event(&key(KeyCode::Enter)).unwrap();
