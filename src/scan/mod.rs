@@ -1,5 +1,7 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[cfg(all(windows, test))]
+mod dust;
 mod native;
 mod parallel;
 #[cfg(windows)]
