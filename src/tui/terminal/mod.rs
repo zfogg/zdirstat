@@ -246,6 +246,7 @@ struct LoopObservation {
     quarantined: usize,
     history_forward: bool,
     capture_open: bool,
+    capture_phase: Option<String>,
     review_open: bool,
     review_attempts: usize,
     page_loading: bool,
@@ -3798,6 +3799,30 @@ where
                     .is_ok(),
                 capture_open: workspace.indexed_capture.is_some()
                     || workspace.multi_capture.is_some(),
+                capture_phase: workspace.multi_capture.as_ref().map(|capture| {
+                    format!(
+                        "source={}; type_proof={}; type_capture={}",
+                        if capture.proven_scopes.is_some() {
+                            "ready"
+                        } else {
+                            "pending"
+                        },
+                        if capture.type_proof.is_none() {
+                            "none"
+                        } else if capture.retained_type_scopes.is_some() {
+                            "ready"
+                        } else {
+                            "pending"
+                        },
+                        if capture.types_generation.is_none() {
+                            "none"
+                        } else if capture.types_scope.is_some() {
+                            "ready"
+                        } else {
+                            "pending"
+                        },
+                    )
+                }),
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
