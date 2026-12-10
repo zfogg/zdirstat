@@ -4239,6 +4239,97 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quarantined_fresh_root_restarts_feed_waiting_for_interests() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db, Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let feed = PagedFeed::start(
+            client,
+            DirectoryRequest {
+                root,
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let mut views = feed.view.clone();
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = views.borrow_and_update().clone();
+                if let Some(frame) = view.frame {
+                    break frame;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (entered, arrived) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        feed.proof_gate.pause_root_fetch_for_test(entered, released);
+        let (_, first_generation) = feed.fresh_root_after_quarantine().unwrap();
+        assert_eq!(
+            arrived.recv_timeout(Duration::from_secs(15)).unwrap(),
+            first.page.watermark
+        );
+        let (_, second_generation) = feed.fresh_root_after_quarantine().unwrap();
+        let _ = release.send(());
+        assert!(second_generation > first_generation);
+        let next = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = views.borrow_and_update().clone();
+                if view.fresh_root_generation == Some(second_generation) {
+                    break view;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = next.frame.unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(fresh.request.directory, None);
+        assert_eq!(next.observed, Some(fresh.page.watermark));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saved_source_replays_real_stream_before_return() {
         source_replay_case(false).await;
         source_replay_case(true).await;
