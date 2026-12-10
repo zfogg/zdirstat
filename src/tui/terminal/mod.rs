@@ -71,6 +71,12 @@ mod type_marks;
 #[allow(dead_code, reason = "Replay is not yet connected to cleanup review")]
 mod type_replay;
 
+#[cfg(test)]
+type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
+#[cfg(test)]
+type TestDockerRemove =
+    Box<dyn FnMut(&crate::docker::DockerObjectRef) -> crate::cleanup::CleanupOutcome + Send>;
+
 #[derive(Default)]
 struct Workspace {
     client: Option<Client>,
@@ -112,6 +118,12 @@ struct Workspace {
     review_attempts: usize,
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    multi_execution_probe: Option<TestExecutionProbe>,
+    #[cfg(test)]
+    multi_docker_remove: Option<TestDockerRemove>,
+    #[cfg(test)]
+    multi_invalidator_fired: Arc<AtomicBool>,
     interest_blocked: bool,
     flags_changed: bool,
     file_message: Option<String>,
@@ -159,7 +171,10 @@ struct Workspace {
     )>,
     #[cfg(test)]
     before_multi_handoff: Option<(
-        std::sync::mpsc::SyncSender<tokio::sync::watch::Sender<PagedView>>,
+        std::sync::mpsc::SyncSender<(
+            tokio::sync::watch::Sender<PagedView>,
+            Arc<super::paged_proof::PagedProofGate>,
+        )>,
         std::sync::mpsc::Receiver<()>,
     )>,
     #[cfg(test)]
@@ -3958,7 +3973,7 @@ where
                 #[cfg(test)]
                 if let Some((entered, release)) = workspace.before_multi_handoff.take() {
                     if let Some(feed) = &workspace.paged {
-                        let _ = entered.send(feed.test_updates());
+                        let _ = entered.send((feed.test_updates(), Arc::clone(&feed.proof_gate)));
                     }
                     let _ = release.recv_timeout(Duration::from_secs(10));
                 }
@@ -4000,18 +4015,24 @@ where
                             engine: crate::docker::DockerEngine::default(),
                             refresh: super::cleanup_review::indexed_refresh_callback(client),
                             #[cfg(test)]
-                            test_remove: None,
+                            test_remove: workspace.multi_docker_remove.take(),
                             #[cfg(test)]
                             test_sessions: None,
                             #[cfg(test)]
                             test_stage_probe: None,
                             #[cfg(test)]
-                            test_execution_probe: None,
+                            test_execution_probe: workspace.multi_execution_probe.clone(),
                         },
                     )?;
                     if let Some(proof) = &pending.type_proof {
                         let invalidator = worker.proof_invalidator();
-                        if !proof.attach_invalidator(Arc::new(move || invalidator.invalidate())) {
+                        #[cfg(test)]
+                        let fired = Arc::clone(&workspace.multi_invalidator_fired);
+                        if !proof.attach_invalidator(Arc::new(move || {
+                            invalidator.invalidate();
+                            #[cfg(test)]
+                            fired.store(true, Ordering::Release);
+                        })) {
                             worker.cancel();
                             workspace.file_message =
                                 Some("Index changed before cleanup review; retry".into());
@@ -4345,6 +4366,10 @@ where
             if workspace.selection_job.is_none()
                 && !workspace.flags_changed
                 && !workspace.selection.filesystem().is_empty()
+                // The endpoint accepts exactly one indexed root. For mixed
+                // roots retain the global mark counts and unknown byte total
+                // until a bounded cross-root union can be computed.
+                && workspace.selection.filesystem().iter().all(|mark| mark.source_root() == map.snapshot.root().path)
                 && let (Some(revision), Some(client)) = (map.revision, workspace.client.clone())
             {
                 let key = SelectionKey {

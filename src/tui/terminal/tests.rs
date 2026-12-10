@@ -2214,6 +2214,16 @@ mod paged_host_races {
         indexed_root_review_case(6).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_type_stream_receipt_stops_before_mutation() {
+        indexed_root_review_case(7).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_type_stream_receipt_preserves_started_results() {
+        indexed_root_review_case(8).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2267,6 +2277,14 @@ mod paged_host_races {
         let b = fs::canonicalize(b).unwrap();
         let marked = a.join("marked");
         fs::write(&marked, b"old").unwrap();
+        if injection >= 6 {
+            fs::write(a.join("extra.txt"), b"x").unwrap();
+        }
+        let marked = if injection >= 6 {
+            a.join("extra.txt")
+        } else {
+            marked
+        };
         fs::write(b.join("other"), b"other").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         for root in [&a, &b] {
@@ -2318,13 +2336,18 @@ mod paged_host_races {
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
+        let (execution_entered, execution_wait) = std::sync::mpsc::sync_channel(1);
+        let (execution_release, execution_continue) = std::sync::mpsc::sync_channel(1);
+        let execution_continue = Arc::new(std::sync::Mutex::new(execution_continue));
+        let invalidator_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let docker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let palette = TerminalPalette {
             theme: Theme::Dark,
             depth: ColorDepth::TrueColor,
         };
         let roots = vec![a.clone(), b.clone()];
         let mut selection = CleanupSelection::default();
-        if injection < 3 {
+        if injection < 3 || injection >= 7 {
             selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
                 "sha256:multi-root-fixture",
             ));
@@ -2334,12 +2357,14 @@ mod paged_host_races {
             if injection != 5 {
                 trusted.push(crate::cleanup::NativeCleanupRoot::capture(&a).unwrap());
             }
-            if injection == 3 || injection == 5 || injection == 6 {
+            if injection == 3 || injection == 5 || injection >= 6 {
                 trusted.push(crate::cleanup::NativeCleanupRoot::capture(&b).unwrap());
             }
         }
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_running = running.clone();
+        let ui_invalidator = Arc::clone(&invalidator_fired);
+        let ui_docker_calls = Arc::clone(&docker_calls);
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
@@ -2349,6 +2374,27 @@ mod paged_host_races {
                 selection,
                 trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
+                multi_execution_probe: (injection >= 7).then(|| {
+                    Arc::new(move |scope| {
+                        if (injection == 7 && scope.is_none())
+                            || (injection == 8 && scope == Some(1))
+                        {
+                            execution_entered.send(()).unwrap();
+                            execution_continue
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(15))
+                                .unwrap();
+                        }
+                    }) as TestExecutionProbe
+                }),
+                multi_docker_remove: (injection >= 7).then(|| {
+                    Box::new(move |_| {
+                        ui_docker_calls.fetch_add(1, Ordering::SeqCst);
+                        crate::cleanup::CleanupOutcome::Removed
+                    }) as TestDockerRemove
+                }),
+                multi_invalidator_fired: ui_invalidator,
                 before_multi_handoff: handoff,
                 observer: Some(observations),
                 ..Workspace::default()
@@ -2391,7 +2437,7 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
-        if injection == 6 {
+        if injection >= 6 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
             wait(&|state| state.types_ready);
             events
@@ -2399,6 +2445,30 @@ mod paged_host_races {
                 .unwrap();
             wait(&|state| {
                 state.types_marked == 1 && state.type_mark_revisions == vec![state.revision]
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            fs::write(b.join("other"), b"changed elsewhere").unwrap();
+            let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
+            let commit = db.commit(&[scan]).unwrap().unwrap();
+            let newer = commit.revision;
+            api.publish(&[commit]).unwrap();
+            wait(&|state| state.revision == Some(newer) && state.types_ready);
+            // Escape keeps the pane visible; close then reopen it for focus.
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.input_context.as_deref() == Some("Types") && state.types_ready);
+            events.send(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.types_marked == 2
+                    && state.type_mark_revisions.len() == 2
+                    && state.type_mark_revisions.contains(&Some(newer))
+                    && state
+                        .type_mark_revisions
+                        .iter()
+                        .any(|revision| *revision != Some(newer))
             });
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         }
@@ -2414,7 +2484,7 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
-        if injection == 6 {
+        if injection >= 6 {
             wait(&|state| state.types_ready);
         }
         events
@@ -2491,7 +2561,7 @@ mod paged_host_races {
         }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
-        if injection == 6 {
+        if injection >= 6 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
         }
         events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -2503,7 +2573,7 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| {
             state.types_marked == 1
-                && if injection == 6 {
+                && if injection >= 6 {
                     state.type_mark_revisions.len() == 2
                         && state.type_mark_revisions.contains(&state.revision)
                 } else {
@@ -2527,9 +2597,10 @@ mod paged_host_races {
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
         if injection == 1 || injection == 2 {
-            let updates = handoff_wait
+            let (updates, publication_gate) = handoff_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("multi-source handoff was not reached");
+            let paused = publication_gate.pause_publications();
             updates.send_modify(|view| {
                 if injection == 2 {
                     view.connected = false;
@@ -2546,7 +2617,6 @@ mod paged_host_races {
                         });
                 }
             });
-            let held_view = updates.borrow();
             handoff_release.send(()).unwrap();
             wait(&|state| {
                 state.multi_handoff_blocked
@@ -2554,7 +2624,7 @@ mod paged_host_races {
                     && !state.capture_open
                     && !state.review_open
             });
-            drop(held_view);
+            drop(paused);
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
@@ -2663,10 +2733,10 @@ mod paged_host_races {
                 .unwrap();
             return;
         }
-        if injection == 6 {
+        if injection >= 6 {
             wait(&|state| {
-                state.review_targets == Some(2)
-                    && state.review_docker == Some(0)
+                state.review_targets == Some(3)
+                    && state.review_docker == Some(if injection >= 7 { 1 } else { 0 })
                     && state.review_state.is_some_and(|view| view.0 && !view.2)
                     && state.review_reasons.iter().any(|reason| {
                         reason.contains("Marked file type") && reason.contains("Selected path")
@@ -2697,14 +2767,49 @@ mod paged_host_races {
             events
                 .send(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
-            wait(&|state| state.review_results_ready);
-            assert!(!marked.exists() && !b.join("other").exists());
-            let read = db.read().unwrap();
-            assert!(read.by_path(&a, &marked).unwrap().is_none());
-            assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
-            drop(read);
-            assert!(refresh.refreshed.lock().unwrap().contains(&a));
-            assert!(refresh.refreshed.lock().unwrap().contains(&b));
+            if injection >= 7 {
+                execution_wait
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("cleanup mutation barrier");
+                fs::write(b.join("external-change.tmp"), b"outside").unwrap();
+                let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
+                let commit = db.commit(&[scan]).unwrap().unwrap();
+                api.publish(&[commit]).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !invalidator_fired.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "type proof must invalidate on websocket receipt"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                execution_release.send(()).unwrap();
+                if injection == 7 {
+                    wait(&|state| state.review_closed);
+                    assert!(
+                        marked.exists() && a.join("marked").exists() && b.join("other").exists()
+                    );
+                    assert!(refresh.refreshed.lock().unwrap().is_empty());
+                } else {
+                    wait(&|state| state.review_results_ready);
+                    assert!(!marked.exists() && !a.join("marked").exists());
+                    assert!(b.join("other").exists());
+                    assert_eq!(*refresh.refreshed.lock().unwrap(), vec![a.clone()]);
+                }
+                assert_eq!(docker_calls.load(Ordering::SeqCst), 0);
+            } else {
+                wait(&|state| state.review_results_ready);
+                assert!(
+                    !marked.exists() && !a.join("marked").exists() && !b.join("other").exists()
+                );
+                let read = db.read().unwrap();
+                assert!(read.by_path(&a, &marked).unwrap().is_none());
+                assert!(read.by_path(&a, &a.join("marked")).unwrap().is_none());
+                assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+                drop(read);
+                assert!(refresh.refreshed.lock().unwrap().contains(&a));
+                assert!(refresh.refreshed.lock().unwrap().contains(&b));
+            }
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             let closed = wait(&|state| !state.review_open || state.review_closed);
             if closed.review_open {
