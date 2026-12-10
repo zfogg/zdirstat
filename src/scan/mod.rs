@@ -1004,6 +1004,50 @@ mod tests {
     }
 
     #[test]
+    fn disk_stage_can_be_visited_in_bounded_pages_and_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stage = DiskTree::new(temp.path()).unwrap();
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        let root = temp.path().join("root");
+        scan.add(
+            None,
+            observation(root.clone(), EntryKind::Directory, None),
+            vec![],
+        );
+        let root_node = scan.nodes[0].clone();
+        stage.append(&root_node, false).unwrap();
+        for index in 1..2050 {
+            let mut child = root_node.clone();
+            child.entry.path = root.join(format!("file-{index}"));
+            child.entry.kind = EntryKind::File;
+            child.parent = Some(0);
+            stage.append(&child, false).unwrap();
+        }
+        let mut seen = 0;
+        let result = stage
+            .visit(|position, node| {
+                assert_eq!(position, seen);
+                if position != 0 {
+                    assert_eq!(node.entry.path, root.join(format!("file-{position}")));
+                    assert_eq!(node.parent, Some(0));
+                }
+                seen += 1;
+                Ok(if seen == 1100 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })
+            .unwrap();
+        assert!(result.is_break());
+        assert_eq!(seen, 1100);
+        let nodes = stage.into_snapshot_nodes().unwrap();
+        assert_eq!(nodes.len(), 2050);
+        assert_eq!(nodes[2049].entry.path, root.join("file-2049"));
+    }
+
+    #[test]
     fn entry_ids_follow_native_paths_independent_of_worker_order() {
         let make_snapshot = |siblings: &[&str], previous: Option<&Snapshot>| {
             let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
