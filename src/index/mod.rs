@@ -416,6 +416,15 @@ impl RevisionIndexWriter {
 #[derive(Debug, Clone)]
 pub struct Index {
     database: PathBuf,
+    pinned: Option<std::sync::Arc<PinnedDatabase>>,
+}
+
+#[derive(Debug)]
+struct PinnedDatabase {
+    // Keep the original object alive so its identity cannot be reused while this
+    // view is active, even if another process replaces the path.
+    _file: std::fs::File,
+    identity: crate::snapshot::ObjectId,
 }
 
 impl Index {
@@ -429,7 +438,66 @@ impl Index {
         drop(storage::read(database)?);
         Ok(Self {
             database: database.to_owned(),
+            pinned: None,
         })
+    }
+
+    /// Open an existing index and reject subsequent reads if its file is replaced.
+    pub fn open_existing_pinned(database: impl AsRef<Path>) -> Result<Self, Error> {
+        let database = dunce::canonicalize(database).map_err(Error::Scan)?;
+        let file = std::fs::File::open(&database).map_err(Error::Scan)?;
+        let identity = Self::opened_database_identity(&file)?;
+        if Self::database_identity(&database)? != identity {
+            return Err(Error::Stale(database));
+        }
+        let index = Self {
+            database,
+            pinned: Some(std::sync::Arc::new(PinnedDatabase {
+                _file: file,
+                identity,
+            })),
+        };
+        drop(index.read()?);
+        Ok(index)
+    }
+
+    fn database_identity(database: &Path) -> Result<crate::snapshot::ObjectId, Error> {
+        crate::scan::observe_file(database)
+            .map_err(Error::Scan)?
+            .0
+            .object
+            .ok_or(Error::Invalid("index database identity is unavailable"))
+    }
+
+    #[cfg(unix)]
+    fn opened_database_identity(file: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(Error::Scan)?;
+        Ok(crate::snapshot::ObjectId {
+            volume: metadata.dev(),
+            file: metadata.ino().into(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn opened_database_identity(file: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        crate::scan::file_identity(file)
+            .map_err(Error::Scan)?
+            .ok_or(Error::Invalid("index database identity is unavailable"))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn opened_database_identity(_: &std::fs::File) -> Result<crate::snapshot::ObjectId, Error> {
+        Err(Error::Invalid("index database identity is unavailable"))
+    }
+
+    fn check_pinned(&self) -> Result<(), Error> {
+        if let Some(pinned) = &self.pinned
+            && Self::database_identity(&self.database)? != pinned.identity
+        {
+            return Err(Error::Stale(self.database.clone()));
+        }
+        Ok(())
     }
 
     /// Open a committed reader without creating, migrating or writing the index.
@@ -445,7 +513,10 @@ impl Index {
     }
 
     pub fn read(&self) -> Result<Read, Error> {
-        storage::read(&self.database)
+        self.check_pinned()?;
+        let read = storage::read(&self.database)?;
+        self.check_pinned()?;
+        Ok(read)
     }
 
     /// Prepare a refresh against a consistent prior snapshot. Events are progress/error
@@ -597,6 +668,17 @@ impl Read {
 
 #[cfg(test)]
 mod staged_scan_tests {
+    #[test]
+    fn pinned_existing_index_rejects_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite");
+        drop(super::Index::open(&database).unwrap());
+        let pinned = super::Index::open_existing_pinned(&database).unwrap();
+        pinned.read().unwrap();
+        std::fs::rename(&database, temp.path().join("old.sqlite")).unwrap();
+        drop(super::Index::open(&database).unwrap());
+        assert!(matches!(pinned.read(), Err(super::Error::Stale(_))));
+    }
     use super::*;
     use std::{fs, ops::ControlFlow};
 
