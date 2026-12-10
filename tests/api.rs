@@ -370,6 +370,121 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
 }
 
 #[tokio::test]
+async fn first_scan_streams_bounded_preview_without_advancing_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    for number in 0..250 {
+        fs::write(root.join(format!("file-{number:04}")), b"test").unwrap();
+    }
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args([
+                "server",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+    client.refresh(&root).await.unwrap();
+    let mut frames = Vec::new();
+    let revision = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match stream.recv().await.unwrap() {
+                StreamEvent::Preview {
+                    root: source,
+                    snapshot: Some(data),
+                    ..
+                } if source == root => {
+                    let snapshot = data.into_snapshot().unwrap();
+                    assert_eq!(snapshot.root().path, root);
+                    frames.push((tokio::time::Instant::now(), snapshot.entries().len()));
+                }
+                StreamEvent::Commit { commit }
+                    if commit.roots.iter().any(|delta| delta.root == root) =>
+                {
+                    break commit.revision;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("first scan did not commit");
+    assert!(!frames.is_empty(), "no preview arrived before the commit");
+    for pair in frames.windows(2) {
+        assert!(pair[1].0.duration_since(pair[0].0) >= Duration::from_millis(450));
+    }
+    let committed = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    let ticket = client.force_refresh(&root).await.unwrap();
+    let preview = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let StreamEvent::Preview {
+                root: source,
+                base,
+                generation,
+                instance,
+                snapshot: Some(data),
+                ..
+            } = stream.recv().await.unwrap()
+                && source == root
+                && base == revision
+                && generation == ticket.generation
+                && instance == ticket.instance
+            {
+                break data.into_snapshot().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("refresh did not publish a preview");
+    assert_eq!(preview.root().id, committed.root().id);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = client.force_refresh_status(&ticket).await.unwrap();
+            assert_eq!(status.root, root);
+            match status.state {
+                zdirstat::api::ForceRefreshState::Pending => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                zdirstat::api::ForceRefreshState::Complete { watermark } => {
+                    assert!(watermark >= revision);
+                    break;
+                }
+                zdirstat::api::ForceRefreshState::Failed { message } => {
+                    panic!("forced scan failed: {message}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("forced scan did not complete");
+    let old_instance = zdirstat::api::ForceRefreshTicket {
+        generation: ticket.generation,
+        instance: "old-service-instance".into(),
+    };
+    assert!(matches!(
+        client.force_refresh_status(&old_instance).await,
+        Err(Error::Response { status: 404, .. })
+    ));
+}
+
+#[tokio::test]
 async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

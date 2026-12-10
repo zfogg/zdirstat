@@ -206,7 +206,8 @@ pub(super) fn server(
         let mut interrupt = interrupt_signal()?;
         let commit_api = api.clone();
         let progress_api = api.clone();
-        let worker = WatchRuntime::start(
+        let preview_api = api.clone();
+        let worker = WatchRuntime::start_with_preview(
             index,
             settings,
             refresh,
@@ -229,6 +230,7 @@ pub(super) fn server(
                     message: progress.error,
                 });
             },
+            move |preview| preview_api.preview(preview),
         )?;
         for address in bound.addresses() {
             println!("zdirstat API listening at {}://{address}", bound.scheme());

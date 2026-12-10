@@ -50,7 +50,7 @@ impl TypeReplay {
                 return Err(io::Error::other("type baseline is newer than review"));
             }
             let source = group.frame.snapshot.root().path.clone();
-            let feed = PagedFeed::start_with_canonical(
+            let feed = PagedFeed::start_read_only(
                 client.clone(),
                 group.frame.request.clone(),
                 None,

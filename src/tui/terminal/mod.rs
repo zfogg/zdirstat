@@ -102,6 +102,7 @@ struct Workspace {
     pending_config_delete: bool,
     client: Option<Client>,
     feed: Option<LiveFeed>,
+    initial_preview_feed: bool,
     paged: Option<PagedFeed>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
@@ -2145,7 +2146,13 @@ fn run_indexed_inner(
         options.mouse,
         automatic,
         |terminal, session| {
-            let feed = PagedFeed::start_with_canonical(
+            let initial = LiveFeed::start_initial(
+                client.clone(),
+                root.clone(),
+                canonical.clone(),
+                frame_interval(fps),
+            )?;
+            let feed = PagedFeed::start_read_only(
                 client.clone(),
                 crate::api::DirectoryRequest {
                     root,
@@ -2160,6 +2167,8 @@ fn run_indexed_inner(
             )?;
             let workspace = Workspace {
                 client: Some(client),
+                feed: Some(initial),
+                initial_preview_feed: true,
                 paged: Some(feed),
                 local_file_root,
                 trusted_cleanup_roots,
@@ -2607,6 +2616,26 @@ fn install_snapshot_limit_fallback<R: FrameSource>(
     let token = (live_state.revision.unwrap_or(Revision(0)), u64::MAX);
     begin_untrusted_reset(workspace, app, live_state, token, dirty);
     live_state.snapshot_limit = false;
+}
+
+fn finish_initial_preview<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live_state: &mut LiveView,
+    next: &PagedView,
+) {
+    if !workspace.initial_preview_feed || next.frame.is_none() {
+        return;
+    }
+    workspace.initial_preview_feed = false;
+    drop(workspace.feed.take());
+    if let (Some(map), Some(frame)) = (app, &next.frame)
+        && map.revision.is_none()
+    {
+        map.replace_snapshot(Arc::new(frame.snapshot.clone()));
+        map.revision = Some(frame.page.watermark);
+    }
+    *live_state = LiveView::default();
 }
 
 fn accept_paged_view<R: FrameSource>(
@@ -3563,18 +3592,14 @@ fn start_saved_source(
             .client
             .clone()
             .ok_or("indexed source is unavailable")?;
-        let feed = match PagedFeed::start_with_canonical(
-            client,
-            saved.frame.request.clone(),
-            None,
-            interval,
-        ) {
-            Ok(feed) => feed,
-            Err(error) => {
-                let _ = workspace.saved_sources.save(saved);
-                return Err(error.into());
-            }
-        };
+        let feed =
+            match PagedFeed::start_read_only(client, saved.frame.request.clone(), None, interval) {
+                Ok(feed) => feed,
+                Err(error) => {
+                    let _ = workspace.saved_sources.save(saved);
+                    return Err(error.into());
+                }
+            };
         if saved.offer(&feed).is_ok() {
             workspace.source_jump = Some(SourceJump::Replaying {
                 feed,
@@ -3667,7 +3692,7 @@ fn poll_source_jump<R: FrameSource>(
                     .clone()
                     .ok_or("indexed source is unavailable")?;
                 let feed =
-                    PagedFeed::start_with_canonical(client, frame.request.clone(), None, interval)?;
+                    PagedFeed::start_read_only(client, frame.request.clone(), None, interval)?;
                 if saved.offer(&feed).is_err() {
                     workspace.page_loading = false;
                     workspace.file_message =
@@ -4058,8 +4083,7 @@ where
                 limit: 256,
                 watermark: None,
             };
-            let paged =
-                PagedFeed::start_with_canonical(client, request.clone(), Some(root), interval)?;
+            let paged = PagedFeed::start_read_only(client, request.clone(), Some(root), interval)?;
             install_snapshot_limit_fallback(
                 workspace,
                 &mut app,
@@ -4089,8 +4113,16 @@ where
                 // generation has been replayed to the stream watermark.
                 next.frame = workspace.paged_view.frame.clone();
             }
-            if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
-                continue;
+            if workspace.initial_preview_feed && next.frame.is_none() {
+                // The committed page is not available yet; keep the live
+                // provisional view instead of replacing its status with a page retry.
+                workspace.paged_view = next;
+            } else {
+                finish_initial_preview(workspace, &mut app, &mut live_state, &next);
+                if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)?
+                {
+                    continue;
+                }
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {

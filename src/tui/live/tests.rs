@@ -79,6 +79,227 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
 }
 
 #[test]
+fn preview_is_uncommitted_and_reset_is_generation_fenced() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    let mut state = LiveView::default();
+    let (updates, view) = watch::channel(LiveView::default());
+    let mut replica = Replica::default();
+    replica.preview(&mut state, &root, &root, 7, Revision(0), Some(data.clone()));
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_some());
+    assert_eq!(view.borrow().revision, None);
+    replica.preview(&mut state, &root, &root, 6, Revision(0), None);
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_some());
+    replica.preview(&mut state, &root, &root, 7, Revision(0), None);
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_none());
+    replica.dirty = true;
+    replica.preview(&mut state, &root, &root, 8, Revision(0), Some(data.clone()));
+    assert!(state.preview.is_none());
+    replica.dirty = false;
+    replica.revision = Revision(1);
+    replica.snapshot = Some(Arc::new(data.clone().into_snapshot().unwrap()));
+    replica.preview(&mut state, &root, &root, 9, Revision(0), Some(data.clone()));
+    assert!(
+        state.preview.is_none(),
+        "a stale preview replaced a newer revision"
+    );
+    replica.preview(&mut state, &root, &root, 10, Revision(1), Some(data));
+    replica.publish(&mut state, &updates);
+    assert_eq!(view.borrow().revision, None);
+    replica.preview(&mut state, &root, &root, 10, Revision(1), None);
+    replica.publish(&mut state, &updates);
+    assert_eq!(view.borrow().revision, Some(Revision(1)));
+}
+
+#[test]
+fn provisional_snapshot_changes_the_rendered_map() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let (_temp, root, _index, committed) = indexed_tree();
+    let mut app = MapApp::shared(Arc::new(committed), Options::default(), renderer());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let before = terminal.backend().buffer().clone();
+    fs::write(root.join("new-large-file"), vec![0; 128 * 1024]).unwrap();
+    let provisional = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    app.replace_snapshot(Arc::new(provisional));
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    assert_ne!(&before, terminal.backend().buffer());
+}
+
+#[tokio::test]
+async fn initial_feed_displays_preview_without_requesting_a_refresh() {
+    use crate::snapshot::LocalSnapshotProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Queued
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"fresh observation").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            requests: requests.clone(),
+        }),
+    )
+    .unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    api.preview(crate::daemon::Preview::Snapshot {
+        generation: 44,
+        base: Revision(0),
+        root: root.clone(),
+        snapshot,
+    });
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("fresh"))
+            }) {
+                assert_eq!(state.revision, None);
+                assert!(state.status(None).contains("provisional"));
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    api.preview(crate::daemon::Preview::Clear { generation: 44 });
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().snapshot.is_none() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
+async fn paged_read_only_feed_does_not_request_a_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            RefreshReply::Queued
+        }
+    }
+    let (_temp, root, index, _) = indexed_tree();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            requests: requests.clone(),
+        }),
+    )
+    .unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let address = listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start_read_only(
+        client,
+        request,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let terminal = feed.drive_test_terminal();
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state.frame.is_some() && state.connected && !state.refreshing {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    drop(terminal);
+    drop(feed);
+    server.abort();
+}
+
+#[test]
 fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     let root = PathBuf::from("root");
     let delta = crate::index::RootDelta {
