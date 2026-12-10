@@ -23,6 +23,31 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_FILE_BACKED_NTFS_MOUNT using ntfs-3g on an image file"]
+fn file_backed_ntfs_mount_falls_back_when_raw_identity_is_unverified() {
+    use std::ops::ControlFlow;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_FILE_BACKED_NTFS_MOUNT").unwrap())
+            .join("sample");
+    let mut fallback = false;
+    let mut mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            fallback |= matches!(event, zdirstat::scan::ScanEvent::Fallback);
+            mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(fallback && !mft);
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("hello.txt"))
+    );
+}
+
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
 fn directory_index_streams_scoped_sequence_verified_children() {
