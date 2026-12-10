@@ -11,7 +11,7 @@ use crate::{
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Debug)]
@@ -335,8 +335,6 @@ fn prepare_update<'a>(
 struct Writer<'a> {
     db: &'a Connection,
     root: NativePath,
-    objects: HashSet<ObjectId>,
-    refresh_objects: HashSet<ObjectId>,
     scan: Option<Scan>,
     subtree_scans: Vec<StoredSubtreeScan>,
     refresh_paths: Vec<PathBuf>,
@@ -348,8 +346,6 @@ impl<'a> Writer<'a> {
         Self {
             db,
             root,
-            objects: HashSet::new(),
-            refresh_objects: HashSet::new(),
             scan: None,
             subtree_scans: Vec::new(),
             refresh_paths: Vec::new(),
@@ -358,8 +354,6 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
-        self.objects.extend(next.objects);
-        self.refresh_objects.extend(next.refresh_objects);
         self.subtree_scans.extend(next.subtree_scans);
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;
@@ -577,22 +571,32 @@ impl<'a> Writer<'a> {
         let Some(object) = file_object(metadata) else {
             return Ok(());
         };
-        let aliases = aliases(self.db, &self.root, object)?;
-        if let Some(latest) = aliases
-            .iter()
-            .map(|record| &record.data.metadata)
-            .filter(|alias| alias.object_observed > metadata.object_observed)
-            .max_by_key(|alias| alias.object_observed)
-        {
+        let key = bincode::serialize(&object)?;
+        let root = self.root.clone();
+        let db = self.db;
+        let mut latest: Option<Metadata> = None;
+        visit_object_aliases(db, &root, &key, |alias| {
+            let candidate = alias.data.metadata;
+            if candidate.object_observed > metadata.object_observed
+                && latest
+                    .as_ref()
+                    .is_none_or(|current| candidate.object_observed >= current.object_observed)
+            {
+                latest = Some(candidate);
+            }
+            Ok(())
+        })?;
+        if let Some(latest) = &latest {
             copy_object_metadata(latest, metadata);
         }
-        for alias in aliases {
+        visit_object_aliases(db, &root, &key, |alias| {
             if &alias.path != path {
                 let mut current = alias.data.metadata.clone();
                 copy_object_metadata(metadata, &mut current);
                 self.put(alias.path.clone(), alias.parent, current, Some(alias))?;
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -671,7 +675,7 @@ impl<'a> Writer<'a> {
                 self.stamp(&entry.path, at)?;
                 self.note_replacement(&entry.path, entry.previous.as_ref(), &entry.metadata, at)?;
                 if refresh.subtree.is_some() {
-                    self.refresh_objects.extend(file_object(&entry.metadata));
+                    self.stage_object(&entry.metadata, false, true)?;
                 }
             }
             self.put(
@@ -731,13 +735,13 @@ impl<'a> Writer<'a> {
                 self.remember(&record)?;
                 record.parent = parent;
                 record.data.metadata = metadata;
-                self.note_object(&record.data.metadata);
+                self.stage_object(&record.data.metadata, true, false)?;
                 self.mark_dirty(record.id)?;
                 self.save(&record)?;
             }
             return Ok(record.id);
         }
-        self.note_object(&metadata);
+        self.stage_object(&metadata, true, false)?;
         let object = file_object(&metadata)
             .map(|object| bincode::serialize(&object))
             .transpose()?;
@@ -760,8 +764,17 @@ impl<'a> Writer<'a> {
         Ok(id)
     }
 
-    fn note_object(&mut self, metadata: &Metadata) {
-        self.objects.extend(file_object(metadata));
+    fn stage_object(&self, metadata: &Metadata, dirty: bool, refresh: bool) -> Result<(), Error> {
+        if let Some(object) = file_object(metadata) {
+            AddCommitObject::builder()
+                .root(&self.root.0)
+                .object_key(&bincode::serialize(&object)?)
+                .dirty(i64::from(dirty))
+                .needs_refresh(i64::from(refresh))
+                .build()
+                .execute(self.db)?;
+        }
+        Ok(())
     }
 
     fn mark_dirty(&self, id: EntryId) -> Result<(), Error> {
@@ -788,7 +801,7 @@ impl<'a> Writer<'a> {
         if let Some(parent) = record.parent {
             self.mark_dirty(parent)?;
         }
-        self.note_object(&record.data.metadata);
+        self.stage_object(&record.data.metadata, true, false)?;
         Ok(())
     }
 
@@ -818,22 +831,47 @@ impl<'a> Writer<'a> {
     }
 
     fn roll_up(&mut self) -> Result<(), Error> {
-        let mut owners = HashMap::new();
-        for object in std::mem::take(&mut self.objects) {
-            let mut aliases = aliases(self.db, &self.root, object)?;
-            if self.refresh_objects.contains(&object) {
-                self.refresh_aliases(&mut aliases)?;
+        let mut cursor = Vec::new();
+        loop {
+            let objects = PageCommitObjects::builder()
+                .root(&self.root.0)
+                .after(&cursor)
+                .limit(256)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if objects.is_empty() {
+                break;
             }
-            let mut owner = None;
-            for alias in aliases {
-                self.mark_dirty(alias.id)?;
-                let key = (alias.data.metadata.stale, alias.path.decode()?, alias.id);
-                if owner.as_ref().is_none_or(|best| &key < best) {
-                    owner = Some(key);
+            for object in objects {
+                cursor = object.object_key;
+                let mut owner = None;
+                let mut latest: Option<Metadata> = None;
+                self.visit_object_aliases(&cursor, |alias| {
+                    self.mark_dirty(alias.id)?;
+                    let key = (alias.data.metadata.stale, alias.path.decode()?, alias.id);
+                    if owner.as_ref().is_none_or(|best| &key < best) {
+                        owner = Some(key);
+                    }
+                    if object.needs_refresh != 0
+                        && latest.as_ref().is_none_or(|current| {
+                            alias.data.metadata.object_observed >= current.object_observed
+                        })
+                    {
+                        latest = Some(alias.data.metadata);
+                    }
+                    Ok(())
+                })?;
+                SetCommitObjectOwner::builder()
+                    .root(&self.root.0)
+                    .object_key(&cursor)
+                    .owner(owner.map(|(_, _, id)| id.0 as i64))
+                    .build()
+                    .execute(self.db)?;
+                if let Some(latest) = latest {
+                    self.visit_object_aliases(&cursor, |mut alias| {
+                        self.refresh_alias(&mut alias, &latest)
+                    })?;
                 }
-            }
-            if let Some((_, _, id)) = owner {
-                owners.insert(object, id);
             }
         }
         SeedCommitAffected::builder()
@@ -871,7 +909,7 @@ impl<'a> Writer<'a> {
                 );
                 let mut record = by_id(self.db, &self.root, id)?
                     .ok_or(Error::Invalid("affected index entry is missing"))?;
-                let rollup = fold(self.db, &self.root, &record, &owners)?;
+                let rollup = fold(self.db, &self.root, &record)?;
                 if record.data.rollup != rollup {
                     self.remember_before(record.id, Some(&record))?;
                     record.data.rollup = rollup;
@@ -887,35 +925,33 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn refresh_aliases(&mut self, aliases: &mut [Record]) -> Result<(), Error> {
-        let Some(latest) = aliases
-            .iter()
-            .map(|alias| &alias.data.metadata)
-            .max_by_key(|metadata| metadata.object_observed)
-            .cloned()
-        else {
-            return Ok(());
-        };
-        for alias in aliases {
-            let mut metadata = alias.data.metadata.clone();
-            copy_object_metadata(&latest, &mut metadata);
-            // Keep an otherwise unchanged alias out of the journal. The source
-            // alias already records the newer observation of this object.
-            if (
-                metadata.bytes,
-                metadata.modified,
-                metadata.created,
-                metadata.links,
-            ) != (
-                alias.data.metadata.bytes,
-                alias.data.metadata.modified,
-                alias.data.metadata.created,
-                alias.data.metadata.links,
-            ) {
-                self.remember_before(alias.id, Some(alias))?;
-                alias.data.metadata = metadata;
-                self.save(alias)?;
-            }
+    fn visit_object_aliases(
+        &self,
+        object: &[u8],
+        visit: impl FnMut(Record) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        visit_object_aliases(self.db, &self.root, object, visit)
+    }
+
+    fn refresh_alias(&self, alias: &mut Record, latest: &Metadata) -> Result<(), Error> {
+        let mut metadata = alias.data.metadata.clone();
+        copy_object_metadata(latest, &mut metadata);
+        // Keep an otherwise unchanged alias out of the journal. The source
+        // alias already records the newer observation of this object.
+        if (
+            metadata.bytes,
+            metadata.modified,
+            metadata.created,
+            metadata.links,
+        ) != (
+            alias.data.metadata.bytes,
+            alias.data.metadata.modified,
+            alias.data.metadata.created,
+            alias.data.metadata.links,
+        ) {
+            self.remember_before(alias.id, Some(alias))?;
+            alias.data.metadata = metadata;
+            self.save(alias)?;
         }
         Ok(())
     }
@@ -1003,12 +1039,37 @@ fn copy_object_metadata(from: &Metadata, to: &mut Metadata) {
     to.links = from.links;
 }
 
-fn fold(
+fn visit_object_aliases(
     connection: &Connection,
     root: &NativePath,
-    record: &Record,
-    owners: &HashMap<ObjectId, EntryId>,
-) -> Result<Rollup, Error> {
+    object: &[u8],
+    mut visit: impl FnMut(Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = 0_i64;
+    loop {
+        let page = PageCommitObjectAliases::builder()
+            .root(&root.0)
+            .object_key(Some(object))
+            .after(after)
+            .limit(256)
+            .build()
+            .map(connection, Ok::<_, rusqlite::Error>)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for item in page {
+            after = item.id;
+            let id = EntryId(
+                u64::try_from(item.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?,
+            );
+            let alias =
+                by_id(connection, root, id)?.ok_or(Error::Invalid("index alias is missing"))?;
+            visit(alias)?;
+        }
+    }
+}
+
+fn fold(connection: &Connection, root: &NativePath, record: &Record) -> Result<Rollup, Error> {
     let metadata = &record.data.metadata;
     let mut rollup = Rollup {
         coverage: metadata.direct,
@@ -1018,8 +1079,19 @@ fn fold(
         rollup.newest = metadata.modified;
         rollup.earliest = metadata.created;
         rollup.contribution = match metadata.object {
-            Some(object) if owners.get(&object) == Some(&record.id) => Some(metadata.bytes),
-            Some(_) => None,
+            Some(object) => {
+                let owner = ReadCommitObjectOwner::builder()
+                    .root(&root.0)
+                    .object_key(&bincode::serialize(&object)?)
+                    .build()
+                    .optional(connection)?
+                    .and_then(|row| row.owner);
+                if owner == Some(record.id.0 as i64) {
+                    Some(metadata.bytes)
+                } else {
+                    None
+                }
+            }
             None => Some(incomplete(metadata.bytes)),
         };
     }

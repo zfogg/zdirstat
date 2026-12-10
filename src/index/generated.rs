@@ -480,6 +480,459 @@ impl<'a> HasCommitAffectedBuilder<'a, (&'a [u8],)> {
         HasCommitAffected { root }
     }
 }
+pub struct AddCommitObject<'a> {
+    root: &'a [u8],
+    object_key: &'a [u8],
+    dirty: i64,
+    needs_refresh: i64,
+}
+impl TypedQuery for AddCommitObject<'_> {
+    const NAME: &'static str = "AddCommitObject";
+    const SQL: &'static str = r#"INSERT INTO commit_object(root, object_key, dirty, needs_refresh)
+VALUES (:root, :object_key, :dirty, :needs_refresh)
+ON CONFLICT(root, object_key) DO UPDATE SET
+  dirty = MAX(commit_object.dirty, excluded.dirty),
+  needs_refresh = MAX(commit_object.needs_refresh, excluded.needs_refresh)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+            (":dirty", &self.dirty),
+            (":needs_refresh", &self.needs_refresh),
+        ];
+        params
+    }
+}
+impl WriteQuery for AddCommitObject<'_> {}
+impl<'a> AddCommitObject<'a> {
+    pub const fn builder() -> AddCommitObjectBuilder<'a, ((), (), (), ())> {
+        AddCommitObjectBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct AddCommitObjectBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey, Dirty, NeedsRefresh>
+    AddCommitObjectBuilder<'a, ((), ObjectKey, Dirty, NeedsRefresh)>
+{
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> AddCommitObjectBuilder<'a, (&'a [u8], ObjectKey, Dirty, NeedsRefresh)> {
+        let ((), object_key, dirty, needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Dirty, NeedsRefresh> AddCommitObjectBuilder<'a, (Root, (), Dirty, NeedsRefresh)> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> AddCommitObjectBuilder<'a, (Root, &'a [u8], Dirty, NeedsRefresh)> {
+        let (root, (), dirty, needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, NeedsRefresh>
+    AddCommitObjectBuilder<'a, (Root, ObjectKey, (), NeedsRefresh)>
+{
+    pub fn dirty(
+        self,
+        dirty: i64,
+    ) -> AddCommitObjectBuilder<'a, (Root, ObjectKey, i64, NeedsRefresh)> {
+        let (root, object_key, (), needs_refresh) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, Dirty> AddCommitObjectBuilder<'a, (Root, ObjectKey, Dirty, ())> {
+    pub fn needs_refresh(
+        self,
+        needs_refresh: i64,
+    ) -> AddCommitObjectBuilder<'a, (Root, ObjectKey, Dirty, i64)> {
+        let (root, object_key, dirty, ()) = self.fields;
+        let _phantom = self._phantom;
+        AddCommitObjectBuilder {
+            fields: (root, object_key, dirty, needs_refresh),
+            _phantom,
+        }
+    }
+}
+impl<'a> AddCommitObjectBuilder<'a, (&'a [u8], &'a [u8], i64, i64)> {
+    pub fn build(self) -> AddCommitObject<'a> {
+        let (root, object_key, dirty, needs_refresh) = self.fields;
+        AddCommitObject {
+            root,
+            object_key,
+            dirty,
+            needs_refresh,
+        }
+    }
+}
+pub struct PageCommitObjectsRow {
+    pub object_key: Vec<u8>,
+    pub needs_refresh: i64,
+}
+impl PageCommitObjectsRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            object_key: row.get(0)?,
+            needs_refresh: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitObjects<'a> {
+    root: &'a [u8],
+    after: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageCommitObjects<'_> {
+    const NAME: &'static str = "PageCommitObjects";
+    const SQL: &'static str = r#"SELECT object_key, needs_refresh FROM commit_object
+WHERE root = :root AND dirty = 1 AND object_key > :after
+ORDER BY object_key LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitObjects<'_> {
+    type Row = PageCommitObjectsRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitObjectsRow::from_row;
+}
+impl<'a> PageCommitObjects<'a> {
+    pub const fn builder() -> PageCommitObjectsBuilder<'a, ((), (), ())> {
+        PageCommitObjectsBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitObjectsBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Limit> PageCommitObjectsBuilder<'a, ((), After, Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitObjectsBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Limit> PageCommitObjectsBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: &'a [u8]) -> PageCommitObjectsBuilder<'a, (Root, &'a [u8], Limit)> {
+        let (root, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After> PageCommitObjectsBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitObjectsBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectsBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitObjectsBuilder<'a, (&'a [u8], &'a [u8], i64)> {
+    pub fn build(self) -> PageCommitObjects<'a> {
+        let (root, after, limit) = self.fields;
+        PageCommitObjects { root, after, limit }
+    }
+}
+pub struct SetCommitObjectOwner<'a> {
+    owner: Option<i64>,
+    root: &'a [u8],
+    object_key: &'a [u8],
+}
+impl TypedQuery for SetCommitObjectOwner<'_> {
+    const NAME: &'static str = "SetCommitObjectOwner";
+    const SQL: &'static str = r#"UPDATE commit_object SET owner = :owner WHERE root = :root AND object_key = :object_key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":owner", &self.owner),
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+        ];
+        params
+    }
+}
+impl WriteQuery for SetCommitObjectOwner<'_> {}
+impl<'a> SetCommitObjectOwner<'a> {
+    pub const fn builder() -> SetCommitObjectOwnerBuilder<'a, ((), (), ())> {
+        SetCommitObjectOwnerBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct SetCommitObjectOwnerBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Root, ObjectKey> SetCommitObjectOwnerBuilder<'a, ((), Root, ObjectKey)> {
+    pub fn owner(
+        self,
+        owner: Option<i64>,
+    ) -> SetCommitObjectOwnerBuilder<'a, (Option<i64>, Root, ObjectKey)> {
+        let ((), root, object_key) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Owner, ObjectKey> SetCommitObjectOwnerBuilder<'a, (Owner, (), ObjectKey)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> SetCommitObjectOwnerBuilder<'a, (Owner, &'a [u8], ObjectKey)> {
+        let (owner, (), object_key) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Owner, Root> SetCommitObjectOwnerBuilder<'a, (Owner, Root, ())> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> SetCommitObjectOwnerBuilder<'a, (Owner, Root, &'a [u8])> {
+        let (owner, root, ()) = self.fields;
+        let _phantom = self._phantom;
+        SetCommitObjectOwnerBuilder {
+            fields: (owner, root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a> SetCommitObjectOwnerBuilder<'a, (Option<i64>, &'a [u8], &'a [u8])> {
+    pub fn build(self) -> SetCommitObjectOwner<'a> {
+        let (owner, root, object_key) = self.fields;
+        SetCommitObjectOwner {
+            owner,
+            root,
+            object_key,
+        }
+    }
+}
+pub struct ReadCommitObjectOwnerRow {
+    pub owner: Option<i64>,
+}
+impl ReadCommitObjectOwnerRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { owner: row.get(0)? })
+    }
+}
+pub struct ReadCommitObjectOwner<'a> {
+    root: &'a [u8],
+    object_key: &'a [u8],
+}
+impl TypedQuery for ReadCommitObjectOwner<'_> {
+    const NAME: &'static str = "ReadCommitObjectOwner";
+    const SQL: &'static str =
+        r#"SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":root", &self.root), (":object_key", &self.object_key)];
+        params
+    }
+}
+impl ReadQuery for ReadCommitObjectOwner<'_> {
+    type Row = ReadCommitObjectOwnerRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        ReadCommitObjectOwnerRow::from_row;
+}
+impl<'a> ReadCommitObjectOwner<'a> {
+    pub const fn builder() -> ReadCommitObjectOwnerBuilder<'a, ((), ())> {
+        ReadCommitObjectOwnerBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct ReadCommitObjectOwnerBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey> ReadCommitObjectOwnerBuilder<'a, ((), ObjectKey)> {
+    pub fn root(self, root: &'a [u8]) -> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], ObjectKey)> {
+        let ((), object_key) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitObjectOwnerBuilder {
+            fields: (root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root> ReadCommitObjectOwnerBuilder<'a, (Root, ())> {
+    pub fn object_key(
+        self,
+        object_key: &'a [u8],
+    ) -> ReadCommitObjectOwnerBuilder<'a, (Root, &'a [u8])> {
+        let (root, ()) = self.fields;
+        let _phantom = self._phantom;
+        ReadCommitObjectOwnerBuilder {
+            fields: (root, object_key),
+            _phantom,
+        }
+    }
+}
+impl<'a> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], &'a [u8])> {
+    pub fn build(self) -> ReadCommitObjectOwner<'a> {
+        let (root, object_key) = self.fields;
+        ReadCommitObjectOwner { root, object_key }
+    }
+}
+pub struct PageCommitObjectAliasesRow {
+    pub id: i64,
+}
+impl PageCommitObjectAliasesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { id: row.get(0)? })
+    }
+}
+pub struct PageCommitObjectAliases<'a> {
+    root: &'a [u8],
+    object_key: Option<&'a [u8]>,
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitObjectAliases<'_> {
+    const NAME: &'static str = "PageCommitObjectAliases";
+    const SQL: &'static str = r#"SELECT id FROM entries
+WHERE root = :root AND object = :object_key AND id > :after
+ORDER BY id LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+            (":root", &self.root),
+            (":object_key", &self.object_key),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitObjectAliases<'_> {
+    type Row = PageCommitObjectAliasesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitObjectAliasesRow::from_row;
+}
+impl<'a> PageCommitObjectAliases<'a> {
+    pub const fn builder() -> PageCommitObjectAliasesBuilder<'a, ((), (), (), ())> {
+        PageCommitObjectAliasesBuilder {
+            fields: ((), (), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitObjectAliasesBuilder<'a, Fields = ((), (), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, ObjectKey, After, Limit>
+    PageCommitObjectAliasesBuilder<'a, ((), ObjectKey, After, Limit)>
+{
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageCommitObjectAliasesBuilder<'a, (&'a [u8], ObjectKey, After, Limit)> {
+        let ((), object_key, after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After, Limit> PageCommitObjectAliasesBuilder<'a, (Root, (), After, Limit)> {
+    pub fn object_key(
+        self,
+        object_key: Option<&'a [u8]>,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, Option<&'a [u8]>, After, Limit)> {
+        let (root, (), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, Limit> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, (), Limit)> {
+    pub fn after(
+        self,
+        after: i64,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, i64, Limit)> {
+        let (root, object_key, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, ObjectKey, After> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, After, ())> {
+    pub fn limit(
+        self,
+        limit: i64,
+    ) -> PageCommitObjectAliasesBuilder<'a, (Root, ObjectKey, After, i64)> {
+        let (root, object_key, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitObjectAliasesBuilder {
+            fields: (root, object_key, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitObjectAliasesBuilder<'a, (&'a [u8], Option<&'a [u8]>, i64, i64)> {
+    pub fn build(self) -> PageCommitObjectAliases<'a> {
+        let (root, object_key, after, limit) = self.fields;
+        PageCommitObjectAliases {
+            root,
+            object_key,
+            after,
+            limit,
+        }
+    }
+}
 pub struct MigrationEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,
@@ -1232,109 +1685,6 @@ impl<'a> PagePreviousChildrenBuilder<'a, (&'a [u8], Option<i64>, i64, i64)> {
             root,
             directory,
             before,
-            limit,
-        }
-    }
-}
-pub struct ListAliasesRow {
-    pub id: i64,
-    pub path: Vec<u8>,
-    pub parent: Option<i64>,
-    pub data: Vec<u8>,
-}
-impl ListAliasesRow {
-    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            path: row.get(1)?,
-            parent: row.get(2)?,
-            data: row.get(3)?,
-        })
-    }
-}
-pub struct ListAliases<'a> {
-    root: &'a [u8],
-    object: Option<&'a [u8]>,
-    limit: i64,
-}
-impl TypedQuery for ListAliases<'_> {
-    const NAME: &'static str = "ListAliases";
-    const SQL: &'static str = r#"SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND object = :object
-LIMIT :limit"#;
-
-    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
-            (":root", &self.root),
-            (":object", &self.object),
-            (":limit", &self.limit),
-        ];
-        params
-    }
-}
-impl ReadQuery for ListAliases<'_> {
-    type Row = ListAliasesRow;
-
-    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> = ListAliasesRow::from_row;
-}
-impl<'a> ListAliases<'a> {
-    pub const fn builder() -> ListAliasesBuilder<'a, ((), (), ())> {
-        ListAliasesBuilder {
-            fields: ((), (), ()),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-pub struct ListAliasesBuilder<'a, Fields = ((), (), ())> {
-    fields: Fields,
-    _phantom: std::marker::PhantomData<&'a ()>,
-}
-impl<'a, Object, Limit> ListAliasesBuilder<'a, ((), Object, Limit)> {
-    pub fn root(self, root: &'a [u8]) -> ListAliasesBuilder<'a, (&'a [u8], Object, Limit)> {
-        let ((), object, limit) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a, Root, Limit> ListAliasesBuilder<'a, (Root, (), Limit)> {
-    pub fn object(
-        self,
-        object: Option<&'a [u8]>,
-    ) -> ListAliasesBuilder<'a, (Root, Option<&'a [u8]>, Limit)> {
-        let (root, (), limit) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a, Root, Object> ListAliasesBuilder<'a, (Root, Object, ())> {
-    pub fn limit(self, limit: i64) -> ListAliasesBuilder<'a, (Root, Object, i64)> {
-        let (root, object, ()) = self.fields;
-        let _phantom = self._phantom;
-        ListAliasesBuilder {
-            fields: (root, object, limit),
-            _phantom,
-        }
-    }
-}
-impl<'a> ListAliasesBuilder<'a, (&'a [u8], Option<&'a [u8]>, i64)> {
-    pub fn build(self) -> ListAliases<'a> {
-        let (root, object, limit) = self.fields;
-        ListAliases {
-            root,
-            object,
             limit,
         }
     }

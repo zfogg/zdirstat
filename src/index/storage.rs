@@ -453,21 +453,6 @@ pub(super) fn children(
         })
 }
 
-pub(super) fn aliases(
-    connection: &Connection,
-    root: &NativePath,
-    object: ObjectId,
-) -> Result<Vec<Record>, Error> {
-    ListAliases::builder()
-        .root(&root.0)
-        .object(Some(&bincode::serialize(&object)?))
-        .limit(i64::from(MAX_ENTRIES) + 1)
-        .build()
-        .map_bounded(connection, MAX_ENTRIES, |row| {
-            record(row.id, row.path, row.parent, &row.data)
-        })
-}
-
 pub(super) fn subtree(
     connection: &Connection,
     root: &NativePath,

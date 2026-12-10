@@ -915,6 +915,41 @@ fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
 }
 
 #[test]
+fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];
+    for directory in ["a", "b"] {
+        changes.extend(
+            (0..150).map(|index| f.file(&format!("{directory}/file-{index:03}"), 7, 10, 11, 1)),
+        );
+    }
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    let a = read
+        .by_path(&f.root, &f.root.join("a"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    let b = read
+        .by_path(&f.root, &f.root.join("b"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(a.subtree_bytes.apparent, Bytes::Known(10));
+    assert_eq!(b.subtree_bytes.apparent, Bytes::Known(0));
+    drop(read);
+    f.commit(vec![f.remove("a", 30)]);
+    let read = f.index.read().unwrap();
+    let b = read
+        .by_path(&f.root, &f.root.join("b"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(b.descendants.files, 150);
+    assert_eq!(b.subtree_bytes.apparent, Bytes::Known(10));
+}
+
+#[test]
 fn interrupted_sqlite_writer_recovers_the_previous_revision() {
     const CHILD: &str = "ZDIRSTAT_TEST_INTERRUPTED_INDEX_PATH";
     if let Some(path) = std::env::var_os(CHILD) {

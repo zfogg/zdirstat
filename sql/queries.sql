@@ -36,6 +36,29 @@ DELETE FROM commit_affected WHERE root = :root AND entry = :entry;
 -- name: HasCommitAffected :one
 SELECT CAST(EXISTS(SELECT 1 FROM commit_affected WHERE root = :root) AS INTEGER) AS present;
 
+-- name: AddCommitObject :exec
+INSERT INTO commit_object(root, object_key, dirty, needs_refresh)
+VALUES (:root, :object_key, :dirty, :needs_refresh)
+ON CONFLICT(root, object_key) DO UPDATE SET
+  dirty = MAX(commit_object.dirty, excluded.dirty),
+  needs_refresh = MAX(commit_object.needs_refresh, excluded.needs_refresh);
+
+-- name: PageCommitObjects :many
+SELECT object_key, needs_refresh FROM commit_object
+WHERE root = :root AND dirty = 1 AND object_key > :after
+ORDER BY object_key LIMIT :limit;
+
+-- name: SetCommitObjectOwner :exec
+UPDATE commit_object SET owner = :owner WHERE root = :root AND object_key = :object_key;
+
+-- name: ReadCommitObjectOwner :one
+SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key;
+
+-- name: PageCommitObjectAliases :many
+SELECT id FROM entries
+WHERE root = :root AND object = :object_key AND id > :after
+ORDER BY id LIMIT :limit;
+
 -- name: MigrationEntries :many
 SELECT
   id,
@@ -136,18 +159,6 @@ WHERE
   AND id < :before
 ORDER BY
   id DESC
-LIMIT :limit;
-
--- name: ListAliases :many
-SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND object = :object
 LIMIT :limit;
 
 -- name: ListSubtree :many

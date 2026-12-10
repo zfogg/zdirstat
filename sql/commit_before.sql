@@ -16,3 +16,11 @@ CREATE TEMP TABLE commit_affected(
   PRIMARY KEY(root, entry)
 ) WITHOUT ROWID;
 CREATE INDEX commit_affected_parent ON commit_affected(root, parent);
+CREATE TEMP TABLE commit_object(
+  root BLOB NOT NULL,
+  object_key BLOB NOT NULL,
+  dirty INTEGER NOT NULL,
+  needs_refresh INTEGER NOT NULL,
+  owner INTEGER,
+  PRIMARY KEY(root, object_key)
+) WITHOUT ROWID;
