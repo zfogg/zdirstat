@@ -18,15 +18,21 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 // MftStream seeks to selected records. BufReader::seek discards its buffer,
 // even when the target is already buffered; seek_relative preserves it.
-struct BufferedMft<R>(BufReader<R>);
+pub(super) struct BufferedSeeker<R>(BufReader<R>);
 
-impl<R: Read> Read for BufferedMft<R> {
+impl<R: Read> BufferedSeeker<R> {
+    pub(super) fn new(capacity: usize, reader: R) -> Self {
+        Self(BufReader::with_capacity(capacity, reader))
+    }
+}
+
+impl<R: Read> Read for BufferedSeeker<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.0.read(output)
     }
 }
 
-impl<R: Read + Seek> Seek for BufferedMft<R> {
+impl<R: Read + Seek> Seek for BufferedSeeker<R> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         if let SeekFrom::Start(target) = position {
             let current = self.0.stream_position()?;
@@ -74,7 +80,7 @@ pub(super) fn visit_selected(
         let _ = (volume, serial);
         Box::new(mft.byte_reader().map_err(io::Error::other)?)
     };
-    let reader = BufferedMft(BufReader::with_capacity(4 * 1024 * 1024, source));
+    let reader = BufferedSeeker::new(4 * 1024 * 1024, source);
     let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
     let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
     for &reference in references {
@@ -141,7 +147,7 @@ pub(super) fn collect(
         let _ = (volume, serial);
         (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
     };
-    let reader = BufferedMft(BufReader::with_capacity(BUFFER_BYTES, source));
+    let reader = BufferedSeeker::new(BUFFER_BYTES, source);
     // Extension records are merged during the sequential pass instead of
     // triggering a random seek for every attribute list.
     let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
@@ -154,7 +160,7 @@ pub(super) fn collect(
     let mut unaccounted_count = 0u64;
     let mut unaccounted_slots = Vec::new();
     let mut unknown_bitmap_slots = mft.record_count().saturating_sub(total);
-    let ranges = ranges.unwrap_or_else(|| vec![0..total]);
+    let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     let mut processed = 0u64;
     for number in ranges.into_iter().flatten() {
         if processed % 4096 == 0 && progress(processed, total).is_break() {
@@ -306,7 +312,7 @@ mod buffered_tests {
             bytes: Cursor::new((0..64).collect()),
             seeks: seeks.clone(),
         };
-        let mut reader = BufferedMft(BufReader::with_capacity(16, source));
+        let mut reader = BufferedSeeker(BufReader::with_capacity(16, source));
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         reader.seek(SeekFrom::Start(9)).unwrap();

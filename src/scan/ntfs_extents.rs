@@ -319,5 +319,22 @@ mod tests {
             }
             assert_eq!(actual, expected, "MFT bytes differ at offset {offset}");
         }
+        let root = mft.read_record(5).unwrap().unwrap();
+        let mut inspector =
+            super::super::ntfs::MftInspector::for_discovery(&mft, &volume, index.volume_serial())
+                .unwrap();
+        let observed = inspector
+            .read_reference(&mft, root.file_reference.get())
+            .unwrap();
+        assert_eq!(observed.file_reference, root.file_reference);
+        assert!(observed.is_directory);
+        assert!(
+            super::super::ntfs::MftInspector::for_discovery(
+                &mft,
+                &volume,
+                index.volume_serial() ^ 1,
+            )
+            .is_err()
+        );
     }
 }

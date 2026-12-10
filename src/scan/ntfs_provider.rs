@@ -553,10 +553,9 @@ pub(super) fn scan(
         }
         let reader = scoped_reader.take().expect("scoped volume reader");
         #[cfg_attr(windows, allow(unused_mut))]
-        let mut index = super::ntfs_index::DirectoryIndex::new(std::io::BufReader::with_capacity(
-            1024 * 1024,
-            reader,
-        ))?;
+        let mut index = super::ntfs_index::DirectoryIndex::new(
+            super::ntfs_bulk::BufferedSeeker::new(16 * 1024, reader),
+        )?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         verify_scoped_root(
             &mut index,

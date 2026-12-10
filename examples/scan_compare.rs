@@ -42,15 +42,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let zdirstat::scan::ScanEvent::MftProgress {
                     processed, total, ..
                 } = event
+                    && (processed.saturating_sub(last_mft_report) >= 1_000_000
+                        || processed == total)
                 {
-                    if processed.saturating_sub(last_mft_report) >= 1_000_000 || processed == total
-                    {
-                        eprintln!(
-                            "MFT records {processed}/{total} after {:.4}s",
-                            started.elapsed().as_secs_f64()
-                        );
-                        last_mft_report = processed;
-                    }
+                    eprintln!(
+                        "MFT records {processed}/{total} after {:.4}s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    last_mft_report = processed;
                 }
                 if matches!(event, zdirstat::scan::ScanEvent::Fallback) {
                     eprintln!(

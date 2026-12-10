@@ -21,6 +21,7 @@ pub(super) struct Job {
     pub path: PathBuf,
     pub parent_reference: u64,
     pub child: Child,
+    vanished: bool,
 }
 
 /// Verify one path against the exact MFT reference and parent/name pair.
@@ -45,6 +46,7 @@ pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
         path,
         parent_reference,
         child,
+        vanished: false,
     };
     let entry = verify_reference(&job, mft, inspector, &mut |job| {
         index.verify_extended_name(job.parent_reference, &job.child)
@@ -80,11 +82,16 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let cancelled = AtomicBool::new(false);
     let mut jobs = Vec::new();
-    discover(
+    #[cfg(windows)]
+    let mut inspector = MftInspector::for_discovery(&mft, volume, volume_id)?;
+    #[cfg(not(windows))]
+    let mut inspector = MftInspector::new(&mft)?;
+    discover_with(
         &mut index,
         root,
         root_reference,
         &mft,
+        &mut inspector,
         &cancelled,
         &mut |job| {
             jobs.push(job);
@@ -93,9 +100,22 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
             }
             Ok(())
         },
+        &mut |_| Ok(()),
     )?;
+    let mut observations: Vec<Option<ScanOutput>> =
+        std::iter::repeat_with(|| None).take(jobs.len()).collect();
     let mut by_slot: BTreeMap<u64, (u64, Vec<usize>)> = BTreeMap::new();
     for (position, job) in jobs.iter().enumerate() {
+        if job.vanished {
+            observations[position] = Some(ScanOutput::Vanished(
+                job.path.clone(),
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "NTFS directory vanished during discovery",
+                ),
+            ));
+            continue;
+        }
         let reference = job.child.reference;
         let group = by_slot
             .entry(reference & 0x0000_ffff_ffff_ffff)
@@ -108,8 +128,6 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
         group.1.push(position);
     }
     let references: Vec<_> = by_slot.values().map(|group| group.0).collect();
-    let mut observations: Vec<Option<ScanOutput>> =
-        std::iter::repeat_with(|| None).take(jobs.len()).collect();
     let mut processed = 0usize;
     super::ntfs_bulk::visit_selected(volume, &mft, volume_id, &references, |reference, record| {
         processed += 1;
@@ -154,9 +172,12 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
             if entry.is_directory != job.child.directory
                 || (!matched && !index.verify_extended_name(job.parent_reference, &job.child)?)
             {
-                return Err(io::Error::other(
-                    "NTFS index and MFT names changed or disagree",
-                ));
+                let error = io::Error::other("NTFS index and MFT names changed or disagree");
+                if job.child.directory || entry.is_directory {
+                    return Err(error);
+                }
+                observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
+                continue;
             }
             observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
                 &job.path, entry, &evidence, volume_id,
@@ -237,9 +258,35 @@ pub(super) fn discover<R: Read + Seek>(
     cancelled: &AtomicBool,
     submit: &mut dyn FnMut(Job) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut inspector = MftInspector::new(mft)?;
+    discover_with(
+        index,
+        root,
+        root_reference,
+        mft,
+        &mut inspector,
+        cancelled,
+        submit,
+        &mut |_| Ok(()),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inspector and hook support source identity and race tests"
+)]
+fn discover_with<R: Read + Seek>(
+    index: &mut DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    mft: &RawMft<'_>,
+    reader: &mut MftInspector,
+    cancelled: &AtomicBool,
+    submit: &mut dyn FnMut(Job) -> io::Result<()>,
+    before_directory: &mut dyn FnMut(&Job) -> io::Result<()>,
+) -> io::Result<()> {
     const MAX_DIRECTORIES: usize = 262_144;
     const MAX_NAMES_BYTES: usize = 256 * 1024 * 1024;
-    let mut reader = MftInspector::new(mft)?;
     let mut directories = HashSet::from([root_reference]);
     let mut names = HashSet::new();
     let mut paths = HashSet::from([root.to_owned()]);
@@ -275,10 +322,11 @@ pub(super) fn discover<R: Read + Seek>(
             {
                 return Err(io::Error::other("invalid NTFS path component"));
             }
-            let job = Job {
+            let mut job = Job {
                 path: parent_path.join(name),
                 parent_reference: *parent_reference,
                 child,
+                vanished: false,
             };
             names_bytes = names_bytes.saturating_add(job.path.as_os_str().len().saturating_mul(2));
             if names_bytes > MAX_NAMES_BYTES {
@@ -294,8 +342,15 @@ pub(super) fn discover<R: Read + Seek>(
             // worker verifies their full reference, parent, name and kind
             // before emitting any discovery or observation event.
             let descend = if job.child.directory {
-                let entry = verify_reference(&job, mft, &mut reader, &mut |_| Ok(false))?;
-                !entry.is_reparse_point
+                before_directory(&job)?;
+                match verify_reference(&job, mft, reader, &mut |_| Ok(false)) {
+                    Ok(entry) => !entry.is_reparse_point,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        job.vanished = true;
+                        false
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 false
             };
@@ -330,6 +385,16 @@ pub(super) fn worker(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
         let path = job.path.clone();
+        if job.vanished {
+            discovered(false)?;
+            return Ok(ScanOutput::Vanished(
+                path,
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "NTFS directory vanished during discovery",
+                ),
+            ));
+        }
         let directory = job.child.directory;
         let result = verify_and_size(
             job,
@@ -427,6 +492,46 @@ mod tests {
     use super::*;
     use crate::snapshot::EntryKind;
     use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn vanished_directory_is_reported_without_descending() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let missing = root.path().join("vanishing");
+        std::fs::create_dir(&missing).unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut jobs = Vec::new();
+        discover_with(
+            &mut index,
+            root.path(),
+            root_reference,
+            &mft,
+            &mut MftInspector::new(&mft).unwrap(),
+            &AtomicBool::new(false),
+            &mut |job| {
+                jobs.push(job);
+                Ok(())
+            },
+            &mut |job| {
+                assert_eq!(job.path, missing);
+                std::fs::remove_dir(&missing)
+            },
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].path, missing);
+        assert!(jobs[0].vanished);
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
@@ -625,6 +730,7 @@ mod tests {
             path: path.clone(),
             parent_reference: parent,
             child: child.unwrap(),
+            vanished: false,
         };
         std::fs::remove_file(&path).unwrap();
         let mut job = Some(job);
@@ -679,6 +785,7 @@ mod tests {
             path: root.join("hello.txt"),
             parent_reference: parent,
             child,
+            vanished: false,
         };
         let mut inspector = MftInspector::new(&mft).unwrap();
         let mut discovered = false;
