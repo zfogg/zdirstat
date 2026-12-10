@@ -22,6 +22,8 @@ struct State {
 
 pub(super) struct PagedProofGate {
     state: Mutex<State>,
+    #[cfg(test)]
+    publications: (Mutex<bool>, std::sync::Condvar),
 }
 impl Default for PagedProofGate {
     fn default() -> Self {
@@ -31,12 +33,23 @@ impl Default for PagedProofGate {
                 invalidator: None,
                 in_flight: false,
             }),
+            #[cfg(test)]
+            publications: (Mutex::new(false), std::sync::Condvar::new()),
         }
     }
 }
 impl PagedProofGate {
     /// Must be used for every publication by the feed owner.
     pub fn publish(&self, updates: &watch::Sender<PagedView>, view: PagedView) {
+        #[cfg(test)]
+        let _publication = {
+            let (lock, wake) = &self.publications;
+            let mut paused = lock.lock().unwrap_or_else(|error| error.into_inner());
+            while *paused {
+                paused = wake.wait(paused).unwrap_or_else(|error| error.into_inner());
+            }
+            paused
+        };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if matches!(&state.phase, Phase::Armed(predicate) if !predicate(&view)) {
             state.phase = Phase::Invalid;
@@ -46,6 +59,17 @@ impl PagedProofGate {
         }
         updates.send_replace(view);
         state.in_flight = false;
+    }
+
+    #[cfg(test)]
+    pub fn pause_publications(self: &Arc<Self>) -> PublicationPause {
+        let mut paused = self
+            .publications
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *paused = true;
+        PublicationPause(Arc::clone(self))
     }
 
     /// Register a proof against the exact latest published view.
@@ -119,6 +143,17 @@ impl PagedProofGate {
     pub fn valid(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         matches!(state.phase, Phase::Armed(_))
+    }
+}
+
+#[cfg(test)]
+pub(super) struct PublicationPause(Arc<PagedProofGate>);
+#[cfg(test)]
+impl Drop for PublicationPause {
+    fn drop(&mut self) {
+        let (lock, wake) = &self.0.publications;
+        *lock.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        wake.notify_all();
     }
 }
 
