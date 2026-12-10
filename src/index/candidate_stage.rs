@@ -2490,7 +2490,16 @@ mod tests {
         let root = temp.path().join("root");
         fs::create_dir_all(root.join(".cache")).unwrap();
         let name = std::ffi::OsString::from_vec(b"file-\xff.pyc".to_vec());
-        fs::write(root.join(".cache").join(name), b"cache").unwrap();
+        let native = root.join(".cache").join(name);
+        match fs::write(&native, b"cache") {
+            Ok(()) => {}
+            // APFS rejects non-UTF-8 names; keep testing native control characters there.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                fs::write(root.join(".cache").join("file-\u{1b}.pyc"), b"cache").unwrap();
+            }
+            Err(error) => panic!("create native path fixture: {error}"),
+        }
         let index = Index::open(temp.path().join("db")).unwrap();
         index
             .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
@@ -2499,6 +2508,7 @@ mod tests {
         let expected = Report::from_index(&read, &root, &Rules::default())
             .unwrap()
             .unwrap();
+        assert!(!expected.candidates().is_empty());
         let mut stage = CandidateStage::new(temp.path(), &read, root, Rules::default(), &|| false)
             .unwrap()
             .unwrap();
