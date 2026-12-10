@@ -66,6 +66,7 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 mod tests;
 
 mod saved_sources;
+mod selection_proof;
 mod source_proofs;
 mod type_marks;
 #[allow(dead_code, reason = "Replay is not yet connected to cleanup review")]
@@ -166,9 +167,11 @@ struct Workspace {
     type_proof_admission: source_proofs::ProofAdmission,
     indexed_review: Option<IndexedModal>,
     selection_generation: u64,
-    selection_job: Option<SelectionJob>,
-    selection_current: Option<SelectionKey>,
-    selection_failed: Option<SelectionKey>,
+    summary_job: Option<SummaryJob>,
+    summary_source_admission: source_proofs::ProofAdmission,
+    summary_type_admission: source_proofs::ProofAdmission,
+    summary_failed: Option<(SelectionKey, u64)>,
+    summary_retry_at: Option<Instant>,
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
@@ -435,6 +438,92 @@ fn has_prior_type_marks<R: FrameSource>(map: &MapApp<'_, R>) -> bool {
             .is_some_and(super::types::TypePanel::has_noncurrent_mark)
 }
 
+fn start_selection_proof<R: FrameSource>(
+    workspace: &mut Workspace,
+    map: &MapApp<'_, R>,
+    fence: source_proofs::ProofFence,
+) -> io::Result<selection_proof::SummaryProof> {
+    let client = workspace
+        .client
+        .clone()
+        .ok_or_else(|| io::Error::other("index client unavailable"))?;
+    let frame = workspace
+        .displayed_page
+        .clone()
+        .ok_or_else(|| io::Error::other("index page unavailable"))?;
+    let marks = workspace.selection.filesystem();
+    if marks.len() > super::paged_projection::MAX_TRACKED {
+        return Err(io::Error::other("too many marked paths"));
+    }
+    let mut grouped: std::collections::BTreeMap<PathBuf, Vec<FilesystemMark>> =
+        std::collections::BTreeMap::new();
+    for mark in marks {
+        grouped
+            .entry(mark.source_root().to_path_buf())
+            .or_default()
+            .push(mark.clone());
+    }
+    if grouped.len() > 16 {
+        return Err(io::Error::other("too many marked roots"));
+    }
+    let mut inputs = source_proofs::ProofInputs::default();
+    for (root, marks) in grouped {
+        let active_saved = if root == map.snapshot.root().path {
+            let extras: Vec<_> = marks
+                .iter()
+                .filter_map(|mark| {
+                    workspace
+                        .mark_evidence
+                        .get(mark.path())
+                        .filter(|(at, _)| *at == fence.revision)
+                        .map(|(_, entry)| entry.clone())
+                })
+                .collect();
+            Some(saved_sources::SavedSource::capture(
+                frame.clone(),
+                map.state.clone(),
+                super::PagedHistory::default(),
+                fence.revision,
+                extras.clone(),
+                marks.len().saturating_sub(extras.len()),
+                true,
+            ))
+        } else {
+            None
+        };
+        let saved = match active_saved.as_ref() {
+            Some(saved) => Some(saved),
+            None => workspace
+                .saved_sources
+                .get_mut(&root)
+                .ok()
+                .map(|saved| &*saved),
+        }
+        .ok_or_else(|| io::Error::other("saved source evidence is unavailable"))?;
+        inputs.add(
+            saved,
+            &marks,
+            &workspace.mark_evidence,
+            &workspace.quarantined_marks,
+        )?;
+    }
+    let source_inputs = (!marks.is_empty()).then_some(inputs);
+    let types = (!workspace.type_marks.is_empty()).then(|| workspace.type_marks.clone());
+    selection_proof::SummaryProof::start(
+        client,
+        source_inputs,
+        types,
+        fence,
+        &workspace.summary_source_admission,
+        &workspace.summary_type_admission,
+        std::env::temp_dir(),
+        BACKGROUND_POLL,
+        Duration::from_secs(30),
+        #[cfg(test)]
+        workspace.selection_jobs_running.clone(),
+    )
+}
+
 fn indexed_capture_targets(
     selection: &CleanupSelection,
     mode: Option<CleanupMode>,
@@ -619,9 +708,11 @@ enum SourceJump {
     },
 }
 
-struct SelectionJob {
+struct SummaryJob {
     key: SelectionKey,
-    job: Job<Result<crate::index::selection::SelectionResult, TreeWorkError>>,
+    fence: source_proofs::ProofFence,
+    type_generation: u64,
+    proof: selection_proof::SummaryProof,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -632,6 +723,7 @@ struct SelectionKey {
     root_object: Option<crate::snapshot::ObjectId>,
 }
 
+#[cfg(test)]
 impl SelectionKey {
     fn matches(
         &self,
@@ -2107,10 +2199,10 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.candidates = None;
         workspace.candidates_open = false;
         workspace.displayed_page = None;
+        workspace.summary_job = None;
+        workspace.summary_failed = None;
+        workspace.summary_retry_at = None;
         workspace.invalidated_page_ids.clear();
-        workspace.selection_current = None;
-        workspace.selection_failed = None;
-        workspace.selection_job = None;
         workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
         workspace.flags_changed = true;
         if let Some(map) = app.as_mut() {
@@ -3408,9 +3500,9 @@ fn poll_source_jump<R: FrameSource>(
     workspace.remote_candidates = None;
     workspace.candidates = None;
     workspace.candidates_open = false;
-    workspace.selection_current = None;
-    workspace.selection_failed = None;
-    workspace.selection_job = None;
+    workspace.summary_job = None;
+    workspace.summary_failed = None;
+    workspace.summary_retry_at = None;
     workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
     workspace.refresh_probe = None;
     workspace.refresh_page = None;
@@ -4377,83 +4469,112 @@ where
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && map.remote_tree.is_some()
         {
-            if let Some(job) = &workspace.selection_job
-                && let Some(result) = job.job.poll()?
-            {
-                let key = job.key.clone();
-                workspace.selection_job = None;
-                if !workspace.flags_changed
-                    && key.matches(
-                        workspace.selection_generation,
-                        map.revision,
-                        map.snapshot.root(),
-                    )
+            let has_marks =
+                !workspace.selection.filesystem().is_empty() || !workspace.type_marks.is_empty();
+            let type_generation = workspace.type_marks.generation();
+            let browse = map.snapshot.entry(map.state.browse_root());
+            let current =
+                browse
+                    .zip(map.revision)
+                    .map(|(browse, revision)| source_proofs::ProofFence {
+                        generation: workspace.selection_generation,
+                        types_generation: map
+                            .types
+                            .as_ref()
+                            .map(super::types::TypePanel::mark_generation),
+                        revision,
+                        source: map.snapshot.root().path.clone(),
+                        source_object: map.snapshot.root().object,
+                        browse: browse.id,
+                        browse_object: browse.object,
+                    });
+            let ready = !workspace.flags_changed
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && workspace.source_jump.is_none()
+                && !workspace.interest_blocked
+                && type_ledger_matches(workspace, map)
+                && current.as_ref().is_some_and(|fence| {
+                    workspace
+                        .paged
+                        .as_ref()
+                        .zip(workspace.displayed_page.as_ref())
+                        .is_some_and(|(feed, frame)| {
+                            multi_feed_ready(feed, &feed.view.borrow(), fence.revision, frame)
+                        })
+                });
+            let stale = workspace.summary_job.as_ref().is_some_and(|job| {
+                !has_marks
+                    || !ready
+                    || current.as_ref() != Some(&job.fence)
+                    || type_generation != job.type_generation
+            });
+            if stale {
+                workspace.summary_job = None;
+                map.sync_selection(&workspace.selection);
+                dirty = true;
+            }
+            if ready && has_marks {
+                if let (Some(job), Some(fence)) = (workspace.summary_job.as_mut(), current.as_ref())
                 {
-                    match result {
-                        Ok(summary) => {
+                    match job.proof.poll(fence, fence.revision, fence.revision) {
+                        Ok(Some(summary)) => {
                             map.install_remote_selection(&summary);
-                            workspace.selection_current = Some(key);
+                            dirty = true;
                         }
-                        Err(TreeWorkError::Changed) => {
-                            workspace.selection_failed = Some(key);
-                            if let Some(feed) = &workspace.paged {
-                                feed.refresh();
-                            }
-                            workspace.file_message =
-                                Some("Index changed; refreshing selection…".into());
-                        }
-                        Err(TreeWorkError::Other(error)) => {
-                            workspace.selection_failed = Some(key);
+                        Ok(None) => {}
+                        Err(error) => {
+                            workspace.summary_failed = Some((job.key.clone(), job.type_generation));
+                            workspace.summary_retry_at =
+                                Some(Instant::now() + Duration::from_secs(1));
                             workspace.file_message =
                                 Some(format!("Selection summary unavailable: {error}"));
+                            workspace.summary_job = None;
+                            map.sync_selection(&workspace.selection);
+                            dirty = true;
                         }
                     }
-                    dirty = true;
                 }
-            }
-            if workspace.selection_job.is_none()
-                && !workspace.flags_changed
-                && !workspace.selection.filesystem().is_empty()
-                // The endpoint accepts exactly one indexed root. For mixed
-                // roots retain the global mark counts and unknown byte total
-                // until a bounded cross-root union can be computed.
-                && workspace.selection.filesystem().iter().all(|mark| mark.source_root() == map.snapshot.root().path)
-                && let (Some(revision), Some(client)) = (map.revision, workspace.client.clone())
-            {
-                let key = SelectionKey {
-                    generation: workspace.selection_generation,
-                    revision,
-                    root: map.snapshot.root().path.clone(),
-                    root_object: map.snapshot.root().object,
-                };
-                if workspace.selection_current.as_ref() != Some(&key)
-                    && workspace.selection_failed.as_ref() != Some(&key)
+                if workspace.summary_job.is_none()
+                    && let Some(fence) = current
                 {
-                    let root = map.snapshot.root().clone();
-                    let marks = workspace.selection.filesystem().to_vec();
-                    #[cfg(test)]
-                    let running = {
-                        let running = workspace.selection_jobs_running.clone();
-                        running.fetch_add(1, Ordering::AcqRel);
-                        TestSelectionJob(running)
+                    let key = SelectionKey {
+                        generation: fence.generation,
+                        revision: fence.revision,
+                        root: fence.source.clone(),
+                        root_object: fence.source_object,
                     };
-                    let job = Job::start(move || {
-                        #[cfg(test)]
-                        let _running = running;
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|error| TreeWorkError::Other(error.to_string()))
-                            .and_then(|runtime| {
-                                runtime
-                                    .block_on(paged_live::selection_summary(
-                                        &client, &root, revision, &marks,
-                                    ))
-                                    .map_err(tree_work_error)
-                            })
-                    })?;
-                    workspace.selection_job = Some(SelectionJob { key, job });
+                    let retry = workspace.summary_failed.as_ref()
+                        != Some(&(key.clone(), type_generation))
+                        || workspace
+                            .summary_retry_at
+                            .is_none_or(|at| Instant::now() >= at);
+                    if retry {
+                        match start_selection_proof(workspace, map, fence.clone()) {
+                            Ok(proof) => {
+                                workspace.summary_failed = None;
+                                workspace.summary_retry_at = None;
+                                workspace.summary_job = Some(SummaryJob {
+                                    key,
+                                    fence,
+                                    type_generation,
+                                    proof,
+                                });
+                            }
+                            Err(error) => {
+                                workspace.summary_failed = Some((key, type_generation));
+                                workspace.summary_retry_at =
+                                    Some(Instant::now() + Duration::from_secs(1));
+                                workspace.file_message =
+                                    Some(format!("Selection summary unavailable: {error}"));
+                                dirty = true;
+                            }
+                        }
+                    }
                 }
+            } else if !has_marks {
+                workspace.summary_failed = None;
+                workspace.summary_retry_at = None;
             }
         }
         if let Some(workspace) = &mut workspace {
@@ -4801,7 +4922,7 @@ where
                 {
                     map.sync_selection(&workspace.selection);
                     if map.remote_tree.is_some() {
-                        workspace.selection_current = None;
+                        workspace.summary_job = None;
                     }
                 }
                 if let Some(search) = &mut workspace.search
@@ -4922,7 +5043,7 @@ where
                     || workspace.tree_page.is_some()
                     || workspace.tree_search.is_some()
                     || workspace.type_pending.is_some()
-                    || workspace.selection_job.is_some()
+                    || workspace.summary_job.is_some()
                     || workspace.page_seek.is_some()
                     || workspace.volume_job.is_some()
                     || workspace.edit_refresh.is_some()
@@ -5344,6 +5465,12 @@ where
                     panel.restore_marked_keys(&before);
                 }
                 workspace.file_message = Some(format!("Cannot mark file type: {error}"));
+            } else if before != after {
+                workspace.summary_job = None;
+                workspace.summary_failed = None;
+                workspace.summary_retry_at = None;
+                map.sync_selection(&workspace.selection);
+                dirty = true;
             }
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)

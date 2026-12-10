@@ -15,14 +15,17 @@ use tokio::{runtime::Builder, sync::watch, time};
 use crate::{
     api::{
         Client, DirectoryPage, DirectoryRequest, DirectorySort, Progress, Query, QueryRequest,
-        RefreshReply, ScopedSearchRequest, SelectionAppend, SelectionPageRequest, SelectionStart,
-        SemanticReplayRequest, SortedDirectoryRequest, StreamEvent, Subscription,
+        RefreshReply, ScopedSearchRequest, SemanticReplayRequest, SortedDirectoryRequest,
+        StreamEvent, Subscription,
     },
     index::{IndexedEntry, Revision},
     operation_metrics::{Count, Distribution, Level, Size},
     snapshot::{ByteAttribution, EntryId, IndexedAge, Snapshot, SnapshotTimes},
     telemetry::{self, KeyValue},
 };
+
+#[cfg(test)]
+use crate::api::{SelectionAppend, SelectionPageRequest, SelectionStart};
 
 use super::{
     FrameError,
@@ -638,6 +641,7 @@ pub(super) async fn paged_search_jump(
 
 /// Stage the exact frozen marks for summary accounting. This result is not a
 /// cleanup plan; its identities must be resolved again during review.
+#[cfg(test)]
 pub(super) async fn selection_summary(
     client: &Client,
     root: &crate::snapshot::Entry,
