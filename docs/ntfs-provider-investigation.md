@@ -30,6 +30,32 @@ reuse semantics before they can serve as cleanup identities. These gaps need
 an upstream API change or a separately reviewed provider, not a conversion
 that labels missing information complete.
 
+## Alternative implementation in PR #73
+
+[PR #73](https://github.com/zfogg/zdirstat/pull/73), inspected at
+`cc0fea525a12371c8f75606127ab381f881b8f8b`, implements a separate MFT
+provider using `ntfs-mft` 0.1.0 and `ntfs-reader` 0.6.0. It does not depend on
+`dirstats-ntfs`, so it is a proposed alternative to the specific integration
+requested by #68, not completion of that requirement. Its source collects
+record and allocation evidence, reports MFT progress, handles cancellation,
+and translates records into snapshot observations. This is a static
+assessment, not independent validation of correctness.
+
+The published metadata declares `ntfs-mft` MIT and `ntfs-reader` MIT OR
+Apache-2.0. Those declarations do not resolve zdirstat's own unspecified
+distribution license or replace a transitive dependency and provenance review.
+The GPL conclusion above applies to `dirstats-ntfs`, not automatically to
+these alternatives.
+
+PR #73 reports Windows tests on an earlier commit and a warm WSL NTFS image
+comparison. Its description identifies an elevated Windows rerun, proof of
+actual MFT selection, and progressive TUI/service integration as outstanding.
+Issue #68 additionally requires a matched Windows comparison with WinDirStat,
+including counts, discrepancies, peak memory and separate scan, conversion,
+indexing and usable-TUI timings, with cold and warm runs when practical. The
+reported small-image timing is not that comparison. Review the final PR head
+and its evidence before treating any of these requirements as complete.
+
 ## Integration requirements
 
 - Select the accelerated provider only for an explicitly eligible local NTFS
@@ -49,7 +75,3 @@ that labels missing information complete.
 - Measure MFT reading, conversion, indexing and usable TUI latency separately
   against the native scanner and WinDirStat with matched scope and accounting.
   Include cold and warm conditions, counts, discrepancies and peak memory.
-
-The existing scanner work in the primary checkout is separate uncommitted
-work. In particular, its Windows enumeration and backup-privilege changes are
-not an MFT implementation and were not imported into this investigation.
