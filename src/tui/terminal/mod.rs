@@ -264,6 +264,7 @@ struct LoopObservation {
     review_attempts: usize,
     page_loading: bool,
     degraded: bool,
+    remote_tree_ready: bool,
     paged_phase: Option<&'static str>,
     paged_connected: bool,
     paged_refreshing: bool,
@@ -2383,6 +2384,10 @@ fn update_degraded_epoch<R: FrameSource>(
         workspace.trusted_cleanup_roots.clear();
         workspace.local_file_root = None;
         workspace.local = false;
+        if let Some(map) = app.as_mut() {
+            map.panels.set_focus(super::panels::Pane::Map);
+            map.reset_input();
+        }
         workspace.degraded_source = Some(source);
         begin_untrusted_reset(workspace, app, live, (revision, u64::MAX - 1), dirty);
         return Ok(true);
@@ -4196,6 +4201,7 @@ where
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
                 degraded: workspace.degraded_source.is_some(),
+                remote_tree_ready: app.as_ref().is_some_and(|map| map.remote_tree.is_some()),
                 paged_phase: workspace.paged.as_ref().map(|feed| feed.proof_gate.test_phase()),
                 paged_connected: workspace.paged_view.connected,
                 paged_refreshing: workspace.paged_view.refreshing,
@@ -5695,10 +5701,31 @@ where
             .is_some_and(|workspace| workspace.degraded_source.is_some())
         {
             use crossterm::event::KeyCode;
-            if matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
+            let workspace_modal = workspace.as_ref().is_some_and(|workspace| {
+                workspace.search_open
+                    || workspace.candidates_open
+                    || workspace.volume_open
+                    || workspace.indexed_review.is_some()
+                    || workspace.review.is_some()
+                    || workspace.indexed_capture.is_some()
+                    || workspace.multi_capture.is_some()
+            });
+            let map_modal = app.as_ref().is_some_and(|map| {
+                map.help.is_open()
+                    || map.overlay.is_some()
+                    || map.list.is_some()
+                    || map.tree.editor.is_some()
+                    || map.tree.review.is_some()
+            });
+            let plain_map = !config_open
+                && !workspace_modal
+                && !map_modal
+                && app.as_ref().is_some_and(|map| {
+                    map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
+                });
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map)) = (&mut workspace, &app)
-                && !map.help.is_open()
-                && map.context() == Context::Map
             {
                 let selected = map.active_entry().map(|entry| entry.path.clone());
                 if let Some(path) = selected.filter(|path| {
@@ -5723,16 +5750,16 @@ where
                 dirty = true;
                 continue;
             }
-            let draft = config_open
-                || workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.search_open)
-                || app.as_ref().is_some_and(|map| map.tree.editor.is_some());
+            let closable = config_open || workspace_modal || map_modal;
             let safe = matches!(
                 event,
                 Event::Resize(..) | Event::FocusGained | Event::FocusLost
-            ) || matches!(event, Event::Key(key) if key.modifiers.is_empty() && (key.code == KeyCode::Esc
-                    || (!draft && matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down))));
+            ) || matches!(event, Event::Key(key) if key.modifiers.is_empty()
+                    && ((key.code == KeyCode::Esc && closable)
+                        || (key.code == KeyCode::Char('?') && !config_open && !workspace_modal
+                            && app.as_ref().is_some_and(|map| map.help.is_open()))
+                        || (plain_map && matches!(key.code, KeyCode::Char('?' | 'q')
+                            | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down))));
             if !safe {
                 continue;
             }

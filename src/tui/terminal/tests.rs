@@ -732,6 +732,20 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_stays_read_only_and_tracks_new_commits() {
+        objectless_root(None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_epoch_disarms_tree_focus() {
+        objectless_root(Some(KeyCode::F(2))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_epoch_disarms_types_focus() {
+        objectless_root(Some(KeyCode::F(3))).await;
+    }
+
+    async fn objectless_root(prior_focus: Option<KeyCode>) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
         use crate::scan::Observation;
@@ -834,6 +848,20 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1);
+        if let Some(keycode) = prior_focus {
+            if keycode == KeyCode::F(2) {
+                wait(&|state| state.remote_tree_ready);
+            }
+            events.send(key(keycode, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.input_context.as_deref()
+                    == Some(if keycode == KeyCode::F(2) {
+                        "Tree"
+                    } else {
+                        "Types"
+                    })
+            });
+        }
         let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
             path,
             kind,
@@ -861,6 +889,7 @@ mod paged_host_races {
         api.publish(&[commit]).unwrap();
         wait(&|state| {
             state.degraded
+                && state.input_context.as_deref() == Some("Map")
                 && state.revision == Some(Revision(2))
                 && state.marks == 1
                 && state.quarantined == 1
