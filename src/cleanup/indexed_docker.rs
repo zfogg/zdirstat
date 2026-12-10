@@ -678,15 +678,19 @@ mod tests {
         // Hold an actual page request open, cancel only after it arrived, and
         // verify that the worker waits for the close request before returning.
         let arrived = Arc::new(tokio::sync::Notify::new());
+        let page_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let page_arrived = arrived.clone();
+        let page_seen_handler = page_seen.clone();
         let close_seen = closed.clone();
         let routes = axum::Router::new()
             .route(
                 "/v1/selection/page",
                 axum::routing::post(move || {
                     let arrived = page_arrived.clone();
+                    let page_seen = page_seen_handler.clone();
                     async move {
+                        page_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                         arrived.notify_one();
                         std::future::pending::<axum::Json<bool>>().await
                     }
@@ -727,7 +731,13 @@ mod tests {
             ),
         )
         .await
-        .unwrap()
+        .unwrap_or_else(|_| {
+            panic!(
+                "stalled selection cancellation timed out; page arrived: {}; close arrived: {}",
+                page_seen.load(std::sync::atomic::Ordering::SeqCst),
+                closed.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        })
         .unwrap();
         assert!(cancelled.is_none());
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
