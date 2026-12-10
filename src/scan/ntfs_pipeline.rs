@@ -61,8 +61,8 @@ where
     )
 }
 
-/// Enumerate a verified root. Directory records are checked before descent;
-/// each accepted path is checked again by the sizing worker before publication.
+/// Enumerate a verified root. Directories are checked before descent; every
+/// path is checked by a sizing worker before any observation is published.
 pub(super) fn discover<R: Read + Seek>(
     index: &mut DirectoryIndex<R>,
     root: &Path,
@@ -123,8 +123,16 @@ pub(super) fn discover<R: Read + Seek>(
             if !paths.insert(job.path.clone()) {
                 return Err(io::Error::other("duplicate NTFS path"));
             }
-            let entry = verify_reference(&job, mft, &mut reader)?;
-            let descend = entry.is_directory && !entry.is_reparse_point;
+            // Only directories must be verified before returning a descent
+            // token. File jobs remain provisional in the bounded queue; the
+            // worker verifies their full reference, parent, name and kind
+            // before emitting any discovery or observation event.
+            let descend = if job.child.directory {
+                let entry = verify_reference(&job, mft, &mut reader, &mut |_| Ok(false))?;
+                !entry.is_reparse_point
+            } else {
+                false
+            };
             if descend
                 && (directories.len() >= MAX_DIRECTORIES
                     || !directories.insert(job.child.reference))
@@ -146,11 +154,27 @@ pub(super) fn worker(
 ) -> io::Result<()> {
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut inspector = MftInspector::new(&mft)?;
+    let mut extended_index = None;
     drive(&mut |job, cancelled, discovered| {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        verify_and_size(job, volume_id, &mft, &mut inspector, discovered)
+        verify_and_size(
+            job,
+            volume_id,
+            &mft,
+            &mut inspector,
+            discovered,
+            &mut |job| {
+                if extended_index.is_none() {
+                    extended_index = Some(DirectoryIndex::new(super::ntfs_volume::open(&volume)?)?);
+                }
+                extended_index
+                    .as_mut()
+                    .unwrap()
+                    .verify_extended_name(job.parent_reference, &job.child)
+            },
+        )
     })
 }
 
@@ -163,8 +187,9 @@ pub(super) fn verify_and_size(
     mft: &RawMft<'_>,
     inspector: &mut MftInspector,
     discovered: &mut dyn FnMut(bool) -> io::Result<()>,
+    extended_name: &mut dyn FnMut(&Job) -> io::Result<bool>,
 ) -> io::Result<Observation> {
-    let entry = verify_reference(&job, mft, inspector)?;
+    let entry = verify_reference(&job, mft, inspector, extended_name)?;
     discovered(ntfs_provider::entry_kind(&entry) == crate::snapshot::EntryKind::File)?;
     let evidence = inspector.inspect(&entry);
     if evidence.changed_or_unreadable {
@@ -179,6 +204,7 @@ fn verify_reference(
     job: &Job,
     mft: &RawMft<'_>,
     inspector: &mut MftInspector,
+    extended_name: &mut dyn FnMut(&Job) -> io::Result<bool>,
 ) -> io::Result<RawMftEntry> {
     if job.child.namespace == Namespace::Dos {
         return Err(io::Error::other("DOS-only NTFS alias cannot be published"));
@@ -191,7 +217,7 @@ fn verify_reference(
     }) || (entry.namespace != FileNameNamespace::Dos
         && entry.parent_reference.get() == job.parent_reference
         && entry.file_name.as_utf16() == job.child.name);
-    if !name_matches || entry.is_directory != job.child.directory {
+    if entry.is_directory != job.child.directory || (!name_matches && !extended_name(job)?) {
         return Err(io::Error::other(
             "NTFS index and MFT names changed or disagree",
         ));
@@ -204,6 +230,111 @@ mod tests {
     use super::*;
     use crate::snapshot::EntryKind;
     use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn mounted_pipeline_verifies_many_hard_links() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, b"hello").unwrap();
+        for number in 0..20 {
+            std::fs::hard_link(&first, root.path().join(format!("hardlink-{number:02}"))).unwrap();
+        }
+        let mut used_mft = false;
+        let snapshot = crate::scan::NativeSnapshotProvider
+            .scan_with_ntfs(root.path(), None, |event| {
+                used_mft |= matches!(event, crate::scan::ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft);
+        assert_eq!(
+            snapshot
+                .entries()
+                .filter(|entry| entry.kind == EntryKind::File)
+                .count(),
+            21
+        );
+        let database = tempfile::tempdir().unwrap();
+        let index = crate::index::Index::open(database.path().join("index.sqlite3")).unwrap();
+        let mut staged_mft = false;
+        let update = index
+            .scan_with_method(root.path(), true, |event| {
+                staged_mft |= matches!(event, crate::scan::ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(staged_mft);
+        index.commit(&[update]).unwrap();
+        for number in 0..20 {
+            assert!(
+                index
+                    .read()
+                    .unwrap()
+                    .by_path(
+                        root.path(),
+                        &root.path().join(format!("hardlink-{number:02}"))
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn stale_file_job_is_rejected_before_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let parent = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut file = None;
+        index
+            .visit_children(
+                parent,
+                || false,
+                |child| {
+                    if child.name == "hello.txt".encode_utf16().collect::<Vec<_>>() {
+                        file = Some(child);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let mut child = file.unwrap();
+        child.reference ^= 1u64 << 48;
+        let job = Job {
+            path: root.join("hello.txt"),
+            parent_reference: parent,
+            child,
+        };
+        let mut inspector = MftInspector::new(&mft).unwrap();
+        let mut discovered = false;
+        assert!(
+            verify_and_size(
+                job,
+                0,
+                &mft,
+                &mut inspector,
+                &mut |_| {
+                    discovered = true;
+                    Ok(())
+                },
+                &mut |_| Ok(false)
+            )
+            .is_err()
+        );
+        assert!(!discovered);
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]

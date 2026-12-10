@@ -10,7 +10,7 @@ use std::{
     ops::ControlFlow,
 };
 
-use fast_ntfs::{Ntfs, NtfsFileFlags, structured_values::NtfsFileNamespace};
+use fast_ntfs::{Ntfs, NtfsAttributeType, NtfsFileFlags, structured_values::NtfsFileNamespace};
 
 /// The name namespace is preserved so callers can distinguish DOS aliases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +54,38 @@ fn packed(number: u64, sequence: u16) -> u64 {
 }
 
 impl<R: Read + Seek> DirectoryIndex<R> {
+    pub(crate) fn verify_extended_name(&mut self, parent: u64, child: &Child) -> io::Result<bool> {
+        let number = child.reference & 0x0000_ffff_ffff_ffff;
+        let file = self
+            .ntfs
+            .file(&mut self.reader, number)
+            .map_err(io::Error::other)?;
+        if !file.flags().contains(NtfsFileFlags::IN_USE)
+            || packed(number, file.sequence_number()) != child.reference
+            || file.is_directory() != child.directory
+        {
+            return Ok(false);
+        }
+        let mut matches = false;
+        let mut attributes = file.attributes();
+        while let Some(item) = attributes.next(&mut self.reader) {
+            let item = item.map_err(io::Error::other)?;
+            let attribute = item.to_attribute().map_err(io::Error::other)?;
+            if attribute.ty().map_err(io::Error::other)? != NtfsAttributeType::FileName {
+                continue;
+            }
+            let name = attribute.file_name_ref().map_err(io::Error::other)?;
+            let reference = name.parent_directory_reference();
+            if name.namespace() != NtfsFileNamespace::Dos
+                && packed(reference.file_record_number(), reference.sequence_number()) == parent
+                && name.name().u16_iter().eq(child.name.iter().copied())
+            {
+                matches = true;
+            }
+        }
+        Ok(matches)
+    }
+
     pub fn new(mut reader: R) -> io::Result<Self> {
         let ntfs = Ntfs::new(&mut reader).map_err(io::Error::other)?;
         Ok(Self { ntfs, reader })
@@ -198,8 +230,9 @@ impl<R: Read + Seek> DirectoryIndex<R> {
     }
 
     // Only the scoped MFT collector may use this path. Its callback must
-    // verify every accepted child against the MFT before recording or
-    // descending into it; DOS aliases and reserved records may be ignored.
+    // verify every child against the MFT before publication, and every
+    // directory before descent; provisional file jobs may be queued for
+    // worker verification. DOS aliases and reserved records may be ignored.
     pub(crate) fn walk_for_mft_verification<T>(
         &mut self,
         root: u64,
