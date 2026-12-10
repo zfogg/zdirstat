@@ -76,6 +76,7 @@ pub(super) fn discover<R: Read + Seek>(
     let mut reader = MftInspector::new(mft)?;
     let mut directories = HashSet::from([root_reference]);
     let mut names = HashSet::new();
+    let mut paths = HashSet::from([root.to_owned()]);
     let mut names_bytes = 0usize;
     index.walk_for_mft_verification(
         root_reference,
@@ -118,6 +119,9 @@ pub(super) fn discover<R: Read + Seek>(
                 return Err(io::Error::other(
                     "NTFS discovery paths exceed their memory limit",
                 ));
+            }
+            if !paths.insert(job.path.clone()) {
+                return Err(io::Error::other("duplicate NTFS path"));
             }
             let entry = verify_reference(&job, mft, &mut reader)?;
             let descend = entry.is_directory && !entry.is_reparse_point;

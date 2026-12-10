@@ -1,6 +1,5 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
-#[allow(dead_code)]
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
@@ -8,7 +7,6 @@ mod native;
 pub mod ntfs;
 mod ntfs_alloc;
 pub mod ntfs_index;
-#[allow(dead_code)]
 mod ntfs_pipeline;
 mod ntfs_provider;
 pub mod ntfs_volume;
