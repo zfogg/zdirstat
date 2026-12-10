@@ -257,6 +257,27 @@ enum UnresolvedTarget {
     Type(super::types::UnresolvedTypeMark),
 }
 
+fn unresolved_selection_count<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R>) -> usize {
+    if workspace.degraded_source.is_some()
+        || workspace.gap_barrier.is_some()
+        || workspace.quarantine_all_marks
+    {
+        workspace
+            .selection
+            .filesystem()
+            .len()
+            .saturating_add(workspace.type_marks.len())
+    } else {
+        workspace
+            .selection
+            .filesystem()
+            .iter()
+            .filter(|mark| workspace.quarantined_marks.contains(mark.path()))
+            .count()
+            .saturating_add(map.type_recovery.unresolved_count())
+    }
+}
+
 fn unmark_unresolved<R: FrameSource>(
     workspace: &mut Workspace,
     map: &mut MapApp<'_, R>,
@@ -5848,13 +5869,23 @@ where
                     candidates.update_flags(&workspace.selection);
                 }
                 if let Some(map) = &mut app
-                    && (workspace.flags_changed || map.flags_dirty)
-                {
-                    if workspace.degraded_source.is_some()
-                        || workspace.gap_barrier.is_some()
+                    && (workspace.flags_changed
+                        || map.flags_dirty
                         || workspace.quarantine_all_marks
-                    {
-                        map.untrusted_selection(&workspace.selection, workspace.type_marks.len());
+                        || !workspace.quarantined_marks.is_empty()
+                        || map.type_recovery.unresolved_count() > 0)
+                {
+                    let unresolved = unresolved_selection_count(workspace, map);
+                    if unresolved > 0 {
+                        map.untrusted_selection(
+                            &workspace.selection,
+                            workspace.type_marks.len(),
+                            unresolved,
+                            &workspace.quarantined_marks,
+                            workspace.quarantine_all_marks
+                                || workspace.degraded_source.is_some()
+                                || workspace.gap_barrier.is_some(),
+                        );
                         workspace.summary_job = None;
                     } else if map.remote_tree.is_some() {
                         map.pending_remote_selection(

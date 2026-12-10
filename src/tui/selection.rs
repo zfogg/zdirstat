@@ -44,9 +44,13 @@ impl SelectionSummary {
         })
     }
 
-    pub(super) fn untrusted(selection: &CleanupSelection, type_groups: usize) -> Option<Self> {
+    pub(super) fn untrusted(
+        selection: &CleanupSelection,
+        type_groups: usize,
+        unresolved: usize,
+    ) -> Option<Self> {
         Self::pending(selection, type_groups).map(|mut summary| {
-            summary.unresolved = selection.filesystem().len().saturating_add(type_groups);
+            summary.unresolved = unresolved;
             summary
         })
     }
@@ -233,11 +237,21 @@ mod tests {
                 .contains("unavailable")
         );
         assert!(SelectionSummary::pending(&CleanupSelection::default(), 0).is_none());
-        let untrusted = SelectionSummary::untrusted(&CleanupSelection::default(), 2).unwrap();
+        let untrusted = SelectionSummary::untrusted(&CleanupSelection::default(), 2, 2).unwrap();
         assert_eq!(untrusted.unresolved().as_deref(), Some("2 unresolved"));
         assert_eq!(
             untrusted.size(ByteMetric::Allocated, false),
             "Allocated unavailable"
+        );
+        let partly_unresolved =
+            SelectionSummary::untrusted(&CleanupSelection::default(), 2, 1).unwrap();
+        assert_eq!(
+            partly_unresolved.unresolved().as_deref(),
+            Some("1 unresolved")
+        );
+        assert_eq!(
+            partly_unresolved.size(ByteMetric::Apparent, false),
+            "Apparent unavailable"
         );
     }
 

@@ -460,9 +460,23 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
-    pub(super) fn untrusted_selection(&mut self, selection: &CleanupSelection, type_groups: usize) {
+    pub(super) fn untrusted_selection(
+        &mut self,
+        selection: &CleanupSelection,
+        type_groups: usize,
+        unresolved: usize,
+        quarantined: &std::collections::HashSet<std::path::PathBuf>,
+        quarantine_all: bool,
+    ) {
         self.sync_selection(selection);
-        self.selection_summary = SelectionSummary::untrusted(selection, type_groups);
+        self.flags.retain(|id| {
+            !quarantine_all
+                && self
+                    .snapshot
+                    .entry(*id)
+                    .is_some_and(|entry| !quarantined.contains(&entry.path))
+        });
+        self.selection_summary = SelectionSummary::untrusted(selection, type_groups, unresolved);
     }
 
     #[cfg(test)]

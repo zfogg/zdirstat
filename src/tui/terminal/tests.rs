@@ -1632,16 +1632,19 @@ mod paged_host_races {
         let base = format!("http://{upstream_address}");
         let (trigger, gate) = tokio::sync::watch::channel(false);
         let streams = Arc::new(AtomicUsize::new(0));
+        let gap_cutoff = Arc::new(AtomicUsize::new(0));
         let gap_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let routes = Router::new()
             .route(
                 "/v1/stream",
                 get({
                     let streams = Arc::clone(&streams);
+                    let gap_cutoff = Arc::clone(&gap_cutoff);
                     let gap_sent = Arc::clone(&gap_sent);
                     let db = db.clone();
                     move |ws: WebSocketUpgrade| {
                         let streams = Arc::clone(&streams);
+                        let gap_cutoff = Arc::clone(&gap_cutoff);
                         let gap_sent = Arc::clone(&gap_sent);
                         let db = db.clone();
                         let mut gate = gate.clone();
@@ -1658,9 +1661,8 @@ mod paged_host_races {
                                 if gate.wait_for(|value| *value).await.is_err() {
                                     return;
                                 }
-                                if streams.load(Ordering::SeqCst) == stream
-                                    && !gap_sent.swap(true, Ordering::SeqCst)
-                                {
+                                if stream <= gap_cutoff.load(Ordering::SeqCst) {
+                                    gap_sent.store(true, Ordering::SeqCst);
                                     let watermark = db.read().unwrap().watermark();
                                     let gap = serde_json::to_string(&StreamEvent::Resnapshot {
                                         watermark,
@@ -1843,6 +1845,7 @@ mod paged_host_races {
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
             .unwrap();
+        gap_cutoff.store(streams.load(Ordering::SeqCst), Ordering::SeqCst);
         trigger.send(true).unwrap();
         wait(&|state| {
             state.revision == Some(Revision(2))
@@ -7164,6 +7167,8 @@ mod paged_host_races {
         let root = fs::canonicalize(temp.path()).unwrap();
         let path = root.join("marked");
         fs::write(&path, b"fixture").unwrap();
+        let other = root.join("other");
+        fs::write(&other, b"other fixture").unwrap();
         let source = Arc::new(
             NativeSnapshotProvider
                 .scan(&root, None, |_| ControlFlow::Continue(()))
@@ -7179,7 +7184,26 @@ mod paged_host_races {
             ..Workspace::default()
         };
         workspace.selection.flag_filesystem(mark);
+        let other_entry = source.entries().find(|entry| entry.path == other).unwrap();
+        workspace.selection.flag_filesystem(
+            FilesystemMark::from_snapshot(&source, other_entry.id, vec![]).unwrap(),
+        );
         workspace.quarantined_marks.insert(path.clone());
+        let unresolved = unresolved_selection_count(&workspace, &map);
+        assert_eq!(unresolved, 1);
+        map.untrusted_selection(
+            &workspace.selection,
+            0,
+            unresolved,
+            &workspace.quarantined_marks,
+            false,
+        );
+        assert!(!map.flags.contains(&entry.id));
+        assert!(map.flags.contains(&other_entry.id));
+        assert_eq!(
+            map.selection_test_apparent().as_deref(),
+            Some("Apparent unavailable")
+        );
         workspace
             .open_review_inner(Some(&mut map), false, Some(CleanupMode::Permanent))
             .unwrap();
