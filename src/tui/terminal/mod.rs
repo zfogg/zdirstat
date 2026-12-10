@@ -4208,6 +4208,22 @@ fn page_input_blocked<R: FrameSource>(
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
+        if matches!(event, Event::Key(key)
+            if (matches!(key.code, crossterm::event::KeyCode::F(3) | crossterm::event::KeyCode::BackTab)
+                || key.code == crossterm::event::KeyCode::Tab && key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT))
+                && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
+        if map.panels.focus() == super::panels::Pane::Types
+            && map.type_recovery.unresolved_count() > 0
+            && matches!(event, Event::Key(key)
+                if (key.code == crossterm::event::KeyCode::Char('U')
+                    || key.code == crossterm::event::KeyCode::Char('u') && key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT))
+                    && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
         return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
     }
     if workspace.is_some_and(|workspace| {
@@ -7616,6 +7632,42 @@ where
                     if let Some((started, release)) = &workspace.after_flag {
                         let _ = started.send(());
                         let _ = release.recv();
+                    }
+                    dirty = true;
+                }
+            }
+            Outcome::ClearUnresolvedTypeMarks => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    let discarded = map.type_recovery.unresolved_keys();
+                    let live = map
+                        .types
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(super::types::TypePanel::marked_scopes)
+                        .map(|(source, browse, key)| {
+                            (source.to_owned(), browse.to_owned(), key.clone())
+                        })
+                        .collect();
+                    match workspace.type_marks.discard_recovered(&discarded, &live) {
+                        Ok(()) => {
+                            map.type_recovery.clear_unresolved(map.types.as_mut());
+                            workspace.summary_job = None;
+                            workspace.summary_failed = None;
+                            workspace.summary_retry_at = None;
+                            map.pending_remote_selection(
+                                &workspace.selection,
+                                workspace.type_marks.len(),
+                            );
+                            workspace.file_message = Some(format!(
+                                "Cleared {} unresolved file-type marks",
+                                discarded.len()
+                            ));
+                        }
+                        Err(error) => {
+                            workspace.file_message = Some(format!(
+                                "Could not clear unresolved file-type marks: {error}"
+                            ))
+                        }
                     }
                     dirty = true;
                 }

@@ -25,3 +25,5 @@ The pane uses its own small icon table so the host can opt into Nerd Font glyphs
 ## Shared review
 
 The type pane stores cohort marks for the current source and browse directory. It resolves them against the latest supplied snapshot when the host opens review and returns exact entry IDs together with their scope. The shared planner combines those IDs with tree marks, checks overlapping directories and file identities, and handles confirmation, Trash or permanent mode, results and refresh. Later revisions can change the pane's rows while the open plan continues to refer to the same reviewed targets.
+
+If a history gap leaves recovered type marks unresolved, review remains blocked until they can be verified or explicitly discarded. Focus File types and press `U` to clear unresolved recovered marks. Independently live marks remain selected.

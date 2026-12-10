@@ -705,7 +705,7 @@ mod tests {
         event(&mut app, KeyCode::F(2));
         let first_file = find(&roots[0], "same.txt");
         app.apply_tree(TreeAction::Reveal(first_file), 5);
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         assert!(app.tree.marked_ids.contains(&first_file));
         event(&mut app, KeyCode::BackTab);
         event(&mut app, KeyCode::Char(']'));
@@ -748,23 +748,23 @@ mod tests {
         for name in names {
             let id = find(&snapshot, &format!("{name}/pick.txt"));
             app.apply_tree(TreeAction::Reveal(id), 5);
-            event(&mut app, KeyCode::Tab);
+            event(&mut app, KeyCode::Char(' '));
         }
         let group = find(&snapshot, "a");
         app.apply_tree(TreeAction::Reveal(group), 5);
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         app.apply_tree(TreeAction::SetExpanded(Expansion::CollapseRecursively), 5);
         assert_eq!(app.tree.marked_ids.len(), 6);
 
         event(&mut app, KeyCode::BackTab);
         app.state.select(TileId::Entry(group));
         event(&mut app, KeyCode::Char('?'));
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         event(&mut app, KeyCode::Esc);
         assert!(app.tree.marked_ids.contains(&group));
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         assert!(!app.tree.marked_ids.contains(&group));
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         assert!(app.tree.marked_ids.contains(&group));
         event(&mut app, KeyCode::Enter);
         assert_eq!(app.state.root(), group);
@@ -786,7 +786,7 @@ mod tests {
             parent: snapshot.root().id,
             anchor: group,
         }));
-        event(&mut app, KeyCode::Tab);
+        event(&mut app, KeyCode::Char(' '));
         assert_eq!(app.tree.marked_ids.len(), 6);
         event(&mut app, KeyCode::BackTab);
         assert_eq!(app.prepare_tree(5).cursor(), Some(group));
