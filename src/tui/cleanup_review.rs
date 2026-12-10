@@ -20,9 +20,9 @@ use crossterm::event::Event;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Style,
-    text::Line,
-    widgets::{Clear, Paragraph, Widget, Wrap},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -30,7 +30,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     cleanup::{CleanupMode, CleanupPlan, CleanupResults, CleanupTarget, ConfirmedCleanup},
     map::{Glyphs, escape_label},
-    query::bytes,
     util::format::display_path,
 };
 
@@ -62,8 +61,10 @@ pub struct CleanupReview {
 
 struct ReviewLines {
     width: u16,
+    height: u16,
     glyphs: Glyphs,
     title: String,
+    summary: Vec<String>,
     rows: Vec<String>,
 }
 
@@ -110,6 +111,34 @@ impl CleanupReview {
 
     pub fn plan(&self) -> Option<&CleanupPlan> {
         self.plan.as_ref()
+    }
+
+    /// Size the keyboard confirmation to its content while leaving large lists scrollable.
+    pub(super) fn preferred_height(&self, maximum: u16) -> u16 {
+        let lines = if self.editor.is_some() {
+            2
+        } else if let Some(plan) = &self.plan {
+            plan.rows()
+                .iter()
+                .map(|row| {
+                    1 + row.members.len()
+                        + usize::from(row.coverage.is_some())
+                        + usize::from(row.blocked.is_some())
+                        + usize::from(row.unselected_links)
+                })
+                .sum::<usize>()
+                + 1
+                + usize::from(plan.is_read_only())
+                + usize::from(self.choice.is_some())
+        } else if let Some(results) = &self.results {
+            results.items.len() + results.refresh.len()
+        } else {
+            1
+        };
+        u16::try_from(lines.saturating_add(6))
+            .unwrap_or(u16::MAX)
+            .max(9)
+            .min(maximum)
     }
 
     /// Keep the modal and its draft visible while permanently preventing a
@@ -174,6 +203,14 @@ impl CleanupReview {
     fn scroll_review(&mut self, input: &mut Input, event: &Event) -> ReviewEvent {
         let action = match event {
             Event::Resize(_, _) => return ReviewEvent::Redraw,
+            Event::Mouse(mouse) => {
+                use crossterm::event::MouseEventKind;
+                return match mouse.kind {
+                    MouseEventKind::ScrollUp => self.scroll(Some(Action::Move(Direction::Up))),
+                    MouseEventKind::ScrollDown => self.scroll(Some(Action::Move(Direction::Down))),
+                    _ => ReviewEvent::Wait,
+                };
+            }
             Event::Paste(text) => {
                 if let Some(editor) = &mut self.editor {
                     editor.paste(text);
@@ -263,61 +300,130 @@ impl CleanupReview {
         }
         Clear.render(area, buf);
         buf.set_style(area, style);
-        let mut header_height = 1;
-        if let Some(yes) = self.choice
-            && area.height > 1
-        {
-            let selection = if yes { "[Yes]   No" } else { " Yes   [No]" };
-            let row = Rect::new(area.x, area.y + 1, area.width, 1);
-            Line::raw(format!("{selection}   Tab / y / n, Enter"))
-                .style(style)
-                .render(row, buf);
-            header_height += 1;
-        }
-        let body = Rect::new(
-            area.x,
-            area.y + header_height,
-            area.width,
-            area.height - header_height,
-        );
         let cached = self.display.take();
+        let display = cached
+            .filter(|display| {
+                self.editor.is_none()
+                    && display.width == area.width
+                    && display.height == area.height
+                    && display.glyphs == glyphs
+            })
+            .unwrap_or_else(|| {
+                let (title, summary, rows) = self.content(glyphs);
+                let width = if area.width >= 12 && area.height >= 6 {
+                    area.width.saturating_sub(4)
+                } else {
+                    area.width
+                };
+                ReviewLines {
+                    width: area.width,
+                    height: area.height,
+                    glyphs,
+                    title,
+                    summary,
+                    rows: wrap_rows(rows, usize::from(width)),
+                }
+            });
+        let accent = review_accent(style);
+        let inner = review_frame(area, buf, style, accent, &display.title, glyphs);
+        if inner.is_empty() {
+            self.display = Some(display);
+            return;
+        }
+        let footer_rows = if inner.height >= 4 { 2 } else { 1 };
+        let footer_top = inner.bottom() - footer_rows;
+        let footer = Rect::new(inner.x, footer_top, inner.width, footer_rows);
+        let mut y = inner.y;
+        for line in &display.summary {
+            if y >= footer_top {
+                break;
+            }
+            Line::raw(line.as_str())
+                .style(accent)
+                .render(Rect::new(inner.x, y, inner.width, 1), buf);
+            y += 1;
+        }
+        if y.saturating_add(1) < footer_top && !display.summary.is_empty() {
+            y += 1;
+        }
+        let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
         if self.editor.is_some() {
-            let (title, lines) = self.content(glyphs);
-            render_title(&title, area, buf, style);
-            Paragraph::new(lines.join("\n"))
+            Paragraph::new(display.rows.join("\n"))
                 .style(style)
                 .wrap(Wrap { trim: false })
                 .render(body, buf);
-            self.display = cached;
-            return;
+        } else {
+            self.page = usize::from(body.height).max(1);
+            self.limit = display.rows.len().saturating_sub(usize::from(body.height));
+            self.scroll = self.scroll.min(self.limit);
+            let visible = display
+                .rows
+                .iter()
+                .skip(self.scroll)
+                .take(usize::from(body.height))
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>();
+            render_rows(visible, body, buf, style);
         }
-        let display = cached
-            .filter(|display| display.width == area.width && display.glyphs == glyphs)
-            .unwrap_or_else(|| {
-                let (title, rows) = self.content(glyphs);
-                ReviewLines {
-                    width: area.width,
-                    glyphs,
-                    title,
-                    rows: wrap_rows(rows, usize::from(area.width)),
+        let controls = if inner.width < 55 {
+            if let Some(yes) = self.choice {
+                if yes {
+                    "[Yes] No  Tab  Enter  Esc"
+                } else {
+                    "Yes [No]  Tab  Enter  Esc"
                 }
-            });
-        render_title(&display.title, area, buf, style);
-        self.page = usize::from(body.height).max(1);
-        self.limit = display.rows.len().saturating_sub(self.page);
-        self.scroll = self.scroll.min(self.limit);
-        let visible = display
-            .rows
-            .iter()
-            .skip(self.scroll)
-            .take(self.page)
-            .map(|line| Line::raw(line.as_str()))
-            .collect::<Vec<_>>();
-        render_rows(visible, body, buf, style);
+            } else if self.editor.is_some() {
+                "Enter Confirm   Esc Back"
+            } else if self.results.is_some() || self.plan().is_some_and(CleanupPlan::is_read_only) {
+                "Esc Close"
+            } else {
+                "Enter Confirm  p/t Mode  Esc"
+            }
+        } else if let Some(yes) = self.choice {
+            if yes {
+                "[Yes]    No     Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+            } else {
+                " Yes    [No]    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+            }
+        } else if self.editor.is_some() {
+            "Enter  Confirm    Esc  Back"
+        } else if self.results.is_some() || self.plan().is_some_and(CleanupPlan::is_read_only) {
+            "Esc  Close"
+        } else {
+            "Enter  Confirm    p  Permanent    t  Trash    Esc  Cancel"
+        };
+        let control_line = if let Some(yes) = self.choice {
+            choice_line(yes, inner.width, accent)
+        } else {
+            Line::from(vec![Span::styled(
+                controls,
+                accent.add_modifier(Modifier::BOLD),
+            )])
+        };
+        control_line.render(Rect::new(footer.x, footer.y, footer.width, 1), buf);
+        if footer.height > 1 {
+            let percent = self
+                .scroll
+                .saturating_mul(100)
+                .checked_div(self.limit)
+                .unwrap_or(0);
+            let scroll = if self.editor.is_some() {
+                "Type the confirmation phrase above".to_owned()
+            } else if self.limit > 0 && inner.width < 55 {
+                format!("Up/Down Scroll  {}%", percent)
+            } else if self.limit > 0 {
+                format!("Up / Down  Scroll    PgUp / PgDn  Page    {}%", percent)
+            } else {
+                "Review the selected paths before confirming".to_owned()
+            };
+            Line::raw(scroll)
+                .style(accent)
+                .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
+        }
         self.display = Some(display);
     }
 
-    fn content(&self, glyphs: Glyphs) -> (String, Vec<String>) {
+    fn content(&self, glyphs: Glyphs) -> (String, Vec<String>, Vec<String>) {
         let title = match self.mode {
             CleanupMode::Trash if self.choice.is_some() && cfg!(windows) => "Recycle Bin",
             CleanupMode::Trash => "Trash",
@@ -325,9 +431,10 @@ impl CleanupReview {
         };
         let header;
         let mut lines = Vec::new();
+        let mut summary = Vec::new();
         if let Some(editor) = &self.editor {
             header = format!("{title} | Confirm | Esc Back");
-            lines.push(format!("Type {} then Enter", self.mode.confirmation()));
+            summary.push(format!("Type {} then Enter", self.mode.confirmation()));
             let before = escape_label(editor.text()[..editor.caret()].as_ref(), glyphs);
             let after = escape_label(editor.text()[editor.caret()..].as_ref(), glyphs);
             lines.push(format!("{:?}  {before}|{after}", editor.mode()));
@@ -355,18 +462,30 @@ impl CleanupReview {
                 }
             }
         } else if let Some(plan) = self.plan() {
-            header = format!("{title} | {} targets | Esc Cancel", plan.rows().len());
+            let count = plan.rows().len();
+            let unit = if count == 1 { "target" } else { "targets" };
+            header = format!("{title}  |  {count} {unit}");
             if plan.is_read_only() {
-                lines.push("Read-only preview; execution unavailable".into());
+                summary.push("Read-only preview; execution unavailable".into());
             }
-            lines.push(format!(
-                "Estimated reclaim {} B",
-                bytes(plan.filesystem_estimate())
+            summary.push(format!(
+                "Estimated reclaim  {}",
+                crate::util::format::format_byte_measure(
+                    plan.filesystem_estimate(),
+                    crate::util::format::ByteUnits::Iec
+                )
             ));
+            if self.choice.is_some() {
+                summary.push(match self.mode {
+                    CleanupMode::Permanent => "Permanently delete the selected paths?".into(),
+                    CleanupMode::Trash if cfg!(windows) => {
+                        "Move the selected paths to the Recycle Bin?".into()
+                    }
+                    CleanupMode::Trash => "Move the selected paths to Trash?".into(),
+                });
+            }
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
-            } else if self.choice.is_none() && !plan.is_read_only() {
-                lines.push("Enter Confirm | p Permanent deletion | t Trash".into());
             }
             for row in plan.rows() {
                 lines.push(target(&row.target, glyphs));
@@ -401,10 +520,109 @@ impl CleanupReview {
             header = format!("{title} | Applying reviewed plan");
         }
         if let Some(message) = self.message {
-            lines.insert(0, message.into());
+            summary.insert(0, message.into());
         }
-        (header, lines)
+        (header, summary, lines)
     }
+}
+
+fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
+    let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
+        accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else if review_is_light(accent) {
+        let color = match accent.bg {
+            Some(Color::Rgb(..)) => Color::Rgb(140, 42, 25),
+            Some(Color::Indexed(_)) => Color::Indexed(88),
+            _ => Color::Red,
+        };
+        accent.fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        accent
+            .fg(if yes {
+                Color::LightRed
+            } else {
+                Color::LightYellow
+            })
+            .add_modifier(Modifier::BOLD)
+    };
+    let prompt = if width < 55 {
+        "  Tab  Enter  Esc"
+    } else {
+        "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+    };
+    Line::from(vec![
+        Span::styled(
+            if yes { "[Yes]" } else { " Yes " },
+            if yes { selected } else { accent },
+        ),
+        Span::raw("   "),
+        Span::styled(
+            if yes { " No " } else { "[No]" },
+            if yes { accent } else { selected },
+        ),
+        Span::styled(prompt, accent),
+    ])
+}
+
+fn review_is_light(style: Style) -> bool {
+    match style.bg {
+        Some(Color::Rgb(r, g, b)) => u16::from(r) + u16::from(g) + u16::from(b) > 510,
+        Some(Color::White | Color::Gray) => true,
+        Some(Color::Indexed(index)) => index >= 231,
+        _ => false,
+    }
+}
+
+fn review_accent(style: Style) -> Style {
+    if matches!(style.fg, None | Some(Color::Reset)) {
+        style.add_modifier(Modifier::BOLD)
+    } else if review_is_light(style) {
+        let color = match style.bg {
+            Some(Color::Rgb(..)) => Color::Rgb(0, 82, 100),
+            Some(Color::Indexed(_)) => Color::Indexed(24),
+            _ => Color::Blue,
+        };
+        style.fg(color)
+    } else {
+        style.fg(Color::LightCyan)
+    }
+}
+
+fn review_frame(
+    area: Rect,
+    buf: &mut Buffer,
+    style: Style,
+    accent: Style,
+    title: &str,
+    glyphs: Glyphs,
+) -> Rect {
+    if area.width < 12 || area.height < 6 {
+        render_title(title, area, buf, accent);
+        return Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
+    }
+    let border = match glyphs {
+        Glyphs::Utf8 => BorderType::Rounded,
+        Glyphs::Ascii => BorderType::Plain,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border)
+        .border_style(accent)
+        .title(Line::from(format!(" {title} ")).style(accent.add_modifier(Modifier::BOLD)))
+        .style(style);
+    let inner = block.inner(area);
+    block.render(area, buf);
+    Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    )
 }
 
 fn render_title(title: &str, area: Rect, buf: &mut Buffer, style: Style) {
@@ -454,6 +672,89 @@ mod provider_preview_tests {
         docker::DockerObject,
     };
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn long_confirmation_list_scrolls_without_moving_the_footer_or_coloring_paths() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..18 {
+            std::fs::write(
+                temp.path().join(format!("review-file-{index:02}.txt")),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let mut selection = CleanupSelection::default();
+        for entry in snapshot
+            .entries()
+            .filter(|entry| entry.id != snapshot.root().id)
+        {
+            selection.flag_filesystem(
+                FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap(),
+            );
+        }
+        let mut review = CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Trash))
+            .with_default_no();
+        let mut input = Input::new(false);
+        for area in [Rect::new(0, 0, 80, 12), Rect::new(0, 0, 40, 8)] {
+            let style = Style::default().fg(Color::White).bg(Color::Black);
+            let mut first = Buffer::empty(area);
+            review.scroll = 0;
+            review.draw(area, &mut first, style, Glyphs::Utf8);
+            let row = |buffer: &Buffer, y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            let footer_before = row(&first, area.height - 3);
+            assert!(
+                footer_before.contains("[No]")
+                    && footer_before.contains("Enter")
+                    && footer_before.contains("Esc"),
+                "{footer_before}"
+            );
+            let path_cell = (3..area.height - 3)
+                .flat_map(|y| (2..area.width - 2).map(move |x| (x, y)))
+                .find(|&(x, y)| first[(x, y)].fg == Color::White && first[(x, y)].symbol() != " ")
+                .expect("a neutral-colored path is visible");
+            assert_eq!(first[path_cell].fg, Color::White);
+            let wheel = Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollDown,
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(matches!(
+                review.event(&mut input, &wheel),
+                ReviewEvent::Redraw
+            ));
+            assert_eq!(review.scroll, 1);
+            assert!(matches!(
+                review.event(
+                    &mut input,
+                    &Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+                ),
+                ReviewEvent::Redraw
+            ));
+            let mut last = Buffer::empty(area);
+            review.draw(area, &mut last, style, Glyphs::Utf8);
+            assert_eq!(row(&last, area.height - 3), footer_before);
+            assert!(review.scroll > 0);
+            if area.width >= 80 {
+                assert!((0..area.height).any(|y| row(&last, y).contains("review-file-17")));
+            }
+            assert!(!matches!(
+                review.event(
+                    &mut input,
+                    &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                ),
+                ReviewEvent::Confirmed(_)
+            ));
+        }
+    }
 
     #[test]
     fn docker_only_preview_preserves_marks_and_cannot_confirm_after_mode_changes() {
