@@ -322,6 +322,21 @@ impl TypeMarks {
         }))
     }
 
+    /// Preserve visible marks but discard every proof when continuity is lost.
+    pub(super) fn quarantine_all(&mut self) -> io::Result<()> {
+        if self.marks.values().any(Option::is_some) {
+            let generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+            for mark in self.marks.values_mut() {
+                *mark = None;
+            }
+            self.generation = generation;
+        }
+        Ok(())
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -329,8 +344,32 @@ impl TypeMarks {
         self.marks.is_empty()
     }
 
+    pub(super) fn has_protected_scope(&self) -> bool {
+        self.marks
+            .keys()
+            .any(|(_, browse, _)| super::super::protected_paths::protected(browse))
+    }
+
     pub(super) fn len(&self) -> usize {
         self.marks.len()
+    }
+
+    /// Explicitly discard an unresolved cohort without rebuilding evidence.
+    pub(super) fn forget(
+        &mut self,
+        source: &std::path::Path,
+        browse: &std::path::Path,
+        key: &TypeKey,
+    ) -> io::Result<()> {
+        let mark = (source.to_owned(), browse.to_owned(), key.clone());
+        if self.marks.contains_key(&mark) {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+            self.marks.remove(&mark);
+        }
+        Ok(())
     }
 
     /// Reject missing and duplicate ledger entries, including an old
