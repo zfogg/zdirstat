@@ -1,5 +1,6 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+pub mod direct_mft;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
