@@ -1721,16 +1721,43 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
     for sort in [
         DirectorySort::Name,
         DirectorySort::Size,
+        DirectorySort::SizeAscending,
         DirectorySort::Modified,
+        DirectorySort::ModifiedAscending,
         DirectorySort::Created,
+        DirectorySort::CreatedAscending,
     ] {
         request.sort = sort;
         request.after = None;
         let mut entries = Vec::new();
+        let mut previous_entry = None;
         loop {
             let page = client.sorted_directory(&request).await.unwrap();
             assert_eq!(page.total, 300);
             assert!(page.children.len() <= 64);
+            for child in &page.children {
+                if let Some(previous) = &previous_entry {
+                    use zdirstat::util::sort::{SortOrder, compare};
+                    let order = match sort {
+                        DirectorySort::Name => None,
+                        DirectorySort::Size => Some(SortOrder::SizeLargest),
+                        DirectorySort::SizeAscending => Some(SortOrder::SizeSmallest),
+                        DirectorySort::Modified => Some(SortOrder::ModifiedNewest),
+                        DirectorySort::ModifiedAscending => Some(SortOrder::ModifiedOldest),
+                        DirectorySort::Created => Some(SortOrder::CreatedNewest),
+                        DirectorySort::CreatedAscending => Some(SortOrder::CreatedOldest),
+                    };
+                    if let Some(order) = order {
+                        assert_ne!(
+                            compare(previous, &child.entry, order, request.metric),
+                            std::cmp::Ordering::Greater
+                        );
+                    } else {
+                        assert!(previous.path <= child.entry.path);
+                    }
+                }
+                previous_entry = Some(child.entry.clone());
+            }
             entries.extend(page.children.iter().map(|e| e.entry.id));
             request.after = page.next;
             if request.after.is_none() {

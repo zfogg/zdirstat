@@ -1659,6 +1659,17 @@ mod paged_host_races {
                 .unwrap()
         });
         let base = format!("http://{upstream_address}");
+        #[allow(deprecated, reason = "Use the same ring provider as the API client")]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let proxy_client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .unwrap();
         let (trigger, gate) = tokio::sync::watch::channel(false);
         let streams = Arc::new(AtomicUsize::new(0));
         let gap_cutoff = Arc::new(AtomicUsize::new(0));
@@ -1709,8 +1720,10 @@ mod paged_host_races {
             )
             .fallback({
                 let base = base.clone();
+                let proxy_client = proxy_client.clone();
                 move |request: Request| {
                     let base = base.clone();
+                    let proxy_client = proxy_client.clone();
                     async move {
                         let method = request.method().clone();
                         let path = request.uri().to_string();
@@ -1725,7 +1738,7 @@ mod paged_host_races {
                         };
                         #[allow(deprecated, reason = "Match the production TLS provider")]
                         let _ = rustls::crypto::ring::default_provider().install_default();
-                        match reqwest::Client::new()
+                        match proxy_client
                             .request(method, format!("{base}{path}"))
                             .header("content-type", "application/json")
                             .body(bytes)
@@ -7076,6 +7089,7 @@ mod paged_host_races {
             title: "fixture",
             entries: Vec::new(),
             focus: 0,
+            sort: crate::tui::tree::TreeSort::Size,
         });
         assert!(page_input_blocked(
             Some(&workspace),

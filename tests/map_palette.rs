@@ -24,6 +24,55 @@ use StyleRole::{
 };
 
 #[test]
+fn size_bands_remain_distinct_in_sixteen_color_terminals() {
+    use zdirstat::util::format::SizeColor;
+    for theme in [Theme::Dark, Theme::Light] {
+        let palette = TerminalPalette {
+            theme,
+            depth: Ansi16,
+        };
+        let colors = [
+            SizeColor::Blue,
+            SizeColor::Green,
+            SizeColor::Yellow,
+            SizeColor::Red,
+        ]
+        .map(|band| palette.size_ratatui(band).fg.unwrap());
+        assert_eq!(colors.into_iter().collect::<HashSet<_>>().len(), 4);
+        assert!(!colors.contains(&Color::Reset));
+    }
+}
+
+#[test]
+fn size_number_palettes_use_inverse_surfaces_and_readable_ink() {
+    use zdirstat::util::format::SizeColor;
+    for theme in [Theme::Dark, Theme::Light] {
+        for depth in [TrueColor, Ansi256] {
+            let palette = TerminalPalette { theme, depth };
+            for band in [
+                SizeColor::Blue,
+                SizeColor::Green,
+                SizeColor::Yellow,
+                SizeColor::Red,
+            ] {
+                let style = palette.size_ratatui(band);
+                let ink = actual_rgb(ratatui_ansi(style.fg.unwrap()));
+                let fill = actual_rgb(ratatui_ansi(style.bg.unwrap()));
+                assert_eq!(
+                    fill,
+                    if theme == Theme::Dark {
+                        [255, 255, 255]
+                    } else {
+                        [0, 0, 0]
+                    }
+                );
+                assert!(contrast(ink, fill) >= 4.5, "{theme:?} {depth:?} {band:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_policy_is_destination_specific_and_does_not_probe_appearance() {
     let depth =
         |choice, tty, term: Option<&str>, colorterm: Option<&str>, no_color: Option<&str>| {

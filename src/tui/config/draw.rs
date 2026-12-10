@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     config::{Located, Origin},
     map::StyleRole::{self, Canvas, Error, Focus, Muted, Panel, Selection, Success, Text, Warning},
-    tui::input::Mode,
+    tui::input::{KeyboardShortcutTextColorized, Mode},
 };
 
 use super::{Action, ConfigView, LineEditor, Picker, Screen};
@@ -328,14 +328,21 @@ pub(super) fn render(view: &mut ConfigView, frame: &mut Frame<'_>) {
         Constraint::Length(if full { 8 } else { 2 }),
     ])
     .areas(footer);
-    line(frame, left, 0, keys, style(Focus));
-    line(
-        frame,
-        right,
-        0,
-        if full { "? Help" } else { "?" },
-        style(Focus),
+    frame.render_widget(
+        Paragraph::new(keys.colorize_shortcuts(&view.input, context, palette.shortcut_ratatui()))
+            .style(style(Panel)),
+        left,
     );
+    frame.render_widget(
+        Paragraph::new((if full { "? Help" } else { "?" }).colorize_shortcuts(
+            &view.input,
+            context,
+            palette.shortcut_ratatui(),
+        ))
+        .style(style(Panel)),
+        right,
+    );
+    view.help.set_key_style(palette.shortcut_ratatui());
     view.help
         .draw(area, frame.buffer_mut(), style(Panel), &view.input, context);
 }

@@ -56,6 +56,10 @@ impl FrameSource for RecordingSource {
     fn style(&self, role: StyleRole) -> Option<Style> {
         self.source.style(role)
     }
+
+    fn size_style(&self, color: zdirstat::tui::colors::SizeColor) -> Option<Style> {
+        self.source.size_style(color)
+    }
 }
 
 impl RecordingSource {
