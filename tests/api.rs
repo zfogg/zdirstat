@@ -482,6 +482,76 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
         client.force_refresh_status(&old_instance).await,
         Err(Error::Response { status: 404, .. })
     ));
+    fs::remove_file(root.join("file-0000")).unwrap();
+    fs::write(root.join("new-file"), b"new").unwrap();
+    let mut saw_fresh_preview = false;
+    let refreshed = tokio::time::timeout(
+        Duration::from_secs(30),
+        zdirstat::api::stream_forced_refresh(&client, &root, |update| {
+            if let zdirstat::api::ForcedRefreshUpdate::Preview(snapshot) = update {
+                assert!(
+                    !snapshot
+                        .entries()
+                        .any(|entry| entry.path == root.join("file-0000"))
+                );
+                saw_fresh_preview = true;
+            }
+        }),
+    )
+    .await
+    .expect("ticketed client refresh timed out")
+    .unwrap();
+    assert!(saw_fresh_preview);
+    assert!(
+        refreshed
+            .entries()
+            .any(|entry| entry.path == root.join("new-file"))
+    );
+    assert!(
+        !refreshed
+            .entries()
+            .any(|entry| entry.path == root.join("file-0000"))
+    );
+    fs::write(root.join("cli-refresh-file"), b"new from cli").unwrap();
+    let command_dir = fixture.path().to_path_buf();
+    let command_root = root.clone();
+    let command_endpoint = endpoint.clone();
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::task::spawn_blocking(move || {
+            binary(&command_dir)
+                .args([
+                    "--server",
+                    &command_endpoint,
+                    "--indexed",
+                    "--refresh-index",
+                ])
+                .arg(command_root)
+                .output()
+                .unwrap()
+        }),
+    )
+    .await
+    .expect("CLI refresh timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli_snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert!(
+        cli_snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("cli-refresh-file"))
+    );
 }
 
 #[tokio::test]

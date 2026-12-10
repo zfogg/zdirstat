@@ -53,6 +53,76 @@ impl LocalScanFeed {
         (latest, closed)
     }
 
+    /// Show only the observations from one admitted remote refresh.
+    pub fn start_remote_refresh(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        let placeholder = Self::placeholder(&root)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            progress: LoadingProgress {
+                kind: LoadingKind::RemoteIndex,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new().name("zdirstat-remote-refresh".into()).spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); });
+                    return;
+                }
+            };
+            let result = runtime.block_on(async {
+                tokio::select! {
+                    result = crate::api::stream_forced_refresh(&client, &root, |update| {
+                        updates.send_modify(|state| match update {
+                            crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
+                                let files = snapshot.entries().filter(|entry| entry.kind == EntryKind::File).count();
+                                state.progress.completed = files as u64;
+                                state.snapshot = Some(Arc::new(snapshot));
+                                state.problem = None;
+                            }
+                            crate::api::ForcedRefreshUpdate::Clear => {
+                                state.snapshot = Some(placeholder.clone());
+                                state.progress.completed = 0;
+                            }
+                            crate::api::ForcedRefreshUpdate::Problem(problem) => state.problem = Some(problem),
+                        });
+                    }) => Some(result),
+                    _ = async {
+                        while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; }
+                    } => None,
+                }
+            });
+            if let Some(result) = result {
+                updates.send_modify(|state| {
+                    state.active = false;
+                    match result {
+                        Ok(snapshot) if !snapshot.entries().any(|entry| entry.stale) => {
+                            state.snapshot = Some(Arc::new(snapshot));
+                            state.problem = None;
+                        }
+                        Ok(_) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                        }
+                        Err(error) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.problem = Some(error);
+                        }
+                    }
+                });
+            }
+        })?;
+        Ok(Self { view, stop })
+    }
+
     pub fn placeholder(root: &std::path::Path) -> io::Result<Arc<Snapshot>> {
         let started = SystemTime::now();
         let placeholder = Snapshot::new(
@@ -442,5 +512,160 @@ mod tests {
             assert!(Instant::now() < deadline, "local index did not load");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_refresh_shows_only_new_generation_and_clears_on_failure() {
+        use crate::{
+            api::{Api, Client, ListenerConfig, ReconcileCompletion, Refresh, RefreshReply},
+            daemon::Preview,
+            index::{Index, Revision},
+            snapshot::LocalSnapshotProvider,
+        };
+        use std::{path::Path, sync::Mutex};
+
+        struct Pending {
+            root: PathBuf,
+            completion: Mutex<Option<ReconcileCompletion>>,
+        }
+        impl Refresh for Pending {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Queued
+            }
+            fn force(&self, _: &Path, completion: ReconcileCompletion) -> Option<u64> {
+                *self.completion.lock().unwrap() = Some(completion);
+                Some(77)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let base = index.read().unwrap().watermark();
+        let old_snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        assert!(base > Revision(0));
+        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        let pending = Arc::new(Pending {
+            root: root.clone(),
+            completion: Mutex::new(None),
+        });
+        let api = Api::new(index, pending.clone()).unwrap();
+        let listener = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let server = tokio::spawn(listener.serve(std::future::pending()));
+        let mut feed = LocalScanFeed::start_remote_refresh(client, root.clone()).unwrap();
+        assert!(
+            !feed
+                .view
+                .borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path.ends_with("old"))
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pending.completion.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        api.preview(Preview::Snapshot {
+            generation: 76,
+            base,
+            root: root.clone(),
+            snapshot: old_snapshot,
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !feed
+                .view
+                .borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path.ends_with("old"))
+        );
+        let fresh = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        api.preview(Preview::Snapshot {
+            generation: 77,
+            base,
+            root: root.clone(),
+            snapshot: fresh,
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("fresh"))
+                }) {
+                    assert!(
+                        !state
+                            .snapshot
+                            .unwrap()
+                            .entries()
+                            .any(|entry| entry.path.ends_with("old"))
+                    );
+                    break;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        pending
+            .completion
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Err("test failure".into()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if !state.active {
+                    assert!(state.problem.unwrap().contains("test failure"));
+                    assert!(
+                        !state
+                            .snapshot
+                            .unwrap()
+                            .entries()
+                            .any(|entry| entry.path.ends_with("fresh"))
+                    );
+                    break;
+                }
+                if feed.view.changed().await.is_err() {
+                    continue;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(feed);
+        server.abort();
     }
 }

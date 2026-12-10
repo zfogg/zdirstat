@@ -3,6 +3,7 @@
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
+mod forced_refresh;
 mod foreground;
 mod listener;
 mod scoped_search;
@@ -34,6 +35,7 @@ pub use candidate_sessions::{
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
 pub use client::{Client, Error, Subscription};
+pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use server::{Api, PublishError};
