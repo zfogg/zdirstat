@@ -483,6 +483,25 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn untrusted_selection(
+        &mut self,
+        selection: &CleanupSelection,
+        type_groups: usize,
+        unresolved: usize,
+        quarantined: &std::collections::HashSet<std::path::PathBuf>,
+        quarantine_all: bool,
+    ) {
+        self.sync_selection(selection);
+        self.flags.retain(|id| {
+            !quarantine_all
+                && self
+                    .snapshot
+                    .entry(*id)
+                    .is_some_and(|entry| !quarantined.contains(&entry.path))
+        });
+        self.selection_summary = SelectionSummary::untrusted(selection, type_groups, unresolved);
+    }
+
     #[cfg(test)]
     pub(super) fn selection_test_counts(&self) -> Option<String> {
         self.selection_summary.map(SelectionSummary::counts)
@@ -743,6 +762,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.remember_group();
         }
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
+    }
+
+    #[cfg(test)]
+    pub(super) fn visible_tiles_diagnostic(&self) -> String {
+        format!(
+            "{:?}",
+            self.cached.as_ref().map(|(_, frame, visible)| {
+                frame
+                    .cells
+                    .tiles()
+                    .iter()
+                    .map(|tile| (tile.id, tile.rect, visible.rect(tile.id)))
+                    .collect::<Vec<_>>()
+            })
+        )
     }
 
     pub(super) fn map_pane(&self, area: Rect) -> Rect {

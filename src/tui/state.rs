@@ -813,6 +813,25 @@ impl MapState {
         self.views.entry(self.root).or_default();
     }
 
+    /// Replace the entire view with an ephemeral, read-only indexed page.
+    /// No selection, promotion, viewport or history from another page survives.
+    pub(super) fn install_untrusted_page(
+        &mut self,
+        snapshot: &Snapshot,
+        directory: EntryId,
+    ) -> bool {
+        if !snapshot
+            .entry(directory)
+            .is_some_and(|entry| entry.kind == EntryKind::Directory)
+        {
+            return false;
+        }
+        *self = Self::new(snapshot);
+        self.root = directory;
+        self.views.entry(directory).or_default();
+        true
+    }
+
     /// Move to a previously displayed ancestor after its identity was proven by
     /// ordered index replay. Never remap an evicted or invalidated identity by path.
     pub(super) fn recover_ancestor(
@@ -1381,6 +1400,23 @@ mod paged_history_tests {
                 .validate(&page([before]))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn untrusted_page_discards_prior_selection_and_navigation() {
+        let dir = entry(2, Some(1), "root/dir", EntryKind::Directory);
+        let file = entry(3, Some(2), "root/dir/file", EntryKind::File);
+        let snapshot = page([dir.clone(), file]);
+        let mut state = MapState::new(&snapshot);
+        state.select(TileId::Entry(dir.id));
+        state.viewport_mut().zoom(true, (0.5, 0.5));
+        assert!(state.install_untrusted_page(&snapshot, dir.id));
+        assert_eq!(state.root(), dir.id);
+        assert_eq!(state.browse_root(), snapshot.root().id);
+        assert_eq!(state.selection(), None);
+        assert_eq!(state.viewport(), Viewport::default());
+        assert!(!state.history_back());
+        assert!(!state.history_forward());
     }
 
     #[test]
