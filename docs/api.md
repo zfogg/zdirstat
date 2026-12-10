@@ -168,6 +168,22 @@ missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 Mi
 or on the wire and bounded semantic replay is unavailable. Open a fresh
 snapshot in those cases. Also resnapshot if the client observes a nonconsecutive revision.
 
+To request a new full-root scan even when the existing index is fresh, send the usual root
+request to `POST /v1/refresh/force`. A successful 202 response contains a `generation` and service `instance` ticket;
+429 means no forced scan could be admitted. Subscribe with `preview=true` before making the
+request and show only provisional frames with that generation and instance. Each frame has a base revision;
+discard it if the applied revision differs. A `snapshot: null` frame invalidates that preview,
+including on fallback or failure. Poll `POST /v1/refresh/force-status` with the ticket until it
+reports `complete` with a watermark or `failed` with a message. Completion means the scan
+attempt and commit finished; inspect snapshot coverage and staleness before treating it as
+complete filesystem evidence. Tickets are held in bounded memory, can expire after later
+requests, and are invalid after service restart. Revalidate the ticket before accepting preview
+frames after reconnecting; a missing ticket requires a new request.
+
+Preview frames are optional, bounded, and provisional. They do not advance the journal or
+authorize cleanup. Clients that omit `preview=true` continue to receive the original committed
+stream. A preview limit or unavailable preview is reported separately from scan failure.
+
 The SQLite journal carries replay without an in-memory payload queue per client. A stream pauses
 delivery at eight unacknowledged revisions or once unacknowledged frame bytes reach 512 KiB.
 The frame crossing that threshold can take the total above it, up to the per-frame limit.

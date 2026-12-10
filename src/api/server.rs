@@ -31,10 +31,11 @@ use tokio::{
 };
 
 use super::{
-    Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, ReconcileReply, ReconcileRequest, Refresh, RefreshPhase, RefreshReply,
-    RootRequest, RootStatus, SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck,
-    StreamEvent, codec::path::FORMAT, listener::Token,
+    ForceRefreshState, ForceRefreshStatus, ForceRefreshTicket, Gap, MAX_QUERY_PAGE,
+    PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest, QueryResult, ReconcileReply,
+    ReconcileRequest, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
+    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
+    listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -52,6 +53,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGED_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
+const MAX_FORCED_REFRESHES: usize = 128;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
@@ -77,6 +79,8 @@ struct Shared {
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
     preview: watch::Sender<Option<Arc<PreviewFrame>>>,
+    forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
+    force_instance: String,
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
@@ -112,6 +116,11 @@ impl Api {
             .secure_random
             .fill(&mut semantic_key)
             .map_err(|_| index::Error::Invalid("could not initialize replay cursor key"))?;
+        let mut force_instance = [0; 16];
+        super::listener::tls_provider()
+            .secure_random
+            .fill(&mut force_instance)
+            .map_err(|_| index::Error::Invalid("could not initialize refresh instance"))?;
         Ok(Self {
             inner: Arc::new(Shared {
                 index,
@@ -119,6 +128,8 @@ impl Api {
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
                 preview: watch::channel(None).0,
+                forced: Mutex::new(BTreeMap::new()),
+                force_instance: hex::encode(force_instance),
                 shutdown: watch::channel(false).0,
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
@@ -183,6 +194,7 @@ impl Api {
                 let (generation, base) = (frame.generation, frame.base);
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
+                    instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
                     snapshot: None,
@@ -213,9 +225,14 @@ impl Api {
             } => {
                 let event = StreamEvent::Preview {
                     generation,
+                    instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
-                    snapshot: Some(SnapshotData::from_snapshot(snapshot, None, Vec::new())),
+                    snapshot: Some(Box::new(SnapshotData::from_snapshot(
+                        snapshot,
+                        None,
+                        Vec::new(),
+                    ))),
                     problem: None,
                 };
                 let mut frame = CommitFrame(Vec::new());
@@ -255,6 +272,7 @@ impl Api {
                     let base = frame.base;
                     let json = serde_json::to_string(&StreamEvent::Preview {
                         generation,
+                        instance: self.inner.force_instance.clone(),
                         base,
                         root: root.clone(),
                         snapshot: None,
@@ -279,6 +297,7 @@ impl Api {
             } => {
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
+                    instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
                     snapshot: None,
@@ -358,6 +377,8 @@ impl Api {
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
             )
             .route("/v1/refresh", post(refresh))
+            .route("/v1/refresh/force", post(force_refresh))
+            .route("/v1/refresh/force-status", post(force_refresh_status))
             .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
@@ -455,6 +476,10 @@ pub(super) enum Failure {
     MissingCommitChunk,
     #[error("root is outside the configured refresh scope")]
     RefreshScope,
+    #[error("forced refresh is busy or unavailable")]
+    ForceBusy,
+    #[error("forced refresh is unknown or expired")]
+    MissingForce,
     #[error("index watermark changed; restart the query")]
     Changed,
     #[error("{0}")]
@@ -508,6 +533,8 @@ impl IntoResponse for Failure {
             Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
             Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
+            Self::ForceBusy => (StatusCode::TOO_MANY_REQUESTS, "force_refresh_busy"),
+            Self::MissingForce => (StatusCode::NOT_FOUND, "force_refresh_unknown"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
             Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
@@ -1719,6 +1746,89 @@ async fn refresh(
     Ok((code, Json(reply)))
 }
 
+async fn force_refresh(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ForceRefreshTicket>), Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    let root = matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    let generation = {
+        let mut requests = api.inner.forced.lock().unwrap();
+        if requests.len() >= MAX_FORCED_REFRESHES {
+            let oldest_completed = requests.iter().find_map(|(generation, status)| {
+                (!matches!(&status.state, ForceRefreshState::Pending)).then_some(*generation)
+            });
+            if let Some(oldest) = oldest_completed {
+                requests.remove(&oldest);
+            } else {
+                return Err(Failure::ForceBusy);
+            }
+        }
+        let generation = api
+            .inner
+            .refresh
+            .force(&root, completion)
+            .ok_or(Failure::ForceBusy)?;
+        requests.insert(
+            generation,
+            ForceRefreshStatus {
+                root,
+                generation,
+                instance: api.inner.force_instance.clone(),
+                state: ForceRefreshState::Pending,
+            },
+        );
+        generation
+    };
+    let worker = api.clone();
+    tokio::spawn(async move {
+        let state = match completed.await {
+            Ok(Ok(())) => match worker.read(|read| Ok(read.watermark())).await {
+                Ok(watermark) => ForceRefreshState::Complete { watermark },
+                Err(_) => ForceRefreshState::Failed {
+                    message: "could not read the completed index revision".into(),
+                },
+            },
+            Ok(Err(message)) => ForceRefreshState::Failed { message },
+            Err(_) => ForceRefreshState::Failed {
+                message: "refresh worker stopped before completion".into(),
+            },
+        };
+        if let Some(status) = worker.inner.forced.lock().unwrap().get_mut(&generation) {
+            status.state = state;
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ForceRefreshTicket {
+            generation,
+            instance: api.inner.force_instance.clone(),
+        }),
+    ))
+}
+
+async fn force_refresh_status(
+    State(api): State<Api>,
+    request: Result<Json<ForceRefreshTicket>, JsonRejection>,
+) -> Result<Json<ForceRefreshStatus>, Failure> {
+    let Json(ForceRefreshTicket {
+        generation,
+        instance,
+    }) = request.map_err(|_| Failure::BadRequest)?;
+    if instance != api.inner.force_instance {
+        return Err(Failure::MissingForce);
+    }
+    api.inner
+        .forced
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .cloned()
+        .map(Json)
+        .ok_or(Failure::MissingForce)
+}
+
 async fn reconcile(
     State(api): State<Api>,
     request: Result<Json<ReconcileRequest>, JsonRejection>,
@@ -2232,6 +2342,87 @@ mod tests {
     struct HeldReconciliation {
         root: PathBuf,
         completion: std::sync::Mutex<Option<crate::api::ReconcileCompletion>>,
+    }
+
+    struct HeldForcedRefreshes {
+        root: PathBuf,
+        next: std::sync::atomic::AtomicU64,
+        completions: std::sync::Mutex<Vec<crate::api::ReconcileCompletion>>,
+    }
+
+    impl Refresh for HeldForcedRefreshes {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+        fn force(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> Option<u64> {
+            assert_eq!(root, self.root);
+            self.completions.lock().unwrap().push(completion);
+            Some(self.next.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_registry_preserves_pending_and_evicts_completed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let refresh = Arc::new(HeldForcedRefreshes {
+            root: root.clone(),
+            next: std::sync::atomic::AtomicU64::new(1),
+            completions: std::sync::Mutex::new(Vec::new()),
+        });
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, refresh.clone()).unwrap();
+        for expected in 1..=MAX_FORCED_REFRESHES as u64 {
+            let (_, Json(ticket)) = force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ticket.generation, expected);
+        }
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() }))
+            )
+            .await,
+            Err(Failure::ForceBusy)
+        ));
+        refresh
+            .completions
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    api.inner
+                        .forced
+                        .lock()
+                        .unwrap()
+                        .get(&1)
+                        .map(|status| &status.state),
+                    Some(ForceRefreshState::Complete { .. })
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, Json(ticket)) = force_refresh(State(api.clone()), Ok(Json(RootRequest { root })))
+            .await
+            .unwrap();
+        assert_eq!(ticket.generation, MAX_FORCED_REFRESHES as u64 + 1);
+        assert!(!api.inner.forced.lock().unwrap().contains_key(&1));
+        assert_eq!(api.inner.forced.lock().unwrap().len(), MAX_FORCED_REFRESHES);
     }
 
     impl Refresh for HeldReconciliation {

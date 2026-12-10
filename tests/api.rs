@@ -431,20 +431,21 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
         .unwrap()
         .into_snapshot()
         .unwrap();
-    let requested = root.clone();
-    let refresh_client = client.clone();
-    let refresh =
-        tokio::spawn(async move { refresh_client.reconcile_after_mutation(&requested).await });
+    let ticket = client.force_refresh(&root).await.unwrap();
     let preview = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let StreamEvent::Preview {
                 root: source,
                 base,
+                generation,
+                instance,
                 snapshot: Some(data),
                 ..
             } = stream.recv().await.unwrap()
                 && source == root
                 && base == revision
+                && generation == ticket.generation
+                && instance == ticket.instance
             {
                 break data.into_snapshot().unwrap();
             }
@@ -453,7 +454,34 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     .await
     .expect("refresh did not publish a preview");
     assert_eq!(preview.root().id, committed.root().id);
-    refresh.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = client.force_refresh_status(&ticket).await.unwrap();
+            assert_eq!(status.root, root);
+            match status.state {
+                zdirstat::api::ForceRefreshState::Pending => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                zdirstat::api::ForceRefreshState::Complete { watermark } => {
+                    assert!(watermark >= revision);
+                    break;
+                }
+                zdirstat::api::ForceRefreshState::Failed { message } => {
+                    panic!("forced scan failed: {message}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("forced scan did not complete");
+    let old_instance = zdirstat::api::ForceRefreshTicket {
+        generation: ticket.generation,
+        instance: "old-service-instance".into(),
+    };
+    assert!(matches!(
+        client.force_refresh_status(&old_instance).await,
+        Err(Error::Response { status: 404, .. })
+    ));
 }
 
 #[tokio::test]

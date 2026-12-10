@@ -245,12 +245,20 @@ async fn follow(
                 }
                 Ok(StreamEvent::Preview {
                     generation,
+                    instance: _,
                     base,
                     root: preview_root,
                     snapshot,
                     problem,
                 }) => {
-                    replica.preview(&mut state, &root, &preview_root, generation, base, snapshot);
+                    replica.preview(
+                        &mut state,
+                        &root,
+                        &preview_root,
+                        generation,
+                        base,
+                        snapshot.map(|data| *data),
+                    );
                     if preview_root == root
                         && replica.revision == base
                         && !replica.dirty
