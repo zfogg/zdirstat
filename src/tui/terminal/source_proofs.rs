@@ -735,6 +735,13 @@ fn stage_scopes(
                 .append_with_reasons(&scope.root.path, scope.revision, page)
                 .map_err(|error| error.to_string())?;
         }
+        for (mark, order) in scope.marks.iter().zip(scope.orders) {
+            if let Some(order) = order {
+                marks
+                    .set_review_order(&mark.mark.path, order)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         staged.push(IndexedScopeMarks {
             root: scope.root,
             marks,

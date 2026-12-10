@@ -107,6 +107,7 @@ fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> 
         layout,
         cells: TerminalFrame::new(cells),
         symbols,
+        size_colors: vec![],
         age_legend: "Mtime <1d | 1-30d | >30d | unknown".into(),
     })
 }
@@ -610,6 +611,7 @@ fn empty_snapshot_identifies_root_and_measured_zero() {
                 layout,
                 cells: TerminalFrame::new(vec![]),
                 symbols: vec![],
+                size_colors: vec![],
                 age_legend: String::new(),
             })
         },
@@ -1053,8 +1055,8 @@ fn successive_mouse_selections_fill_only_the_current_tile_without_underlines() {
         .iter()
         .filter(|tile| {
             tile.rect.width() >= 4
-                && tile.rect.height() >= 5
-                && map.cells.hit_test(tile.rect.left + 1, tile.rect.top + 2) == Some(tile.id)
+                && tile.rect.height() >= 6
+                && map.cells.hit_test(tile.rect.left + 1, tile.rect.top + 3) == Some(tile.id)
         })
         .take(2)
         .collect();
@@ -1064,7 +1066,7 @@ fn successive_mouse_selections_fill_only_the_current_tile_without_underlines() {
     for index in [0, 1, 0, 1] {
         let tile = tiles[index];
         let x = tile.rect.left + 1;
-        let y = tile.rect.top + 2;
+        let y = tile.rect.top + 3;
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
@@ -1086,7 +1088,7 @@ fn successive_mouse_selections_fill_only_the_current_tile_without_underlines() {
         assert!(!selected.modifier.contains(Modifier::UNDERLINED));
         assert_eq!(selected.symbol(), " ");
         let other = tiles[1 - index];
-        let unselected = &buffer[(other.rect.left + 1, other.rect.top + 2)];
+        let unselected = &buffer[(other.rect.left + 1, other.rect.top + 3)];
         assert!(!unselected.modifier.contains(Modifier::REVERSED));
     }
 }

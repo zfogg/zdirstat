@@ -37,7 +37,7 @@ use super::{
     config::ConfigView,
     file_editor,
     file_target::FileTarget,
-    input::{Action, Context, Input, ShortcutHelp},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     live::{LiveFeed, LiveView},
     native_open,
     paged_live::{self, PagedFeed, PagedView},
@@ -479,10 +479,16 @@ fn draw_unresolved_types(
                 .key_label(Context::UnresolvedTypes, Action::Escape)
         )
     };
-    frame.render_widget(
-        Paragraph::new(view.message.as_deref().unwrap_or(&footer_text)),
-        footer,
-    );
+    let footer_line = if let Some(message) = &view.message {
+        ratatui::text::Line::raw(message.clone())
+    } else {
+        footer_text.colorize_shortcuts(
+            &view.input,
+            Context::UnresolvedTypes,
+            ratatui::style::Style::default().fg(ratatui::style::Color::Cyan),
+        )
+    };
+    frame.render_widget(Paragraph::new(footer_line), footer);
     let height = area.height.saturating_sub(2);
     if height == 0 {
         return;
@@ -6077,21 +6083,25 @@ where
                         let view = workspace.unresolved_types.as_mut().expect("unavailable marks view");
                         draw_unresolved_types(frame, body, view, &workspace.selection, options.glyphs);
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        view.help.set_key_style(palette.expect("workspace palette").shortcut_ratatui());
                         view.help.draw(body, frame.buffer_mut(), style, &view.input, Context::UnresolvedTypes);
                         Ok(())
                     } else if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
                         modal.host.draw(body, frame.buffer_mut(), style, options.glyphs);
+                        modal.help.set_key_style(palette.expect("workspace palette").shortcut_ratatui());
                         modal.help.draw(body, frame.buffer_mut(), style, &modal.input, modal.host.context());
                         Ok(())
                     } else if let Some(capture) = workspace.as_mut().and_then(|workspace| workspace.multi_capture.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
-                        frame.render_widget(Paragraph::new("Preparing multi-source review…  Esc Cancel").style(style), body);
+                        frame.render_widget(Paragraph::new("Preparing multi-source review…  Esc Cancel".colorize_shortcuts(&capture.input, Context::CleanupProgress, palette.expect("workspace palette").shortcut_ratatui())).style(style), body);
+                        capture.help.set_key_style(palette.expect("workspace palette").shortcut_ratatui());
                         capture.help.draw(body, frame.buffer_mut(), style, &capture.input, Context::CleanupProgress);
                         Ok(())
                     } else if let Some(capture) = workspace.as_mut().and_then(|workspace| workspace.indexed_capture.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
-                        frame.render_widget(Paragraph::new("Preparing indexed review…  Esc Cancel").style(style), body);
+                        frame.render_widget(Paragraph::new("Preparing indexed review…  Esc Cancel".colorize_shortcuts(&capture.input, Context::CleanupProgress, palette.expect("workspace palette").shortcut_ratatui())).style(style), body);
+                        capture.help.set_key_style(palette.expect("workspace palette").shortcut_ratatui());
                         capture.help.draw(body, frame.buffer_mut(), style, &capture.input, Context::CleanupProgress);
                         Ok(())
                     } else if let Some(review) = workspace.as_mut().and_then(|workspace| workspace.review.as_mut()) {
@@ -6104,7 +6114,7 @@ where
                         if let Some(volume) = &mut workspace.volume {
                             volume.draw(frame, body, palette.expect("workspace palette"));
                         } else {
-                            frame.render_widget(Paragraph::new("Inspecting volumes…  Esc Back"), body);
+                            frame.render_widget(Paragraph::new("Inspecting volumes…  Esc Back".colorize_shortcuts(&Input::new(false), Context::Volumes, palette.expect("workspace palette").shortcut_ratatui())), body);
                         }
                         Ok(())
                     } else if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.candidates_open) {
@@ -6135,8 +6145,11 @@ where
                         Ok(())
                     } else if let Some(endpoint) = &endpoint {
                         let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help");
-                        frame.render_widget(Paragraph::new(hint).wrap(ratatui::widgets::Wrap { trim: true }), body);
+                        let key_style = palette.expect("workspace palette").shortcut_ratatui();
+                        let lines = hint.lines().map(|line| line.colorize_shortcuts(&waiting_input, Context::Map, key_style)).collect::<Vec<_>>();
+                        frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), body);
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        waiting_help.set_key_style(palette.expect("workspace palette").shortcut_ratatui());
                         waiting_help.draw(body, frame.buffer_mut(), style, &waiting_input, Context::Map);
                         Ok(())
                     } else {

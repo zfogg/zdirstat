@@ -51,6 +51,61 @@ fn ascii_render(snapshot: &Snapshot, clip: CellRect) -> String {
 }
 
 #[test]
+fn size_numbers_keep_units_plain_in_terminal_map_and_metadata() {
+    use zdirstat::{
+        palette::{ColorDepth, TerminalPalette, Theme},
+        util::format::SizeColor,
+    };
+    let snapshot = seed::snapshot(Path::new("fixture"));
+    let clip = clip(100, 30);
+    let metrics = TerminalMetrics::default();
+    let layout = terminal_map(&snapshot, clip.width(), clip.height(), metrics);
+    let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+    let painter = TerminalText {
+        glyphs: Glyphs::Ascii,
+    };
+    let rows = painter.paint(&snapshot, &layout, &frame, clip);
+    let mut digits = 0;
+    for row in &rows {
+        for cell in row {
+            if cell.size_color.is_some() {
+                assert!(cell.symbol.chars().all(|c| c.is_ascii_digit() || c == '.'));
+                digits += 1;
+            }
+            if cell.symbol == "B" || cell.symbol == "+" {
+                assert_eq!(cell.size_color, None);
+            }
+        }
+    }
+    assert!(digits > 0);
+    for theme in [Theme::Light, Theme::Dark] {
+        let palette = TerminalPalette {
+            theme,
+            depth: ColorDepth::TrueColor,
+        };
+        let output = painter.render_styled(
+            &snapshot,
+            &layout,
+            &frame,
+            clip,
+            ByteMetric::Allocated,
+            (
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            ),
+        );
+        let ink = palette.size_anstyle(SizeColor::Blue);
+        assert!(
+            output.contains(&format!("Allocated: {ink}80{ink:#}+ B")),
+            "{output:?}"
+        );
+    }
+    let plain = painter.render(&snapshot, &layout, &frame, clip, ByteMetric::Allocated);
+    assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("Allocated: 80+ B"));
+}
+
+#[test]
 fn plain_output_reports_root_coverage_and_precise_reference_time() {
     let seed = seed::snapshot(Path::new("seed-界-\u{1b}\u{7}\n"));
     let mut times = seed.times();
@@ -240,24 +295,22 @@ fn same_age_neighbors_keep_their_labels_boundaries_and_pick_ids() {
             };
             let frame = TerminalFrame::quantize(&layout, metrics, viewport);
             let split = 14 - u16::from(origin_column < 0.0);
-            for (glyphs, border, corner, fill) in [
+            for (glyphs, border, corner, _fill) in [
                 (Glyphs::Ascii, "|", "+", "#"),
                 (Glyphs::Utf8, "│", "┌", "▓"),
             ] {
                 let painted =
                     TerminalText { glyphs }.paint(&snapshot, &layout, &frame, viewport.clip);
-                let label: String = painted[1].iter().map(|cell| cell.symbol.as_ref()).collect();
-                assert!(label.contains(&format!("beta 49 B {fill}")));
-                if origin_column == 0.0 {
-                    assert!(label.contains(&format!("alpha 51 B {fill}{border}{border}")));
-                } else {
-                    assert!(label.contains(&format!("alpha 51 B {border}{border}")));
-                }
+                let names: String = painted[1].iter().map(|cell| cell.symbol.as_ref()).collect();
+                let sizes: String = painted[2].iter().map(|cell| cell.symbol.as_ref()).collect();
+                assert!(names.contains("alpha"));
+                assert!(names.contains("beta"));
+                assert!(sizes.contains("51 B"));
+                assert!(sizes.contains("49 B"));
+                assert!(!sizes.contains(_fill));
                 assert_eq!(painted[0][usize::from(split)].symbol, corner);
                 assert_eq!(painted[2][usize::from(split - 1)].symbol, border);
                 assert_eq!(painted[2][usize::from(split)].symbol, border);
-                assert_eq!(painted[2][usize::from(split - 2)].symbol, fill);
-                assert_eq!(painted[2][usize::from(split + 1)].symbol, fill);
                 assert_eq!(
                     frame.hit_test(split - 1, 2),
                     Some(TileId::Entry(seed::RECENT))
@@ -721,10 +774,10 @@ fn grapheme_labels_fit_and_native_controls_are_escaped() {
     .unwrap();
     let metrics = TerminalMetrics::default();
     for (width, expected) in [
-        (4, "|e\u{301}~|"),
-        (5, "|e\u{301}~ |"),
-        (6, "|e\u{301}界~|"),
-        (16, "|e\u{301}界abcd 8 B ▓ |"),
+        (4, "|e\u{301}…|"),
+        (5, "|e\u{301}… |"),
+        (6, "|e\u{301}界…|"),
+        (16, "|e\u{301}界abcd       |"),
     ] {
         let layout = terminal_map(&snapshot, width, 3, metrics);
         let clip = clip(width, 3);

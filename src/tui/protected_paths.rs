@@ -32,6 +32,7 @@ pub(super) fn protected(path: &Path) -> bool {
             "/usr",
             "/bin",
             "/sbin",
+            "/etc",
             "/private/etc",
             "/private/var/db",
             "/opt/homebrew",
@@ -107,6 +108,17 @@ mod tests {
             assert!(protected(Path::new(path)), "{path}");
         }
         assert!(!protected(Path::new("/tmp/zdirstat-user-data")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn both_etc_spellings_protect_missing_descendants() {
+        for path in [
+            "/etc/zdirstat-missing/child",
+            "/private/etc/zdirstat-missing/child",
+        ] {
+            assert!(protected(Path::new(path)), "{path}");
+        }
     }
 
     #[cfg(windows)]

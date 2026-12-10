@@ -385,6 +385,7 @@ impl<R: FrameSource> MapApp<'_, R> {
 
     fn list_action(&mut self, action: Action, area: Rect) -> Outcome {
         let page = usize::from(self.body_height(area).saturating_sub(1)).max(1);
+        let metric = self.area_metric();
         let list = self.list.as_mut().unwrap();
         let last = list.entries.len().saturating_sub(1);
         match action {
@@ -395,6 +396,21 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::PageDown => list.focus = (list.focus + page).min(last),
             Action::First => list.focus = 0,
             Action::Last => list.focus = last,
+            Action::SortPane => {
+                let selected = list.entries.get(list.focus).copied();
+                list.sort = list.sort.next();
+                super::widgets::sort_entry_ids(
+                    &self.snapshot,
+                    &mut list.entries,
+                    list.sort,
+                    metric,
+                );
+                list.focus = list
+                    .entries
+                    .iter()
+                    .position(|id| Some(*id) == selected)
+                    .unwrap_or(0);
+            }
             Action::Activate => {
                 if let Some(id) = list.entries.get(list.focus).copied() {
                     return self.activate_list_entry(id);
