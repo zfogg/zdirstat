@@ -1342,7 +1342,7 @@ async fn run_union(
                             if let Some(probe) = &test_execution_probe {
                                 probe(None);
                             }
-                            confirmed
+                            let result = confirmed
                                 .execute_with_cancellable(
                                     &mut refresh,
                                     |object| match test_remove.as_mut() {
@@ -1357,7 +1357,11 @@ async fn run_union(
                                         }
                                     },
                                 )
-                                .await
+                                .await;
+                            if let Some(probe) = &test_execution_probe {
+                                probe(Some(usize::MAX));
+                            }
+                            result
                         };
                         #[cfg(not(test))]
                         let executed = confirmed
