@@ -474,7 +474,7 @@ impl TerminalText {
             let heading = style(StyleRole::Focus);
             writeln!(
                 output,
-                "{heading}{}{heading:#}",
+                "{heading}Root: {}{heading:#}",
                 crate::util::format::display_path(snapshot.display_path(root), self.glyphs)
             )
             .unwrap();

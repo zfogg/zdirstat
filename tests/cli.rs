@@ -4,6 +4,10 @@ mod disposable_tree;
 #[allow(dead_code)]
 #[path = "support/snapshot.rs"]
 mod snapshot;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
 
 use std::{
     fs,
@@ -62,7 +66,10 @@ fn check_text(
     assert_plain(text, glyphs == Glyphs::Ascii);
     assert_eq!(
         text.lines().next().unwrap(),
-        zdirstat::util::format::display_path(root, glyphs)
+        format!(
+            "Root: {}",
+            zdirstat::util::format::display_path(root, glyphs)
+        )
     );
     for expected in [
         format!(
@@ -180,7 +187,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let expected = fs::canonicalize(expected).unwrap();
         assert_eq!(
             output.lines().next(),
-            Some(display_path(&expected, Glyphs::Utf8).as_str()),
+            Some(format!("Root: {}", display_path(&expected, Glyphs::Utf8)).as_str()),
             "{args:?}"
         );
     }
@@ -197,7 +204,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             stdout.lines().next(),
-            Some(display_path(&expected, Glyphs::Utf8).as_str())
+            Some(format!("Root: {}", display_path(&expected, Glyphs::Utf8)).as_str())
         );
     }
 }
@@ -845,9 +852,7 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
 
     // An elevated administrator normally has this privilege disabled in the
     // process token; the scanner enables it only on a temporary thread token.
-    let privileges = Command::new("whoami").arg("/priv").output().unwrap();
-    let backup_available = privileges.status.success()
-        && String::from_utf8_lossy(&privileges.stdout).contains("SeBackupPrivilege");
+    let backup_available = windows_security::process_has_backup_privilege().unwrap();
 
     let temp = tempfile::tempdir().unwrap();
     let blocked = temp.path().join("blocked directory");
@@ -906,37 +911,25 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
 fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::UnwindSafe) {
     use std::io::Write;
 
-    let identity = Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .unwrap();
-    assert_success(&identity);
-    let identity = String::from_utf8_lossy(&identity.stdout);
-    let sid = identity
-        .split('"')
-        .find(|field| field.starts_with("S-1-"))
-        .unwrap();
-    let sid = format!("*{sid}");
-    let output = Command::new("icacls")
-        .arg(path)
-        .args(["/deny", &format!("{sid}:({right})")])
-        .output()
-        .unwrap();
-    if !output.status.success() {
-        writeln!(
-            std::io::stderr(),
-            "ACL capability: fixture could not set the {right} deny ACL: {output:?}"
-        )
-        .unwrap();
-        return;
-    }
+    use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+    let access = match right {
+        "RD" => FILE_LIST_DIRECTORY,
+        "RA" => FILE_READ_ATTRIBUTES,
+        _ => panic!("unsupported fixture right: {right}"),
+    };
+    let mut acl = match windows_security::DenyAcl::apply(path, access) {
+        Ok(acl) => acl,
+        Err(error) => {
+            writeln!(
+                std::io::stderr(),
+                "ACL capability: fixture could not set the {right} deny ACL: {error}"
+            )
+            .unwrap();
+            return;
+        }
+    };
     let result = std::panic::catch_unwind(check);
-    let output = Command::new("icacls")
-        .arg(path)
-        .args(["/remove:d", &sid])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    acl.restore().unwrap();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }

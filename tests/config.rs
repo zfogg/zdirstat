@@ -6,6 +6,10 @@ mod unix_acl;
 #[cfg(windows)]
 #[path = "config/windows_acl.rs"]
 mod windows_acl;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
 
 use std::{fs, path::Path};
 

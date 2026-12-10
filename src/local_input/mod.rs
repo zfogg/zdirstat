@@ -285,6 +285,11 @@ fn permission_error(action: &str, path: &Path, message: &str) -> String {
     format!("{action} {path:?}: permission denied ({message}). {guidance}")
 }
 
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+#[path = "../../tests/support/windows_security.rs"]
+mod windows_security;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,12 +423,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn partial_scan_retains_accessible_entries_when_a_real_acl_blocks_a_subtree() {
-        use std::process::Command;
+        use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
         use zdirstat::snapshot::Coverage;
 
-        let privileges = Command::new("whoami").arg("/priv").output().unwrap();
-        assert!(privileges.status.success());
-        if String::from_utf8_lossy(&privileges.stdout).contains("SeBackupPrivilege") {
+        if super::windows_security::process_has_backup_privilege().unwrap() {
             eprintln!("backup privilege can bypass this ACL; partial-coverage test skipped");
             return;
         }
@@ -433,23 +436,8 @@ mod tests {
         fs::create_dir(&blocked).unwrap();
         fs::write(blocked.join("inaccessible"), b"hidden").unwrap();
         fs::write(root.join("visible"), b"visible").unwrap();
-        let identity = Command::new("whoami")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()
-            .unwrap();
-        assert!(identity.status.success());
-        let identity = String::from_utf8_lossy(&identity.stdout);
-        let sid = format!(
-            "*{}",
-            identity.split('"').find(|s| s.starts_with("S-1-")).unwrap()
-        );
-        let deny = format!("{sid}:(RD)");
-        let applied = Command::new("icacls")
-            .arg(&blocked)
-            .args(["/deny", &deny])
-            .output()
-            .unwrap();
-        assert!(applied.status.success(), "{applied:?}");
+        let mut acl =
+            super::windows_security::DenyAcl::apply(&blocked, FILE_LIST_DIRECTORY).unwrap();
         let result = std::panic::catch_unwind(|| {
             assert_eq!(
                 fs::read_dir(&blocked).unwrap_err().kind(),
@@ -474,12 +462,7 @@ mod tests {
                 |issue| issue.path == blocked && issue.kind == io::ErrorKind::PermissionDenied
             ));
         });
-        let removed = Command::new("icacls")
-            .arg(&blocked)
-            .args(["/remove:d", &sid])
-            .output()
-            .unwrap();
-        assert!(removed.status.success(), "{removed:?}");
+        acl.restore().unwrap();
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }

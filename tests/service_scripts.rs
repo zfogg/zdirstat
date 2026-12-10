@@ -1,3 +1,8 @@
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
+
 use std::{fs, process::Command};
 
 fn script() -> Command {
@@ -225,18 +230,8 @@ mod extensive {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755))?;
         }
-        if cfg!(windows) {
-            let grant = Command::new("icacls.exe")
-                .arg(fixture.path())
-                .args(["/grant", "*S-1-5-19:(OI)(CI)RX"])
-                .output()?;
-            if !grant.status.success() {
-                return Err(io::Error::other(format!(
-                    "could not grant fixture access to LocalService: {}",
-                    String::from_utf8_lossy(&grant.stderr)
-                )));
-            }
-        }
+        #[cfg(windows)]
+        super::windows_security::grant_local_service_fixture(fixture.path())?;
         Ok(fixture)
     }
 

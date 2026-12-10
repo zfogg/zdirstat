@@ -438,9 +438,14 @@ pub(crate) fn apply_worker_token(token: &Option<std::sync::Arc<OwnedHandle>>) ->
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/support/windows_security.rs"]
+mod windows_security;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, ops::ControlFlow, process::Command};
+    use std::{collections::BTreeSet, ops::ControlFlow};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_STATISTICS, TokenStatistics};
 
     fn token_id(token: &OwnedHandle) -> (u32, i32) {
@@ -559,25 +564,12 @@ mod tests {
         let protected = directory.path().join("protected");
         fs::create_dir(&protected).unwrap();
         fs::write(protected.join("inside"), b"1234567").unwrap();
-        let whoami = Command::new("whoami")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()
-            .unwrap();
-        assert!(whoami.status.success());
-        let text = String::from_utf8_lossy(&whoami.stdout);
-        let sid = format!(
-            "*{}",
-            text.split('"')
-                .find(|field| field.starts_with("S-1-"))
-                .unwrap()
-        );
-        let deny = format!("{sid}:(RD,RA)");
-        let output = Command::new("icacls")
-            .arg(&protected)
-            .args(["/deny", &deny])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        let mut acl = super::windows_security::DenyAcl::apply(
+            &protected,
+            windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY
+                | windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES,
+        )
+        .unwrap();
         let result = std::panic::catch_unwind(|| {
             assert_eq!(
                 fs::read_dir(&protected).unwrap_err().kind(),
@@ -603,12 +595,7 @@ mod tests {
                 snapshot.issues()
             );
         });
-        let output = Command::new("icacls")
-            .arg(&protected)
-            .args(["/remove:d", &sid])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        acl.restore().unwrap();
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }

@@ -74,7 +74,7 @@ fn plain_output_reports_root_coverage_and_precise_reference_time() {
         )
         .unwrap();
         let text = ascii_render(&snapshot, clip(80, 24));
-        assert!(text.starts_with("seed-\\u{754c}-\\x1b\\x07\\n\n"));
+        assert!(text.starts_with("Root: seed-\\u{754c}-\\x1b\\x07\\n\n"));
         assert!(
             text.lines()
                 .any(|line| line == format!("Coverage: {label}"))
@@ -115,20 +115,21 @@ fn plain_output_distinguishes_empty_unknown_and_tiny_maps() {
         .unwrap()
     };
     let empty = ascii_render(&with_bytes("empty", Bytes::Known(0)), clip(40, 12));
-    assert!(empty.starts_with("empty\nAllocated: 0 B\nApparent: 0 B\nCoverage: complete\n"));
+    assert!(empty.starts_with("Root: empty\nAllocated: 0 B\nApparent: 0 B\nCoverage: complete\n"));
     assert!(empty.contains(
         "Map summary: no bytes to draw for the selected metric\nDescendants: 0 files, 0 directories"
     ));
     let unknown = ascii_render(&with_bytes("unknown", Bytes::Unknown), clip(40, 12));
-    assert!(
-        unknown
-            .starts_with("unknown\nAllocated: unknown\nApparent: unknown\nCoverage: unobserved\n")
-    );
+    assert!(unknown.starts_with(
+        "Root: unknown\nAllocated: unknown\nApparent: unknown\nCoverage: unobserved\n"
+    ));
     assert!(unknown.contains("Map summary: no measurements for the selected metric"));
     let partial = ascii_render(&with_bytes("partial", Bytes::Partial(0)), clip(40, 12));
     assert!(partial.contains("Map summary: no positive measured bytes in the partial total"));
     let tiny = ascii_render(&seed, clip(3, 2));
-    assert!(tiny.starts_with("seed\nAllocated: 80+ B\nApparent: 156+ B\nCoverage: partial\n"));
+    assert!(
+        tiny.starts_with("Root: seed\nAllocated: 80+ B\nApparent: 156+ B\nCoverage: partial\n")
+    );
     assert!(tiny.contains(
         "Map summary: map viewport is too small for tiles\nDescendants: 6 files, 1 directory"
     ));
@@ -629,7 +630,7 @@ fn crowded_siblings_preserve_totals_and_contiguous_targets_at_three_sizes() {
             clip(1, 1),
             ByteMetric::Allocated
         )
-        .starts_with("crowded\nAllocated: 89.9 KiB")
+        .starts_with("Root: crowded\nAllocated: 89.9 KiB")
     );
     let empty = terminal_map(&snapshot, 0, 10, metrics);
     assert!(empty.tiles.is_empty());
@@ -990,6 +991,9 @@ fn windows_map_heading_formats_verbatim_paths_and_preserves_safe_names() {
     ] {
         let snapshot = seed::snapshot(Path::new(path));
         let rendered = ascii_render(&snapshot, clip(80, 24));
-        assert_eq!(rendered.lines().next(), Some(expected));
+        assert_eq!(
+            rendered.lines().next(),
+            Some(format!("Root: {expected}").as_str())
+        );
     }
 }
