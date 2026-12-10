@@ -5,25 +5,58 @@ use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 
 use super::{ntfs, *};
 
+#[cfg(windows)]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
-    for candidate in root.ancestors() {
-        #[cfg(windows)]
-        if candidate.parent().is_none() {
-            use std::path::{Component, Prefix};
-            if let Some(Component::Prefix(prefix)) = candidate.components().next() {
-                match prefix.kind() {
-                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                        return Volume::from_drive_letter(char::from(letter));
-                    }
-                    _ => {}
-                }
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Component, Prefix},
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let input: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: input is NUL terminated and the output buffer is writable.
+    if unsafe { GetVolumePathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } == 0
+    {
+        return Err(MftError::Io(io::Error::last_os_error()));
+    }
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    let mount: PathBuf = PathBuf::from(OsString::from_wide(&buffer[..end]))
+        .components()
+        .collect();
+    if mount.parent().is_none()
+        && let Some(Component::Prefix(prefix)) = mount.components().next()
+    {
+        match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                return Volume::from_drive_letter(char::from(letter));
             }
+            _ => {}
+        }
+    }
+    // The crate reports errors for mount points it cannot represent. Do not
+    // fall through to an ancestor volume: matching record numbers are not
+    // proof that two distinct volumes contain the same filesystem object.
+    Volume::from_mount_point(mount)
+}
+
+#[cfg(not(windows))]
+fn volume_for(root: &Path) -> Result<Volume, MftError> {
+    use std::os::unix::fs::MetadataExt;
+    let root_device = std::fs::metadata(root)?.dev();
+    for candidate in root.ancestors() {
+        if std::fs::metadata(candidate)?.dev() != root_device {
+            return Err(MftError::InvalidMountPoint(
+                "could not open the scan root's own filesystem".into(),
+            ));
         }
         match Volume::from_mount_point(candidate) {
             Ok(volume) => return Ok(volume),
             Err(MftError::InvalidMountPoint(_)) => continue,
-            #[cfg(windows)]
-            Err(MftError::WinApi(_)) => continue,
             Err(error) => return Err(error),
         }
     }
