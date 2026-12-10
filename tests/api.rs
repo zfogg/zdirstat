@@ -522,6 +522,70 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
 }
 
 #[tokio::test]
+async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
+    use zdirstat::{
+        daemon::Preview, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(fixture.path()).unwrap();
+    let index = Index::open(&root.join("index.sqlite")).unwrap();
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+
+    api.preview(Preview::Snapshot {
+        generation: 1,
+        base: Revision(0),
+        root: root.clone(),
+        snapshot: snapshot.clone(),
+    });
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if matches!(
+                stream.recv().await.unwrap(),
+                StreamEvent::Preview { generation: 1, .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first preview did not arrive");
+    let first = tokio::time::Instant::now();
+    for generation in 2..=121 {
+        api.preview(Preview::Snapshot {
+            generation,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot: snapshot.clone(),
+        });
+    }
+    let generation = tokio::time::timeout(WAIT, async {
+        loop {
+            if let StreamEvent::Preview { generation, .. } = stream.recv().await.unwrap() {
+                break generation;
+            }
+        }
+    })
+    .await
+    .expect("coalesced preview did not arrive");
+    assert_eq!(generation, 121);
+    assert!(first.elapsed() >= Duration::from_millis(400));
+    server.abort();
+}
+
+#[tokio::test]
 async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
