@@ -86,6 +86,7 @@ struct Shared {
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
     readers: Arc<Semaphore>,
     selections: super::selection::Sessions,
+    selection_measurements: Arc<Semaphore>,
     type_sessions: super::type_sessions::Sessions,
     candidate_sessions: super::candidate_sessions::Sessions,
     candidate_starts: Arc<Semaphore>,
@@ -135,6 +136,7 @@ impl Api {
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
                 readers: Arc::new(Semaphore::new(16)),
                 selections: super::selection::Sessions::default(),
+                selection_measurements: Arc::new(Semaphore::new(1)),
                 type_sessions: super::type_sessions::Sessions::default(),
                 candidate_sessions: super::candidate_sessions::Sessions::default(),
                 candidate_starts: Arc::new(Semaphore::new(2)),
@@ -375,6 +377,10 @@ impl Api {
             .route("/v1/selection/finish-page", post(selection_finish_page))
             .route("/v1/selection/page", post(selection_page))
             .route("/v1/selection/inventory", post(selection_inventory))
+            .route(
+                "/v1/selection/measured-inventory",
+                post(selection_measured_inventory),
+            )
             .route(
                 "/v1/selection/summary-inventory",
                 post(selection_summary_inventory),
@@ -1196,6 +1202,59 @@ async fn selection_inventory(
         }
         Err(index::selection::InventoryError::Cancelled) => Err(Failure::BadRequest),
     }
+}
+
+async fn selection_measured_inventory(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionInventoryRequest>, JsonRejection>,
+) -> Result<Json<super::SelectionMeasuredInventory>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let refresh = Arc::clone(&api.inner.refresh);
+    let permit = api
+        .inner
+        .selection_measurements
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::Internal)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            let _permit = permit;
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            let root_path = stage.root().to_owned();
+            if !refresh.roots().contains(&root_path) {
+                return Err(Failure::RefreshScope);
+            }
+            let root = read
+                .by_path(&root_path, &root_path)?
+                .ok_or(Failure::MissingRoot)?
+                .entry;
+            let page = match stage.inventory_with(&read, request.after, request.limit, &|| {
+                stop.load(Ordering::Relaxed)
+            }) {
+                Ok(page) => page,
+                Err(index::selection::InventoryError::Index(error)) => return Err(error.into()),
+                Err(index::selection::InventoryError::Incomplete(reason)) => {
+                    return Err(Failure::SelectionIncomplete(reason));
+                }
+                Err(index::selection::InventoryError::Cancelled) => {
+                    return Err(Failure::BadRequest);
+                }
+            };
+            let measurements =
+                crate::cleanup::measure_missing_inventory(&root, &page.entries, &|| {
+                    stop.load(Ordering::Relaxed)
+                })
+                .map_err(|_| {
+                    Failure::SelectionIncomplete("source filesystem could not be verified")
+                })?;
+            Ok(super::SelectionMeasuredInventory { page, measurements })
+        })
+        .await?;
+    Ok(Json(result))
 }
 
 async fn selection_summary_inventory(
