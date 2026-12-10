@@ -100,6 +100,7 @@ struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
     paged: Option<PagedFeed>,
+    retired_paged: Option<RetiredPaged>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -232,6 +233,19 @@ struct Workspace {
     multi_union_starts: usize,
 }
 
+/// A previous feed stops off the input thread. Retain its join handle until
+/// it finishes, including at workspace shutdown, so its index requests cannot
+/// outlive resources owned by the session.
+struct RetiredPaged(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for RetiredPaged {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 type TestSummaryInstall = (
     std::sync::mpsc::SyncSender<(
@@ -254,6 +268,7 @@ type TestMultiHandoff = (
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
     processed_inputs: u64,
+    source_root_count: usize,
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
@@ -2288,6 +2303,9 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
         workspace.page_history = super::PagedHistory::default();
+        if workspace.degraded_source.is_some() {
+            workspace.saved_sources = saved_sources::SavedSources::default();
+        }
         workspace.history_changes.clear();
         workspace.maps.clear();
         workspace.page_transition = None;
@@ -3765,6 +3783,34 @@ fn poll_source_jump<R: FrameSource>(
         };
         match result {
             Ok(frame) => {
+                if workspace.degraded_source.is_some() {
+                    let root = frame.snapshot.root().path.clone();
+                    let client = workspace
+                        .client
+                        .clone()
+                        .ok_or("indexed source is unavailable")?;
+                    let feed = PagedFeed::start_with_canonical(
+                        client,
+                        frame.request.clone(),
+                        None,
+                        interval,
+                    )?;
+                    if let Some(old) = workspace.paged.replace(feed) {
+                        workspace.retired_paged =
+                            Some(RetiredPaged(Some(std::thread::spawn(move || drop(old)))));
+                    }
+                    workspace.degraded_source = Some(root);
+                    workspace.paged_view = PagedView::default();
+                    workspace.gap_barrier = None;
+                    begin_untrusted_reset(
+                        workspace,
+                        app,
+                        live,
+                        (frame.page.watermark, u64::MAX - 2),
+                        dirty,
+                    );
+                    return Ok(());
+                }
                 let frame = Arc::new(frame);
                 let mut state = super::MapState::new(&frame.snapshot);
                 if let Some(entry) = entry {
@@ -4231,6 +4277,7 @@ where
         {
             let observation = LoopObservation {
                 processed_inputs,
+                source_root_count: workspace.source_roots.len(),
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -5811,6 +5858,53 @@ where
                 {
                     dirty = true;
                 }
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Event::Key(key)) = (&mut workspace, &event)
+                && key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && workspace.source_jump.is_some()
+            {
+                cancel_source_jump(workspace);
+                workspace.page_loading = false;
+                workspace.file_message = Some("Source switch cancelled".into());
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && !workspace.page_loading
+                && workspace.gap_barrier.is_none()
+                && workspace.source_jump.is_none()
+                && let Some(action) = map.input.root_action(Context::Map, *key)
+                && workspace.source_roots.len() > 1
+                && let Some(index) = workspace
+                    .source_roots
+                    .iter()
+                    .position(|root| *root == map.snapshot.root().path)
+            {
+                if workspace.retired_paged.as_ref().is_some_and(|worker| {
+                    worker
+                        .0
+                        .as_ref()
+                        .is_some_and(|thread| !thread.is_finished())
+                }) {
+                    workspace.file_message =
+                        Some("Previous source is still stopping; try again".into());
+                } else {
+                    drop(workspace.retired_paged.take());
+                    let count = workspace.source_roots.len();
+                    let next = if action == Action::NextRoot {
+                        (index + 1) % count
+                    } else {
+                        (index + count - 1) % count
+                    };
+                    let root = workspace.source_roots[next].clone();
+                    start_fresh_source(workspace, root, None)?;
+                }
+                dirty = true;
                 continue;
             }
             if plain_map

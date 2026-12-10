@@ -732,38 +732,48 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_stays_read_only_and_tracks_new_commits() {
-        objectless_root(None, false, false).await;
+        objectless_root(None, false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_tree_focus() {
-        objectless_root(Some(KeyCode::F(2)), false, false).await;
+        objectless_root(Some(KeyCode::F(2)), false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_types_focus() {
-        objectless_root(Some(KeyCode::F(3)), false, false).await;
+        objectless_root(Some(KeyCode::F(3)), false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_replacement_cannot_restore_native_actions() {
-        objectless_root(None, true, false).await;
+        objectless_root(None, true, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_pages_without_reauthorizing_marks() {
-        objectless_root(None, false, true).await;
+        objectless_root(None, false, true, false).await;
     }
 
-    async fn objectless_root(prior_focus: Option<KeyCode>, replace_root: bool, paginate: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_switches_sources_without_reauthorizing_marks() {
+        objectless_root(None, false, false, true).await;
+    }
+
+    async fn objectless_root(
+        prior_focus: Option<KeyCode>,
+        replace_root: bool,
+        paginate: bool,
+        switch_source: bool,
+    ) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
         use crate::scan::Observation;
         use crate::snapshot::{ByteSizes, Bytes, Coverage};
-        struct Fresh(PathBuf);
+        struct Fresh(Vec<PathBuf>);
         impl Refresh for Fresh {
             fn roots(&self) -> Vec<PathBuf> {
-                vec![self.0.clone()]
+                self.0.clone()
             }
             fn request(&self, _: &Path) -> RefreshReply {
                 RefreshReply::Fresh
@@ -773,12 +783,25 @@ mod paged_host_races {
         let root = temp.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
+        let other = temp.path().join("other");
+        if switch_source {
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("other-file"), b"other").unwrap();
+        }
         let marked = root.join("marked");
         fs::write(&marked, b"old").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        db.commit(&[scan]).unwrap();
-        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let mut scans = vec![scan];
+        if switch_source {
+            scans.push(db.scan(&other, |_| ControlFlow::Continue(())).unwrap());
+        }
+        db.commit(&scans).unwrap();
+        let mut roots = vec![root.clone()];
+        if switch_source {
+            roots.push(other.clone());
+        }
+        let api = Api::new(db.clone(), Arc::new(Fresh(roots))).unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..ListenerConfig::default()
@@ -1013,7 +1036,28 @@ mod paged_host_races {
                 && state.quarantined == 1
                 && state.directory.as_ref() == Some(&root)
         });
-        if paginate {
+        if switch_source {
+            wait(&|state| state.degraded && state.source_root_count == 2 && !state.page_loading);
+            events
+                .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.directory.as_ref() == Some(&other)
+                    && !state.page_loading
+                    && state.quarantined == 1
+            });
+            events
+                .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.directory.as_ref() == Some(&root)
+                    && !state.page_loading
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
+        } else if paginate {
             let changes = (0..260)
                 .map(|number| Change::Put {
                     observation: observation(
