@@ -18,7 +18,7 @@ use std::{
 
 use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{CreateKind, MetadataKind, ModifyKind},
+    event::{CreateKind, MetadataKind, ModifyKind, RemoveKind},
 };
 
 use crate::{
@@ -30,6 +30,8 @@ use crate::{
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
+#[cfg(windows)]
+mod ntfs_journal;
 pub mod service;
 use service::RunResult;
 
@@ -365,11 +367,19 @@ impl Drop for Runtime {
 
 struct RootWatch {
     path: PathBuf,
-    current: Option<(Option<ObjectId>, RecommendedWatcher)>,
+    current: Option<(Option<ObjectId>, WatchBackend)>,
     overflow: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     reported_error: bool,
     initialized: bool,
+}
+
+enum WatchBackend {
+    Notify {
+        _watcher: RecommendedWatcher,
+    },
+    #[cfg(windows)]
+    Journal(ntfs_journal::JournalWatch),
 }
 
 impl RootWatch {
@@ -404,43 +414,56 @@ impl RootWatch {
             let overflow = Arc::clone(&self.overflow);
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
-            let watch = notify::recommended_watcher(move |event: notify::Result<Event>| {
-                match event {
-                    Ok(mut event) if !event.need_rescan() => {
-                        if matches!(
-                            event.kind,
-                            EventKind::Access(_)
-                                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
-                        ) {
-                            return;
-                        }
-                        if let Some(directory) = &state_directory
-                            && !event.paths.is_empty()
-                        {
-                            event.paths.retain(|path| !path.starts_with(directory));
-                            if event.paths.is_empty() {
-                                return;
+            #[cfg(windows)]
+            let journal = ntfs_journal::JournalWatch::open(&self.path)
+                .ok()
+                .map(WatchBackend::Journal);
+            #[cfg(not(windows))]
+            let journal: Option<WatchBackend> = None;
+            let watch = journal.map_or_else(
+                || {
+                    notify::recommended_watcher(move |event: notify::Result<Event>| {
+                        match event {
+                            Ok(mut event) if !event.need_rescan() => {
+                                if matches!(
+                                    event.kind,
+                                    EventKind::Access(_)
+                                        | EventKind::Modify(ModifyKind::Metadata(
+                                            MetadataKind::AccessTime
+                                        ))
+                                ) {
+                                    return;
+                                }
+                                if let Some(directory) = &state_directory
+                                    && !event.paths.is_empty()
+                                {
+                                    event.paths.retain(|path| !path.starts_with(directory));
+                                    if event.paths.is_empty() {
+                                        return;
+                                    }
+                                }
+                                if matches!(
+                                    sender.try_send((root_id, event)),
+                                    Err(TrySendError::Full(_))
+                                ) {
+                                    dropped.fetch_add(1, Ordering::Relaxed);
+                                    overflow.store(true, Ordering::Release);
+                                }
+                            }
+                            _ => {
+                                dropped.fetch_add(1, Ordering::Relaxed);
+                                overflow.store(true, Ordering::Release);
                             }
                         }
-                        if matches!(
-                            sender.try_send((root_id, event)),
-                            Err(TrySendError::Full(_))
-                        ) {
-                            dropped.fetch_add(1, Ordering::Relaxed);
-                            overflow.store(true, Ordering::Release);
-                        }
-                    }
-                    _ => {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                        overflow.store(true, Ordering::Release);
-                    }
-                }
-                shared.wake();
-            })
-            .and_then(|mut watcher| {
-                watcher.watch(&self.path, RecursiveMode::Recursive)?;
-                Ok(watcher)
-            });
+                        shared.wake();
+                    })
+                    .and_then(|mut watcher| {
+                        watcher.watch(&self.path, RecursiveMode::Recursive)?;
+                        Ok(WatchBackend::Notify { _watcher: watcher })
+                    })
+                },
+                Ok,
+            );
             match watch {
                 Ok(watcher) => {
                     self.current = Some((identity, watcher));
@@ -458,6 +481,42 @@ impl RootWatch {
         }
         if initialized {
             self.enqueue(shared, self.path.clone(), Instant::now());
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_journal(
+        &mut self,
+        sender: &SyncSender<(usize, Event)>,
+        root_id: usize,
+        shared: &Shared,
+        state_directory: Option<&Path>,
+    ) {
+        let Some((_, WatchBackend::Journal(journal))) = &mut self.current else {
+            return;
+        };
+        let result = journal.poll(|event| {
+            if !event.paths.iter().any(|path| path.starts_with(&self.path)) {
+                return;
+            }
+            if state_directory
+                .is_some_and(|directory| event.paths.iter().all(|path| path.starts_with(directory)))
+            {
+                return;
+            }
+            if matches!(
+                sender.try_send((root_id, event)),
+                Err(TrySendError::Full(_))
+            ) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.overflow.store(true, Ordering::Release);
+            }
+            shared.wake();
+        });
+        if result.is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.overflow.store(true, Ordering::Release);
+            shared.wake();
         }
     }
 
@@ -522,7 +581,9 @@ impl RootWatch {
             // identity before deciding whether to scan the parent.
             if matches!(
                 event.kind,
-                EventKind::Modify(_) | EventKind::Create(CreateKind::File)
+                EventKind::Modify(_)
+                    | EventKind::Create(CreateKind::File)
+                    | EventKind::Remove(RemoveKind::File | RemoveKind::Folder)
             ) {
                 self.enqueue(shared, path, now);
                 continue;
@@ -638,6 +699,10 @@ fn work(
                 }
                 sample_state(shared, now);
                 watch_at = now + WATCH_CHECK;
+            }
+            #[cfg(windows)]
+            for (id, watch) in watches.iter_mut().enumerate() {
+                watch.poll_journal(&sender, id, shared, settings.state_directory.as_deref());
             }
             apply_events(index, &events, &watches, shared);
             for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed]
@@ -957,7 +1022,7 @@ fn refresh(
         Err(error) => return Err(error.into()),
     };
     if current == previous_object
-        && let Some(update) = refresh_existing_file(&read, status, pacer, shared)?
+        && let Some(update) = refresh_file_change(&read, status, pacer, shared)?
     {
         return Ok(update);
     }
@@ -1027,7 +1092,7 @@ fn refresh(
     update
 }
 
-fn refresh_existing_file(
+fn refresh_file_change(
     read: &Read,
     status: &mut Progress,
     pacer: &Pacer,
@@ -1036,17 +1101,28 @@ fn refresh_existing_file(
     if status.path == status.root {
         return Ok(None);
     }
-    let Some(entry) = read.by_path(&status.root, &status.path)? else {
-        return Ok(None);
+    let previous = read.by_path(&status.root, &status.path)?;
+    let anchor = match &previous {
+        Some(entry) if !entry.entry.stale && entry.entry.object.is_some() => entry.entry.id,
+        None => {
+            let Some(parent) = status.path.parent() else {
+                return Ok(None);
+            };
+            let Some(parent) = read.by_path(&status.root, parent)? else {
+                return Ok(None);
+            };
+            if parent.entry.kind != EntryKind::Directory || parent.entry.stale {
+                return Ok(None);
+            }
+            parent.entry.id
+        }
+        _ => return Ok(None),
     };
-    if entry.entry.kind != EntryKind::File || entry.entry.stale || entry.entry.object.is_none() {
-        return Ok(None);
-    }
-    let ancestry = read.ancestry(&status.root, entry.entry.id)?;
+    let ancestry = read.ancestry(&status.root, anchor)?;
     let stable_ancestors = || {
         ancestry
             .iter()
-            .skip(1)
+            .skip(usize::from(previous.is_some()))
             .rev()
             .all(|ancestor| !ancestor.entry.stale && check_directory(&ancestor.entry).is_ok())
     };
@@ -1056,12 +1132,28 @@ fn refresh_existing_file(
     if pacer.wait(shared).is_break() || shared.stopping() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "index refresh cancelled").into());
     }
-    let Ok((observation, issues)) = observe_file(&status.path) else {
-        return Ok(None);
+    let (observation, issues) = match observe_file(&status.path) {
+        Ok(result) => result,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && previous.is_some()
+                && stable_ancestors() =>
+        {
+            status.observed = 1;
+            return Ok(Some(Update::changes(
+                status.root.clone(),
+                read.root_revision(&status.root)?,
+                vec![Change::Remove {
+                    path: status.path.clone(),
+                    at: SystemTime::now(),
+                }],
+            )));
+        }
+        Err(_) => return Ok(None),
     };
     if !issues.is_empty()
         || observation.kind != EntryKind::File
-        || observation.object != entry.entry.object
+        || observation.object.is_none()
         || !stable_ancestors()
     {
         return Ok(None);

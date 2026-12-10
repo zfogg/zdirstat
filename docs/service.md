@@ -146,11 +146,15 @@ policy. The script leaves sudo settings to the user.
 
 ## Resource and freshness behavior
 
-A coordinator collects native watcher hints into bounded queues and
+A coordinator collects watcher hints into bounded queues and
 coalesces them for 200 ms. A changed branch on one root can refresh while
 a full reconciliation is in progress on another. Events on the same root
-wait for its active traversal to finish. An existing file with the same filesystem object can refresh
-without scanning its siblings. Move notifications reconcile both affected
+wait for its active traversal to finish. File additions, changes and deletions
+can refresh without scanning siblings when their indexed ancestry is stable.
+On Windows, a readable NTFS volume with an active USN journal uses the journal;
+other volumes and unelevated processes use the native watcher. A journal gap,
+unresolvable event, or queue overflow schedules reconciliation.
+Move notifications reconcile both affected
 branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
 reconciliation. A full pass after startup catches offline changes. A
