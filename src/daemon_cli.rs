@@ -351,7 +351,8 @@ async fn serve(
         format!("{label}: {error}. If the other scope owns this port, change [api].port in {config_path:?}")
     })?;
     let commit_api = api.clone();
-    let runtime = Runtime::start(
+    let preview_api = api.clone();
+    let runtime = Runtime::start_with_preview(
         index,
         settings,
         refresh,
@@ -374,6 +375,7 @@ async fn serve(
                 message: progress.error,
             });
         },
+        move |preview| preview_api.preview(preview),
     )?;
     let endpoint = config.api.endpoint();
     control.mark_ready(endpoint.clone())?;

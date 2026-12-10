@@ -79,6 +79,61 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
 }
 
 #[test]
+fn preview_is_uncommitted_and_reset_is_generation_fenced() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    let mut state = LiveView::default();
+    let (updates, view) = watch::channel(LiveView::default());
+    let mut replica = Replica::default();
+    replica.preview(&mut state, &root, &root, 7, Revision(0), Some(data.clone()));
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_some());
+    assert_eq!(view.borrow().revision, None);
+    replica.preview(&mut state, &root, &root, 6, Revision(0), None);
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_some());
+    replica.preview(&mut state, &root, &root, 7, Revision(0), None);
+    replica.publish(&mut state, &updates);
+    assert!(view.borrow().snapshot.is_none());
+    replica.dirty = true;
+    replica.preview(&mut state, &root, &root, 8, Revision(0), Some(data.clone()));
+    assert!(state.preview.is_none());
+    replica.dirty = false;
+    replica.revision = Revision(1);
+    replica.snapshot = Some(Arc::new(data.clone().into_snapshot().unwrap()));
+    replica.preview(&mut state, &root, &root, 9, Revision(0), Some(data.clone()));
+    assert!(
+        state.preview.is_none(),
+        "a stale preview replaced a newer revision"
+    );
+    replica.preview(&mut state, &root, &root, 10, Revision(1), Some(data));
+    replica.publish(&mut state, &updates);
+    assert_eq!(view.borrow().revision, None);
+    replica.preview(&mut state, &root, &root, 10, Revision(1), None);
+    replica.publish(&mut state, &updates);
+    assert_eq!(view.borrow().revision, Some(Revision(1)));
+}
+
+#[test]
+fn provisional_snapshot_changes_the_rendered_map() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let (_temp, root, _index, committed) = indexed_tree();
+    let mut app = MapApp::shared(Arc::new(committed), Options::default(), renderer());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let before = terminal.backend().buffer().clone();
+    fs::write(root.join("new-large-file"), vec![0; 128 * 1024]).unwrap();
+    let provisional = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    app.replace_snapshot(Arc::new(provisional));
+    terminal
+        .draw(|frame| app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    assert_ne!(&before, terminal.backend().buffer());
+}
+
+#[test]
 fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     let root = PathBuf::from("root");
     let delta = crate::index::RootDelta {

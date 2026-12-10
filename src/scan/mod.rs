@@ -6,6 +6,7 @@ pub mod ntfs;
 mod ntfs_alloc;
 mod ntfs_provider;
 mod parallel;
+pub mod preview;
 pub mod progressive;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
@@ -58,7 +59,7 @@ pub struct Observation {
     pub created_at: Option<SystemTime>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
     /// A provider successfully completed its scan.
