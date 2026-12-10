@@ -157,7 +157,7 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     assert_ne!(app.state().root(), second.root().id);
     assert!(screen(&mut app)[0].starts_with(&format!(
         "Root {}",
-        display_path(&other.join("folder"), app.options.glyphs)
+        tui_path(&other.join("folder"), app.options.glyphs)
     )));
     app.switch_root(source.clone(), Some(first_history))
         .unwrap();
