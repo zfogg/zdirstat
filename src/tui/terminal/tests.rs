@@ -1039,15 +1039,20 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_browse_uses_fresh_read_only_pages() {
-        objectless_browse(false).await;
+        objectless_browse(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_browse_discards_replaced_child_response() {
-        objectless_browse(true).await;
+        objectless_browse(true, false).await;
     }
 
-    async fn objectless_browse(replace_during_fetch: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_cancel_and_replacement_never_rebinds() {
+        objectless_browse(true, true).await;
+    }
+
+    async fn objectless_browse(replace_during_fetch: bool, cancel_first: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
         use crate::scan::Observation;
@@ -1307,6 +1312,19 @@ mod paged_host_races {
             Revision(3)
         );
         if replace_during_fetch {
+            let cancel_release = if cancel_first {
+                let (entered, seen) = std::sync::mpsc::channel();
+                let (release, released) = tokio::sync::oneshot::channel();
+                fetch_gate.pause_root_fetch_for_test(entered, released);
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                assert_eq!(
+                    seen.recv_timeout(Duration::from_secs(15)).unwrap(),
+                    Revision(3)
+                );
+                Some(release)
+            } else {
+                None
+            };
             fs::rename(&branch, root.join("old-branch")).unwrap();
             fs::create_dir(&branch).unwrap();
             fs::write(&child, b"replacement").unwrap();
@@ -1334,6 +1352,9 @@ mod paged_host_races {
             api.publish(&[commit]).unwrap();
             wait(&|state| state.observed == Some(Revision(4)) && state.page_loading);
             let _ = release.send(());
+            if let Some(cancel_release) = cancel_release {
+                let _ = cancel_release.send(());
+            }
             wait(&|state| {
                 assert_ne!(
                     state.directory.as_ref(),
