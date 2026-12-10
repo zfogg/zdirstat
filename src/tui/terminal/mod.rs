@@ -715,6 +715,13 @@ enum PageTransition {
         revision: Revision,
         promote: bool,
     },
+    Recover {
+        target: crate::snapshot::Entry,
+        chain: Vec<crate::snapshot::Entry>,
+        revision: Revision,
+        from_root: crate::snapshot::EntryId,
+        from_browse: crate::snapshot::EntryId,
+    },
     Restore {
         direction: super::HistoryDirection,
         target: super::HistoryTarget,
@@ -2538,7 +2545,18 @@ fn accept_paged_view<R: FrameSource>(
         workspace.paged_view = next;
         return Ok(true);
     }
-    if !next.identity_changes.is_empty()
+    let recovery_pending = matches!(
+        workspace.page_transition,
+        Some(PageTransition::Recover { .. })
+    );
+    let recover_root = !recovery_pending
+        && !next.identity_changes.is_empty()
+        && app.as_ref().is_some_and(|map| {
+            paged_recovery::affected(&map.snapshot, map.state.root(), &next.identity_changes)
+        });
+    if !recover_root
+        && !recovery_pending
+        && !next.identity_changes.is_empty()
         && let Some(map) = app.as_mut()
         && let Some(tree) = &mut map.remote_tree
         && !tree.invalidate_identities(&next.identity_changes)
@@ -2637,9 +2655,109 @@ fn accept_paged_view<R: FrameSource>(
             map.state.clear_selection();
             *dirty = true;
         }
-        if let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision) {
+    }
+    if recover_root && let Some(revision) = next.transition_revision {
+        let target = app.as_ref().and_then(|map| {
+            let chain = paged_recovery::ancestry(&map.snapshot, map.state.root())?;
+            let (_, entries) = next
+                .interest_evidence
+                .as_ref()
+                .filter(|(at, _)| *at == revision)?;
+            let target = paged_recovery::nearest_survivor(
+                &chain,
+                entries,
+                &next.identity_changes,
+                &workspace.invalidated_page_ids,
+            )?;
+            Some((target, chain, map.state.root(), map.state.browse_root()))
+        });
+        if let Some((target, chain, from_root, from_browse)) = target
+            && let Some(feed) = &workspace.paged
+        {
+            // Quarantine any marked path at or under an invalidated ancestor
+            // before acknowledging and requesting a new page.
+            let invalid_paths: Vec<_> = app
+                .as_ref()
+                .into_iter()
+                .flat_map(|map| {
+                    next.identity_changes.iter().filter_map(|change| {
+                        (change.disappeared || change.replaced || change.moved || change.unresolved)
+                            .then(|| {
+                                map.snapshot
+                                    .entry(change.id)
+                                    .map(|entry| entry.path.clone())
+                            })
+                            .flatten()
+                    })
+                })
+                .collect();
+            let invalid_marks: Vec<_> = workspace
+                .mark_evidence
+                .iter()
+                .filter(|(path, (_, entry))| {
+                    workspace.invalidated_page_ids.contains(&entry.id)
+                        || invalid_paths
+                            .iter()
+                            .any(|invalid| path.starts_with(invalid))
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in invalid_marks {
+                workspace.mark_evidence.remove(&path);
+                workspace.quarantined_marks.insert(path);
+            }
+            workspace.summary_job = None;
+            if let Some(map) = app.as_mut() {
+                map.invalidate_types_history();
+            }
+            if let Some(modal) = &mut workspace.indexed_review {
+                modal.host.invalidate_scope(&mut modal.input);
+            }
+            workspace.page_seek = None;
+            workspace.refresh_probe = None;
+            workspace.refresh_page = None;
+            workspace.refresh_blocked = None;
+            let request = crate::api::DirectoryRequest {
+                root: chain.last().expect("ancestry has root").path.clone(),
+                directory: Some(target.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            feed.acknowledge_identities(revision, next.transition_epoch);
+            feed.navigate(request.clone());
+            workspace.pending_page = Some(request);
+            workspace.page_transition = Some(PageTransition::Recover {
+                target,
+                chain,
+                revision,
+                from_root,
+                from_browse,
+            });
+            workspace.page_loading = true;
+            workspace.file_message = Some("Recovering to a surviving directory...".into());
+            workspace.paged_view = next;
+            *dirty = true;
+            return Ok(true);
+        }
+        begin_untrusted_reset(
+            workspace,
+            app,
+            live_state,
+            (revision, next.transition_epoch),
+            dirty,
+        );
+        if let Some(feed) = &workspace.paged {
             feed.acknowledge_identities(revision, next.transition_epoch);
         }
+        workspace.paged_view = next;
+        return Ok(true);
+    }
+    if !next.identity_changes.is_empty()
+        && let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision)
+    {
+        feed.acknowledge_identities(revision, next.transition_epoch);
     }
     let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
         (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -2804,6 +2922,44 @@ fn accept_paged_view<R: FrameSource>(
                         revision,
                         frame.page.watermark,
                     ),
+                    PageTransition::Recover {
+                        ref target,
+                        ref chain,
+                        revision,
+                        from_root,
+                        from_browse,
+                    } => {
+                        let evidence = next
+                            .interest_evidence
+                            .as_ref()
+                            .filter(|(at, _)| *at == frame.page.watermark);
+                        let proven = frame.page.watermark >= revision
+                            && next.observed == Some(frame.page.watermark)
+                            && evidence
+                                .and_then(|(_, entries)| {
+                                    paged_recovery::nearest_survivor(
+                                        chain,
+                                        entries,
+                                        &next.identity_changes,
+                                        &workspace.invalidated_page_ids,
+                                    )
+                                })
+                                .is_some_and(|entry| entry.id == target.id)
+                            && map.state.root() == from_root
+                            && map.state.browse_root() == from_browse;
+                        if proven
+                            && map.state.recover_ancestor(
+                                &current,
+                                &snapshot,
+                                target,
+                                &workspace.invalidated_page_ids,
+                            )
+                        {
+                            Ok(())
+                        } else {
+                            Err(super::HistoryError::InvalidFallback)
+                        }
+                    }
                     PageTransition::Restore { direction, target } => {
                         workspace.page_history.restore(
                             &mut map.state,
@@ -2941,6 +3097,19 @@ fn accept_paged_view<R: FrameSource>(
                     })?,
                 });
                 workspace.file_message = Some("Locating saved selection…".into());
+            }
+            Err(error) if matches!(&transition, Some(PageTransition::Recover { .. })) => {
+                let revision = next.observed.unwrap_or(frame.page.watermark);
+                begin_untrusted_reset(
+                    workspace,
+                    app,
+                    live_state,
+                    (revision, next.transition_epoch),
+                    dirty,
+                );
+                workspace.file_message = Some(format!(
+                    "Ancestor identity changed; reloading root ({error:?})"
+                ));
             }
             Err(error) => {
                 workspace.file_message =

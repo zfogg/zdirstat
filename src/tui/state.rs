@@ -813,6 +813,87 @@ impl MapState {
         self.views.entry(self.root).or_default();
     }
 
+    /// Move to a previously displayed ancestor after its identity was proven by
+    /// ordered index replay. Never remap an evicted or invalidated identity by path.
+    pub(super) fn recover_ancestor(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        target: &Entry,
+        invalidated: &std::collections::HashSet<EntryId>,
+    ) -> bool {
+        let same = |old: &Entry, new: &Entry| {
+            old.id == new.id
+                && old.path == new.path
+                && old.kind == new.kind
+                && old.object.is_some()
+                && old.object == new.object
+                && old
+                    .created_at
+                    .zip(new.created_at)
+                    .is_none_or(|(a, b)| a == b)
+                && !old.stale
+                && !new.stale
+                && !invalidated.contains(&old.id)
+        };
+        if target.kind != EntryKind::Directory
+            || !std::iter::successors(Some(self.root), |id| before.entry(*id)?.parent)
+                .any(|id| id == target.id)
+            || !before
+                .entry(target.id)
+                .is_some_and(|entry| same(target, entry))
+            || !after
+                .entry(target.id)
+                .is_some_and(|entry| same(target, entry))
+            || !same(before.root(), after.root())
+        {
+            return false;
+        }
+        let viewport = self.viewport();
+        let old_selected = self.selection();
+        self.promotions.retain(|promotion| {
+            before
+                .entry(promotion.root)
+                .zip(after.entry(promotion.root))
+                .is_some_and(|(old, new)| same(old, new) && target.path.starts_with(&new.path))
+                && before
+                    .entry(promotion.previous_view)
+                    .zip(after.entry(promotion.previous_view))
+                    .is_some_and(|(old, new)| same(old, new))
+        });
+        self.views.retain(|id, _| {
+            before
+                .entry(*id)
+                .zip(after.entry(*id))
+                .is_some_and(|(old, new)| same(old, new))
+        });
+        self.scan_root = after.root().id;
+        self.root = target.id;
+        self.group = None;
+        self.group_view = DirectoryView::default();
+        self.previous.clear();
+        self.next.clear();
+        let selected = match old_selected {
+            Some(TileId::Entry(id)) => before
+                .entry(id)
+                .zip(after.entry(id))
+                .filter(|(old, new)| same(old, new) && new.parent == Some(target.id))
+                .map(|(_, entry)| entry.id),
+            _ => None,
+        }
+        .or_else(|| {
+            after
+                .children(target.id)
+                .filter(|entry| !invalidated.contains(&entry.id))
+                .min_by_key(|entry| &entry.path)
+                .map(|entry| entry.id)
+        });
+        let view = self.views.entry(target.id).or_default();
+        view.viewport = viewport;
+        view.selected = selected.map(TileId::Entry);
+        true
+    }
+
     pub(super) fn clear_selection(&mut self) {
         self.current().selected = None;
     }

@@ -22,6 +22,31 @@ pub(super) fn ancestry(snapshot: &Snapshot, directory: EntryId) -> Option<Vec<En
     (result.last()?.id == snapshot.root().id).then_some(result)
 }
 
+pub(super) fn affected(
+    snapshot: &Snapshot,
+    directory: EntryId,
+    changes: &[IdentityChange],
+) -> bool {
+    let mut current = Some(directory);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) || seen.len() > MAX_TRACKED {
+            return true;
+        }
+        if changes.iter().any(|change| {
+            change.id == id
+                && (change.disappeared || change.replaced || change.moved || change.unresolved)
+        }) {
+            return true;
+        }
+        let Some(entry) = snapshot.entry(id) else {
+            return true;
+        };
+        current = entry.parent;
+    }
+    false
+}
+
 /// Pick the closest ancestor only when its whole chain has ordered postimages
 /// and none of those identities was invalidated since the displayed revision.
 pub(super) fn nearest_survivor(
