@@ -548,7 +548,7 @@ fn start_selection_proof<R: FrameSource>(
         workspace.selection_jobs_running.clone(),
         #[cfg(test)]
         if workspace.type_marks.len() == 3 {
-            workspace.summary_result_probe.take()
+            workspace.summary_result_probe.clone()
         } else {
             None
         },

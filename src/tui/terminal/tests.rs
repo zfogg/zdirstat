@@ -2423,6 +2423,7 @@ mod paged_host_races {
         let (result_release, result_continue) = mpsc::sync_channel(1);
         let result_continue = Arc::new(std::sync::Mutex::new(result_continue));
         let result_rejected = Arc::new(AtomicBool::new(false));
+        let result_probe_used = Arc::new(AtomicBool::new(false));
         let ui_result_rejected = Arc::clone(&result_rejected);
         let ui_pause_requested = Arc::new(AtomicBool::new(false));
         let execution_continue = Arc::new(std::sync::Mutex::new(execution_continue));
@@ -2466,6 +2467,9 @@ mod paged_host_races {
                 selection_jobs_running: ui_running,
                 summary_result_probe: (injection == 12).then(|| {
                     Arc::new(move || {
+                        if result_probe_used.swap(true, Ordering::AcqRel) {
+                            return;
+                        }
                         result_entered.send(()).unwrap();
                         result_continue
                             .lock()
