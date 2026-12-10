@@ -71,6 +71,7 @@ pub enum Action {
     PreviousMatch,
     ClearQuery,
     ToggleMark,
+    ClearUnresolvedTypeMarks,
     ReviewCleanup,
     EditSelectedFile,
     OpenNative,
@@ -288,6 +289,7 @@ const TREE: &[Binding] = &[
 const TYPE_ACTIONS: &[Binding] = &[
     ACTIVATE,
     binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+    binding!(ClearUnresolvedTypeMarks, "Clear unresolved type marks", "U" => [key(Char('U'))]),
 ];
 const CLEANUP_PREVIEW: &[Binding] = &[
     SORT,
@@ -745,6 +747,7 @@ impl Input {
                         | PermanentlyDeleteSelection
                         | ToggleConfirmation
                         | ToggleMark
+                        | ClearUnresolvedTypeMarks
                         | ToggleTree
                         | ToggleTypes
                         | ManageUnavailableMarks
@@ -818,6 +821,34 @@ mod file_action_tests {
                     Some(ToggleMark)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn clear_unresolved_type_marks_is_scoped_and_ignores_repeat() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            let upper = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT);
+            assert_eq!(
+                input.resolve(upper, Context::Types),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert!(input.shortcuts(Context::Types).any(|row| {
+                row.action == ClearUnresolvedTypeMarks
+                    && row.key == "U"
+                    && row.label == "Clear unresolved type marks"
+            }));
+            let mut repeat = upper;
+            repeat.kind = KeyEventKind::Repeat;
+            assert_eq!(input.resolve(repeat, Context::Types), None);
+            assert_ne!(
+                input.resolve(upper, Context::Tree),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert_ne!(
+                input.resolve(upper, Context::Map),
+                Some(ClearUnresolvedTypeMarks)
+            );
         }
     }
 
