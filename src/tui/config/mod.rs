@@ -20,6 +20,7 @@ use crate::{
 
 pub(super) struct ConfigView {
     config: Config,
+    intercept_file_delete: bool,
     draft: Option<Draft>,
     entries: Vec<Entry>,
     screen: Screen,
@@ -74,6 +75,7 @@ impl ConfigView {
     pub(super) fn new(config: Config, initial: Scope, vim: bool, palette: TerminalPalette) -> Self {
         let mut view = Self {
             config,
+            intercept_file_delete: false,
             draft: None,
             entries: Vec::new(),
             screen: Screen::Browse,
@@ -105,6 +107,18 @@ impl ConfigView {
         draw::render(self, frame);
     }
 
+    pub(super) fn intercept_file_delete(&mut self) {
+        self.intercept_file_delete = true;
+    }
+
+    pub(super) fn delete_target(&self) -> Option<&std::path::Path> {
+        self.draft.as_ref().map(Draft::path)
+    }
+
+    pub(super) fn begin_file_delete(&mut self) {
+        self.screen = self.browse(Action::DeleteFile);
+    }
+
     pub(super) fn event(&mut self, event: Event) -> Outcome {
         self.event_with_clipboard(event, read_clipboard)
     }
@@ -123,6 +137,13 @@ impl ConfigView {
                 let Some(action) = self.input.resolve(key, context) else {
                     return Outcome::Wait;
                 };
+                if self.intercept_file_delete
+                    && matches!(self.screen, Screen::Browse)
+                    && action == Action::DeleteFile
+                {
+                    self.input.clear();
+                    return Outcome::ConfigDeleteFile;
+                }
                 if action == Action::PasteClipboard {
                     match read_clipboard() {
                         Ok(text) => return self.paste(&text),

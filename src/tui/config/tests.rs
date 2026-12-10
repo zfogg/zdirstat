@@ -326,3 +326,17 @@ fn readonly_save_can_review_and_save_to_an_arbitrary_path() {
     assert_eq!(fs::read_to_string(&app.user).unwrap(), "original = 1\n");
     fs::set_permissions(app.user, permissions).unwrap();
 }
+#[test]
+fn file_deletion_can_be_intercepted_before_staging() {
+    let mut app = Fixture::new(false);
+    fs::write(&app.user, "vimBindings = false\n").unwrap();
+    app.view.load(app.view.config.open(Scope::User).unwrap());
+    app.view.intercept_file_delete();
+    let event = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert_eq!(app.view.event(event), Outcome::ConfigDeleteFile);
+    assert!(app.user.exists());
+    assert!(!app.view.draft.as_ref().unwrap().dirty());
+    app.view.begin_file_delete();
+    assert!(app.view.draft.as_ref().unwrap().dirty());
+    assert!(app.user.exists());
+}

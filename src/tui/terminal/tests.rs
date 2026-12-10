@@ -1981,7 +1981,7 @@ mod paged_host_races {
         let mut map = app(snapshot(true));
         assert!(map.remote_tree.is_none());
         workspace
-            .open_review(Some(&mut map), false, Some(CleanupMode::Trash))
+            .open_review_inner(Some(&mut map), false, Some(CleanupMode::Trash))
             .unwrap();
         assert!(workspace.review.is_none());
         assert_eq!(
@@ -3972,7 +3972,7 @@ mod paged_host_races {
         assert_eq!(map.as_ref().unwrap().snapshot.root().path, a);
         assert!(workspace.quarantined_marks.contains(&old_path));
         workspace
-            .open_review(map.as_mut(), false, Some(CleanupMode::Permanent))
+            .open_review_inner(map.as_mut(), false, Some(CleanupMode::Permanent))
             .unwrap();
         assert!(workspace.indexed_capture.is_none());
         assert!(
@@ -4035,7 +4035,7 @@ mod paged_host_races {
         );
         assert!(workspace.quarantined_marks.contains(&old_path));
         workspace
-            .open_review(map.as_mut(), false, Some(CleanupMode::Permanent))
+            .open_review_inner(map.as_mut(), false, Some(CleanupMode::Permanent))
             .unwrap();
         assert!(workspace.indexed_capture.is_none());
         assert!(
@@ -5374,7 +5374,7 @@ mod paged_host_races {
         toggle_path(&mut workspace.selection, &source, id, vec![]);
         let before = workspace.selection.filesystem()[0].path().to_path_buf();
         workspace
-            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .open_review_inner(Some(&mut map), false, Some(CleanupMode::Permanent))
             .unwrap();
         let capture = workspace.indexed_capture.as_mut().expect("capture starts");
         assert_eq!(capture.mode, Some(CleanupMode::Permanent));
@@ -5417,7 +5417,7 @@ mod paged_host_races {
         workspace.selection.flag_filesystem(mark);
         workspace.quarantined_marks.insert(path.clone());
         workspace
-            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .open_review_inner(Some(&mut map), false, Some(CleanupMode::Permanent))
             .unwrap();
         assert!(workspace.indexed_capture.is_none());
         assert!(workspace.review.is_none());
@@ -5479,7 +5479,7 @@ mod paged_host_races {
             &["pinned reason"]
         );
         workspace
-            .open_review(Some(&mut map), false, Some(CleanupMode::Permanent))
+            .open_review_inner(Some(&mut map), false, Some(CleanupMode::Permanent))
             .unwrap();
         assert!(workspace.indexed_capture.is_none());
         assert!(
@@ -6380,7 +6380,7 @@ async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() 
             Outcome::Review
         );
         workspace
-            .open_review(Some(&mut app), vim, Some(CleanupMode::Trash))
+            .open_review_inner(Some(&mut app), vim, Some(CleanupMode::Trash))
             .unwrap();
         wait(&mut workspace).await;
         let mut backend = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
@@ -6403,7 +6403,7 @@ async fn focused_tree_cleanup_defaults_no_and_applies_only_the_marked_targets() 
             Outcome::ReviewPermanent
         );
         workspace
-            .open_review(Some(&mut app), vim, Some(CleanupMode::Permanent))
+            .open_review_inner(Some(&mut app), vim, Some(CleanupMode::Permanent))
             .unwrap();
         wait(&mut workspace).await;
         let review = workspace.review.as_mut().unwrap();
@@ -6466,7 +6466,7 @@ async fn indexed_review_keeps_the_displayed_revision_when_the_map_advances() {
     assert_eq!(pending.status(app.revision), "Refreshing · revision 21");
     let mut workspace = Workspace::default();
     workspace
-        .open_review(Some(&mut app), false, Some(CleanupMode::Permanent))
+        .open_review_inner(Some(&mut app), false, Some(CleanupMode::Permanent))
         .unwrap();
     wait(&mut workspace).await;
     fs::write(&path, b"next revision").unwrap();
@@ -6556,7 +6556,7 @@ async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
                 action
             );
             workspace
-                .open_review(Some(&mut app), false, Some(mode))
+                .open_review_inner(Some(&mut app), false, Some(mode))
                 .unwrap();
             wait(&mut workspace).await;
             let review = workspace.review.as_mut().unwrap();
@@ -6578,7 +6578,9 @@ async fn file_shortcuts_keep_docker_marks_in_the_combined_review() {
         }
     }
 
-    workspace.open_review(Some(&mut app), false, None).unwrap();
+    workspace
+        .open_review_inner(Some(&mut app), false, None)
+        .unwrap();
     wait(&mut workspace).await;
     let review = workspace.review.as_mut().unwrap();
     let [file_row, docker_row] = review.plan().rows() else {
@@ -6632,7 +6634,9 @@ async fn indexed_docker_only_review_keeps_provider_marks_read_only() {
             .selection
             .flag_docker(DockerObject::dangling_test_image(id));
     }
-    workspace.open_review(Some(&mut map), false, None).unwrap();
+    workspace
+        .open_review_inner(Some(&mut map), false, None)
+        .unwrap();
     assert!(workspace.indexed_capture.is_none());
     assert!(workspace.indexed_review.is_none());
     wait(&mut workspace).await;
@@ -6666,4 +6670,19 @@ async fn indexed_docker_only_review_keeps_provider_marks_read_only() {
         .unwrap();
     assert!(!review.executing());
     assert_eq!(workspace.selection.docker().len(), 2);
+}
+
+#[test]
+fn read_only_intercepts_all_review_entry_points() {
+    let mut workspace = Workspace::default();
+    for mode in [None, Some(CleanupMode::Trash), Some(CleanupMode::Permanent)] {
+        workspace
+            .open_review::<TerminalMapSource>(None, false, mode, true)
+            .unwrap();
+        let popup = workspace.popup.take().expect("read-only popup");
+        assert!(!popup.warning);
+        assert!(popup.message.contains("--read-only"));
+        assert!(workspace.review.is_none());
+        assert!(workspace.indexed_review.is_none());
+    }
 }

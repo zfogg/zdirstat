@@ -76,6 +76,8 @@ fn confirms_exact_union_and_reclaims_only_all_selected_hard_links() {
         .unwrap()
         .observed_bytes
         .allocated;
+    assert_eq!(plan.rows()[1].allocated, allocated);
+    assert!(plan.rows()[1].unselected_links);
     let Bytes::Known(allocated) = allocated else {
         panic!("fixture file allocation is unavailable")
     };

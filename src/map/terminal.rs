@@ -257,11 +257,7 @@ fn shorten(label: &str, columns: usize) -> String {
 }
 
 fn bytes_label(bytes: Bytes) -> String {
-    match bytes {
-        Bytes::Known(value) => format!("{value} B"),
-        Bytes::Partial(value) => format!("{value}+ B"),
-        Bytes::Unknown => "unknown".into(),
-    }
+    crate::util::format::format_compact_byte_measure(bytes, crate::util::format::ByteUnits::Iec)
 }
 
 fn metric_name(metric: ByteMetric) -> &'static str {
@@ -403,10 +399,13 @@ impl TerminalText {
                     escape_label(name, self.glyphs)
                 }),
                 TileId::Group(_) if readable_sizes => format!("Other ({})", tile.members.len()),
-                TileId::Group(_) => "Other items".to_owned(),
+                TileId::Group(_) => format!("Other items ({})", tile.members.len()),
             };
             let size = if readable_sizes {
-                crate::display::bytes(tile.weight)
+                crate::util::format::format_byte_measure(
+                    tile.weight,
+                    crate::util::format::ByteUnits::Iec,
+                )
             } else {
                 bytes_label(tile.weight)
             };
@@ -475,8 +474,8 @@ impl TerminalText {
             let heading = style(StyleRole::Focus);
             writeln!(
                 output,
-                "{heading}{}{heading:#}",
-                escape_label(snapshot.display_path(root).as_os_str(), self.glyphs)
+                "{heading}Root: {}{heading:#}",
+                crate::util::format::display_path(snapshot.display_path(root), self.glyphs)
             )
             .unwrap();
             let sizes = root.subtree_bytes;
