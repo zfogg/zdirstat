@@ -140,6 +140,7 @@ struct Workspace {
     indexed_capture: Option<IndexedCapture>,
     multi_capture: Option<MultiCapture>,
     proof_admission: source_proofs::ProofAdmission,
+    type_proof_admission: source_proofs::ProofAdmission,
     indexed_review: Option<IndexedModal>,
     selection_generation: u64,
     selection_job: Option<SelectionJob>,
@@ -221,7 +222,9 @@ struct IndexedCapture {
 }
 
 struct MultiCapture {
-    worker: source_proofs::ProofWorker,
+    worker: Option<source_proofs::ProofWorker>,
+    type_proof: Option<type_replay::TypeProofWorker>,
+    retained_type_scopes: Option<Vec<crate::cleanup::IndexedScopeMarks>>,
     fence: source_proofs::ProofFence,
     scope: crate::file_type::IndexedCaptureScope,
     docker: Vec<crate::docker::DockerObject>,
@@ -294,6 +297,7 @@ struct IndexedModal {
     host: super::cleanup_review::IndexedReviewHost,
     scope: crate::file_type::IndexedCaptureScope,
     multi_fence: Option<source_proofs::ProofFence>,
+    type_proof: Option<type_replay::TypeProofWorker>,
     input: Input,
     help: ShortcutHelp,
 }
@@ -340,11 +344,15 @@ fn invalidate_unready_multi_modal<R: FrameSource>(
                 .as_ref()
                 .map(super::types::TypePanel::mark_generation)
                 == fence.types_generation
-                && map.type_recovery.unresolved_count() == 0
-                && !map
-                    .types
+                && if let Some(proof) = workspace
+                    .indexed_review
                     .as_ref()
-                    .is_some_and(super::types::TypePanel::has_noncurrent_mark)
+                    .and_then(|modal| modal.type_proof.as_ref())
+                {
+                    proof.valid() && type_ledger_matches(workspace, map)
+                } else {
+                    !has_prior_type_marks(map)
+                }
         })
         && map.is_some_and(|map| {
             map.revision == Some(fence.revision)
@@ -370,6 +378,27 @@ fn invalidate_unready_multi_modal<R: FrameSource>(
     }
     let modal = workspace.indexed_review.as_mut().expect("multi modal");
     modal.host.invalidate_scope(&mut modal.input)
+}
+
+/// Compare the entire current and suspended selection with the mark-time
+/// ledger. Duplicates and unknown evidence remain non-actionable.
+fn type_ledger_matches<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R>) -> bool {
+    !workspace.type_marks.has_unresolved()
+        && workspace.type_marks.matches_live(
+            map.type_recovery.marked_scopes().chain(
+                map.types
+                    .iter()
+                    .flat_map(super::types::TypePanel::marked_scopes),
+            ),
+        )
+}
+
+fn has_prior_type_marks<R: FrameSource>(map: &MapApp<'_, R>) -> bool {
+    map.type_recovery.unresolved_count() > 0
+        || map
+            .types
+            .as_ref()
+            .is_some_and(super::types::TypePanel::has_noncurrent_mark)
 }
 
 fn indexed_capture_targets(
@@ -441,11 +470,11 @@ fn multi_handoff_ready<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R
             .as_ref()
             .map(super::types::TypePanel::mark_generation)
             == fence.types_generation
-        && map.type_recovery.unresolved_count() == 0
-        && !map
-            .types
-            .as_ref()
-            .is_some_and(super::types::TypePanel::has_noncurrent_mark)
+        && (if let Some(proof) = capture.type_proof.as_ref() {
+            proof.valid() && type_ledger_matches(workspace, map)
+        } else {
+            !has_prior_type_marks(map)
+        })
         && map.revision == Some(fence.revision)
         && map.snapshot.root().path == fence.source
         && map.snapshot.root().object == fence.source_object
@@ -828,24 +857,14 @@ impl Workspace {
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
             return Ok(());
         }
-        if mode.is_none()
-            && (map.type_recovery.unresolved_count() > 0
-                || map
-                    .types
-                    .as_ref()
-                    .is_some_and(super::types::TypePanel::has_noncurrent_mark))
-        {
-            self.file_message =
-                Some("Unresolved file-type marks must be cleared before review".into());
-            return Ok(());
-        }
         let source_path = &map.snapshot.root().path;
         if mode.is_none()
-            && self
-                .selection
-                .filesystem()
-                .iter()
-                .any(|mark| mark.source_root() != source_path)
+            && (has_prior_type_marks(map)
+                || self
+                    .selection
+                    .filesystem()
+                    .iter()
+                    .any(|mark| mark.source_root() != source_path))
         {
             self.start_multi_capture(map, vim)?;
             return Ok(());
@@ -971,14 +990,10 @@ impl Workspace {
                 Some("Marked paths have unresolved history; wait or unmark before review".into());
             return Ok(());
         }
-        if map.type_recovery.unresolved_count() > 0
-            || map
-                .types
-                .as_ref()
-                .is_some_and(super::types::TypePanel::has_noncurrent_mark)
-        {
+        let prior_types = has_prior_type_marks(map);
+        if prior_types && !type_ledger_matches(self, map) {
             self.file_message =
-                Some("Unresolved file-type marks must be cleared before review".into());
+                Some("File-type marks have unresolved history; unmark them before review".into());
             return Ok(());
         }
         let Some((client, frame, revision, browse)) = self
@@ -1018,7 +1033,7 @@ impl Workspace {
             self.file_message = Some("Wait for file types to refresh before review".into());
             return Ok(());
         }
-        let types = if has_types {
+        let types = if has_types && !prior_types {
             match map
                 .types
                 .as_ref()
@@ -1110,21 +1125,46 @@ impl Workspace {
             browse: browse.id,
             browse_object: browse.object,
         };
-        let worker = match source_proofs::ProofWorker::start(
-            client.clone(),
-            inputs,
-            fence.clone(),
-            &self.proof_admission,
-            std::env::temp_dir(),
-            BACKGROUND_POLL,
-            Duration::from_secs(30),
-        ) {
-            Ok(worker) => worker,
-            Err(error) => {
-                self.file_message = Some(format!("Cannot prepare multi-source review: {error}"));
-                return Ok(());
+        let worker = if marks.is_empty() {
+            None
+        } else {
+            match source_proofs::ProofWorker::start(
+                client.clone(),
+                inputs,
+                fence.clone(),
+                &self.proof_admission,
+                std::env::temp_dir(),
+                BACKGROUND_POLL,
+                Duration::from_secs(30),
+            ) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    self.file_message =
+                        Some(format!("Cannot prepare multi-source review: {error}"));
+                    return Ok(());
+                }
             }
         };
+        let type_proof = if prior_types {
+            match type_replay::TypeProofWorker::start(
+                client.clone(),
+                self.type_marks.clone(),
+                revision,
+                &self.type_proof_admission,
+                std::env::temp_dir(),
+                BACKGROUND_POLL,
+                Duration::from_secs(30),
+            ) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    self.file_message = Some(format!("Cannot prepare file-type proof: {error}"));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let no_filesystem = worker.is_none();
         let types_generation = if let Some(types) = types {
             let type_worker = match &mut self.type_worker {
                 Some(worker) => worker,
@@ -1143,12 +1183,14 @@ impl Workspace {
         };
         self.multi_capture = Some(MultiCapture {
             worker,
+            type_proof,
+            retained_type_scopes: None,
             fence,
             scope,
             docker: self.selection.docker().to_vec(),
             types_generation,
             types_scope: None,
-            proven_scopes: None,
+            proven_scopes: no_filesystem.then(Vec::new),
             input: Input::new(vim),
             help: ShortcutHelp::default(),
         });
@@ -3773,11 +3815,11 @@ where
                 && !workspace.page_loading
                 && workspace.source_jump.is_none()
                 && !workspace.interest_blocked
-                && map.type_recovery.unresolved_count() == 0
-                && !map
-                    .types
-                    .as_ref()
-                    .is_some_and(super::types::TypePanel::has_noncurrent_mark)
+                && (if capture.type_proof.is_some() {
+                    type_ledger_matches(workspace, map)
+                } else {
+                    !has_prior_type_marks(map)
+                })
                 && workspace
                     .paged
                     .as_ref()
@@ -3796,12 +3838,14 @@ where
                     .as_ref()
                     .zip(latest.as_ref())
                     .and_then(|(current, latest)| {
-                        latest.observed.map(|received| {
-                            capture.worker.poll(
-                                current,
-                                map.revision.unwrap_or(Revision(u64::MAX)),
-                                received,
-                            )
+                        latest.observed.and_then(|received| {
+                            capture.worker.as_ref().map(|worker| {
+                                worker.poll(
+                                    current,
+                                    map.revision.unwrap_or(Revision(u64::MAX)),
+                                    received,
+                                )
+                            })
                         })
                     })
             } else if !allowed {
@@ -3843,6 +3887,24 @@ where
                 _ => {}
             }
             if let Some(capture) = workspace.multi_capture.as_mut()
+                && capture.retained_type_scopes.is_none()
+                && let Some(worker) = capture.type_proof.as_mut()
+            {
+                match worker.poll() {
+                    Ok(Some(scopes)) => {
+                        capture.retained_type_scopes = Some(scopes);
+                        dirty = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        workspace.multi_capture = None;
+                        workspace.file_message =
+                            Some(format!("File-type proof unavailable: {error}"));
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some(capture) = workspace.multi_capture.as_mut()
                 && let Some(generation) = capture.types_generation
                 && capture.types_scope.is_none()
                 && let Some(event) = workspace
@@ -3881,6 +3943,7 @@ where
             if workspace.multi_capture.as_ref().is_some_and(|capture| {
                 capture.proven_scopes.is_some()
                     && (capture.types_generation.is_none() || capture.types_scope.is_some())
+                    && (capture.type_proof.is_none() || capture.retained_type_scopes.is_some())
             }) {
                 #[cfg(test)]
                 if let Some((entered, release)) = workspace.before_multi_handoff.take() {
@@ -3911,6 +3974,9 @@ where
                     if let Some(types) = pending.types_scope.take() {
                         scopes.push(types);
                     }
+                    if let Some(types) = pending.retained_type_scopes.take() {
+                        scopes.extend(types);
+                    }
                     let client = workspace.client.clone().expect("capture client");
                     let expected_docker = pending.docker.len() as u64;
                     let worker = super::cleanup_review::MixedReviewWorker::start_from_scopes(
@@ -3933,10 +3999,21 @@ where
                             test_execution_probe: None,
                         },
                     )?;
+                    if let Some(proof) = &pending.type_proof {
+                        let invalidator = worker.proof_invalidator();
+                        if !proof.attach_invalidator(Arc::new(move || invalidator.invalidate())) {
+                            worker.cancel();
+                            workspace.file_message =
+                                Some("Index changed before cleanup review; retry".into());
+                            dirty = true;
+                            continue;
+                        }
+                    }
                     workspace.indexed_review = Some(IndexedModal {
                         host: super::cleanup_review::IndexedReviewHost::new(worker),
                         scope: pending.scope,
                         multi_fence: Some(pending.fence),
+                        type_proof: pending.type_proof,
                         input: pending.input,
                         help: pending.help,
                     });
@@ -4021,6 +4098,7 @@ where
                             host,
                             scope: captured.scope,
                             multi_fence: None,
+                            type_proof: None,
                             input: pending.input,
                             help: pending.help,
                         });
