@@ -3775,6 +3775,139 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_group_member_removal_refreshes_without_input() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut feed = PagedFeed::start(
+            client,
+            DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let _driver = feed.drive_test_terminal();
+        let mut receiver = feed.view.clone();
+        let initial = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = receiver.borrow_and_update().clone();
+                if view.frame.is_some() {
+                    break view;
+                }
+                receiver.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let first = initial.frame.as_ref().unwrap();
+        let a_id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == a)
+            .unwrap()
+            .id;
+        let b_id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == b)
+            .unwrap()
+            .id;
+        let mut map = app(Arc::new(first.snapshot.clone()));
+        map.revision = Some(first.page.watermark);
+        map.state.open_group(
+            crate::map::TileId::Group(crate::map::GroupId {
+                parent: first.snapshot.root().id,
+                anchor: a_id,
+            }),
+            vec![a_id, b_id],
+        );
+        map.state.select(crate::map::TileId::Entry(b_id));
+        map.state.viewport_mut().zoom(true, (0.5, 0.5));
+        let viewport = map.state.viewport();
+        let mut workspace = Workspace {
+            displayed_page: Some(first.clone()),
+            paged: Some(feed),
+            paged_view: initial,
+            ..Workspace::default()
+        };
+        let mut map = Some(map);
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        fs::remove_file(&b).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = db.commit(&[scan]).unwrap().unwrap();
+        let revision = commit.revision;
+        api.publish(&[commit]).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let next = receiver.borrow_and_update().clone();
+                accept_paged_view(&mut workspace, &mut map, &mut live, next, "map", &mut dirty)
+                    .unwrap();
+                if workspace
+                    .displayed_page
+                    .as_ref()
+                    .is_some_and(|page| page.page.watermark == revision)
+                {
+                    break;
+                }
+                receiver.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let map = map.as_ref().unwrap();
+        assert!(map.state.group().is_none());
+        assert_eq!(map.state.selection(), Some(crate::map::TileId::Entry(a_id)));
+        assert_eq!(map.state.viewport(), viewport);
+        assert!(map.snapshot.entry(b_id).is_none());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saved_source_replays_real_stream_before_return() {
         source_replay_case(false).await;
         source_replay_case(true).await;

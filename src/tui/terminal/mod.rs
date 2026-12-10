@@ -2687,6 +2687,11 @@ fn accept_paged_view<R: FrameSource>(
                     map.state.clear_selection();
                     map.replace_paged_snapshot(Arc::clone(&snapshot));
                 }
+                Some(RefreshDecision::ApplyOutsideGroup { selection }) => {
+                    workspace.refresh_blocked = None;
+                    map.state.leave_group_for_refresh(selection);
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                }
                 Some(RefreshDecision::Seek {
                     directory,
                     selection,
