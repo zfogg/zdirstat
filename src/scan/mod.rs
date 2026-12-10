@@ -1,5 +1,7 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[allow(dead_code)]
+mod bounded_pipeline;
 pub mod direct_mft;
 #[cfg(all(windows, test))]
 mod dust;
