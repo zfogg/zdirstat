@@ -2676,7 +2676,11 @@ fn accept_paged_view<R: FrameSource>(
                 });
             let decision = plan
                 .filter(|plan| plan.still_matches(&map.state, &map.snapshot))
-                .map(|plan| plan.decide(&snapshot, frame.page.watermark, evidence));
+                .map(|plan| {
+                    plan.decide_with_invalidated(&snapshot, frame.page.watermark, evidence, |id| {
+                        workspace.invalidated_page_ids.contains(&id)
+                    })
+                });
             match decision {
                 Some(RefreshDecision::Apply) => {
                     workspace.refresh_blocked = None;
