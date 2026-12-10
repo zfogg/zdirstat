@@ -420,6 +420,15 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_open_directory_recovers_to_verified_parent_without_input() {
+        removed_open_directory(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_promoted_root_recovers_to_verified_parent_without_input() {
+        removed_open_directory(true).await;
+    }
+
+    async fn removed_open_directory(promote: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
         struct Fresh(PathBuf);
@@ -517,7 +526,14 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&branch));
         events
-            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .send(key(
+                KeyCode::Enter,
+                if promote {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                },
+            ))
             .unwrap();
         wait(&|state| state.directory.as_ref() == Some(&branch));
         events
@@ -534,12 +550,12 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
-        fs::remove_dir_all(&child).unwrap();
+        fs::remove_dir_all(if promote { &branch } else { &child }).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let change = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[change]).unwrap();
         wait(&|state| {
-            state.directory.as_ref() == Some(&branch)
+            state.directory.as_ref() == Some(if promote { &root } else { &branch })
                 && state.revision == Some(Revision(2))
                 && state.marks == 1
                 && state.quarantined == 1
@@ -554,6 +570,17 @@ mod paged_host_races {
                 .is_some_and(|text| text.contains("unresolved history"))
                 && !state.capture_open
         });
+        if !promote {
+            events
+                .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.directory.as_ref() == Some(&root)
+                    && state.revision == Some(Revision(2))
+                    && state.marks == 1
+                    && state.quarantined == 1
+            });
+        }
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
