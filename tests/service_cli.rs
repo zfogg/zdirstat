@@ -86,3 +86,25 @@ fn cli_and_tui_create_pid_named_logs_in_user_temp() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn unelevated_local_index_defaults_to_user_service_state() {
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .arg("--indexed")
+        .current_dir(temp.path())
+        .env("LOCALAPPDATA", temp.path())
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("service") && error.contains("user") && error.contains("index.sqlite3"),
+        "{error}"
+    );
+}
