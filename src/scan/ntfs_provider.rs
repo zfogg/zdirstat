@@ -821,7 +821,7 @@ fn stage_scoped(
     root_object: ObjectId,
     volume: &Volume,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-) -> io::Result<bool> {
+) -> io::Result<(bool, Vec<(PathBuf, io::Error)>)> {
     use super::ntfs_index::{DirectoryIndex, Namespace, Visit};
     use std::path::Component;
     let reader = super::ntfs_volume::open(volume)?;
@@ -903,13 +903,14 @@ fn stage_scoped(
     staged.visit_directory(reference)?;
     let mut count = 0_u64;
     let mut extended_index = None;
+    let mut missing = Vec::new();
     while let Some(parent) = staged.next_path()? {
         let parent_record = staged
             .record(parent.record)?
             .ok_or_else(|| io::Error::other("missing staged MFT directory"))?;
         if parent_record.directory && !parent_record.reparse {
             let mut failure = None;
-            let status = index.visit_children(
+            let status = index.visit_children_for_mft_verification(
                 parent_record.reference,
                 || false,
                 |child| {
@@ -952,7 +953,19 @@ fn stage_scoped(
                         if staged.owns_path(&path) {
                             return Ok(());
                         }
-                        let entry = inspector.read_reference(&mft, child.reference)?;
+                        let entry = match inspector.read_reference(&mft, child.reference) {
+                            Ok(entry) => entry,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::NotFound && !child.directory =>
+                            {
+                                incomplete = true;
+                                if missing.len() < 1024 {
+                                    missing.push((path, error));
+                                }
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let matched = entry.links.iter().any(|link| {
                             link.namespace != ntfs_mft::FileNameNamespace::Dos
                                 && link.parent_reference.get() == parent_record.reference
@@ -1047,7 +1060,7 @@ fn stage_scoped(
     if staged.has_missing_expected_link()? {
         return Err(io::Error::other("NTFS index is missing an MFT name"));
     }
-    Ok(incomplete)
+    Ok((incomplete, missing))
 }
 
 /// Collect a complete MFT scan into a disk-backed traversal stage.
@@ -1074,10 +1087,12 @@ pub(super) fn scan_staged(
     let mut staged = MftStage::new(staging_directory)?;
     let mut incomplete = false;
     let mut scoped_problem = None;
+    let mut missing = Vec::new();
     let scoped = if root_number != 5 {
         match stage_scoped(&mut staged, &root, root_object, &volume, &mut on_event) {
-            Ok(value) => {
+            Ok((value, issues)) => {
                 incomplete = value;
+                missing = issues;
                 true
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -1346,6 +1361,9 @@ pub(super) fn scan_staged(
             &root,
             &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
         );
+    }
+    for (path, error) in missing {
+        scan.issue(&path, &error);
     }
     scan.issue(
         &root,

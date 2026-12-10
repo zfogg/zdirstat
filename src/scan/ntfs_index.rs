@@ -127,6 +127,17 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         self.visit_children_impl(parent, true, cancelled, visit)
     }
 
+    // The staged scanner verifies each target against its MFT record before
+    // accepting it; it must also report vanished targets as incomplete.
+    pub(crate) fn visit_children_for_mft_verification(
+        &mut self,
+        parent: u64,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_impl(parent, false, cancelled, visit)
+    }
+
     fn visit_children_impl(
         &mut self,
         parent: u64,
