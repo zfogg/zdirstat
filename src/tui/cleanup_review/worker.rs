@@ -2869,7 +2869,12 @@ mod tests {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
-            .unwrap();
+            .unwrap_or_else(|_| {
+                panic!(
+                    "local-review barrier timed out; evidence checks: {}",
+                    count.load(std::sync::atomic::Ordering::SeqCst)
+                )
+            });
         cancel_worker.cancel();
         barrier.wait();
         match next_phase(&cancel_worker, concat!(file!(), ":", line!())).await {
