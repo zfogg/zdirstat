@@ -193,7 +193,7 @@ impl SnapshotData {
 }
 
 impl SnapshotData {
-    pub(super) fn from_snapshot(
+    pub(crate) fn from_snapshot(
         snapshot: Snapshot,
         completed_scan: Option<CompletedScan>,
         subtree_scans: Vec<CompletedSubtreeScan>,
@@ -332,11 +332,32 @@ pub struct SearchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
-    Ready { watermark: Revision },
-    Commit { commit: Commit },
-    CommitPaged { revision: Revision },
-    Progress { roots: Vec<Progress> },
-    Resnapshot { watermark: Revision, reason: Gap },
+    Ready {
+        watermark: Revision,
+    },
+    Commit {
+        commit: Commit,
+    },
+    CommitPaged {
+        revision: Revision,
+    },
+    Progress {
+        roots: Vec<Progress>,
+    },
+    /// Ephemeral scan data. It is not a committed revision and cannot authorize mutations.
+    Preview {
+        generation: u64,
+        base: Revision,
+        #[serde(with = "codec::path")]
+        root: PathBuf,
+        snapshot: Option<SnapshotData>,
+        #[serde(default)]
+        problem: Option<String>,
+    },
+    Resnapshot {
+        watermark: Revision,
+        reason: Gap,
+    },
 }
 
 #[derive(Serialize, Deserialize)]

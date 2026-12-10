@@ -58,7 +58,7 @@ pub struct Observation {
     pub created_at: Option<SystemTime>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
     /// A provider successfully completed its scan.

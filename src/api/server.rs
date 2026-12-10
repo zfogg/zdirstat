@@ -76,6 +76,7 @@ struct Shared {
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
+    preview: watch::Sender<Option<Arc<PreviewFrame>>>,
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
@@ -89,6 +90,14 @@ struct Shared {
     reconcile_wait: Duration,
     #[cfg(test)]
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
+}
+
+struct PreviewFrame {
+    generation: u64,
+    base: Revision,
+    root: PathBuf,
+    json: String,
+    failed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +118,7 @@ impl Api {
                 refresh,
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
+                preview: watch::channel(None).0,
                 shutdown: watch::channel(false).0,
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
@@ -157,9 +167,133 @@ impl Api {
 
     /// Replace provisional progress for a configured root without changing the index.
     pub fn progress(&self, progress: Progress) {
+        let finished = matches!(
+            progress.phase,
+            super::RefreshPhase::Complete | super::RefreshPhase::Failed
+        );
+        let finished_root = finished.then(|| progress.root.clone());
         self.inner.progress.send_modify(|roots| {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
+        if let Some(root) = finished_root {
+            self.inner.preview.send_if_modified(|current| {
+                let Some(frame) = current.as_ref().filter(|frame| frame.root == root) else {
+                    return false;
+                };
+                let (generation, base) = (frame.generation, frame.base);
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    problem: None,
+                })
+                .expect("preview reset encodes");
+                *current = Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: false,
+                }));
+                true
+            });
+        }
+    }
+
+    /// Publish a bounded ephemeral frame without advancing the committed watermark.
+    pub fn preview(&self, preview: crate::daemon::Preview) {
+        use crate::daemon::Preview;
+        match preview {
+            Preview::Snapshot {
+                generation,
+                base,
+                root,
+                snapshot,
+            } => {
+                let event = StreamEvent::Preview {
+                    generation,
+                    base,
+                    root: root.clone(),
+                    snapshot: Some(SnapshotData::from_snapshot(snapshot, None, Vec::new())),
+                    problem: None,
+                };
+                let mut frame = CommitFrame(Vec::new());
+                match serde_json::to_writer(&mut frame, &event) {
+                    Ok(()) => {
+                        let json = String::from_utf8(frame.0).expect("JSON is UTF-8");
+                        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                            generation,
+                            base,
+                            root,
+                            json,
+                            failed: false,
+                        })));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "zdirstat live scan preview exceeds the WebSocket limit: {error}"
+                        );
+                        self.preview(Preview::Failed {
+                            generation,
+                            base,
+                            root,
+                            message: "Live scan preview exceeds the WebSocket message limit".into(),
+                        });
+                    }
+                }
+            }
+            Preview::Clear { generation } => {
+                self.inner.preview.send_if_modified(|current| {
+                    let Some(frame) = current
+                        .as_ref()
+                        .filter(|frame| frame.generation == generation && !frame.failed)
+                    else {
+                        return false;
+                    };
+                    let root = frame.root.clone();
+                    let base = frame.base;
+                    let json = serde_json::to_string(&StreamEvent::Preview {
+                        generation,
+                        base,
+                        root: root.clone(),
+                        snapshot: None,
+                        problem: None,
+                    })
+                    .expect("preview reset encodes");
+                    *current = Some(Arc::new(PreviewFrame {
+                        generation,
+                        base,
+                        root,
+                        json,
+                        failed: false,
+                    }));
+                    true
+                });
+            }
+            Preview::Failed {
+                generation,
+                base,
+                root,
+                message,
+            } => {
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    problem: Some(message),
+                })
+                .expect("preview error encodes");
+                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: true,
+                })));
+            }
+        }
     }
 
     pub(super) fn stop(&self) {
@@ -1651,11 +1785,17 @@ struct Resume {
     after: u64,
     #[serde(default)]
     semantic: bool,
+    #[serde(default)]
+    preview: bool,
 }
 
 async fn upgrade(
     State(api): State<Api>,
-    Parameters(Resume { after, semantic }): Parameters<Resume>,
+    Parameters(Resume {
+        after,
+        semantic,
+        preview,
+    }): Parameters<Resume>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
@@ -1669,7 +1809,7 @@ async fn upgrade(
             let _permit = permit;
             let _client = STREAM_CLIENTS.enter();
             let operation = telemetry::operation_with_parent("stream.session", &parent);
-            let result = stream(socket, api, Revision(after), semantic)
+            let result = stream(socket, api, Revision(after), semantic, preview)
                 .with_context(operation.context().clone())
                 .await;
             if let Err(error) = &result {
@@ -1822,10 +1962,12 @@ async fn stream(
     api: Api,
     mut cursor: Revision,
     semantic: bool,
+    wants_preview: bool,
 ) -> Result<(), StreamError> {
     let lag = LagSlot::new(&api.inner.stream_lags);
     let mut published = api.inner.published.subscribe();
     let mut progress = api.inner.progress.subscribe();
+    let mut preview = api.inner.preview.subscribe();
     let mut shutdown = api.inner.shutdown.subscribe();
     let watermark = api.read(|read| Ok(read.watermark())).await?;
     if cursor > watermark {
@@ -1835,6 +1977,8 @@ async fn stream(
     let mut next_commit = Instant::now();
     let mut next_progress = Instant::now();
     let mut pending_progress = true;
+    let mut next_preview = Instant::now();
+    let mut pending_preview = true;
     let mut ping = Instant::now() + HEARTBEAT;
     let mut awaiting_pong = false;
     let mut unacked = VecDeque::<(Revision, usize, Instant, bool, Option<u64>)>::new();
@@ -1862,6 +2006,7 @@ async fn stream(
             _ = shutdown.changed() => {}
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
+            _ = preview.changed(), if wants_preview => { pending_preview = true; }
             _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD && (!semantic || unacked.is_empty()) => {
                 STREAM_LAG.record(available.0 - cursor.0, &[KeyValue::new("stream.stage", "replay")]);
                 let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
@@ -1893,6 +2038,14 @@ async fn stream(
                 STREAM_DELIVERIES.add(1, &[KeyValue::new("stream.message", "progress")]);
                 pending_progress = false;
                 next_progress = Instant::now() + MIN_BATCH_INTERVAL;
+            }
+            _ = sleep_until(next_preview), if pending_preview && wants_preview => {
+                let frame = preview.borrow_and_update().clone();
+                if let Some(frame) = frame {
+                    send(&mut socket, Message::Text(frame.json.clone().into())).await?;
+                }
+                pending_preview = false;
+                next_preview = Instant::now() + Duration::from_millis(500);
             }
             _ = sleep_until(ping), if !unacked.iter().any(|(_, _, _, paged, _)| *paged) => {
                 if awaiting_pong {
@@ -1990,6 +2143,45 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[test]
+    fn preview_reset_is_generation_fenced_and_does_not_commit() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 2,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot,
+        });
+        api.preview(crate::daemon::Preview::Clear { generation: 1 });
+        let frame = api.inner.preview.borrow().clone().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 2,
+                snapshot: Some(_),
+                ..
+            }
+        ));
+        api.preview(crate::daemon::Preview::Clear { generation: 2 });
+        let frame = api.inner.preview.borrow().clone().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 2,
+                snapshot: None,
+                ..
+            }
+        ));
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
     }
 
     struct HeldReconciliation {

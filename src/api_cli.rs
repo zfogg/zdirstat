@@ -212,7 +212,8 @@ pub(super) fn server(
         };
         let publisher = api.clone();
         let progress_api = api.clone();
-        Some(zdirstat::daemon::Runtime::start(
+        let preview_api = api.clone();
+        Some(zdirstat::daemon::Runtime::start_with_preview(
             index.clone(),
             settings,
             handle,
@@ -234,6 +235,7 @@ pub(super) fn server(
                     message: progress.error,
                 })
             },
+            move |preview| preview_api.preview(preview),
         )?)
     } else {
         None

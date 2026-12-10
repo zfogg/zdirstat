@@ -37,6 +37,12 @@ impl ProgressiveSnapshot {
             limit,
         }
     }
+    /// Reuse stable IDs from the last committed map when previewing a refresh.
+    pub fn with_previous(limit: usize, previous: Snapshot) -> Self {
+        let mut preview = Self::new(limit);
+        preview.previous = Some(previous);
+        preview
+    }
     fn add(&mut self, observation: &Observation) -> io::Result<()> {
         if self.paths.contains_key(&observation.path) {
             return Ok(());

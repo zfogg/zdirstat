@@ -4036,7 +4036,15 @@ where
             local_scan_state = Some(feed.view.borrow_and_update().clone());
             dirty = true;
         }
-        if local_scan_state.as_ref().is_some_and(|state| state.active)
+        if (local_scan_state.as_ref().is_some_and(|state| state.active)
+            || live_state.progress.as_ref().is_some_and(|progress| {
+                matches!(
+                    progress.phase,
+                    crate::api::RefreshPhase::Queued
+                        | crate::api::RefreshPhase::Scanning
+                        | crate::api::RefreshPhase::Committing
+                )
+            }))
             && Instant::now() >= next_scan_animation
         {
             dirty = true;
@@ -5371,6 +5379,15 @@ where
                     map.help = std::mem::take(&mut waiting_help);
                     app = Some(map);
                 }
+            } else if workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.feed.is_some())
+                && let Some(map) = &mut app
+                && map.revision.is_none()
+            {
+                // A cancelled or invalidated preview must not remain on screen.
+                let root = map.snapshot.root().path.clone();
+                map.replace_snapshot(LocalScanFeed::placeholder(&root)?);
             }
             if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
                 && workspace.paged.is_some()
@@ -5513,6 +5530,10 @@ where
                         body = live_layout(area, cached_disconnect);
                         let displayed = app.as_ref().and_then(|map| map.revision);
                         let mut status = live_state.status(displayed);
+                        if live_state.progress.as_ref().is_some_and(|progress| matches!(progress.phase, crate::api::RefreshPhase::Queued | crate::api::RefreshPhase::Scanning | crate::api::RefreshPhase::Committing)) {
+                            let loading = live_state.loading_progress();
+                            status = format!("{} | {}", status, crate::loading::progress_line(loading, scan_frame, options.glyphs == crate::map::Glyphs::Utf8));
+                        }
                         if live_state.snapshot.is_none() && displayed.is_some() {
                             status.push_str(" | cached map is stale");
                         }

@@ -1,9 +1,9 @@
 //! Persistent root-scoped index. See docs/index.md for writer and reader contracts.
 
 pub mod candidate_stage;
-#[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 pub mod source;
 
+#[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
 mod queries;
 mod replay;

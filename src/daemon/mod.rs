@@ -25,8 +25,11 @@ use crate::{
     api::ReconcileCompletion,
     index::{Change, Commit, Error, Index, IndexWriter, Read, Submission, Update},
     operation_metrics::{Count, Distribution, InFlight, Level, measured},
-    scan::{ScanEvent, check_directory, observe_file},
-    snapshot::{Coverage, EntryKind, ObjectId},
+    scan::{
+        ScanEvent, check_directory, observe_file,
+        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
+    },
+    snapshot::{Coverage, EntryKind, ObjectId, Snapshot},
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
@@ -39,6 +42,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 const WATCH_CHECK: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
+const PREVIEW_ENTRY_LIMIT: usize = 20_000;
+static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
 static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
 pub(crate) static QUEUE_WAIT: Distribution = Distribution::seconds("zdirstat.refresh.queue.wait");
 static DEBOUNCE_DURATION: Distribution = Distribution::seconds("zdirstat.daemon.debounce.duration");
@@ -94,6 +100,26 @@ pub struct Progress {
     pub issues: u64,
     pub last_completed: Option<SystemTime>,
     pub error: Option<String>,
+}
+
+/// A temporary scan view. It is never an index revision or cleanup authority.
+#[derive(Debug, Clone)]
+pub enum Preview {
+    Snapshot {
+        generation: u64,
+        base: crate::index::Revision,
+        root: PathBuf,
+        snapshot: Snapshot,
+    },
+    Clear {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        base: crate::index::Revision,
+        root: PathBuf,
+        message: String,
+    },
 }
 
 struct RootState {
@@ -348,6 +374,29 @@ impl Runtime {
         publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
         progress: impl Fn(Progress) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::start_internal(index, settings, handle, publish, progress, |_| {}, false)
+    }
+
+    pub fn start_with_preview(
+        index: Index,
+        settings: Settings,
+        handle: RefreshHandle,
+        publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
+        progress: impl Fn(Progress) + Send + Sync + 'static,
+        preview: impl Fn(Preview) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start_internal(index, settings, handle, publish, progress, preview, true)
+    }
+
+    fn start_internal(
+        index: Index,
+        settings: Settings,
+        handle: RefreshHandle,
+        publish: impl Fn(&[Commit]) -> RunResult + Send + 'static,
+        progress: impl Fn(Progress) + Send + Sync + 'static,
+        preview: impl Fn(Preview) + Send + Sync + 'static,
+        preview_enabled: bool,
+    ) -> io::Result<Self> {
         if settings.reconcile_interval.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -378,7 +427,17 @@ impl Runtime {
         let shared = Arc::clone(&handle.0);
         let worker = thread::Builder::new()
             .name("zdirstat-refresh".into())
-            .spawn(move || work(&index, &settings, &shared, publish, progress))?;
+            .spawn(move || {
+                work(
+                    &index,
+                    &settings,
+                    &shared,
+                    publish,
+                    progress,
+                    preview,
+                    preview_enabled,
+                )
+            })?;
         *registration = Some(worker.thread().clone());
         drop(registration);
         Ok(Self {
@@ -686,6 +745,8 @@ fn work(
     shared: &Arc<Shared>,
     publish: impl Fn(&[Commit]) -> RunResult,
     progress: impl Fn(Progress) + Sync,
+    preview: impl Fn(Preview) + Sync,
+    preview_enabled: bool,
 ) {
     let mut watches: Vec<_> = shared
         .roots
@@ -769,6 +830,7 @@ fn work(
                 let mut status = started.clone();
                 let pacer = &pacer;
                 let progress = &progress;
+                let preview = &preview;
                 let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
                 let context = operation.context().clone();
                 let task = scope.spawn(move || {
@@ -782,7 +844,8 @@ fn work(
                         &mut status,
                         &mut retries,
                         progress,
-                        (inspect_root, settings.ntfs_mft),
+                        preview,
+                        (inspect_root, settings.ntfs_mft, preview_enabled),
                     );
                     shared.wake();
                     ScanOutcome {
@@ -1027,6 +1090,10 @@ fn take_job(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scan inputs and the provisional sink are independent"
+)]
 fn refresh(
     index: &Index,
     pacer: &Pacer,
@@ -1034,11 +1101,13 @@ fn refresh(
     status: &mut Progress,
     retries: &mut BTreeSet<PathBuf>,
     report: &impl Fn(Progress),
-    options: (impl Fn(&Path) -> io::Result<Option<ObjectId>>, bool),
+    preview: &impl Fn(Preview),
+    options: (impl Fn(&Path) -> io::Result<Option<ObjectId>>, bool, bool),
 ) -> Result<Update, Error> {
-    let (inspect, ntfs_mft) = options;
+    let (inspect, ntfs_mft, preview_enabled) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
+    let first_scan = previous.is_none();
     let previous_object = previous.as_ref().and_then(|entry| entry.entry.object);
     let current = inspect(&status.root).and_then(|current| {
         if let Some(expected) = previous_object
@@ -1089,11 +1158,56 @@ fn refresh(
             break;
         }
     }
+    let base = read.watermark();
+    let preview_previous = if preview_enabled
+        && subtree.is_none()
+        && previous.as_ref().is_some_and(|entry| {
+            entry
+                .entry
+                .descendants
+                .files
+                .saturating_add(entry.entry.descendants.directories)
+                < PREVIEW_ENTRY_LIMIT as u64
+        }) {
+        read.snapshot(&status.root)
+            .ok()
+            .flatten()
+            .filter(|snapshot| snapshot.entries().len() <= PREVIEW_ENTRY_LIMIT)
+    } else {
+        None
+    };
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
     let root = status.root.clone();
     let mut changed = false;
+    let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let new_builder = || {
+        if !preview_enabled || subtree.is_some() {
+            None
+        } else if let Some(previous) = &preview_previous {
+            Some(ProgressiveSnapshot::with_previous(
+                PREVIEW_ENTRY_LIMIT,
+                previous.clone(),
+            ))
+        } else {
+            first_scan.then(|| ProgressiveSnapshot::new(PREVIEW_ENTRY_LIMIT))
+        }
+    };
+    let mut builder = new_builder();
+    let mut next_preview = Instant::now();
+    let mut preview_failed =
+        preview_enabled && subtree.is_none() && !first_scan && builder.is_none();
+    if preview_failed {
+        preview(Preview::Failed {
+            generation,
+            base,
+            root: root.clone(),
+            message:
+                "Live preview unavailable: the committed map exceeds its limit or could not be read"
+                    .into(),
+        });
+    }
     let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
@@ -1121,6 +1235,48 @@ fn refresh(
                 }
             }
         }
+        if matches!(event, ScanEvent::Fallback) {
+            preview(Preview::Clear { generation });
+            builder = new_builder();
+            preview_failed = false;
+        }
+        if let Some(current) = &mut builder {
+            if let Err(error) = current.accept(event) {
+                eprintln!("zdirstat live scan preview stopped for {root:?}: {error}");
+                preview(Preview::Failed {
+                    generation,
+                    base,
+                    root: root.clone(),
+                    message: error.to_string(),
+                });
+                preview_failed = true;
+                builder = None;
+            } else if Instant::now() >= next_preview {
+                match current.snapshot() {
+                    Ok(Some(snapshot)) => {
+                        preview(Preview::Snapshot {
+                            generation,
+                            base,
+                            root: root.clone(),
+                            snapshot,
+                        });
+                        next_preview = Instant::now() + PREVIEW_INTERVAL;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("zdirstat live scan preview stopped for {root:?}: {error}");
+                        preview(Preview::Failed {
+                            generation,
+                            base,
+                            root: root.clone(),
+                            message: error.to_string(),
+                        });
+                        preview_failed = true;
+                        builder = None;
+                    }
+                }
+            }
+        }
         if matches!(event, ScanEvent::Observed(_) | ScanEvent::Issue(_)) {
             status.observed += u64::from(matches!(event, ScanEvent::Observed(_)));
             pacer.wait(shared)?;
@@ -1131,6 +1287,9 @@ fn refresh(
         }
         ControlFlow::Continue(())
     });
+    if !preview_failed {
+        preview(Preview::Clear { generation });
+    }
     if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {
         return Err(io::Error::other(
             "configured root changed during refresh; retaining the committed snapshot",
@@ -1554,6 +1713,7 @@ mod tests {
             &mut status,
             &mut retries,
             &|_| {},
+            &|_| {},
             (
                 |_| {
                     Ok(Some(ObjectId {
@@ -1561,6 +1721,7 @@ mod tests {
                         file: mounted.file,
                     }))
                 },
+                false,
                 false,
             ),
         )
@@ -1589,7 +1750,8 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            (inspect_root, false),
+            &|_| {},
+            (inspect_root, false, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
@@ -1617,7 +1779,8 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            (inspect_root, false),
+            &|_| {},
+            (inspect_root, false, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();

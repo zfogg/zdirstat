@@ -1927,6 +1927,8 @@ pub(super) async fn follow(
                         .find(|progress| progress.root == refresh_root);
                     proof_gate.publish(&updates, view.clone());
                 }
+                // Paged views and cleanup proofs consume committed revisions only.
+                Ok(StreamEvent::Preview { .. }) => {}
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
                     #[cfg(test)]
                     proof_gate.set_test_phase(7);
