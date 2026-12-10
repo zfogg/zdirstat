@@ -2,8 +2,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
-    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -1184,6 +1184,7 @@ pub(super) struct PagedFeed {
         reason = "Host integration of fresh root baselines is pending"
     )]
     fresh_root_generation: Arc<AtomicU64>,
+    fresh_root_lock: Arc<Mutex<()>>,
     identity_ack: watch::Sender<Option<(Revision, u64)>>,
     interest: watch::Sender<Option<InterestSnapshot>>,
     baseline_offer: watch::Sender<Option<Arc<PagedSnapshot>>>,
@@ -1293,6 +1294,7 @@ impl PagedFeed {
                 proof_gate: Arc::new(super::paged_proof::PagedProofGate::default()),
                 request,
                 fresh_root_generation: Arc::new(AtomicU64::new(0)),
+                fresh_root_lock: Arc::new(Mutex::new(())),
                 identity_ack,
                 interest,
                 baseline_offer,
@@ -1325,6 +1327,8 @@ impl PagedFeed {
         let (request, requests) = watch::channel(request);
         let fresh_root_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&fresh_root_generation);
+        let fresh_root_lock = Arc::new(Mutex::new(()));
+        let worker_root_lock = Arc::clone(&fresh_root_lock);
         let (identity_ack, acknowledgements) = watch::channel(None);
         let (interest, interests) = watch::channel(None);
         let (baseline_offer, baseline_offers) = watch::channel(None);
@@ -1352,7 +1356,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, worker_generation) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, worker_generation, worker_root_lock) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1364,6 +1368,7 @@ impl PagedFeed {
             proof_gate,
             request,
             fresh_root_generation,
+            fresh_root_lock,
             identity_ack,
             interest,
             baseline_offer,
@@ -1405,6 +1410,17 @@ impl PagedFeed {
         reason = "Host integration of fresh root baselines is pending"
     )]
     pub fn fresh_root_after_quarantine(&self) -> Option<(DirectoryRequest, u64)> {
+        self.fresh_root_after_quarantine_inner(|| {})
+    }
+
+    fn fresh_root_after_quarantine_inner(
+        &self,
+        after_increment: impl FnOnce(),
+    ) -> Option<(DirectoryRequest, u64)> {
+        let _guard = self
+            .fresh_root_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let old = self
             .fresh_root_generation
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
@@ -1412,7 +1428,16 @@ impl PagedFeed {
             })
             .ok()?;
         let generation = old + 1;
+        after_increment();
         Some((self.reset_to_root(), generation))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fresh_root_with_test_hook(
+        &self,
+        after_increment: impl FnOnce(),
+    ) -> Option<(DirectoryRequest, u64)> {
+        self.fresh_root_after_quarantine_inner(after_increment)
     }
 
     pub fn refresh(&self) {
@@ -1600,6 +1625,7 @@ pub(super) async fn follow(
     canonical: Option<PathBuf>,
     interval: Duration,
     fresh_root_generation: Arc<AtomicU64>,
+    fresh_root_lock: Arc<Mutex<()>>,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
@@ -1616,7 +1642,15 @@ pub(super) async fn follow(
     let mut replay_failures = 0u8;
     let mut accepted_generation = 0;
     'reconnect: loop {
-        let generation = fresh_root_generation.load(Ordering::SeqCst);
+        let (generation, mut request) = {
+            let _guard = fresh_root_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                fresh_root_generation.load(Ordering::SeqCst),
+                requests.borrow_and_update().clone(),
+            )
+        };
         if generation != accepted_generation {
             retained = None;
             baselines.clear();
@@ -1627,7 +1661,6 @@ pub(super) async fn follow(
         }
         #[cfg(test)]
         proof_gate.set_test_phase(1);
-        let mut request = requests.borrow_and_update().clone();
         if let Some((alias, resolved)) = &canonical_alias
             && request.root == *alias
         {
