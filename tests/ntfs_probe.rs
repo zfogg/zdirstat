@@ -88,6 +88,9 @@ fn elevated_windows_mft_matches_sparse_and_compressed_file_allocation() {
     file.set_len(1024 * 1024).unwrap();
     file.seek(SeekFrom::Start(512 * 1024)).unwrap();
     file.write_all(&[1; 4096]).unwrap();
+    // Stabilize this disposable fixture before comparing two observations.
+    // Windows can defer sparse allocation after the write returns.
+    file.sync_all().unwrap();
     drop(file);
     let compressed = root.join("compressed.bin");
     std::fs::write(&compressed, vec![b'x'; 1024 * 1024]).unwrap();
@@ -262,6 +265,33 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
     }
     assert!(records && discovery);
     assert_eq!((found, sized), (2, 2));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT with at least 4096 records"]
+fn cancellation_during_mft_verification_stops_the_scan() {
+    use std::ops::ControlFlow;
+    use zdirstat::scan::{NativeSnapshotProvider, ScanEvent};
+    let root = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap())
+        .join("sample");
+    let mut verifying = false;
+    let result = NativeSnapshotProvider.scan_with_ntfs(&root, None, |event| {
+        if matches!(
+            event,
+            ScanEvent::MftProgress {
+                verifying: true,
+                ..
+            }
+        ) {
+            verifying = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(verifying);
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -49,6 +49,9 @@ impl Events {
         attributes: u32,
         path: Option<PathBuf>,
     ) -> io::Result<Option<Event>> {
+        if !Self::relevant(reason) {
+            return Ok(None);
+        }
         let changed = Reason::DATA_OVERWRITE
             | Reason::DATA_EXTEND
             | Reason::DATA_TRUNCATION
@@ -83,6 +86,16 @@ impl Events {
             return Err(io::Error::other("unsupported journal change reason"));
         }
         let path = path.ok_or_else(|| io::Error::other("cannot resolve journal entry"))?;
+        // CLOSE repeats reasons accumulated over the lifetime of a handle. A
+        // rename in that summary is not another half of a rename pair. Its
+        // earlier records may predate this watcher, so reconcile the root.
+        if reason.contains(Reason::CLOSE)
+            && reason.intersects(Reason::RENAME_OLD_NAME | Reason::RENAME_NEW_NAME)
+        {
+            return Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path),
+            ));
+        }
         if reason.contains(Reason::FILE_DELETE) {
             let kind = if attributes & 0x10 != 0 {
                 RemoveKind::Folder
@@ -101,10 +114,14 @@ impl Events {
             self.old_names.insert(id, path);
             Ok(None)
         } else if reason.contains(Reason::RENAME_NEW_NAME) {
-            let old = self
-                .old_names
-                .remove(&id)
-                .ok_or_else(|| io::Error::other("unpaired journal rename"))?;
+            let Some(old) = self.old_names.remove(&id) else {
+                // A move into the watched root can have its old name outside
+                // our scope, or the old record may predate the subscription.
+                // The missing side requires a root reconciliation.
+                return Ok(Some(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path),
+                ));
+            };
             Ok(Some(
                 Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
                     .add_path(old)
@@ -321,16 +338,48 @@ mod tests {
             .translate(Reason::RENAME_NEW_NAME, 1, 0, Some(new.clone()))
             .unwrap()
             .unwrap();
-        assert_eq!(moved.paths, vec![old, new]);
+        assert_eq!(moved.paths, vec![old, new.clone()]);
+        let unpaired = events
+            .translate(
+                Reason::RENAME_NEW_NAME,
+                1,
+                0,
+                Some(PathBuf::from(r"C:\missing")),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unpaired.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+        // CLOSE repeats accumulated rename flags after the pair was consumed.
         assert!(
             events
                 .translate(
-                    Reason::RENAME_NEW_NAME,
+                    Reason::RENAME_NEW_NAME | Reason::CLOSE,
                     1,
                     0,
-                    Some(PathBuf::from(r"C:\missing"))
+                    Some(new.clone())
                 )
-                .is_err()
+                .unwrap()
+                .is_some_and(|event| matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+                ))
+        );
+        assert!(
+            events
+                .translate(
+                    Reason::RENAME_OLD_NAME | Reason::RENAME_NEW_NAME | Reason::CLOSE,
+                    1,
+                    0,
+                    Some(new)
+                )
+                .unwrap()
+                .is_some_and(|event| matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+                ))
         );
         assert!(events.translate(Reason::DATA_EXTEND, 1, 0, None).is_err());
         assert!(
