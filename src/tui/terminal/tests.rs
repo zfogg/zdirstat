@@ -24,7 +24,7 @@ mod paged_host_races {
     };
     use std::{sync::mpsc, time::UNIX_EPOCH};
 
-    struct IoTestBackend(TestBackend);
+    pub(super) struct IoTestBackend(pub(super) TestBackend);
     impl ratatui::backend::Backend for IoTestBackend {
         type Error = io::Error;
         fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
@@ -8678,4 +8678,49 @@ fn read_only_intercepts_all_review_entry_points() {
         assert!(workspace.review.is_none());
         assert!(workspace.indexed_review.is_none());
     }
+}
+
+#[test]
+fn local_scan_failure_exits_the_tui_with_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("missing");
+    let (events, input) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let placeholder = LocalScanFeed::placeholder(&root).unwrap();
+        let feed = LocalScanFeed::start(root, false).unwrap();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local: true,
+            local_scan: Some(feed),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let outcome = result.recv_timeout(Duration::from_secs(15));
+    if outcome.is_err() {
+        let _ = events.send(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+    ui.join().unwrap();
+    assert!(outcome.expect("scan failure did not stop the TUI").is_err());
 }

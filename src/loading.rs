@@ -46,11 +46,31 @@ pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> 
     let total = progress
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    let bar = if progress.kind == LoadingKind::Files {
+        progress
+            .total
+            .map(|found| {
+                let filled = if found == 0 {
+                    0
+                } else {
+                    ((u128::from(progress.completed.min(found)) * 10) / u128::from(found)) as usize
+                };
+                format!(
+                    " [{}{}] sized/found",
+                    "#".repeat(filled),
+                    ".".repeat(10 - filled)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
-        "{} {}/{}  {}",
+        "{} {}/{}{}  {}",
         progress.kind.label(),
         progress.completed,
         total,
+        bar,
         icons[frame % icons.len()]
     )
 }
@@ -225,6 +245,16 @@ mod tests {
         assert!(first.contains("Scanning MFT 12/100"));
         assert_ne!(first, second);
         assert!(progress_line(progress, 0, false).is_ascii());
+        let files = progress_line(
+            LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 3,
+                total: Some(6),
+            },
+            0,
+            false,
+        );
+        assert!(files.contains("3/6 [#####.....] sized/found"));
         assert!(
             progress_line(
                 LoadingProgress {

@@ -11,6 +11,7 @@ mod file_editor;
 mod file_target;
 pub mod input;
 mod live;
+mod local_scan;
 mod map_input;
 mod native_open;
 pub mod paged_interest;
@@ -68,8 +69,8 @@ pub use terminal::{
     run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
     run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
-    run_local_configured_at, run_local_roots_configured, run_map_configured, run_map_configured_at,
-    run_roots_configured, run_roots_configured_at, run_with_vim,
+    run_local_configured_at, run_local_roots_configured, run_local_scanning, run_map_configured,
+    run_map_configured_at, run_roots_configured, run_roots_configured_at, run_with_vim,
 };
 pub use volumes::{run_volumes, run_volumes_at};
 pub use widgets::MapApp;
