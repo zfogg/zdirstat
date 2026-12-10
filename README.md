@@ -23,7 +23,9 @@ zdirstat --tui ~/src
 zdirstat --tui backup.tar.gz
 ```
 
-Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. If access is denied anywhere in the scan, zdirstat reports the path and exits before showing or exporting a map.
+Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. On Windows, denied reads are retried using the effective token's backup privilege when available. A Windows volume-root scan continues past remaining inaccessible paths and marks its coverage and byte totals as partial or unknown; check the reported issues for the paths. Other foreground directory scans fail on a permission denial. Directory junctions and other directory reparse points are shown but not traversed, and scans do not cross into another filesystem. Filesystem metadata, snapshots, and data that the filesystem does not expose as ordinary files are not included in the map.
+
+Interactive scans show files sized over files found so far; the number found can grow until discovery finishes. [Scanner design and performance](docs/scan-performance.md)
 
 Open ZIP, TAR, and gzip TAR directly by passing the archive filename. The archive map shows uncompressed member sizes and leaves the container unchanged. [Archive formats and limits](docs/archive-input.md)
 

@@ -837,6 +837,12 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
+    // An elevated administrator normally has this privilege disabled in the
+    // process token; the scanner enables it only on a temporary thread token.
+    let privileges = Command::new("whoami").arg("/priv").output().unwrap();
+    let backup_available = privileges.status.success()
+        && String::from_utf8_lossy(&privileges.stdout).contains("SeBackupPrivilege");
+
     let temp = tempfile::tempdir().unwrap();
     let blocked = temp.path().join("blocked directory");
     fs::create_dir(&blocked).unwrap();
@@ -851,8 +857,12 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
             .unwrap(),
             Err(denied) => {
                 assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
-                assert_foreground_denied(temp.path(), &blocked);
-                assert_foreground_denied(&blocked, &blocked);
+                if backup_available {
+                    assert_success(&render(temp.path()).output().unwrap());
+                } else {
+                    assert_foreground_denied(temp.path(), &blocked);
+                    assert_foreground_denied(&blocked, &blocked);
+                }
                 writeln!(
                     std::io::stderr(),
                     "ACL capability: verified native listing denial"
@@ -876,7 +886,11 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
             .unwrap(),
             Err(denied) => {
                 assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
-                assert_foreground_denied(temp.path(), &no_metadata);
+                if backup_available {
+                    assert_success(&render(temp.path()).output().unwrap());
+                } else {
+                    assert_foreground_denied(temp.path(), &no_metadata);
+                }
             }
         }
     });
