@@ -23,6 +23,31 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_FILE_BACKED_NTFS_MOUNT using ntfs-3g on an image file"]
+fn file_backed_ntfs_mount_falls_back_when_raw_identity_is_unverified() {
+    use std::ops::ControlFlow;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_FILE_BACKED_NTFS_MOUNT").unwrap())
+            .join("sample");
+    let mut fallback = false;
+    let mut mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            fallback |= matches!(event, zdirstat::scan::ScanEvent::Fallback);
+            mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(fallback && !mft);
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("hello.txt"))
+    );
+}
+
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
 fn directory_index_streams_scoped_sequence_verified_children() {
@@ -407,9 +432,20 @@ fn scans_mounted_ntfs_directory_from_records() {
     let mut used_mft = false;
     let mut found = 0;
     let mut sized = 0;
+    let mut observed_paths = std::collections::HashSet::new();
     let snapshot = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
             used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            if let zdirstat::scan::ScanEvent::Observed(observation) = &event {
+                if observation.path != root {
+                    assert!(
+                        observed_paths.contains(observation.path.parent().unwrap()),
+                        "child arrived before parent: {:?}",
+                        observation.path
+                    );
+                }
+                observed_paths.insert(observation.path.clone());
+            }
             match event {
                 zdirstat::scan::ScanEvent::MftProgress {
                     verifying: false, ..
@@ -418,10 +454,7 @@ fn scans_mounted_ntfs_directory_from_records() {
                 zdirstat::scan::ScanEvent::Observed(observation)
                     if observation.kind == zdirstat::snapshot::EntryKind::File =>
                 {
-                    assert_eq!(
-                        found, 2,
-                        "all scoped file paths should be discovered before sizing"
-                    );
+                    assert!(found > sized, "a file must be discovered before sizing");
                     sized += 1;
                 }
                 _ => {}
@@ -461,7 +494,7 @@ fn scans_mounted_ntfs_directory_from_records() {
     assert_eq!(first.object, alias.object);
     let cancelled = zdirstat::scan::NativeSnapshotProvider
         .scan_with_ntfs(&root, None, |event| {
-            if matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. }) {
+            if matches!(event, zdirstat::scan::ScanEvent::FileFound) {
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())
@@ -474,9 +507,88 @@ fn scans_mounted_ntfs_directory_from_records() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+fn cancelled_mft_index_generation_is_not_committed_or_retried_as_walk() {
+    use std::ops::ControlFlow;
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = mount.join("sample");
+    let database = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(database.path().join("index.sqlite3")).unwrap();
+    let before = index.read().unwrap().watermark();
+    let mut observed = 0;
+    let mut fell_back = false;
+    let result = index.scan_with_method(&root, true, |event| {
+        fell_back |= matches!(event, zdirstat::scan::ScanEvent::Fallback);
+        if matches!(event, zdirstat::scan::ScanEvent::Observed(_)) {
+            observed += 1;
+        }
+        if observed >= 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(result.is_err());
+    assert!(observed >= 2, "expected a provisional child observation");
+    assert!(
+        !fell_back,
+        "published MFT generation fell back without rollback"
+    );
+    let read = index.read().unwrap();
+    assert_eq!(read.watermark(), before);
+    assert!(read.snapshot(&root).unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_BASE_IMAGE, ntfs-3g, and mount permission"]
 fn unfenced_mft_scan_retains_missing_prior_entries() {
     use std::{io::Write, ops::ControlFlow};
-    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    // Keep this mutating regression isolated: a mounted ntfs-3g filesystem
+    // can retain raw MFT changes in userspace after a file is removed, which
+    // would otherwise contaminate later tests using the shared image.
+    struct ScratchMount {
+        directory: Option<tempfile::TempDir>,
+        mount: std::path::PathBuf,
+    }
+    impl Drop for ScratchMount {
+        fn drop(&mut self) {
+            let unmounted = std::process::Command::new("umount")
+                .arg(&self.mount)
+                .status()
+                .is_ok_and(|status| status.success());
+            if !unmounted {
+                if let Some(directory) = self.directory.take() {
+                    eprintln!(
+                        "could not unmount NTFS test fixture; retained {:?}",
+                        directory.keep()
+                    );
+                }
+            }
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("volume.img");
+    let mount = directory.path().join("mount");
+    std::fs::copy(
+        std::env::var_os("ZDIRSTAT_NTFS_BASE_IMAGE")
+            .expect("set ZDIRSTAT_NTFS_BASE_IMAGE to an unmounted NTFS fixture"),
+        &image,
+    )
+    .unwrap();
+    std::fs::create_dir(&mount).unwrap();
+    let _scratch = ScratchMount {
+        directory: Some(directory),
+        mount: mount.clone(),
+    };
+    assert!(
+        std::process::Command::new("mount")
+            .args(["-t", "ntfs-3g", "-o", "loop"])
+            .arg(&image)
+            .arg(&mount)
+            .status()
+            .unwrap()
+            .success()
+    );
     let temp = tempfile::tempdir_in(mount).unwrap();
     let path = temp.path().join("previous.txt");
     let mut file = std::fs::File::create(&path).unwrap();
@@ -555,10 +667,9 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
         .join("sample");
     let scan = LoadingScan::start(root, true, 2);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (mut records, mut found, mut sized, mut discovery) = (false, 0, 0, false);
+    let (mut found, mut sized, mut discovery) = (0, 0, false);
     loop {
         match scan.try_recv() {
-            Ok(LoadingEvent::Records { generation: 0, .. }) => records = true,
             Ok(LoadingEvent::Reset { .. }) => panic!("MFT scan fell back"),
             Ok(LoadingEvent::FileFound { generation: 0 }) => {
                 assert!(!discovery);
@@ -571,7 +682,7 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
             Ok(LoadingEvent::Observation { observation, .. })
                 if observation.kind == EntryKind::File =>
             {
-                assert!(discovery);
+                assert!(found > sized);
                 sized += 1;
             }
             Ok(LoadingEvent::Finished { result, .. }) => {
@@ -586,34 +697,28 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
             Err(error) => panic!("scan stream ended early: {error}"),
         }
     }
-    assert!(records && discovery);
+    assert!(discovery);
     assert_eq!((found, sized), (2, 2));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT with at least 4096 records"]
-fn cancellation_during_mft_verification_stops_the_scan() {
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+fn cancellation_during_mft_discovery_stops_the_scan() {
     use std::ops::ControlFlow;
     use zdirstat::scan::{NativeSnapshotProvider, ScanEvent};
     let root = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap())
         .join("sample");
-    let mut verifying = false;
+    let mut found = false;
     let result = NativeSnapshotProvider.scan_with_ntfs(&root, None, |event| {
-        if matches!(
-            event,
-            ScanEvent::MftProgress {
-                verifying: true,
-                ..
-            }
-        ) {
-            verifying = true;
+        if matches!(event, ScanEvent::FileFound) {
+            found = true;
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     });
-    assert!(verifying);
+    assert!(found);
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
 }
 

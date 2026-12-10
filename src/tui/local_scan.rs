@@ -35,6 +35,13 @@ pub(super) struct LocalScanView {
     pub problem: Option<String>,
 }
 
+impl LocalScanView {
+    fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
+        self.snapshot = initial;
+        self.problem = Some(message);
+    }
+}
+
 pub(super) struct LocalScanFeed {
     pub view: watch::Receiver<LocalScanView>,
     stop: Arc<AtomicBool>,
@@ -329,18 +336,23 @@ impl LocalScanFeed {
                             total: Some(found.max(sized)),
                         };
                         match (denied, result) {
-                            (Some(error), _) => state.problem = Some(error),
+                            (Some(error), _) => {
+                                state.fail_generation(initial.clone(), error);
+                            }
                             (None, Ok(snapshot)) => {
                                 state.snapshot = Some(Arc::new(snapshot));
                                 state.problem = None;
                             }
-                            (None, Err(error)) => state.problem = Some(error.to_string()),
+                            (None, Err(error)) => {
+                                state.fail_generation(initial.clone(), error.to_string());
+                            }
                         }
                         updates.send_replace(state);
                         return;
                     }
                     if denied.is_some() {
                         state.active = false;
+                        state.snapshot = initial.clone();
                         state.problem = denied;
                         updates.send_replace(state);
                         return;
@@ -631,6 +643,28 @@ impl Drop for LocalScanFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_generation_discards_provisional_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let initial = LocalScanFeed::placeholder(root.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let provisional = LocalScanFeed::placeholder(other.path()).unwrap();
+        let mut view = LocalScanView {
+            snapshot: Some(provisional),
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 1,
+                total: Some(1),
+            },
+            active: false,
+            following: false,
+            problem: None,
+        };
+        view.fail_generation(Some(initial.clone()), "scan failed".into());
+        assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &initial));
+        assert_eq!(view.problem.as_deref(), Some("scan failed"));
+    }
 
     #[test]
     fn closed_feed_delivers_its_final_value() {

@@ -1723,6 +1723,7 @@ mod paged_host_races {
                                     .unwrap();
                             }
                         };
+                        #[allow(deprecated, reason = "Match the production TLS provider")]
                         let _ = rustls::crypto::ring::default_provider().install_default();
                         match reqwest::Client::new()
                             .request(method, format!("{base}{path}"))
