@@ -32,7 +32,10 @@ fn path_arg(name: &'static str, help: &'static str) -> Arg {
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
+        .arg(crate::ntfs_flag(false))
         .arg(path_arg("config", "Managed TOML file"))
+        .arg(path_arg("log-dir", "Directory for per-process service logs").hide(true))
+        .arg(Arg::new("config-sha256").long("config-sha256").hide(true))
         .arg(path_arg(
             "data-dir",
             "Private directory for this instance's index and control records",
@@ -82,6 +85,8 @@ struct FileConfig {
 #[serde(default, deny_unknown_fields)]
 struct RefreshConfig {
     roots: Vec<PathBuf>,
+    index_file: Option<PathBuf>,
+    ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
 }
@@ -102,9 +107,20 @@ struct ApiConfig {
 
 impl FileConfig {
     fn read(path: &Path) -> Result<Self, RunError> {
+        Self::read_checked(path, None)
+    }
+
+    fn read_checked(path: &Path, expected_hash: Option<&str>) -> Result<Self, RunError> {
         let contents = fs::read_to_string(path).map_err(|error| {
             format!("could not read managed config {path:?}: {error}. Install the selected service scope or provide --config")
         })?;
+        if let Some(expected) = expected_hash {
+            use sha2::Digest;
+            let actual = hex::encode(sha2::Sha256::digest(contents.as_bytes()));
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!("managed config {path:?} changed after system service installation; reinstall from an elevated terminal to approve it").into());
+            }
+        }
         let mut config: Self = toml_edit::de::from_str(&contents).map_err(|error| {
             let line = error.span().map_or(1, |span| contents[..span.start].bytes().filter(|byte| *byte == b'\n').count() + 1);
             // TOML parse and value errors may quote the original setting.
@@ -112,6 +128,7 @@ impl FileConfig {
         })?;
         let directory = path.parent().expect("absolute TOML file has a parent");
         for value in [
+            &mut config.daemon.index_file,
             &mut config.api.ca_file,
             &mut config.api.token_file,
             &mut config.api.tls_cert,
@@ -156,7 +173,9 @@ impl FileConfig {
         };
         Ok(Settings {
             roots: self.daemon.roots.clone(),
+            ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
+            index_file: None,
             reconcile_interval: self
                 .daemon
                 .reconcile_seconds
@@ -217,7 +236,7 @@ impl ApiConfig {
     }
 }
 
-struct ManagedRefresh(RefreshHandle);
+pub(super) struct ManagedRefresh(pub(super) RefreshHandle);
 
 impl Refresh for ManagedRefresh {
     fn roots(&self) -> Vec<PathBuf> {
@@ -231,6 +250,10 @@ impl Refresh for ManagedRefresh {
             RefreshRequest::Fresh => RefreshReply::Fresh,
             RefreshRequest::UnknownRoot | RefreshRequest::Stopping => RefreshReply::Busy,
         }
+    }
+
+    fn force(&self, root: &Path, completion: api::ReconcileCompletion) -> Option<u64> {
+        self.0.force_refresh(root, completion)
     }
 
     fn reconcile_path(
@@ -268,19 +291,34 @@ fn home() -> Result<PathBuf, RunError> {
     })
 }
 
-fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
+pub(super) fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
     if cfg!(windows) {
-        let folder = if system {
-            "ProgramFiles"
+        if config {
+            let appdata = PathBuf::from(env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
+                .join("zdirstat");
+            let profile = home()?;
+            let candidates = [
+                appdata,
+                profile.join(".config/zdirstat"),
+                profile.join(".zdirstat"),
+            ];
+            return Ok(candidates
+                .iter()
+                .find(|path| path.join("config.toml").is_file())
+                .unwrap_or(&candidates[0])
+                .clone());
+        }
+        let directory = if system {
+            PathBuf::from(env::var_os("WINDIR").ok_or("WINDIR is unavailable")?)
+                .join("System32/config/systemprofile/AppData/Local")
         } else {
-            "LOCALAPPDATA"
+            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
         };
-        let directory =
-            PathBuf::from(env::var_os(folder).ok_or_else(|| format!("{folder} is unavailable"))?);
-        return Ok(directory
-            .join("zdirstat-service")
-            .join("zdirstat")
-            .join(if config { "config" } else { "state" }));
+        return Ok(if system {
+            directory.join("zdirstat")
+        } else {
+            directory.join("zdirstat/service/user/zdirstat/state")
+        });
     }
     if cfg!(target_os = "macos") {
         let directory = if system {
@@ -314,14 +352,30 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn serve(shutdown: Shutdown, config_path: &Path, data_dir: &Path, label: &str) -> RunResult {
-    let config = FileConfig::read(config_path)?;
-    let settings = config.refresh_settings(config_path, data_dir)?;
+async fn serve(
+    shutdown: Shutdown,
+    config_path: &Path,
+    data_dir: &Path,
+    label: &str,
+    config_hash: Option<&str>,
+    ntfs_mft: Option<bool>,
+) -> RunResult {
+    let config = FileConfig::read_checked(config_path, config_hash)?;
+    let mut settings = config.refresh_settings(config_path, data_dir)?;
+    if let Some(ntfs_mft) = ntfs_mft {
+        settings.ntfs_mft = ntfs_mft;
+    }
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
     config.api.client()?;
-    let lease = WriterLease::acquire(data_dir)?;
-    let index = Index::open(data_dir.join("index.sqlite3"))?;
+    let requested_database = config
+        .daemon
+        .index_file
+        .clone()
+        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
+    let (lease, database) = WriterLease::acquire_for_index(data_dir, &requested_database)?;
+    settings.index_file = Some(database.clone());
+    let index = Index::open(database)?;
     let mut control = Control::create(data_dir)?;
     let refresh = RefreshHandle::new(settings.roots.clone())?;
     let api = Api::new(index.clone(), Arc::new(ManagedRefresh(refresh.clone())))?;
@@ -338,7 +392,8 @@ async fn serve(shutdown: Shutdown, config_path: &Path, data_dir: &Path, label: &
         format!("{label}: {error}. If the other scope owns this port, change [api].port in {config_path:?}")
     })?;
     let commit_api = api.clone();
-    let runtime = Runtime::start(
+    let preview_api = api.clone();
+    let runtime = Runtime::start_with_preview(
         index,
         settings,
         refresh,
@@ -361,6 +416,7 @@ async fn serve(shutdown: Shutdown, config_path: &Path, data_dir: &Path, label: &
                 message: progress.error,
             });
         },
+        move |preview| preview_api.preview(preview),
     )?;
     let endpoint = config.api.endpoint();
     control.mark_ready(endpoint.clone())?;
@@ -448,20 +504,62 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     let config = path("config", true)?;
     let data = path("data-dir", false)?;
+    let log_dir = matches
+        .get_one::<PathBuf>("log-dir")
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
+    let config_hash = matches.get_one::<String>("config-sha256").cloned();
     let name = matches.get_one::<String>("service-name").unwrap();
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
+    let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
-        #[cfg(windows)]
-        let _log = service::redirect_logs(&data)?;
+        let _log = service::redirect_logs(&log_dir)?;
         env::set_current_dir(&data)?;
-        let result = asynchronous()?.block_on(serve(shutdown, &config, &data, &label));
+        let result = asynchronous()?.block_on(serve(
+            shutdown,
+            &config,
+            &data,
+            &label,
+            config_hash.as_deref(),
+            ntfs_mft,
+        ));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileConfig;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn system_config_hash_is_checked_against_the_bytes_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[daemon]\nroots = []\n";
+        std::fs::write(&path, original).unwrap();
+        let expected = hex::encode(Sha256::digest(original.as_bytes()));
+        assert!(FileConfig::read_checked(&path, Some(&expected)).is_ok());
+        std::fs::write(&path, "[daemon]\nroots = ['/']\n").unwrap();
+        assert!(FileConfig::read_checked(&path, Some(&expected)).is_err());
+    }
+
+    #[test]
+    fn index_file_is_resolved_from_managed_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[daemon]\nindex_file = 'indexes/custom.sqlite3'\n").unwrap();
+        let config = FileConfig::read(&path).unwrap();
+        assert_eq!(
+            config.daemon.index_file.unwrap(),
+            dir.path().join("indexes/custom.sqlite3")
+        );
+    }
 }

@@ -3033,6 +3033,30 @@ mod execution_tests {
         evidence
             .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
             .unwrap();
+        // File lengths do not imply different allocated sizes on real filesystems.
+        // Pin distinct allocations so the ordering test is platform independent.
+        for mut member in evidence.inventory_page(None, 512).unwrap() {
+            let entry = &mut member.indexed.entry;
+            let size = if entry.path.ends_with("src/b") {
+                3
+            } else if entry.path.ends_with("z") {
+                2
+            } else if entry.path.ends_with("src/a") {
+                1
+            } else {
+                0
+            };
+            entry.observed_bytes.allocated = Bytes::Known(size);
+            entry.subtree_bytes.allocated = Bytes::Known(size);
+            let id = entry.id;
+            evidence
+                .connection
+                .execute(
+                    "UPDATE members SET data = ?2 WHERE id = ?1",
+                    params![key(id).as_slice(), encode(&member).unwrap()],
+                )
+                .unwrap();
+        }
         let (first, total) = evidence
             .review_inventory_page(SortOrder::SelectedFirst, None, None, false, 2)
             .unwrap();

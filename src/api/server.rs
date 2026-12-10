@@ -31,10 +31,11 @@ use tokio::{
 };
 
 use super::{
-    Gap, MAX_QUERY_PAGE, PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest,
-    QueryResult, ReconcileReply, ReconcileRequest, Refresh, RefreshPhase, RefreshReply,
-    RootRequest, RootStatus, SearchRequest, SnapshotData, SnapshotResponse, Status, StreamAck,
-    StreamEvent, codec::path::FORMAT, listener::Token,
+    ForceRefreshState, ForceRefreshStatus, ForceRefreshTicket, Gap, MAX_QUERY_PAGE,
+    PATH_FORMAT_HEADER, PageFilter, Progress, Query, QueryRequest, QueryResult, ReconcileReply,
+    ReconcileRequest, Refresh, RefreshPhase, RefreshReply, RootRequest, RootStatus, SearchRequest,
+    SnapshotData, SnapshotResponse, Status, StreamAck, StreamEvent, codec::path::FORMAT,
+    listener::Token,
 };
 use crate::{
     index::{self, Commit, Index, Read, Revision},
@@ -52,6 +53,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PAGED_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
+const MAX_FORCED_REFRESHES: usize = 128;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
@@ -76,6 +78,9 @@ struct Shared {
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
+    preview: watch::Sender<Option<Arc<PreviewFrame>>>,
+    forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
+    force_instance: String,
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
@@ -92,6 +97,14 @@ struct Shared {
     search_probe: std::sync::Mutex<Option<tests::SearchProbe>>,
 }
 
+struct PreviewFrame {
+    generation: u64,
+    base: Revision,
+    root: PathBuf,
+    json: String,
+    failed: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("index publication must follow committed revisions in order")]
 pub struct PublishError;
@@ -104,12 +117,20 @@ impl Api {
             .secure_random
             .fill(&mut semantic_key)
             .map_err(|_| index::Error::Invalid("could not initialize replay cursor key"))?;
+        let mut force_instance = [0; 16];
+        super::listener::tls_provider()
+            .secure_random
+            .fill(&mut force_instance)
+            .map_err(|_| index::Error::Invalid("could not initialize refresh instance"))?;
         Ok(Self {
             inner: Arc::new(Shared {
                 index,
                 refresh,
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
+                preview: watch::channel(None).0,
+                forced: Mutex::new(BTreeMap::new()),
+                force_instance: hex::encode(force_instance),
                 shutdown: watch::channel(false).0,
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
@@ -159,9 +180,141 @@ impl Api {
 
     /// Replace provisional progress for a configured root without changing the index.
     pub fn progress(&self, progress: Progress) {
+        let finished = matches!(
+            progress.phase,
+            super::RefreshPhase::Complete | super::RefreshPhase::Failed
+        );
+        let finished_root = finished.then(|| progress.root.clone());
         self.inner.progress.send_modify(|roots| {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
+        if let Some(root) = finished_root {
+            self.inner.preview.send_if_modified(|current| {
+                let Some(frame) = current.as_ref().filter(|frame| frame.root == root) else {
+                    return false;
+                };
+                let (generation, base) = (frame.generation, frame.base);
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    instance: self.inner.force_instance.clone(),
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    problem: None,
+                })
+                .expect("preview reset encodes");
+                *current = Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: false,
+                }));
+                true
+            });
+        }
+    }
+
+    /// Publish a bounded ephemeral frame without advancing the committed watermark.
+    pub fn preview(&self, preview: crate::daemon::Preview) {
+        use crate::daemon::Preview;
+        match preview {
+            Preview::Snapshot {
+                generation,
+                base,
+                root,
+                snapshot,
+            } => {
+                let event = StreamEvent::Preview {
+                    generation,
+                    instance: self.inner.force_instance.clone(),
+                    base,
+                    root: root.clone(),
+                    snapshot: Some(Box::new(SnapshotData::from_snapshot(
+                        snapshot,
+                        None,
+                        Vec::new(),
+                    ))),
+                    problem: None,
+                };
+                let mut frame = CommitFrame(Vec::new());
+                match serde_json::to_writer(&mut frame, &event) {
+                    Ok(()) => {
+                        let json = String::from_utf8(frame.0).expect("JSON is UTF-8");
+                        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                            generation,
+                            base,
+                            root,
+                            json,
+                            failed: false,
+                        })));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "zdirstat live scan preview exceeds the WebSocket limit: {error}"
+                        );
+                        self.preview(Preview::Failed {
+                            generation,
+                            base,
+                            root,
+                            message: "Live scan preview exceeds the WebSocket message limit".into(),
+                        });
+                    }
+                }
+            }
+            Preview::Clear { generation } => {
+                self.inner.preview.send_if_modified(|current| {
+                    let Some(frame) = current
+                        .as_ref()
+                        .filter(|frame| frame.generation == generation && !frame.failed)
+                    else {
+                        return false;
+                    };
+                    let root = frame.root.clone();
+                    let base = frame.base;
+                    let json = serde_json::to_string(&StreamEvent::Preview {
+                        generation,
+                        instance: self.inner.force_instance.clone(),
+                        base,
+                        root: root.clone(),
+                        snapshot: None,
+                        problem: None,
+                    })
+                    .expect("preview reset encodes");
+                    *current = Some(Arc::new(PreviewFrame {
+                        generation,
+                        base,
+                        root,
+                        json,
+                        failed: false,
+                    }));
+                    true
+                });
+            }
+            Preview::Failed {
+                generation,
+                base,
+                root,
+                message,
+            } => {
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    instance: self.inner.force_instance.clone(),
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    problem: Some(message),
+                })
+                .expect("preview error encodes");
+                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: true,
+                })));
+            }
+        }
     }
 
     pub(super) fn stop(&self) {
@@ -230,6 +383,8 @@ impl Api {
                 post(search).layer(DefaultBodyLimit::max(384 * 1024)),
             )
             .route("/v1/refresh", post(refresh))
+            .route("/v1/refresh/force", post(force_refresh))
+            .route("/v1/refresh/force-status", post(force_refresh_status))
             .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
@@ -327,6 +482,10 @@ pub(super) enum Failure {
     MissingCommitChunk,
     #[error("root is outside the configured refresh scope")]
     RefreshScope,
+    #[error("forced refresh is busy or unavailable")]
+    ForceBusy,
+    #[error("forced refresh is unknown or expired")]
+    MissingForce,
     #[error("index watermark changed; restart the query")]
     Changed,
     #[error("{0}")]
@@ -380,6 +539,8 @@ impl IntoResponse for Failure {
             Self::MissingDirectory => (StatusCode::NOT_FOUND, "unknown_directory"),
             Self::MissingCommitChunk => (StatusCode::NOT_FOUND, "missing_commit_chunk"),
             Self::RefreshScope => (StatusCode::FORBIDDEN, "refresh_scope"),
+            Self::ForceBusy => (StatusCode::TOO_MANY_REQUESTS, "force_refresh_busy"),
+            Self::MissingForce => (StatusCode::NOT_FOUND, "force_refresh_unknown"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
             Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
@@ -503,8 +664,15 @@ async fn snapshot(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let configured = api.inner.refresh.roots().contains(&root);
+    let roots = api.inner.refresh.roots();
+    let configured_root = matching_root(&roots, &root)?;
+    let configured = configured_root.is_some();
     api.read(move |read| {
+        let root = match indexed_root(&read, &root) {
+            Ok(root) => root,
+            Err(Failure::MissingRoot) if configured => configured_root.unwrap(),
+            Err(error) => return Err(error),
+        };
         let snapshot = read.snapshot(&root)?;
         let snapshot = match snapshot {
             Some(snapshot) => Some(SnapshotData::from_snapshot(
@@ -549,10 +717,11 @@ async fn candidate_session_start(
             if read.watermark() != request.watermark {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             match index::candidate_stage::CandidateStage::new(
                 &directory,
                 &read,
-                request.root,
+                root,
                 request.rules.into(),
                 &|| stop.load(Ordering::Relaxed),
             ) {
@@ -789,16 +958,15 @@ async fn type_session_start(
             if read.watermark() != request.watermark {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             let browse = read
-                .entry(&request.root, request.browse_id)?
+                .entry(&root, request.browse_id)?
                 .filter(|row| row.entry.kind == crate::snapshot::EntryKind::Directory)
                 .ok_or(Failure::MissingDirectory)?;
-            let reference = read
-                .root_reference(&request.root)?
-                .ok_or(Failure::MissingRoot)?;
+            let reference = read.root_reference(&root)?.ok_or(Failure::MissingRoot)?;
             Ok(index::type_stage::TypeStage::new(
                 &directory,
-                request.root,
+                root,
                 browse,
                 request.watermark,
                 reference,
@@ -909,9 +1077,10 @@ async fn selection_start(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &request.root)?;
             Ok(index::selection::SelectionStage::new(
                 &directory,
-                request.root,
+                root,
                 request.root_identity,
                 request.watermark,
             )?)
@@ -1117,7 +1286,7 @@ async fn scoped_search(
     State(api): State<Api>,
     request: Result<Json<super::ScopedSearchRequest>, JsonRejection>,
 ) -> Result<Json<super::ScopedSearchPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
         return Err(Failure::BadRequest);
     }
@@ -1128,6 +1297,7 @@ async fn scoped_search(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             Ok(super::scoped_search::search(&read, request, &|| {
                 stop.load(Ordering::Relaxed)
             }))
@@ -1150,7 +1320,7 @@ async fn sorted_directory(
     State(api): State<Api>,
     request: Result<Json<super::SortedDirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::SortedDirectoryPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.after.is_some() && request.before.is_some())
         || (request.last && (request.after.is_some() || request.before.is_some()))
@@ -1162,6 +1332,7 @@ async fn sorted_directory(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             super::sorted_directory::sorted_directory(&read, &request)?
                 .ok_or(Failure::MissingDirectory)
         })
@@ -1173,7 +1344,7 @@ async fn type_summary(
     State(api): State<Api>,
     request: Result<Json<super::TypeSummaryRequest>, JsonRejection>,
 ) -> Result<Json<super::TypeSummary>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit) {
         return Err(Failure::BadRequest);
     }
@@ -1182,6 +1353,7 @@ async fn type_summary(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             super::type_summary::summary(&read, &request)?.ok_or(Failure::MissingDirectory)
         })
         .await?,
@@ -1192,7 +1364,7 @@ async fn type_members(
     State(api): State<Api>,
     request: Result<Json<super::TypeMembersRequest>, JsonRejection>,
 ) -> Result<Json<super::TypeMembers>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || request.keys.is_empty()
         || request.keys.len() > MAX_QUERY_PAGE as usize
@@ -1204,6 +1376,12 @@ async fn type_members(
             if request.watermark != read.watermark() {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
+            if let Some(after) = &request.after
+                && let Some(canonical) = report::scope_in_root(after, &request.root)
+            {
+                request.after = Some(canonical);
+            }
             super::type_summary::members(&read, &request)?.ok_or(Failure::MissingDirectory)
         })
         .await?,
@@ -1214,7 +1392,7 @@ async fn directory_page(
     State(api): State<Api>,
     request: Result<Json<super::DirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::DirectoryPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.after.is_some() && request.before.is_some())
     {
@@ -1229,6 +1407,7 @@ async fn directory_page(
             {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             let reference_at = read
                 .root_reference(&request.root)?
                 .ok_or(Failure::MissingRoot)?;
@@ -1487,13 +1666,17 @@ async fn query(
             if watermark.is_some_and(|value| value != read.watermark()) {
                 return Err(Failure::Changed);
             }
+            let root = indexed_root(&read, &root)?;
             if read.root_revision(&root)? == Revision(0) {
                 return Err(Failure::MissingRoot);
             }
             let mut next = None;
             let entries = match query {
                 Query::Entry { id } => read.entry(&root, id)?.into_iter().collect(),
-                Query::ByPath { path } => read.by_path(&root, &path)?.into_iter().collect(),
+                Query::ByPath { path } => {
+                    let path = report::scope_in_root(&path, &root).unwrap_or(path);
+                    read.by_path(&root, &path)?.into_iter().collect()
+                }
                 Query::Ancestry { id } => read.ancestry(&root, id)?,
                 Query::Page {
                     after,
@@ -1631,9 +1814,7 @@ async fn refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    if !api.inner.refresh.roots().contains(&root) {
-        return Err(Failure::RefreshScope);
-    }
+    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
     let reply = request_refresh(&api, root);
     let code = match reply {
         RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
@@ -1641,6 +1822,89 @@ async fn refresh(
         RefreshReply::Busy => StatusCode::TOO_MANY_REQUESTS,
     };
     Ok((code, Json(reply)))
+}
+
+async fn force_refresh(
+    State(api): State<Api>,
+    request: Result<Json<RootRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ForceRefreshTicket>), Failure> {
+    let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
+    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    let generation = {
+        let mut requests = api.inner.forced.lock().unwrap();
+        if requests.len() >= MAX_FORCED_REFRESHES {
+            let oldest_completed = requests.iter().find_map(|(generation, status)| {
+                (!matches!(&status.state, ForceRefreshState::Pending)).then_some(*generation)
+            });
+            if let Some(oldest) = oldest_completed {
+                requests.remove(&oldest);
+            } else {
+                return Err(Failure::ForceBusy);
+            }
+        }
+        let generation = api
+            .inner
+            .refresh
+            .force(&root, completion)
+            .ok_or(Failure::ForceBusy)?;
+        requests.insert(
+            generation,
+            ForceRefreshStatus {
+                root,
+                generation,
+                instance: api.inner.force_instance.clone(),
+                state: ForceRefreshState::Pending,
+            },
+        );
+        generation
+    };
+    let worker = api.clone();
+    tokio::spawn(async move {
+        let state = match completed.await {
+            Ok(Ok(())) => match worker.read(|read| Ok(read.watermark())).await {
+                Ok(watermark) => ForceRefreshState::Complete { watermark },
+                Err(_) => ForceRefreshState::Failed {
+                    message: "could not read the completed index revision".into(),
+                },
+            },
+            Ok(Err(message)) => ForceRefreshState::Failed { message },
+            Err(_) => ForceRefreshState::Failed {
+                message: "refresh worker stopped before completion".into(),
+            },
+        };
+        if let Some(status) = worker.inner.forced.lock().unwrap().get_mut(&generation) {
+            status.state = state;
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ForceRefreshTicket {
+            generation,
+            instance: api.inner.force_instance.clone(),
+        }),
+    ))
+}
+
+async fn force_refresh_status(
+    State(api): State<Api>,
+    request: Result<Json<ForceRefreshTicket>, JsonRejection>,
+) -> Result<Json<ForceRefreshStatus>, Failure> {
+    let Json(ForceRefreshTicket {
+        generation,
+        instance,
+    }) = request.map_err(|_| Failure::BadRequest)?;
+    if instance != api.inner.force_instance {
+        return Err(Failure::MissingForce);
+    }
+    api.inner
+        .forced
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .cloned()
+        .map(Json)
+        .ok_or(Failure::MissingForce)
 }
 
 async fn reconcile(
@@ -1677,6 +1941,41 @@ async fn reconcile(
     Ok(Json(reply))
 }
 
+// Resolve only equivalent spellings already present in the pinned index. Do
+// not use filesystem canonicalization here: it can cross a link or a mount
+// and would turn an API spelling convenience into broader access to a root.
+fn indexed_root(read: &Read, requested: &std::path::Path) -> Result<PathBuf, Failure> {
+    let roots = read.roots()?;
+    if let Some(exact) = roots.iter().find(|root| root.as_path() == requested) {
+        return Ok(exact.clone());
+    }
+    let mut equivalent = roots
+        .iter()
+        .filter(|root| dunce::simplified(root) == dunce::simplified(requested));
+    let root = equivalent.next().ok_or(Failure::MissingRoot)?;
+    if equivalent.next().is_some() {
+        return Err(Failure::BadRequest);
+    }
+    Ok(root.clone())
+}
+
+fn matching_root(
+    roots: &[PathBuf],
+    requested: &std::path::Path,
+) -> Result<Option<PathBuf>, Failure> {
+    if let Some(exact) = roots.iter().find(|root| root.as_path() == requested) {
+        return Ok(Some(exact.clone()));
+    }
+    let mut matches = roots
+        .iter()
+        .filter(|root| dunce::simplified(root) == dunce::simplified(requested));
+    let first = matches.next().cloned();
+    if matches.next().is_some() {
+        return Err(Failure::BadRequest);
+    }
+    Ok(first)
+}
+
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
     let prior = api.inner.progress.borrow().get(&root).cloned();
     let reply = api.inner.refresh.request(&root);
@@ -1710,11 +2009,17 @@ struct Resume {
     after: u64,
     #[serde(default)]
     semantic: bool,
+    #[serde(default)]
+    preview: bool,
 }
 
 async fn upgrade(
     State(api): State<Api>,
-    Parameters(Resume { after, semantic }): Parameters<Resume>,
+    Parameters(Resume {
+        after,
+        semantic,
+        preview,
+    }): Parameters<Resume>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
@@ -1728,7 +2033,7 @@ async fn upgrade(
             let _permit = permit;
             let _client = STREAM_CLIENTS.enter();
             let operation = telemetry::operation_with_parent("stream.session", &parent);
-            let result = stream(socket, api, Revision(after), semantic)
+            let result = stream(socket, api, Revision(after), semantic, preview)
                 .with_context(operation.context().clone())
                 .await;
             if let Err(error) = &result {
@@ -1881,10 +2186,12 @@ async fn stream(
     api: Api,
     mut cursor: Revision,
     semantic: bool,
+    wants_preview: bool,
 ) -> Result<(), StreamError> {
     let lag = LagSlot::new(&api.inner.stream_lags);
     let mut published = api.inner.published.subscribe();
     let mut progress = api.inner.progress.subscribe();
+    let mut preview = api.inner.preview.subscribe();
     let mut shutdown = api.inner.shutdown.subscribe();
     let watermark = api.read(|read| Ok(read.watermark())).await?;
     if cursor > watermark {
@@ -1894,6 +2201,8 @@ async fn stream(
     let mut next_commit = Instant::now();
     let mut next_progress = Instant::now();
     let mut pending_progress = true;
+    let mut next_preview = Instant::now();
+    let mut pending_preview = true;
     let mut ping = Instant::now() + HEARTBEAT;
     let mut awaiting_pong = false;
     let mut unacked = VecDeque::<(Revision, usize, Instant, bool, Option<u64>)>::new();
@@ -1921,6 +2230,7 @@ async fn stream(
             _ = shutdown.changed() => {}
             _ = published.changed() => {}
             _ = progress.changed() => { pending_progress = true; }
+            _ = preview.changed(), if wants_preview => { pending_preview = true; }
             _ = sleep_until(next_commit), if cursor < available && unacked.len() < MAX_UNACKED && unacked_bytes < UNACKED_BYTES_THRESHOLD && (!semantic || unacked.is_empty()) => {
                 STREAM_LAG.record(available.0 - cursor.0, &[KeyValue::new("stream.stage", "replay")]);
                 let (watermark, frame) = api.read(move |read| read_commit_frame(read, cursor)).await?;
@@ -1952,6 +2262,14 @@ async fn stream(
                 STREAM_DELIVERIES.add(1, &[KeyValue::new("stream.message", "progress")]);
                 pending_progress = false;
                 next_progress = Instant::now() + MIN_BATCH_INTERVAL;
+            }
+            _ = sleep_until(next_preview), if pending_preview && wants_preview => {
+                let frame = preview.borrow_and_update().clone();
+                if let Some(frame) = frame {
+                    send(&mut socket, Message::Text(frame.json.clone().into())).await?;
+                }
+                pending_preview = false;
+                next_preview = Instant::now() + Duration::from_millis(500);
             }
             _ = sleep_until(ping), if !unacked.iter().any(|(_, _, _, paged, _)| *paged) => {
                 if awaiting_pong {
@@ -2051,9 +2369,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_reset_is_generation_fenced_and_does_not_commit() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 2,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot,
+        });
+        api.preview(crate::daemon::Preview::Clear { generation: 1 });
+        let frame = api.inner.preview.borrow().clone().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 2,
+                snapshot: Some(_),
+                ..
+            }
+        ));
+        api.preview(crate::daemon::Preview::Clear { generation: 2 });
+        let frame = api.inner.preview.borrow().clone().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 2,
+                snapshot: None,
+                ..
+            }
+        ));
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+    }
+
     struct HeldReconciliation {
         root: PathBuf,
         completion: std::sync::Mutex<Option<crate::api::ReconcileCompletion>>,
+    }
+
+    struct HeldForcedRefreshes {
+        root: PathBuf,
+        next: std::sync::atomic::AtomicU64,
+        completions: std::sync::Mutex<Vec<crate::api::ReconcileCompletion>>,
+    }
+
+    impl Refresh for HeldForcedRefreshes {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+        fn force(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> Option<u64> {
+            assert_eq!(root, self.root);
+            self.completions.lock().unwrap().push(completion);
+            Some(self.next.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_registry_preserves_pending_and_evicts_completed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let refresh = Arc::new(HeldForcedRefreshes {
+            root: root.clone(),
+            next: std::sync::atomic::AtomicU64::new(1),
+            completions: std::sync::Mutex::new(Vec::new()),
+        });
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, refresh.clone()).unwrap();
+        for expected in 1..=MAX_FORCED_REFRESHES as u64 {
+            let (_, Json(ticket)) = force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ticket.generation, expected);
+        }
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() }))
+            )
+            .await,
+            Err(Failure::ForceBusy)
+        ));
+        refresh
+            .completions
+            .lock()
+            .unwrap()
+            .remove(0)
+            .send(Ok(()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    api.inner
+                        .forced
+                        .lock()
+                        .unwrap()
+                        .get(&1)
+                        .map(|status| &status.state),
+                    Some(ForceRefreshState::Complete { .. })
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, Json(ticket)) = force_refresh(State(api.clone()), Ok(Json(RootRequest { root })))
+            .await
+            .unwrap();
+        assert_eq!(ticket.generation, MAX_FORCED_REFRESHES as u64 + 1);
+        assert!(!api.inner.forced.lock().unwrap().contains_key(&1));
+        assert_eq!(api.inner.forced.lock().unwrap().len(), MAX_FORCED_REFRESHES);
     }
 
     impl Refresh for HeldReconciliation {

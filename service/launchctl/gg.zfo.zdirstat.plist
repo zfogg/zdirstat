@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Reference system definition; the installer generates paths for each scope. -->
+<plist version="1.0"><dict>
+<key>Label</key><string>gg.zfo.zdirstat</string>
+<key>RunAtLoad</key><true/>
+<key>UserName</key><string>root</string>
+<key>ProgramArguments</key><array>
+<string>/Library/Application Support/zdirstat/system/zdirstat/bin/zdirstat</string>
+<string>service</string><string>--service-manager</string><string>launchctl</string>
+<string>--service-scope</string><string>system</string><string>--service-name</string><string>zdirstat</string>
+<string>--config</string><string>/Library/Application Support/zdirstat/system/zdirstat/config/config.toml</string>
+<string>--data-dir</string><string>/Library/Application Support/zdirstat/system/zdirstat/state</string>
+<string>--log-dir</string><string>/Library/Application Support/zdirstat/system/zdirstat/state/logs</string>
+</array></dict></plist>

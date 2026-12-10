@@ -39,8 +39,8 @@ use crate::{
     },
     tui::{MapState, VisibleTiles},
     util::format::{
-        ByteUnits, SizeColor, display_path, format_byte_measure, format_local_timestamp,
-        format_pretty_bytes, size_color,
+        ByteUnits, SizeColor, abbreviate_home_path, display_home, display_path,
+        format_byte_measure, format_local_timestamp, format_pretty_bytes, size_color,
     },
 };
 
@@ -103,6 +103,7 @@ pub struct MapApp<'a, R> {
     pub(super) flags: HashSet<EntryId>,
     pub(super) flags_dirty: bool,
     selection_summary: Option<SelectionSummary>,
+    elevated: bool,
 }
 
 pub(super) struct RootHistory {
@@ -235,6 +236,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             flags: HashSet::new(),
             flags_dirty: true,
             selection_summary: None,
+            elevated: crate::util::elevation::is_elevated().unwrap_or(false),
         }
     }
 
@@ -446,6 +448,26 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             }
         }?;
         self.snapshot.entry(id)
+    }
+
+    pub(super) fn terminal_title(&self) -> String {
+        let root = self.snapshot.entry(self.state.browse_root()).unwrap();
+        let metric = effective_metric(root, self.options.metric);
+        let scanned = format_byte_measure(root.subtree_bytes.get(metric), ByteUnits::Iec);
+        let summary = self.selection_summary.or_else(|| {
+            if self.input.workspace_available() {
+                return None;
+            }
+            let selection = self.tree.selection();
+            let resolved: HashSet<_> = self.tree.marked_ids.iter().copied().collect();
+            SelectionSummary::new(&self.snapshot, selection, &resolved)
+        });
+        let selected = summary.map_or_else(
+            || "0 B".to_owned(),
+            |summary| format_byte_measure(summary.bytes(metric), ByteUnits::Iec),
+        );
+        let prefix = if self.elevated { "(!) " } else { "" };
+        format!("{prefix}zdirstat ({scanned} scanned, {selected} selected)")
     }
 
     /// Supply a Selection summary from a host with its own selection accounting.
@@ -872,16 +894,19 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             "> "
         };
         let root = self.snapshot.entry(self.state.browse_root()).unwrap();
-        let root_path = display_path(self.snapshot.display_path(root), self.options.glyphs);
+        let root_path = tui_path(self.snapshot.display_path(root), self.options.glyphs);
         let (root_index, root_count) = self
             .indexed_roots
             .unwrap_or((self.root_index, self.local_roots.len()));
         let multiple = root_count > 1;
-        let root_label = if multiple && root.id == self.snapshot.root().id {
+        let mut root_label = if multiple && root.id == self.snapshot.root().id {
             format!("[{} selected]", root_count)
         } else {
             root_path.clone()
         };
+        if self.elevated {
+            root_label.push_str(" (elevated privileges)");
+        }
         if area.height == 1 {
             let (root_area, active_area) = if area.width >= 12 {
                 let half = area.width / 2;
@@ -906,7 +931,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 buf,
                 row(area, header_row),
                 &prefix,
-                &display_path(
+                &tui_path(
                     self.snapshot.display_path(self.snapshot.root()),
                     self.options.glyphs,
                 ),
@@ -2124,6 +2149,11 @@ fn draw_list(
             painted.open = Some((button, TileId::Entry(*id)));
         }
     }
+}
+
+fn tui_path(path: &std::path::Path, glyphs: super::Glyphs) -> String {
+    let path = abbreviate_home_path(path, display_home().as_deref());
+    display_path(&path, glyphs)
 }
 
 fn draw_details(

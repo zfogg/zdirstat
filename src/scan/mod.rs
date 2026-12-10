@@ -1,8 +1,16 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+pub mod direct_mft;
 pub mod dust;
 mod native;
+pub mod ntfs;
+mod ntfs_alloc;
+pub mod ntfs_index;
+mod ntfs_provider;
+pub mod ntfs_volume;
 mod parallel;
+pub mod preview;
+pub mod progressive;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -33,6 +41,9 @@ static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
 
+pub(crate) const UNFENCED_NTFS_ISSUE: &str =
+    "NTFS scan is provisional: journal continuity was not verified";
+
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;
 const ZERO: ByteSizes = ByteSizes {
@@ -54,11 +65,25 @@ pub struct Observation {
     pub created_at: Option<SystemTime>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
+    /// A provider successfully completed its scan.
+    Provider(&'static str),
+    /// Raw MFT record slots processed; these are not file counts.
+    MftProgress {
+        processed: u64,
+        total: u64,
+        verifying: bool,
+    },
+    /// A discovery heartbeat that permits cancellation without claiming a file count.
+    Discovering,
     /// A regular file discovered by directory enumeration; further files may be found.
     FileFound,
+    /// File discovery is complete; the number of files found will not increase.
+    DiscoveryFinished,
+    /// The MFT attempt was abandoned before observations; discard its start and progress events.
+    Fallback,
     /// All discovery and metadata jobs completed; snapshot accounting follows.
     TraversalFinished,
     Observed(&'a Observation),
@@ -102,6 +127,101 @@ impl LocalSnapshotProvider for NativeSnapshotProvider {
 }
 
 impl NativeSnapshotProvider {
+    /// Prefer raw NTFS records and fall back to ordinary traversal when the
+    /// selected volume cannot be opened or decoded safely.
+    pub fn scan_with_ntfs(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        let mut emitted = false;
+        let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
+            emitted |= !matches!(
+                event,
+                ScanEvent::MftProgress { .. }
+                    | ScanEvent::Started(_)
+                    | ScanEvent::Discovering
+                    | ScanEvent::FileFound
+            );
+            on_event(event)
+        });
+        match result {
+            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                if on_event(ScanEvent::Fallback).is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                self.scan(root, previous, on_event)
+            }
+            Ok(tree) => {
+                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
+                Ok(tree.snapshot)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn scan_index_with_ntfs(
+        &self,
+        root: &Path,
+        previous: PriorSnapshot<'_>,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        staging_directory: Option<&Path>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<ScanTree> {
+        // Subtree reconciliation remains a bounded native scan; reading an
+        // entire volume for a single changed branch would defeat the hint.
+        if !ancestors.is_empty() {
+            return self.scan_with_ancestors(
+                root,
+                previous,
+                ancestors,
+                worker_limit,
+                staging_directory,
+                on_event,
+            );
+        }
+        let previous = previous.load()?;
+        let mut emitted = false;
+        let result = ntfs_provider::scan(root, previous.as_deref(), worker_limit, |event| {
+            emitted |= !matches!(
+                event,
+                ScanEvent::MftProgress { .. }
+                    | ScanEvent::Started(_)
+                    | ScanEvent::Discovering
+                    | ScanEvent::FileFound
+            );
+            on_event(event)
+        });
+        match result {
+            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                if on_event(ScanEvent::Fallback).is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                self.scan_with_ancestors(
+                    root,
+                    PriorSnapshot::Ready(previous.as_deref()),
+                    ancestors,
+                    worker_limit,
+                    staging_directory,
+                    on_event,
+                )
+            }
+            Ok(tree) => {
+                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
+                Ok(tree)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Stream provisional observations and freeze the result. Breaking from the callback
     /// stops all further callbacks. An interrupted traversal records an Interrupted issue
     /// in the returned snapshot if the root is available.
@@ -262,6 +382,7 @@ impl NativeSnapshotProvider {
                 Ok((observation, issues)) => {
                     scan.add(None, observation, issues);
                     scan.walk(worker_limit)?;
+                    scan.emit(ScanEvent::DiscoveryFinished);
                     scan.emit(ScanEvent::TraversalFinished);
                 }
                 Err(error) => {
@@ -962,6 +1083,50 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn disk_stage_can_be_visited_in_bounded_pages_and_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stage = DiskTree::new(temp.path()).unwrap();
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        let root = temp.path().join("root");
+        scan.add(
+            None,
+            observation(root.clone(), EntryKind::Directory, None),
+            vec![],
+        );
+        let root_node = scan.nodes[0].clone();
+        stage.append(&root_node, false).unwrap();
+        for index in 1..2050 {
+            let mut child = root_node.clone();
+            child.entry.path = root.join(format!("file-{index}"));
+            child.entry.kind = EntryKind::File;
+            child.parent = Some(0);
+            stage.append(&child, false).unwrap();
+        }
+        let mut seen = 0;
+        let result = stage
+            .visit(|position, node| {
+                assert_eq!(position, seen);
+                if position != 0 {
+                    assert_eq!(node.entry.path, root.join(format!("file-{position}")));
+                    assert_eq!(node.parent, Some(0));
+                }
+                seen += 1;
+                Ok(if seen == 1100 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })
+            .unwrap();
+        assert!(result.is_break());
+        assert_eq!(seen, 1100);
+        let nodes = stage.into_snapshot_nodes().unwrap();
+        assert_eq!(nodes.len(), 2050);
+        assert_eq!(nodes[2049].entry.path, root.join("file-2049"));
     }
 
     #[test]

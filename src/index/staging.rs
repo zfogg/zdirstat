@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::{io, ops::ControlFlow, path::Path};
 
 use rusqlite::Connection;
 use tempfile::TempPath;
@@ -116,11 +116,16 @@ impl DiskTree {
         Ok(())
     }
 
-    // The existing snapshot and merge contracts consume an owned tree.
-    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
-        let mut nodes = Vec::with_capacity(self.len);
+    /// Visit staged observations in parent-first order without loading the
+    /// entire tree. A consumer can stop between records without losing the
+    /// staged data or retaining an unbounded queue.
+    pub(crate) fn visit(
+        &self,
+        mut visitor: impl FnMut(usize, Node) -> io::Result<ControlFlow<()>>,
+    ) -> io::Result<ControlFlow<()>> {
         let mut after = -1;
-        while nodes.len() < self.len {
+        let mut seen = 0;
+        while seen < self.len {
             let page = PageScanNodes::builder()
                 .after(after)
                 .limit(STAGE_BATCH as i64)
@@ -129,12 +134,32 @@ impl DiskTree {
                 .map_err(io::Error::other)?;
             for row in &page {
                 after = row.position;
-                nodes.push(bincode::deserialize(&row.node).map_err(io::Error::other)?);
+                let position = usize::try_from(row.position)
+                    .map_err(|_| io::Error::other("invalid index scan staging position"))?;
+                if position != seen {
+                    return Err(io::Error::other("incomplete index scan staging data"));
+                }
+                let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
+                if visitor(position, node)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                seen += 1;
             }
             if page.is_empty() {
                 return Err(io::Error::other("incomplete index scan staging data"));
             }
         }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    // Existing snapshot consumers need an owned tree; streaming consumers can
+    // use `visit` without imposing that allocation.
+    pub(crate) fn into_snapshot_nodes(self) -> io::Result<Vec<Node>> {
+        let mut nodes = Vec::with_capacity(self.len);
+        let _ = self.visit(|_, node| {
+            nodes.push(node);
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(nodes)
     }
 }

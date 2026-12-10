@@ -1,13 +1,71 @@
 //! Human-readable presentation for measurements and timestamps.
 
 use std::{
+    borrow::Cow,
     fmt,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{DateTime, Local};
 
 use crate::snapshot::Bytes;
+
+/// Format a Windows extended-length path for display, not filesystem operations.
+pub fn simplify_windows_verbatim_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && let std::path::Prefix::VerbatimUNC(server, share) = prefix.kind()
+    {
+        let mut unc = std::ffi::OsString::from(r"\\");
+        unc.push(server);
+        unc.push(r"\");
+        unc.push(share);
+        let mut normal = PathBuf::from(unc);
+        normal.extend(path.components().skip(2).map(|part| part.as_os_str()));
+        return Cow::Owned(normal);
+    }
+    Cow::Borrowed(dunce::simplified(path))
+}
+
+/// Abbreviate a path underneath the supplied home directory for display.
+pub fn abbreviate_home_path(path: &Path, home: Option<&Path>) -> PathBuf {
+    let path = simplify_windows_verbatim_path(path);
+    let path = path.as_ref();
+    if let Some(home) = home {
+        let home = simplify_windows_verbatim_path(home);
+        let home = home.as_ref();
+        if let Ok(relative) = path.strip_prefix(home) {
+            return Path::new("~").join(relative);
+        }
+        #[cfg(windows)]
+        {
+            let mut parts = path.components();
+            let matches = home.components().all(|expected| {
+                parts.next().is_some_and(|actual| {
+                    actual.as_os_str().to_string_lossy().to_lowercase()
+                        == expected.as_os_str().to_string_lossy().to_lowercase()
+                })
+            });
+            if matches {
+                return Path::new("~").join(parts.as_path());
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Resolve the user's home directory for presentation.
+pub fn display_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+}
 
 /// Ellipsis suitable for the selected terminal glyph set.
 pub fn ellipsis(glyphs: crate::map::Glyphs) -> &'static str {
@@ -248,6 +306,32 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn home_abbreviation_respects_path_components() {
+        let home = Path::new("/home/alex");
+        assert_eq!(
+            abbreviate_home_path(Path::new("/home/alex/.dotfiles"), Some(home)),
+            Path::new("~").join(".dotfiles")
+        );
+        assert_eq!(
+            abbreviate_home_path(Path::new("/home/alexander/file"), Some(home)),
+            Path::new("/home/alexander/file")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_extended_paths_are_simplified_for_display() {
+        assert_eq!(
+            simplify_windows_verbatim_path(Path::new(r"\\?\C:\")).as_ref(),
+            Path::new(r"C:\")
+        );
+        assert_eq!(
+            simplify_windows_verbatim_path(Path::new(r"\\?\UNC\server\share\file")).as_ref(),
+            Path::new(r"\\server\share\file")
+        );
+    }
 
     #[test]
     fn byte_units_promote_at_the_chosen_threshold() {

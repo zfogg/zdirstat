@@ -24,7 +24,7 @@ mod paged_host_races {
     };
     use std::{sync::mpsc, time::UNIX_EPOCH};
 
-    struct IoTestBackend(TestBackend);
+    pub(super) struct IoTestBackend(pub(super) TestBackend);
     impl ratatui::backend::Backend for IoTestBackend {
         type Error = io::Error;
         fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
@@ -254,6 +254,35 @@ mod paged_host_races {
         );
         map.revision = Some(Revision(1));
         map
+    }
+
+    #[test]
+    fn initial_preview_handoff_installs_the_committed_page_and_keeps_selection() {
+        let provisional = snapshot(true);
+        let committed = snapshot(true);
+        let mut map = app(provisional.clone());
+        map.revision = None;
+        map.state.select(crate::map::TileId::Entry(EntryId(2)));
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            initial_preview_feed: true,
+            ..Workspace::default()
+        };
+        let mut live = LiveView {
+            snapshot: Some(provisional.clone()),
+            preview: Some((5, provisional)),
+            ..LiveView::default()
+        };
+        let next = view(frame(&committed, EntryId(1), 7));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        let map = app.unwrap();
+        assert_eq!(map.revision, Some(Revision(7)));
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        assert!(!workspace.initial_preview_feed);
+        assert!(live.snapshot.is_none());
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -4697,6 +4726,9 @@ mod paged_host_races {
                     .as_deref()
                     .is_some_and(|counts| counts.contains("2 files"))
         });
+        if injection < 6 {
+            wait(&|state| !state.summary_active && !state.summary_source_admission_busy);
+        }
         if injection >= 6 {
             wait(&|state| state.types_ready && state.type_mark_feed_ready);
         }
@@ -8668,4 +8700,141 @@ fn read_only_intercepts_all_review_entry_points() {
         assert!(workspace.review.is_none());
         assert!(workspace.indexed_review.is_none());
     }
+}
+
+#[test]
+fn local_preview_renders_before_actions_are_enabled() {
+    use crate::{
+        loading::{LoadingKind, LoadingProgress},
+        snapshot::LocalSnapshotProvider,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("fresh-file"), b"fresh").unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let snapshot = Arc::new(crate::scan::NativeSnapshotProvider.open(&root).unwrap());
+    let initial = LocalScanView {
+        snapshot: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 0,
+            total: Some(0),
+        },
+        active: true,
+        following: false,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local: false,
+            local_after_scan: true,
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("TUI observation timed out");
+            if predicate(&state) {
+                return state;
+            }
+        }
+    };
+    assert!(!wait(&|_| true).local_enabled);
+    let mut preview = initial;
+    preview.snapshot = Some(snapshot);
+    updates.send_replace(preview.clone());
+    let rendered = wait(&|state| state.snapshot_children.contains("fresh-file"));
+    assert!(!rendered.local_enabled);
+    preview.active = false;
+    updates.send_replace(preview);
+    assert!(wait(&|state| state.local_enabled).local_enabled);
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .is_ok()
+    );
+    ui.join().unwrap();
+}
+
+#[test]
+fn local_scan_failure_exits_the_tui_with_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("missing");
+    let (events, input) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let placeholder = LocalScanFeed::placeholder(&root).unwrap();
+        let feed = LocalScanFeed::start(root, false).unwrap();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local: true,
+            local_scan: Some(feed),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let outcome = result.recv_timeout(Duration::from_secs(15));
+    if outcome.is_err() {
+        let _ = events.send(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    }
+    ui.join().unwrap();
+    assert!(outcome.expect("scan failure did not stop the TUI").is_err());
 }

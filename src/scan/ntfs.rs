@@ -1,0 +1,694 @@
+//! Raw NTFS volume discovery for the MFT scanner.
+//!
+//! A mounted subtree must first be mapped to its actual mount root. A volume
+//! open is read-only but still requires permission to read the backing device.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Component, Path, PathBuf},
+};
+
+use ntfs_mft::{RawMft, RawMftEntry, RawMftScanOptions};
+
+/// Geometry of a readable NTFS master file table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MftGeometry {
+    /// Allocation unit of the underlying NTFS filesystem, in bytes.
+    pub cluster_size: u64,
+    /// Size of an individual MFT record, in bytes.
+    pub file_record_size: usize,
+    /// Addressable record capacity, including unused and extension slots.
+    pub record_capacity: u64,
+}
+
+/// Inspect an NTFS mount without changing the volume.
+///
+/// `mount_root` must be the volume's mount root, not a directory inside it.
+/// This is a capability probe; record capacity is not a count of files.
+pub fn probe(mount_root: &Path) -> ntfs_mft::MftResult<MftGeometry> {
+    let volume = ntfs_mft::Volume::from_mount_point(mount_root)?;
+    geometry(&volume)
+}
+
+/// Inspect a raw NTFS partition or image on Unix-like systems.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn probe_device(device: &Path) -> ntfs_mft::MftResult<MftGeometry> {
+    let volume = ntfs_mft::Volume::from_device_path(device)?;
+    geometry(&volume)
+}
+
+fn geometry(volume: &ntfs_mft::Volume) -> ntfs_mft::MftResult<MftGeometry> {
+    let mft = volume.raw_mft()?;
+    Ok(MftGeometry {
+        cluster_size: mft.cluster_size(),
+        file_record_size: mft.file_record_size(),
+        record_capacity: mft.record_count(),
+    })
+}
+
+/// Entries from an MFT scan and evidence of slots that could not be accounted for.
+///
+/// This is a live observation, not an atomic snapshot. The filesystem can
+/// change during collection, including while the allocation bitmap is read.
+pub struct MftRecords {
+    pub entries: Vec<RawMftEntry>,
+    /// Bitmap-used slots that were neither returned nor verified as extensions.
+    /// The list retains at most 4096 examples; see `unaccounted_count` for the total.
+    pub unaccounted_slots: Vec<u64>,
+    pub unaccounted_count: u64,
+    /// Slots without allocation evidence; their absence cannot prove deletion.
+    pub unknown_bitmap_slots: u64,
+}
+
+/// Completeness evidence for one returned base record.
+#[derive(Debug)]
+pub struct MftEvidence {
+    /// Metadata categories inspected successfully, when the record was readable.
+    pub metadata: Option<ntfs_mft::MftMetadata>,
+    /// The two observations differed, or the verification read failed.
+    pub changed_or_unreadable: bool,
+    /// Physical bytes validated from the unnamed sparse/compressed runlist.
+    pub physical_allocation: Option<u64>,
+}
+
+/// Inspect record attributes and detect records that changed during a live scan.
+///
+/// This reads the logical MFT stream, not the individual filesystem paths.
+/// A caller must not infer complete coverage from a missing or incomplete field.
+pub fn inspect_records(
+    mft: &RawMft<'_>,
+    records: &MftRecords,
+) -> ntfs_mft::MftResult<Vec<MftEvidence>> {
+    inspect_records_cancellable(mft, records, |_, _| std::ops::ControlFlow::Continue(()))
+        .map_err(ntfs_mft::MftError::Io)
+}
+
+/// Inspect MFT metadata while reporting progress and honoring cancellation.
+pub fn inspect_records_cancellable(
+    mft: &RawMft<'_>,
+    records: &MftRecords,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<Vec<MftEvidence>> {
+    let mut inspector = MftInspector::new(mft)?;
+    let mut output = Vec::with_capacity(records.entries.len());
+    for (index, entry) in records.entries.iter().enumerate() {
+        if index % 256 == 0 && progress(index as u64, records.entries.len() as u64).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        output.push(inspector.inspect(entry));
+    }
+    Ok(output)
+}
+
+/// Reuses independent MFT readers across random record inspections. This permits
+/// scoped directory discovery to validate only records in the selected subtree.
+pub(crate) struct MftInspector {
+    stream: ntfs_mft::MftStream<std::io::BufReader<ntfs_mft::MftByteReader>>,
+    raw_reader: Option<std::io::BufReader<ntfs_mft::MftByteReader>>,
+    raw_record: Vec<u8>,
+    cluster_size: u64,
+}
+
+impl MftInspector {
+    pub(crate) fn new(mft: &RawMft<'_>) -> io::Result<Self> {
+        let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
+            .map_err(io::Error::other)?
+            .resolve_extensions(true);
+        let reader = std::io::BufReader::with_capacity(
+            1024 * 1024,
+            mft.byte_reader().map_err(io::Error::other)?,
+        );
+        Ok(Self {
+            stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
+            raw_reader: mft
+                .byte_reader()
+                .ok()
+                .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader)),
+            raw_record: vec![0; mft.file_record_size()],
+            cluster_size: mft.cluster_size(),
+        })
+    }
+
+    /// Reuse the stream for a sequence-verified base-record read. Bitmap
+    /// uncertainty or disagreement is an error, not evidence of deletion.
+    pub(crate) fn read_reference(
+        &mut self,
+        mft: &RawMft<'_>,
+        reference: u64,
+    ) -> io::Result<RawMftEntry> {
+        let number = reference & 0x0000_ffff_ffff_ffff;
+        match mft.bitmap_usage(number) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "MFT reference is unavailable",
+                ));
+            }
+            None => return Err(io::Error::other("MFT allocation bitmap unavailable")),
+        }
+        let entry = self
+            .stream
+            .read_record(number)
+            .map_err(io::Error::other)?
+            .entry;
+        if !entry.is_used
+            || entry.base_reference().is_some()
+            || entry.file_reference.get() != reference
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT reference is stale or not a base record",
+            ));
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn inspect(&mut self, entry: &RawMftEntry) -> MftEvidence {
+        match self.stream.read_record(entry.record_number) {
+            Ok(inspected) => {
+                let current = &inspected.entry;
+                let changed = entry.file_reference != current.file_reference
+                    || entry.is_used != current.is_used
+                    || entry.is_directory != current.is_directory
+                    || entry.is_reparse_point != current.is_reparse_point
+                    || entry.real_size != current.real_size
+                    || entry.allocated_size != current.allocated_size
+                    || entry.si_modified != current.si_modified
+                    || entry.si_mft_modified != current.si_mft_modified
+                    || entry.hard_link_count != current.hard_link_count
+                    || names(entry) != names(current);
+                let physical_allocation = if !changed
+                    && (entry.is_sparse || entry.is_compressed)
+                    && matches!(
+                        inspected.metadata.unnamed_data,
+                        ntfs_mft::MftFieldState::Present { complete: true }
+                    ) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    self.raw_reader.as_mut().and_then(|reader| {
+                        let offset = entry
+                            .record_number
+                            .checked_mul(self.raw_record.len() as u64)?;
+                        reader.seek(SeekFrom::Start(offset)).ok()?;
+                        reader.read_exact(&mut self.raw_record).ok()?;
+                        super::ntfs_alloc::physical_allocation(
+                            &self.raw_record,
+                            entry.sequence_number,
+                            entry.real_size,
+                            self.cluster_size,
+                        )
+                    })
+                } else {
+                    None
+                };
+                MftEvidence {
+                    metadata: Some(inspected.metadata),
+                    changed_or_unreadable: changed,
+                    physical_allocation,
+                }
+            }
+            Err(_) => MftEvidence {
+                metadata: None,
+                changed_or_unreadable: true,
+                physical_allocation: None,
+            },
+        }
+    }
+}
+
+fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
+    let mut names: HashSet<_> = entry
+        .links
+        .iter()
+        .filter(|link| link.namespace != ntfs_mft::FileNameNamespace::Dos)
+        .map(|link| (link.parent_reference.get(), &link.file_name))
+        .collect();
+    if !entry.file_name.is_empty() {
+        names.insert((entry.parent_reference.get(), &entry.file_name));
+    }
+    names
+}
+
+/// One path reconstructed from an MFT record and its parent link.
+#[derive(Debug)]
+pub struct MftPath {
+    pub path: PathBuf,
+    pub record_index: usize,
+    /// Index into the returned path list, not into the record list.
+    pub parent: Option<usize>,
+}
+
+/// Reconstruct the paths under a directory record, preserving hard-link names.
+///
+/// Parent references include the NTFS sequence number, preventing a reused
+/// record slot from being attached to a directory from an older generation.
+/// Reparse-point directories are leaves, matching the native scanner.
+pub fn paths_under(
+    entries: &[RawMftEntry],
+    root_record: u64,
+    root_path: &Path,
+) -> io::Result<Vec<MftPath>> {
+    let root = entries
+        .iter()
+        .position(|entry| entry.record_number == root_record && entry.is_used && entry.is_directory)
+        .ok_or_else(|| io::Error::other("scan root is missing from the NTFS MFT"))?;
+    let mut children: HashMap<u64, Vec<(usize, &ntfs_mft::NtfsName)>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.is_used
+            || entry.base_reference().is_some()
+            || (entry.record_number < 24 && index != root)
+        {
+            continue;
+        }
+        for link in &entry.links {
+            if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                children
+                    .entry(link.parent_reference.get())
+                    .or_default()
+                    .push((index, &link.file_name));
+            }
+        }
+        if !entry.file_name.is_empty()
+            && entry.namespace != ntfs_mft::FileNameNamespace::Dos
+            && !entry.links.iter().any(|link| {
+                link.parent_reference == entry.parent_reference && link.file_name == entry.file_name
+            })
+        {
+            children
+                .entry(entry.parent_reference.get())
+                .or_default()
+                .push((index, &entry.file_name));
+        }
+    }
+    let mut paths = vec![MftPath {
+        path: root_path.to_owned(),
+        record_index: root,
+        parent: None,
+    }];
+    let mut directories = VecDeque::from([0]);
+    let mut visited_directories = HashSet::from([entries[root].file_reference.get()]);
+    let mut seen_paths = HashSet::from([root_path.to_owned()]);
+    let mut path_bytes = root_path.as_os_str().len().saturating_mul(2);
+    while let Some(parent) = directories.pop_front() {
+        let parent_entry = &entries[paths[parent].record_index];
+        if let Some(links) = children.get(&parent_entry.file_reference.get()) {
+            for &(index, name) in links {
+                if index == root {
+                    continue;
+                }
+                // Unix paths cannot losslessly represent an unpaired UTF-16 surrogate.
+                #[cfg(unix)]
+                if name.try_to_string().is_err() {
+                    return Err(io::Error::other(
+                        "NTFS name cannot be represented on this host",
+                    ));
+                }
+                let name = name.to_os_string();
+                let mut components = Path::new(&name).components();
+                if !matches!(components.next(), Some(Component::Normal(_)))
+                    || components.next().is_some()
+                {
+                    return Err(io::Error::other("invalid NTFS path component"));
+                }
+                let path = paths[parent].path.join(name);
+                path_bytes = path_bytes.saturating_add(path.as_os_str().len().saturating_mul(2));
+                if path_bytes > 1024 * 1024 * 1024 {
+                    return Err(io::Error::other("NTFS paths exceed the 1 GiB scan limit"));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(io::Error::other("duplicate NTFS path"));
+                }
+                let entry = &entries[index];
+                let child = paths.len();
+                paths.push(MftPath {
+                    path,
+                    record_index: index,
+                    parent: Some(parent),
+                });
+                if entry.is_directory && !entry.is_reparse_point {
+                    if !visited_directories.insert(entry.file_reference.get()) {
+                        return Err(io::Error::other("NTFS directory cycle or alias"));
+                    }
+                    directories.push_back(child);
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Collect only records reachable from one directory index. Names and full
+/// sequence-bearing references must agree in both directions with the MFT;
+/// callers still need a journal fence to treat the result as an atomic view.
+/// A retained-data estimate is capped and exhaustion is an error. Allocator
+/// capacity, index internals, and later reconstruction are not bounded by it.
+pub fn read_scoped_records<R: io::Read + io::Seek>(
+    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    mft: &RawMft<'_>,
+    root: u64,
+    mut progress: impl FnMut(u64, bool) -> std::ops::ControlFlow<()>,
+) -> io::Result<MftRecords> {
+    use super::ntfs_index::Namespace;
+    const MAX_RETAINED: usize = 256 * 1024 * 1024;
+    const MAX_PENDING_DIRECTORIES: usize = 262_144;
+    let mut record_reader = MftInspector::new(mft)?;
+    let root_entry = record_reader.read_reference(mft, root)?;
+    if !root_entry.is_directory || root_entry.is_reparse_point {
+        return Err(io::Error::other(
+            "NTFS scoped root is not a normal directory",
+        ));
+    }
+    let mut entries = vec![root_entry];
+    let mut seen_records = HashSet::from([root]);
+    let mut directories = HashSet::from([root]);
+    let mut discovered = HashSet::new();
+    let mut retained = std::mem::size_of::<RawMftEntry>();
+    let mut count = 0u64;
+    index.walk_for_mft_verification(
+        root,
+        root,
+        MAX_PENDING_DIRECTORIES,
+        || false,
+        |parent, child| {
+            count = count.saturating_add(1);
+            if progress(count, false).is_break() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scoped scan cancelled",
+                ));
+            }
+            if child.namespace == Namespace::Dos || (child.reference & 0x0000_ffff_ffff_ffff) < 24 {
+                return Ok(None);
+            }
+            retained = retained
+                .saturating_add(128)
+                .saturating_add(child.name.len().saturating_mul(2));
+            if retained > MAX_RETAINED {
+                return Err(io::Error::other(
+                    "NTFS scoped discovery exceeds its memory limit",
+                ));
+            }
+            let reference = child.reference;
+            let key = (*parent, reference, child.name);
+            if !discovered.insert(key.clone()) {
+                return Ok(None);
+            }
+            let entry = record_reader.read_reference(mft, reference)?;
+            let matched = entry.links.iter().any(|link| {
+                link.namespace != ntfs_mft::FileNameNamespace::Dos
+                    && link.parent_reference.get() == *parent
+                    && link.file_name.as_utf16() == key.2
+            }) || (entry.namespace != ntfs_mft::FileNameNamespace::Dos
+                && entry.parent_reference.get() == *parent
+                && entry.file_name.as_utf16() == key.2);
+            if !matched || child.directory != entry.is_directory {
+                return Err(io::Error::other(
+                    "NTFS index and MFT names changed or disagree",
+                ));
+            }
+            let is_file = !entry.is_directory
+                && !(entry.is_reparse_point && entry.reparse_tag == Some(0xA000_000C));
+            if is_file && progress(count, true).is_break() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scoped scan cancelled",
+                ));
+            }
+            let descend = entry.is_directory && !entry.is_reparse_point;
+            if descend && !directories.insert(reference) {
+                return Err(io::Error::other("NTFS directory cycle or alias"));
+            }
+            if seen_records.insert(reference) {
+                let names = entry.file_name.as_utf16().len()
+                    + entry
+                        .links
+                        .iter()
+                        .map(|link| link.file_name.as_utf16().len())
+                        .sum::<usize>()
+                    + entry
+                        .alternate_data_streams
+                        .iter()
+                        .map(|stream| stream.name.as_utf16().len())
+                        .sum::<usize>();
+                retained = retained
+                    .saturating_add(std::mem::size_of::<RawMftEntry>())
+                    .saturating_add(
+                        entry
+                            .links
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ntfs_mft::RawMftLink>()),
+                    )
+                    .saturating_add(
+                        entry
+                            .alternate_data_streams
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ntfs_mft::AdsInfo>()),
+                    )
+                    .saturating_add(names.saturating_mul(2));
+                if retained > MAX_RETAINED {
+                    return Err(io::Error::other(
+                        "NTFS scoped records exceed their memory limit",
+                    ));
+                }
+                reserve_record_batch(&mut entries, 1)?;
+                entries.push(entry);
+            }
+            Ok(descend.then_some(reference))
+        },
+    )?;
+    // An MFT-only name under an enumerated parent indicates an incomplete or
+    // concurrently changing index. Never invent that path in the output.
+    for entry in entries.iter().skip(1) {
+        let mut links: Vec<_> = entry
+            .links
+            .iter()
+            .filter(|link| link.namespace != ntfs_mft::FileNameNamespace::Dos)
+            .map(|link| (link.parent_reference.get(), link.file_name.as_utf16()))
+            .collect();
+        if entry.namespace != ntfs_mft::FileNameNamespace::Dos && !entry.file_name.is_empty() {
+            links.push((entry.parent_reference.get(), entry.file_name.as_utf16()));
+        }
+        for (parent, name) in links {
+            if directories.contains(&parent)
+                && !discovered.contains(&(parent, entry.file_reference.get(), name.to_vec()))
+            {
+                return Err(io::Error::other("NTFS index is missing an MFT name"));
+            }
+        }
+    }
+    Ok(MftRecords {
+        entries,
+        unaccounted_slots: Vec::new(),
+        unaccounted_count: 0,
+        unknown_bitmap_slots: 0,
+    })
+}
+
+/// Collect rich MFT records in parallel and identify skipped allocated slots.
+///
+/// The crate's parallel iterator skips malformed and extension records. Check
+/// the allocation bitmap and inspect omissions so they do not silently become
+/// deletions in an index. `progress` counts record slots, not files.
+pub fn read_records(
+    mft: &RawMft<'_>,
+    workers: NonZeroUsize,
+    mut progress: impl FnMut(u64, u64),
+) -> ntfs_mft::MftResult<MftRecords> {
+    read_records_cancellable(mft, workers, |done, total| {
+        progress(done, total);
+        std::ops::ControlFlow::Continue(())
+    })
+    .map_err(ntfs_mft::MftError::Io)
+}
+
+/// Like [`read_records`], allowing cancellation and bounding retained record data.
+pub fn read_records_cancellable(
+    mft: &RawMft<'_>,
+    workers: NonZeroUsize,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<MftRecords> {
+    const MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
+    let total = mft.record_count();
+    let mut entries = Vec::new();
+    let mut retained = 0usize;
+    // The library's ordered parallel executor can buffer completed chunks
+    // behind a slow earlier chunk in an unbounded channel. Limit each scan to
+    // a finite record window so pending batches cannot grow with the volume.
+    const WINDOW_RECORDS: u64 = 16 * 1024;
+    let mut start = 0;
+    while start < total {
+        let end = start.saturating_add(WINDOW_RECORDS).min(total);
+        let options = RawMftScanOptions::builder()
+            .range(start..end)
+            .collect_dos_file_name_links(false)
+            .build();
+        mft.parallel()
+            .rich()
+            .workers(workers)
+            .chunk_plan(
+                ntfs_mft::RawMftChunkPlanOptions::builder()
+                    .max_records_per_chunk(NonZeroU64::new(2048).unwrap())
+                    .build(),
+            )
+            .scan_options(options)
+            .try_for_each_batch(|batch| {
+                if progress(batch.chunk.end_record.min(total), total).is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "NTFS scan cancelled",
+                    ));
+                }
+                for entry in &batch.entries {
+                    let names = entry.file_name.as_utf16().len()
+                        + entry
+                            .links
+                            .iter()
+                            .map(|link| link.file_name.as_utf16().len())
+                            .sum::<usize>()
+                        + entry
+                            .alternate_data_streams
+                            .iter()
+                            .map(|stream| stream.name.as_utf16().len())
+                            .sum::<usize>();
+                    let bytes = std::mem::size_of::<RawMftEntry>()
+                        .saturating_add(
+                            entry
+                                .links
+                                .len()
+                                .saturating_mul(std::mem::size_of::<ntfs_mft::RawMftLink>()),
+                        )
+                        .saturating_add(
+                            entry
+                                .alternate_data_streams
+                                .len()
+                                .saturating_mul(std::mem::size_of::<ntfs_mft::AdsInfo>()),
+                        )
+                        .saturating_add(names.saturating_mul(2));
+                    retained = retained.saturating_add(bytes);
+                    if retained > MAX_RECORD_BYTES {
+                        return Err(io::Error::other(
+                            "NTFS MFT records exceed the 1 GiB scan limit",
+                        ));
+                    }
+                }
+                reserve_record_batch(&mut entries, batch.entries.len())?;
+                entries.extend(batch.entries);
+                Ok(())
+            })
+            .map_err(|error| match error {
+                ntfs_mft::ScanError::Scanner(error) => io::Error::other(error),
+                ntfs_mft::ScanError::Consumer(error) => error,
+            })?;
+        start = end;
+    }
+
+    let bitmap_bytes = usize::try_from(total.div_ceil(8))
+        .map_err(|_| io::Error::other("NTFS record bitmap is too large"))?;
+    if bitmap_bytes > 128 * 1024 * 1024 {
+        return Err(io::Error::other(
+            "NTFS record bitmap exceeds the scan limit",
+        ));
+    }
+    let mut returned = Vec::new();
+    returned
+        .try_reserve_exact(bitmap_bytes)
+        .map_err(io::Error::other)?;
+    returned.resize(bitmap_bytes, 0u8);
+    for entry in &entries {
+        if entry.record_number >= total {
+            return Err(io::Error::other(
+                "NTFS reader returned an out-of-range record",
+            ));
+        }
+        let number = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+        returned[number / 8] |= 1 << (number % 8);
+    }
+    let mut unaccounted_slots = Vec::new();
+    let mut unaccounted_count = 0u64;
+    let mut unknown_bitmap_slots = 0;
+    for number in 0..total {
+        if number % 8192 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        match mft.bitmap_usage(number) {
+            Some(true) if returned[(number / 8) as usize] & (1 << (number % 8)) == 0 => {
+                match mft.read_record(number) {
+                    Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some() => {}
+                    _ => {
+                        unaccounted_count += 1;
+                        if unaccounted_slots.len() < 4096 {
+                            unaccounted_slots.push(number);
+                        }
+                    }
+                }
+            }
+            None => unknown_bitmap_slots += 1,
+            _ => {}
+        }
+    }
+    Ok(MftRecords {
+        entries,
+        unaccounted_slots,
+        unaccounted_count,
+        unknown_bitmap_slots,
+    })
+}
+
+// Vec's default doubling can reserve nearly as much unused space as the
+// records themselves. Grow more gradually and report allocation failure so
+// the caller can safely fall back before publishing observations. This does
+// not bound the memory used by path reconstruction or snapshot accounting.
+fn reserve_record_batch(entries: &mut Vec<RawMftEntry>, additional: usize) -> io::Result<()> {
+    let needed = entries
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| io::Error::other("NTFS record capacity overflow"))?;
+    if needed > entries.capacity() {
+        let grown = entries
+            .capacity()
+            .saturating_add(entries.capacity() / 4)
+            .max(needed);
+        entries
+            .try_reserve_exact(grown - entries.len())
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod scoped_record_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a valid NTFS filesystem"]
+    fn buffered_reference_reader_rejects_stale_sequences() {
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        let mut reader = MftInspector::new(&mft).unwrap();
+        assert_eq!(
+            reader
+                .read_reference(&mft, root)
+                .unwrap()
+                .file_reference
+                .get(),
+            root
+        );
+        assert_eq!(
+            reader
+                .read_reference(&mft, root ^ (1 << 48))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}

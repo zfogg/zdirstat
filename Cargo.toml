@@ -31,6 +31,7 @@ crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 dotenvy = "0.15.7"
 dunce = "1.0.5"
+fast_ntfs = "1.1.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -48,6 +49,7 @@ hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
 mime_guess2 = { version = "=2.3.1", default-features = false }
 notify = "8.2"
+ntfs-mft = "0.1.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
@@ -122,6 +124,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
+ntfs-reader = "0.6.0"
 winapi-util = "0.1"
 filesize = "0.2"
 
