@@ -344,6 +344,29 @@ impl TypeMarks {
         self.marks.is_empty()
     }
 
+    /// Remove discarded recovery entries without deleting a separately live
+    /// mark with the same native scope and key.
+    pub(super) fn discard_recovered(
+        &mut self,
+        discarded: &[(PathBuf, PathBuf, TypeKey)],
+        live: &BTreeSet<(PathBuf, PathBuf, TypeKey)>,
+    ) -> io::Result<()> {
+        if discarded.is_empty() {
+            return Ok(());
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+        for key in discarded {
+            if !live.contains(key) {
+                self.marks.remove(key);
+            }
+        }
+        self.generation = generation;
+        Ok(())
+    }
+
     pub(super) fn has_protected_scope(&self) -> bool {
         self.marks
             .keys()
@@ -648,5 +671,41 @@ mod tests {
             )
             .unwrap();
         assert!(!marks.has_unresolved());
+    }
+    #[test]
+    fn discarding_recovery_preserves_live_and_other_scopes() {
+        let mut marks = TypeMarks::default();
+        let empty = BTreeSet::new();
+        let selected = BTreeSet::from([TypeKey::NoExtension]);
+        for root in ["/old", "/live", "/other"] {
+            marks
+                .update(
+                    root.as_ref(),
+                    root.as_ref(),
+                    &empty,
+                    &selected,
+                    None,
+                    EntryId(1),
+                )
+                .unwrap();
+        }
+        let discarded = vec![
+            ("/old".into(), "/old".into(), TypeKey::NoExtension),
+            ("/live".into(), "/live".into(), TypeKey::NoExtension),
+        ];
+        let live = BTreeSet::from([discarded[1].clone()]);
+        let generation = marks.generation;
+        marks.discard_recovered(&discarded, &live).unwrap();
+        assert_eq!(marks.generation, generation + 1);
+        assert!(!marks.marks.contains_key(&discarded[0]));
+        assert!(marks.marks.contains_key(&discarded[1]));
+        assert_eq!(marks.marks.len(), 2);
+        marks.generation = u64::MAX;
+        assert!(
+            marks
+                .discard_recovered(&[discarded[1].clone()], &BTreeSet::new())
+                .is_err()
+        );
+        assert!(marks.marks.contains_key(&discarded[1]));
     }
 }
