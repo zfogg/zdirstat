@@ -1757,6 +1757,23 @@ async fn indexed_endpoints_accept_equivalent_windows_root_spelling_without_widen
     let address = bound.addresses()[0];
     let server = tokio::spawn(bound.serve(std::future::pending()));
     let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    assert!(client.snapshot(&alias).await.unwrap().snapshot.is_some());
+    assert_eq!(
+        client
+            .directory(&zdirstat::api::DirectoryRequest {
+                root: alias.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 10,
+                watermark: Some(Revision(1)),
+            })
+            .await
+            .unwrap()
+            .children
+            .len(),
+        1
+    );
     let query = |root: PathBuf, path: PathBuf| QueryRequest {
         root,
         watermark: Some(Revision(1)),
