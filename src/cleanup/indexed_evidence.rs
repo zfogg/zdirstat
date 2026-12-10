@@ -625,6 +625,17 @@ impl IndexedReview {
                     check_cancelled(cancelled)?;
                     let entry = &member.indexed.entry;
                     let observed = retried.remove(&entry.id).and_then(Result::ok);
+                    let remote: Option<crate::api::SelectionMeasurement> = connection
+                        .query_row(
+                            "SELECT data FROM source_measurements WHERE id = ?1",
+                            [key(entry.id).as_slice()],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()
+                        .map_err(database)?
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?;
                     let links = if entry.kind == EntryKind::Directory {
                         Some(1)
                     } else {
@@ -632,14 +643,15 @@ impl IndexedReview {
                             .indexed
                             .links
                             .or_else(|| observed.as_ref().and_then(|value| value.links))
+                            .or_else(|| remote.as_ref().and_then(|value| value.links))
                     };
                     let allocated = match entry.observed_bytes.allocated {
                         Bytes::Known(_) => entry.observed_bytes.allocated,
                         _ => observed
                             .as_ref()
-                            .map_or(entry.observed_bytes.allocated, |value| {
-                                value.bytes.allocated
-                            }),
+                            .map(|value| value.bytes.allocated)
+                            .or_else(|| remote.as_ref().map(|value| value.allocated))
+                            .unwrap_or(entry.observed_bytes.allocated),
                     };
                     let object = encode(
                         &entry
@@ -667,7 +679,10 @@ impl IndexedReview {
                     record.inconsistent |= record.links != links || record.allocated != allocated;
                     if let (Some(expected), Some(actual)) = (
                         member.indexed.links,
-                        observed.as_ref().and_then(|value| value.links),
+                        observed
+                            .as_ref()
+                            .and_then(|value| value.links)
+                            .or_else(|| remote.as_ref().and_then(|value| value.links)),
                     ) {
                         record.inconsistent |= expected != actual;
                     }
@@ -1001,6 +1016,36 @@ fn observe_missing_page(
     )
 }
 
+/// Measure only missing evidence on the host that owns a configured indexed root.
+/// The caller must obtain the page from a revision-pinned selection session.
+pub(crate) fn measure_missing_inventory(
+    root: &Entry,
+    members: &[InventoryEntry],
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Vec<crate::api::SelectionMeasurement>> {
+    let captured = NativeCleanupRoot::capture(&root.path)?;
+    if !captured.matches_indexed(root) {
+        return Err(error("indexed root does not match the source filesystem"));
+    }
+    super::filesystem::verify_review_root(root, &captured.resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    let measured = observe_missing_page(root, members, 15, cancelled)?;
+    super::filesystem::verify_review_root(root, &captured.resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    Ok(measured
+        .into_iter()
+        .filter_map(|(id, result)| {
+            result
+                .ok()
+                .map(|observed| crate::api::SelectionMeasurement {
+                    id,
+                    allocated: observed.bytes.allocated,
+                    links: observed.links,
+                })
+        })
+        .collect())
+}
+
 fn observe_missing_page_with<F>(
     root: &Entry,
     members: &[InventoryEntry],
@@ -1101,11 +1146,32 @@ impl IndexedEvidence {
         summary: &SelectionResult,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> Result<Option<Self>, IndexedEvidenceError> {
+        Self::from_session_cancellable_with_source_measurements(
+            directory,
+            client,
+            session,
+            summary,
+            false,
+            || {},
+            cancelled,
+        )
+        .await
+    }
+
+    pub(crate) async fn from_session_cancellable_with_source_measurements(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+        measure_source: bool,
+        scanning: impl Fn(),
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Self>, IndexedEvidenceError> {
         tokio::pin!(cancelled);
         let loaded = tokio::select! {
             biased;
             _ = &mut cancelled => None,
-            result = Self::from_session(directory, client, session, summary) => Some(result),
+            result = Self::from_session_with_source_measurements(directory, client, session, summary, measure_source, scanning) => Some(result),
         };
         if matches!(loaded, Some(Ok(_))) {
             return loaded.expect("checked above").map(Some);
@@ -1134,6 +1200,25 @@ impl IndexedEvidence {
         session: &SelectionSession,
         summary: &SelectionResult,
     ) -> Result<Self, IndexedEvidenceError> {
+        Self::from_session_with_source_measurements(
+            directory,
+            client,
+            session,
+            summary,
+            false,
+            || {},
+        )
+        .await
+    }
+
+    pub(crate) async fn from_session_with_source_measurements(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+        measure_source: bool,
+        scanning: impl Fn(),
+    ) -> Result<Self, IndexedEvidenceError> {
         let mut evidence = Self::new(directory, summary)?;
         let mut offset = 0;
         loop {
@@ -1152,14 +1237,27 @@ impl IndexedEvidence {
         }
         let mut after = None;
         loop {
-            let page = client
-                .selection_inventory(&SelectionInventoryRequest {
-                    session: session.session.clone(),
-                    after,
-                    limit: PAGE_LIMIT as u32,
-                })
-                .await?;
+            let request = SelectionInventoryRequest {
+                session: session.session.clone(),
+                after,
+                limit: PAGE_LIMIT as u32,
+            };
+            let page = client.selection_inventory(&request).await?;
             evidence.append_inventory(after, &page)?;
+            if measure_source
+                && page.entries.iter().any(|member| {
+                    !matches!(
+                        member.indexed.entry.observed_bytes.allocated,
+                        Bytes::Known(_)
+                    ) || (member.indexed.entry.kind != EntryKind::Directory
+                        && member.indexed.links.is_none())
+                })
+            {
+                scanning();
+                if let Ok(measured) = client.selection_measured_inventory(&request).await {
+                    evidence.append_source_measurements(&page, &measured)?;
+                }
+            }
             match page.next {
                 Some(next) => after = Some(next),
                 None => break,
@@ -1193,6 +1291,7 @@ impl IndexedEvidence {
              CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, path BLOB UNIQUE NOT NULL, depth INTEGER NOT NULL, data BLOB NOT NULL);
              CREATE INDEX members_owner ON members(owner, id);
              CREATE INDEX members_depth ON members(owner, depth DESC, id);
+             CREATE TABLE source_measurements (id BLOB PRIMARY KEY, data BLOB NOT NULL);
              CREATE TABLE results (id BLOB PRIMARY KEY, data BLOB NOT NULL, outcome BLOB);
              CREATE TABLE result_names (owner BLOB NOT NULL, id BLOB NOT NULL, data BLOB NOT NULL, state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, id));",
         ).map_err(database)?;
@@ -1213,6 +1312,41 @@ impl IndexedEvidence {
 
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+
+    fn append_source_measurements(
+        &mut self,
+        expected: &InventoryPage,
+        measured: &crate::api::SelectionMeasuredInventory,
+    ) -> io::Result<()> {
+        if encode(expected)? != encode(&measured.page)?
+            || measured.measurements.len() > expected.entries.len()
+        {
+            return Err(error("source measurement does not match frozen inventory"));
+        }
+        let transaction = self.connection.transaction().map_err(database)?;
+        for measurement in &measured.measurements {
+            let member = expected
+                .entries
+                .iter()
+                .find(|member| member.indexed.entry.id == measurement.id)
+                .ok_or_else(|| error("source measurement is outside frozen inventory"))?;
+            if matches!(
+                member.indexed.entry.observed_bytes.allocated,
+                Bytes::Known(_)
+            ) && (member.indexed.entry.kind == EntryKind::Directory
+                || member.indexed.links.is_some())
+            {
+                return Err(error("source measured already complete evidence"));
+            }
+            transaction
+                .execute(
+                    "INSERT INTO source_measurements (id, data) VALUES (?1, ?2)",
+                    params![key(measurement.id).as_slice(), encode(measurement)?],
+                )
+                .map_err(database)?;
+        }
+        transaction.commit().map_err(database)
     }
 
     /// Indexed byte totals describe observed usage, not guaranteed reclaim.
@@ -2468,6 +2602,170 @@ mod execution_tests {
         selection::{SelectionMark, SelectionStage},
     };
     use std::{fs, ops::ControlFlow};
+
+    #[tokio::test]
+    async fn remote_source_measures_missing_inventory_without_rewriting_frozen_evidence() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart},
+            index::{Change, Update},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Configured(PathBuf, Arc<AtomicBool>);
+        impl Refresh for Configured {
+            fn roots(&self) -> Vec<PathBuf> {
+                if self.1.load(Ordering::Relaxed) {
+                    vec![self.0.clone()]
+                } else {
+                    vec![]
+                }
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let missing = root.join("missing");
+        let known = root.join("known");
+        fs::write(&missing, b"missing allocation").unwrap();
+        fs::write(&known, b"known allocation").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let (mut observation, _) = crate::scan::observe_file(&missing).unwrap();
+        let missing_allocation = observation.bytes.allocated;
+        observation.bytes.allocated = Bytes::Unknown;
+        index
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entries: Vec<_> = [&missing, &known]
+            .iter()
+            .map(|path| read.by_path(&root, path).unwrap().unwrap().entry)
+            .collect();
+        let known_allocation = entries[1].observed_bytes.allocated;
+        let revision = read.watermark();
+        drop(read);
+        fs::write(
+            &known,
+            b"changed after indexing, so a retry must not read this file",
+        )
+        .unwrap();
+
+        let configured = Arc::new(AtomicBool::new(true));
+        let api = Api::new(
+            index,
+            Arc::new(Configured(root.clone(), configured.clone())),
+        )
+        .unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let session = client
+            .selection_start(&SelectionStart {
+                root,
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 0,
+                marks: entries
+                    .iter()
+                    .map(|entry| SelectionMark {
+                        path: entry.path.clone(),
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        let summary = client.selection_finish(&session).await.unwrap();
+        let scanning = AtomicBool::new(false);
+        let evidence = IndexedEvidence::from_session_with_source_measurements(
+            temp.path(),
+            &client,
+            &session,
+            &summary,
+            true,
+            || {
+                scanning.store(true, Ordering::Relaxed);
+            },
+        )
+        .await
+        .unwrap();
+        assert!(scanning.load(Ordering::Relaxed));
+        let review = IndexedReview::new(evidence, revision, None).unwrap();
+        let members = review.evidence.inventory_page(None, 512).unwrap();
+        let missing_member = members
+            .iter()
+            .find(|member| member.indexed.entry.path == missing)
+            .unwrap();
+        assert_eq!(
+            missing_member.indexed.entry.observed_bytes.allocated,
+            Bytes::Unknown
+        );
+        let expected = match (missing_allocation, known_allocation) {
+            (Bytes::Known(a), Bytes::Known(b)) => a + b,
+            other => panic!("fixture allocation unavailable: {other:?}"),
+        };
+        assert_eq!(
+            review.preview_estimate_with_limit(&|| false, 15).unwrap(),
+            Bytes::Known(expected)
+        );
+        assert_eq!(
+            review.evidence.display_allocation(missing_member).unwrap(),
+            missing_allocation
+        );
+        assert!(
+            review.blocked_reason().is_some(),
+            "remote preview cannot grant deletion authority"
+        );
+        let request = SelectionInventoryRequest {
+            session: session.session.clone(),
+            after: None,
+            limit: PAGE_LIMIT as u32,
+        };
+        configured.store(false, Ordering::Relaxed);
+        assert!(
+            client.selection_measured_inventory(&request).await.is_err(),
+            "unconfigured roots cannot trigger filesystem reads"
+        );
+        configured.store(true, Ordering::Relaxed);
+        fs::write(&missing, b"changed after the pinned inventory").unwrap();
+        let changed = client.selection_measured_inventory(&request).await.unwrap();
+        assert!(
+            changed.measurements.is_empty(),
+            "changed missing entries cannot supply measurements"
+        );
+        assert!(client.selection_close(&session).await.unwrap());
+        server.abort();
+    }
 
     #[test]
     fn captured_root_authority_does_not_rebind_to_a_replacement() {

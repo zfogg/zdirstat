@@ -412,11 +412,15 @@ async fn run(
 ) {
     #[cfg(test)]
     phase.store(4, std::sync::atomic::Ordering::Relaxed);
-    let evidence = IndexedEvidence::from_session_cancellable(
+    let evidence = IndexedEvidence::from_session_cancellable_with_source_measurements(
         &config.directory,
         &config.client,
         &config.session,
         &config.summary,
+        config.local_root.is_none(),
+        || {
+            let _ = replies.send(MixedWorkerReply::Scanning);
+        },
         async {
             if !*cancelled.borrow() {
                 let _ = cancelled.changed().await;
@@ -1266,7 +1270,7 @@ async fn run_union(
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => None,
-                result = IndexedEvidence::from_session(&directory, &client, &staged.session, &staged.summary) => Some(result),
+                result = IndexedEvidence::from_session_with_source_measurements(&directory, &client, &staged.session, &staged.summary, staged.local_root.is_none(), || { let _ = replies.send(MixedWorkerReply::Scanning); }) => Some(result),
             }
         };
         let evidence = match evidence {
