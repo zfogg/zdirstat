@@ -687,6 +687,42 @@ mod staged_scan_tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "extensive"]
+    fn staged_mft_volume_root_indexes_over_100000_real_files() {
+        let root = std::fs::canonicalize(PathBuf::from(
+            std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
+        ))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let mut used_mft = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, true, |event| {
+                used_mft |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(used_mft, "volume root scan fell back from MFT");
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files
+                >= 101_000
+        );
+        assert!(
+            read.by_path(&root, &root.join("sample/d100/f0999"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
     fn staged_mft_indexes_over_100000_real_files() {
         let mount = PathBuf::from(
             std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
