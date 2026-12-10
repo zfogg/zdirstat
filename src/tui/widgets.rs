@@ -1820,19 +1820,58 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             _ => None,
         }
         .unwrap_or_else(|| self.snapshot.entry(self.state.root()).unwrap());
-        let summary = vec![
-            format!("Alloc: {}", bytes(entry.subtree_bytes.allocated)),
-            format!("App: {}", bytes(entry.subtree_bytes.apparent)),
-            format!(
-                "Items: {} files, {} dirs",
-                entry.descendants.files, entry.descendants.directories,
-            ),
-            format!("Coverage: {}", entry.coverage.as_str()),
+        let is_file = entry.kind == EntryKind::File;
+        let sizes = if is_file {
+            entry.observed_bytes
+        } else {
+            entry.subtree_bytes
+        };
+        let mut summary = vec![
+            format!("Alloc: {}", bytes(sizes.allocated)),
+            format!("App: {}", bytes(sizes.apparent)),
         ];
+        if is_file {
+            summary.push("Items: 1 file".into());
+            if entry.observed_bytes != entry.subtree_bytes {
+                summary.push(format!(
+                    "Attributed alloc: {}",
+                    bytes(entry.subtree_bytes.allocated)
+                ));
+            }
+        } else if entry.kind == EntryKind::Directory {
+            summary.push(format!(
+                "Contents: {} files, {} dirs",
+                entry.descendants.files, entry.descendants.directories,
+            ));
+        }
+        summary.push(format!("Coverage: {}", entry.coverage.as_str()));
         let mut fields = Vec::new();
         let mut sizes = HashMap::new();
-        record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
-        record_size(&mut sizes, "App", entry.subtree_bytes.apparent);
+        record_size(
+            &mut sizes,
+            "Alloc",
+            if is_file {
+                entry.observed_bytes.allocated
+            } else {
+                entry.subtree_bytes.allocated
+            },
+        );
+        record_size(
+            &mut sizes,
+            "App",
+            if is_file {
+                entry.observed_bytes.apparent
+            } else {
+                entry.subtree_bytes.apparent
+            },
+        );
+        if is_file {
+            record_size(
+                &mut sizes,
+                "Attributed alloc",
+                entry.subtree_bytes.allocated,
+            );
+        }
         if selection.is_some()
             && listed.is_none()
             && !self.cached.as_ref().is_some_and(|(request, _, visible)| {
@@ -1857,7 +1896,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         if let Some(details) = evidence {
             self.append_largest_child(&mut fields, details);
         }
-        if entry.observed_bytes != entry.subtree_bytes {
+        if !is_file && entry.observed_bytes != entry.subtree_bytes {
             record_size(&mut sizes, "Direct app", entry.observed_bytes.apparent);
             record_size(&mut sizes, "Direct alloc", entry.observed_bytes.allocated);
             field(
