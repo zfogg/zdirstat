@@ -2153,9 +2153,12 @@ async fn fetch_for_feed(
     request: DirectoryRequest,
     _gate: &super::paged_proof::PagedProofGate,
 ) -> Result<PagedSnapshot, FrameError> {
+    let result = fetch(client, request).await;
     #[cfg(test)]
-    _gate.wait_fetch_for_test(&request).await;
-    fetch(client, request).await
+    if let Ok(frame) = &result {
+        _gate.wait_fetch_for_test(frame).await;
+    }
+    result
 }
 
 pub(super) async fn fetch(

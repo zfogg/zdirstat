@@ -588,9 +588,12 @@ mod paged_host_races {
         let change = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[change]).unwrap();
         if second {
-            fetch_seen
-                .recv_timeout(Duration::from_secs(15))
-                .expect("recovery fetch entered");
+            assert_eq!(
+                fetch_seen
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("recovery fetch completed"),
+                Revision(2)
+            );
             let inputs_before = std::cell::Cell::new(0);
             wait(&|state| {
                 if state.page_loading && state.quarantined == 1 {
@@ -608,6 +611,7 @@ mod paged_host_races {
             let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
             api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
                 .unwrap();
+            wait(&|state| state.observed == Some(Revision(3)) && state.page_loading);
             fetch_release.send(()).unwrap();
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         }
