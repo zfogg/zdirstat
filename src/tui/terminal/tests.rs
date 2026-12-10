@@ -2291,6 +2291,11 @@ mod paged_host_races {
         indexed_root_review_case(11).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_summary_result_is_rejected_after_root_switch() {
+        indexed_root_review_case(12).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2414,6 +2419,11 @@ mod paged_host_races {
         let (execution_finished, execution_done) = std::sync::mpsc::sync_channel(1);
         let (ui_paused, ui_pause_wait) = std::sync::mpsc::sync_channel(1);
         let (ui_resume, ui_resume_wait) = std::sync::mpsc::sync_channel(1);
+        let (result_entered, result_wait) = mpsc::sync_channel(1);
+        let (result_release, result_continue) = mpsc::sync_channel(1);
+        let result_continue = Arc::new(std::sync::Mutex::new(result_continue));
+        let result_rejected = Arc::new(AtomicBool::new(false));
+        let ui_result_rejected = Arc::clone(&result_rejected);
         let ui_pause_requested = Arc::new(AtomicBool::new(false));
         let execution_continue = Arc::new(std::sync::Mutex::new(execution_continue));
         let invalidator_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2454,6 +2464,17 @@ mod paged_host_races {
                 selection,
                 trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
+                summary_result_probe: (injection == 12).then(|| {
+                    Arc::new(move || {
+                        result_entered.send(()).unwrap();
+                        result_continue
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(15))
+                            .unwrap();
+                    }) as Arc<dyn Fn() + Send + Sync>
+                }),
+                summary_result_rejected: ui_result_rejected,
                 multi_execution_probe: (injection >= 7).then(|| {
                     Arc::new(move |scope: Option<usize>| {
                         if scope == Some(usize::MAX) {
@@ -2706,6 +2727,47 @@ mod paged_host_races {
                     state.type_mark_revisions == vec![state.revision]
                 }
         });
+        if injection == 12 {
+            result_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("summary worker did not reach result barrier");
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.directory.as_ref() == Some(&a));
+            result_release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !result_rejected.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "old summary did not observe cancellation"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
         if injection == 10 || injection == 11 {
             let (updates, active_gate) = summary_wait
                 .recv_timeout(Duration::from_secs(25))

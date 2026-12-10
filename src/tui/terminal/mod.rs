@@ -127,6 +127,10 @@ struct Workspace {
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    summary_result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    summary_result_rejected: Arc<AtomicBool>,
+    #[cfg(test)]
     multi_execution_probe: Option<TestExecutionProbe>,
     #[cfg(test)]
     multi_docker_remove: Option<TestDockerRemove>,
@@ -542,6 +546,14 @@ fn start_selection_proof<R: FrameSource>(
         Duration::from_secs(30),
         #[cfg(test)]
         workspace.selection_jobs_running.clone(),
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_result_probe.take()
+        } else {
+            None
+        },
+        #[cfg(test)]
+        workspace.summary_result_rejected.clone(),
     )
 }
 

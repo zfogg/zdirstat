@@ -39,6 +39,10 @@ pub(super) struct SummaryProof {
     complete: bool,
     #[cfg(test)]
     running: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    rejected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SummaryProof {
@@ -54,6 +58,8 @@ impl SummaryProof {
         interval: Duration,
         timeout: Duration,
         #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
+        #[cfg(test)] result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(test)] rejected: Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<Self> {
         let source = inputs
             .map(|inputs| {
@@ -100,6 +106,10 @@ impl SummaryProof {
             complete: false,
             #[cfg(test)]
             running,
+            #[cfg(test)]
+            result_probe,
+            #[cfg(test)]
+            rejected,
         })
     }
 
@@ -243,6 +253,10 @@ impl SummaryProof {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             super::TestSelectionJob(self.running.clone())
         };
+        #[cfg(test)]
+        let probe = self.result_probe.take();
+        #[cfg(test)]
+        let rejected = self.rejected.clone();
         self.job = Some(Job::start(move || {
             #[cfg(test)]
             let _running = running;
@@ -255,7 +269,15 @@ impl SummaryProof {
                 scopes,
                 &mut cancel,
             ));
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe();
+            }
             let cancelled = receiver_cancelled(&cancel);
+            #[cfg(test)]
+            if cancelled {
+                rejected.store(true, std::sync::atomic::Ordering::Release);
+            }
             if cancelled
                 || source.as_ref().is_some_and(|proof| !proof.valid())
                 || types.as_ref().is_some_and(|proof| !proof.valid())
