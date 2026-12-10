@@ -3384,7 +3384,7 @@ mod paged_host_races {
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let feed = PagedFeed::start(
+        let mut feed = PagedFeed::start(
             Client::new(&endpoint, None, None).unwrap(),
             DirectoryRequest {
                 root,
@@ -3413,6 +3413,30 @@ mod paged_host_races {
         })
         .await
         .unwrap();
+        let initial_frame = initial.frame.as_ref().unwrap();
+        assert!(feed.update_interest(
+            initial_frame.snapshot.root().path.clone(),
+            initial_frame.page.watermark,
+            initial_frame.request.clone(),
+            initial_frame.snapshot.entries().cloned().collect(),
+            0,
+            true,
+        ));
+        let initial = time::timeout(Duration::from_secs(20), async {
+            loop {
+                feed.poll_stage();
+                let view = updates.borrow_and_update().clone();
+                if view.connected && !view.refreshing && feed.interest_ready(&view) {
+                    break view;
+                }
+                tokio::select! {
+                    changed = updates.changed() => { changed.unwrap(); }
+                    _ = time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("initial semantic replay interest did not become ready");
         let mut map = app(Arc::new(initial.frame.as_ref().unwrap().snapshot.clone()));
         map.state.select(crate::map::TileId::Entry(selected_id));
         let area = Rect::new(0, 0, 80, 24);
@@ -3459,10 +3483,18 @@ mod paged_host_races {
         assert_eq!(current.state.viewport(), viewport);
         release.send(true).unwrap();
         assert_eq!(
-            time::timeout(Duration::from_secs(180), ack_seen.recv())
-                .await
-                .unwrap()
-                .unwrap(),
+            time::timeout(Duration::from_secs(180), async {
+                loop {
+                    workspace.paged.as_mut().unwrap().poll_stage();
+                    tokio::select! {
+                        ack = ack_seen.recv() => break ack,
+                        _ = time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap(),
             "{\"ack\":2}"
         );
         assert!(served_bytes.load(Ordering::SeqCst) > 16 * 1024 * 1024);
