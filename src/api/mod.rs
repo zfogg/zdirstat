@@ -1,5 +1,6 @@
 //! Versioned local API and shared foreground/managed listener. See docs/api.md.
 
+pub mod bridge;
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
