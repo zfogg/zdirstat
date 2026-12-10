@@ -3,6 +3,7 @@
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
+pub mod direct_mft;
 mod forced_refresh;
 mod foreground;
 mod listener;
