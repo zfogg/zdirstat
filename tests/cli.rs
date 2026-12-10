@@ -58,11 +58,11 @@ fn check_text(
     from: SystemTime,
     glyphs: zdirstat::map::Glyphs,
 ) {
-    use zdirstat::map::{Glyphs, escape_label};
+    use zdirstat::map::Glyphs;
     assert_plain(text, glyphs == Glyphs::Ascii);
     assert_eq!(
         text.lines().next().unwrap(),
-        escape_label(root.as_os_str(), glyphs)
+        zdirstat::util::format::display_path(root, glyphs)
     );
     for expected in [
         format!(
@@ -144,7 +144,7 @@ fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
 
 #[test]
 fn resolves_working_directory_home_and_native_positional_paths() {
-    use zdirstat::map::{Glyphs, escape_label};
+    use zdirstat::{map::Glyphs, util::format::display_path};
 
     let temp = tempfile::tempdir().unwrap();
     let child = temp.path().join("path with spaces");
@@ -180,7 +180,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let expected = fs::canonicalize(expected).unwrap();
         assert_eq!(
             output.lines().next(),
-            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str()),
+            Some(display_path(&expected, Glyphs::Utf8).as_str()),
             "{args:?}"
         );
     }
@@ -197,7 +197,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             stdout.lines().next(),
-            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str())
+            Some(display_path(&expected, Glyphs::Utf8).as_str())
         );
     }
 }

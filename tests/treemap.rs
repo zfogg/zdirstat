@@ -978,3 +978,18 @@ fn map_header_formats_iec_bytes_and_preserves_incomplete_values() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_map_heading_formats_verbatim_paths_and_preserves_safe_names() {
+    for (path, expected) in [
+        (r"\\?\C:\Program Files\Example", r"C:\Program Files\Example"),
+        (r"\\?\UNC\server\share\folder", r"\\server\share\folder"),
+        (r"C:\Program Files\Example", r"C:\Program Files\Example"),
+        ("C:\\temp\\bad\u{1b}name", r"C:\temp\bad\x1bname"),
+    ] {
+        let snapshot = seed::snapshot(Path::new(path));
+        let rendered = ascii_render(&snapshot, clip(80, 24));
+        assert_eq!(rendered.lines().next(), Some(expected));
+    }
+}

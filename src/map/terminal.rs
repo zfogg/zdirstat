@@ -475,7 +475,7 @@ impl TerminalText {
             writeln!(
                 output,
                 "{heading}{}{heading:#}",
-                escape_label(snapshot.display_path(root).as_os_str(), self.glyphs)
+                crate::util::format::display_path(snapshot.display_path(root), self.glyphs)
             )
             .unwrap();
             let sizes = root.subtree_bytes;
