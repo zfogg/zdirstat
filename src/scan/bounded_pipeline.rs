@@ -42,7 +42,8 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// check the cancellation flag during long operations. An error or cancelled
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
-pub(super) type Processor<'a, J, O> = dyn FnMut(J, &AtomicBool) -> io::Result<O> + 'a;
+pub(super) type Processor<'a, J, O> =
+    dyn FnMut(J, &AtomicBool, &mut dyn FnMut() -> io::Result<()>) -> io::Result<O> + 'a;
 pub(super) type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
 enum Message<O> {
     Discovered,
@@ -65,7 +66,7 @@ pub(super) fn run<J, O, D, F, P>(
 where
     J: Send,
     O: Send,
-    D: FnOnce(&mut dyn FnMut(J, bool) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
+    D: FnOnce(&mut dyn FnMut(J) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
     F: Fn(&mut Drive<'_, J, O>, &AtomicBool) -> io::Result<()> + Sync,
     P: FnMut(Event<O>) -> ControlFlow<()>,
 {
@@ -80,10 +81,9 @@ where
     }
     thread::scope(|scope| {
         let cancel = cancelled;
-        let discovery_events = results_tx.clone();
         let producer = scope.spawn(move || {
             let mut sequence = 0usize;
-            let mut submit = |job, is_file| {
+            let mut submit = |job| {
                 loop {
                     if cancel.load(Ordering::Acquire) {
                         return Err(interrupted());
@@ -93,9 +93,6 @@ where
                         Err(TryRecvError::Disconnected) => return Err(interrupted()),
                         Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
                     }
-                }
-                if is_file {
-                    send(&discovery_events, cancel, Message::Discovered)?;
                 }
                 send(&jobs_tx, cancel, (sequence, job))?;
                 sequence = sequence
@@ -123,7 +120,9 @@ where
                             Ok((sequence, job)) => {
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        process(job, cancel)
+                                        process(job, cancel, &mut || {
+                                            send(&results, cancel, Message::Discovered)
+                                        })
                                     }))
                                     .unwrap_or_else(|_| {
                                         Err(io::Error::other("scan worker panicked"))
@@ -235,11 +234,20 @@ mod tests {
             2,
             2,
             |submit, _| {
-                submit("dir", false)?;
-                submit("link-a", true)?;
-                submit("link-b", true)
+                submit("dir")?;
+                submit("link-a")?;
+                submit("link-b")
             },
-            |drive, _| drive(&mut |path, _: &AtomicBool| Ok(path)),
+            |drive, _| {
+                drive(
+                    &mut |path, _: &AtomicBool, found: &mut dyn FnMut() -> io::Result<()>| {
+                        if path != "dir" {
+                            found()?;
+                        }
+                        Ok(path)
+                    },
+                )
+            },
             |event| {
                 match event {
                     Event::Discovered => found += 1,
@@ -261,17 +269,19 @@ mod tests {
             3,
             |submit, _| {
                 for n in 0..20 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
             |drive, _| {
-                drive(&mut |n, _: &AtomicBool| {
-                    if n == 0 {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    Ok(n)
-                })
+                drive(
+                    &mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| {
+                        if n == 0 {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Ok(n)
+                    },
+                )
             },
             |n| {
                 if let Event::Processed(n) = n {
@@ -291,11 +301,11 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
-            |drive, _| drive(&mut |n, _: &AtomicBool| Ok(n)),
+            |drive, _| drive(&mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| Ok(n)),
             |_| ControlFlow::Break(()),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -310,18 +320,20 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
             |drive, _| {
-                drive(&mut |n, _: &AtomicBool| {
-                    if n == 1 {
-                        Err(io::Error::other("verification failed"))
-                    } else {
-                        Ok(n)
-                    }
-                })
+                drive(
+                    &mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| {
+                        if n == 1 {
+                            Err(io::Error::other("verification failed"))
+                        } else {
+                            Ok(n)
+                        }
+                    },
+                )
             },
             |n| {
                 if let Event::Processed(n) = n {
@@ -342,12 +354,15 @@ mod tests {
             1,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
             |drive, _| {
-                drive(&mut |_, _: &AtomicBool| -> io::Result<()> { panic!("worker failed") })
+                drive(&mut |_,
+                            _: &AtomicBool,
+                            _: &mut dyn FnMut() -> io::Result<()>|
+                 -> io::Result<()> { panic!("worker failed") })
             },
             |_| ControlFlow::Continue(()),
         );
@@ -362,7 +377,7 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
@@ -380,11 +395,11 @@ mod tests {
             2,
             |submit, _| {
                 for n in 0..1000 {
-                    submit(n, false)?;
+                    submit(n)?;
                 }
                 Ok(())
             },
-            |drive, _| drive(&mut |n, _: &AtomicBool| Ok(n)),
+            |drive, _| drive(&mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| Ok(n)),
             |_| -> ControlFlow<()> { panic!("publication failed") },
         );
         assert_eq!(result.unwrap_err().to_string(), "scan publication panicked");
@@ -402,9 +417,12 @@ mod tests {
                 &cancelled,
                 1,
                 1,
-                |submit, _| submit((), false),
+                |submit, _| submit(()),
                 |drive, _| {
-                    drive(&mut |(), stop: &AtomicBool| -> io::Result<()> {
+                    drive(&mut |(),
+                                stop: &AtomicBool,
+                                _: &mut dyn FnMut() -> io::Result<()>|
+                     -> io::Result<()> {
                         while !stop.load(Ordering::Acquire) {
                             thread::yield_now();
                         }

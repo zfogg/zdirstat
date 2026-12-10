@@ -8,6 +8,8 @@ mod native;
 pub mod ntfs;
 mod ntfs_alloc;
 pub mod ntfs_index;
+#[allow(dead_code)]
+mod ntfs_pipeline;
 mod ntfs_provider;
 pub mod ntfs_volume;
 mod parallel;

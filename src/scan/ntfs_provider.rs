@@ -154,7 +154,7 @@ fn object_id(entry: &RawMftEntry, volume: u64) -> ObjectId {
     ObjectId { volume, file }
 }
 
-fn entry_kind(entry: &RawMftEntry) -> EntryKind {
+pub(super) fn entry_kind(entry: &RawMftEntry) -> EntryKind {
     if entry.is_reparse_point && (entry.is_directory || entry.reparse_tag == Some(0xA000_000C)) {
         EntryKind::Symlink
     } else if entry.is_directory {
@@ -164,7 +164,7 @@ fn entry_kind(entry: &RawMftEntry) -> EntryKind {
     }
 }
 
-fn observation(
+pub(super) fn observation(
     path: &Path,
     entry: &RawMftEntry,
     evidence: &ntfs::MftEvidence,
