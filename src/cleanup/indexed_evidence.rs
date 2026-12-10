@@ -72,14 +72,15 @@ pub(crate) const MAX_REASON_BYTES: usize = 1024;
 pub(crate) struct IndexedReviewEntry {
     pub item: InventoryEntry,
     pub selected: usize,
+    pub allocated: Bytes,
 }
 
 impl SortableEntry for IndexedReviewEntry {
     fn sort_path(&self) -> &Path {
         &self.item.indexed.entry.path
     }
-    fn sort_size(&self, metric: ByteMetric) -> Bytes {
-        self.item.indexed.entry.observed_bytes.get(metric)
+    fn sort_size(&self, _: ByteMetric) -> Bytes {
+        self.allocated
     }
     fn sort_modified(&self) -> Option<std::time::SystemTime> {
         self.item.indexed.entry.modified_at
@@ -496,6 +497,9 @@ impl IndexedReview {
     pub fn evidence(&self) -> &IndexedEvidence {
         &self.evidence
     }
+    pub(crate) fn is_locally_verified(&self) -> bool {
+        self.local_root.is_some() && self.resolved_root.is_some()
+    }
     pub(crate) fn source_root(&self) -> Option<&Path> {
         self.evidence.root.as_ref().map(|root| root.path.as_path())
     }
@@ -541,33 +545,36 @@ impl IndexedReview {
     }
 
     pub fn reclaim_estimate_cancellable(&self, cancelled: &impl Fn() -> bool) -> io::Result<Bytes> {
-        self.revalidate_cancellable(self.evidence.watermark(), cancelled)?;
-        let root = self
-            .local_root
-            .as_ref()
-            .ok_or_else(|| error("local root is unavailable"))?;
+        self.reclaim_estimate_with_limit(cancelled, 15)
+    }
+
+    pub(super) fn reclaim_estimate_with_limit(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        parallelism: usize,
+    ) -> io::Result<Bytes> {
         let connection = &self.evidence.connection;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS reclaim_objects (object BLOB PRIMARY KEY, evidence BLOB NOT NULL);\
-             SAVEPOINT reclaim_estimate; DELETE FROM reclaim_objects;",
+             DELETE FROM reclaim_objects; SAVEPOINT reclaim_estimate;",
         ).map_err(database)?;
         let result = (|| {
-            let mut after = None;
-            loop {
-                check_cancelled(cancelled)?;
-                let page = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
-                if page.is_empty() {
-                    break;
-                }
-                for member in &page {
-                    check_cancelled(cancelled)?;
+            self.revalidate_observing(
+                self.evidence.watermark(),
+                cancelled,
+                parallelism,
+                |member, observed| {
                     let entry = &member.indexed.entry;
-                    let links = super::filesystem::verify_review_member(root, entry, true)
-                        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
                     let links = if entry.kind == EntryKind::Directory {
                         Some(1)
                     } else {
-                        links
+                        observed.links
+                    };
+                    // Keep a known pinned measurement; only fill missing allocation
+                    // from the observation already required for identity validation.
+                    let allocated = match entry.observed_bytes.allocated {
+                        Bytes::Known(_) => entry.observed_bytes.allocated,
+                        _ => observed.bytes.allocated,
                     };
                     let object = encode(
                         &entry
@@ -588,23 +595,24 @@ impl IndexedReview {
                         .transpose()?
                         .unwrap_or(ReclaimObject {
                             links,
-                            allocated: entry.observed_bytes.allocated,
+                            allocated,
                             selected: 0,
                             inconsistent: false,
                         });
-                    record.inconsistent |=
-                        record.links != links || record.allocated != entry.observed_bytes.allocated;
+                    record.inconsistent |= record.links != links || record.allocated != allocated;
                     record.selected = record
                         .selected
                         .checked_add(1)
                         .ok_or_else(|| error("too many selected links"))?;
-                    connection.execute(
+                    connection
+                    .execute(
                         "INSERT OR REPLACE INTO reclaim_objects(object, evidence) VALUES (?1, ?2)",
                         params![object, encode(&record)?],
-                    ).map_err(database)?;
-                }
-                after = page.last().map(|member| member.indexed.entry.id);
-            }
+                    )
+                    .map_err(database)?;
+                    Ok(())
+                },
+            )?;
             let mut statement = connection
                 .prepare("SELECT evidence FROM reclaim_objects")
                 .map_err(database)?;
@@ -643,6 +651,152 @@ impl IndexedReview {
         result
     }
 
+    /// Estimate from the pinned inventory, retrying only missing metadata.
+    /// Execution separately revalidates every selected identity and link.
+    pub(crate) fn preview_estimate_with_limit(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        parallelism: usize,
+    ) -> io::Result<Bytes> {
+        self.evidence.require_revision(self.evidence.watermark())?;
+        let can_retry = self.is_locally_verified() && self.evidence.has_missing_allocations()?;
+        let root = self.local_root.as_ref();
+        let resolved = self.resolved_root.as_ref();
+        let connection = &self.evidence.connection;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reclaim_objects (object BLOB PRIMARY KEY, evidence BLOB NOT NULL); DELETE FROM reclaim_objects; SAVEPOINT reclaim_estimate;",
+        ).map_err(database)?;
+        let result = (|| {
+            if can_retry {
+                super::filesystem::verify_review_root(root.unwrap(), resolved.unwrap())
+                    .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+            }
+            let mut after = None;
+            loop {
+                check_cancelled(cancelled)?;
+                let page = self.evidence.inventory_page(after, PAGE_LIMIT as u32)?;
+                if page.is_empty() {
+                    break;
+                }
+                let mut retried = if can_retry {
+                    observe_missing_page(root.unwrap(), &page, parallelism, cancelled)?
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+                for member in &page {
+                    check_cancelled(cancelled)?;
+                    let entry = &member.indexed.entry;
+                    let observed = retried.remove(&entry.id).and_then(Result::ok);
+                    let remote: Option<crate::api::SelectionMeasurement> = connection
+                        .query_row(
+                            "SELECT data FROM source_measurements WHERE id = ?1",
+                            [key(entry.id).as_slice()],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()
+                        .map_err(database)?
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?;
+                    let links = if entry.kind == EntryKind::Directory {
+                        Some(1)
+                    } else {
+                        member
+                            .indexed
+                            .links
+                            .or_else(|| observed.as_ref().and_then(|value| value.links))
+                            .or_else(|| remote.as_ref().and_then(|value| value.links))
+                    };
+                    let allocated = match entry.observed_bytes.allocated {
+                        Bytes::Known(_) => entry.observed_bytes.allocated,
+                        _ => observed
+                            .as_ref()
+                            .map(|value| value.bytes.allocated)
+                            .or_else(|| remote.as_ref().map(|value| value.allocated))
+                            .unwrap_or(entry.observed_bytes.allocated),
+                    };
+                    let object = encode(
+                        &entry
+                            .object
+                            .ok_or_else(|| error("object identity is unavailable"))?,
+                    )?;
+                    let previous: Option<Vec<u8>> = connection
+                        .query_row(
+                            "SELECT evidence FROM reclaim_objects WHERE object = ?1",
+                            [&object],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(database)?;
+                    let mut record: ReclaimObject = previous
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?
+                        .unwrap_or(ReclaimObject {
+                            links,
+                            allocated,
+                            selected: 0,
+                            inconsistent: false,
+                        });
+                    record.inconsistent |= record.links != links || record.allocated != allocated;
+                    if let (Some(expected), Some(actual)) = (
+                        member.indexed.links,
+                        observed
+                            .as_ref()
+                            .and_then(|value| value.links)
+                            .or_else(|| remote.as_ref().and_then(|value| value.links)),
+                    ) {
+                        record.inconsistent |= expected != actual;
+                    }
+                    record.selected = record
+                        .selected
+                        .checked_add(1)
+                        .ok_or_else(|| error("too many selected links"))?;
+                    connection.execute("INSERT OR REPLACE INTO reclaim_objects(object,evidence) VALUES (?1,?2)", params![object,encode(&record)?]).map_err(database)?;
+                }
+                after = page.last().map(|member| member.indexed.entry.id);
+            }
+            if can_retry {
+                super::filesystem::verify_review_root(root.unwrap(), resolved.unwrap())
+                    .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+            }
+            let mut statement = connection
+                .prepare("SELECT evidence FROM reclaim_objects")
+                .map_err(database)?;
+            let mut rows = statement.query([]).map_err(database)?;
+            let mut total = 0u64;
+            let mut incomplete = false;
+            while let Some(row) = rows.next().map_err(database)? {
+                check_cancelled(cancelled)?;
+                let object: ReclaimObject = decode(&row.get::<_, Vec<u8>>(0).map_err(database)?)?;
+                if object.inconsistent {
+                    incomplete = true;
+                    continue;
+                }
+                match (object.links, object.allocated) {
+                    (Some(links), Bytes::Known(bytes)) if links == object.selected => {
+                        incomplete |= total.checked_add(bytes).is_none();
+                        total = total.saturating_add(bytes);
+                    }
+                    (Some(links), _) if links > object.selected => {}
+                    _ => incomplete = true,
+                }
+            }
+            Ok(if incomplete {
+                Bytes::Partial(total)
+            } else {
+                Bytes::Known(total)
+            })
+        })();
+        let finish = if result.is_ok() {
+            "RELEASE reclaim_estimate"
+        } else {
+            "ROLLBACK TO reclaim_estimate; RELEASE reclaim_estimate"
+        };
+        connection.execute_batch(finish).map_err(database)?;
+        result
+    }
+
     /// Revalidate the frozen manifest without materializing the selected union.
     pub fn revalidate(&self, current: Revision) -> io::Result<()> {
         self.revalidate_cancellable(current, &|| false)
@@ -652,6 +806,16 @@ impl IndexedReview {
         &self,
         current: Revision,
         cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.revalidate_observing(current, cancelled, 0, |_, _| Ok(()))
+    }
+
+    fn revalidate_observing(
+        &self,
+        current: Revision,
+        cancelled: &impl Fn() -> bool,
+        parallelism: usize,
+        mut observe: impl FnMut(&InventoryEntry, &crate::scan::Observation) -> io::Result<()>,
     ) -> io::Result<()> {
         check_cancelled(cancelled)?;
         self.evidence.require_revision(current)?;
@@ -688,11 +852,19 @@ impl IndexedReview {
             if members.is_empty() {
                 break;
             }
+            let mut retried = if parallelism > 0 {
+                observe_missing_page(root, &members, parallelism, cancelled)?
+            } else {
+                std::collections::BTreeMap::new()
+            };
             for member in &members {
                 check_cancelled(cancelled)?;
                 let entry = &member.indexed.entry;
-                super::filesystem::verify_review_member(root, entry, true)
-                    .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+                let observed = match retried.remove(&entry.id) {
+                    Some(result) => result,
+                    None => super::filesystem::observe_review_member(root, entry),
+                }
+                .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
                 if entry.kind == EntryKind::Directory {
                     for child in fs::read_dir(&entry.path)? {
                         check_cancelled(cancelled)?;
@@ -707,6 +879,7 @@ impl IndexedReview {
                         }
                     }
                 }
+                observe(member, &observed)?;
             }
             after = members.last().map(|member| member.indexed.entry.id);
         }
@@ -759,6 +932,96 @@ struct ReclaimObject {
     inconsistent: bool,
 }
 
+/// Merge root evidence without double-counting hard links.
+pub(super) fn aggregate_reclaim_evidence(
+    scopes: &[IndexedReview],
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Bytes> {
+    let file = tempfile::Builder::new()
+        .prefix("zdirstat-reclaim-union-")
+        .tempfile()?
+        .into_temp_path();
+    let connection = Connection::open(&file).map_err(database)?;
+    connection
+        .execute_batch(
+            "CREATE TABLE objects (object BLOB PRIMARY KEY, evidence BLOB NOT NULL); BEGIN;",
+        )
+        .map_err(database)?;
+    for scope in scopes {
+        check_cancelled(cancelled)?;
+        let mut statement = scope
+            .evidence
+            .connection
+            .prepare("SELECT object, evidence FROM reclaim_objects")
+            .map_err(database)?;
+        let mut rows = statement.query([]).map_err(database)?;
+        while let Some(row) = rows.next().map_err(database)? {
+            check_cancelled(cancelled)?;
+            let object: Vec<u8> = row.get(0).map_err(database)?;
+            let bytes: Vec<u8> = row.get(1).map_err(database)?;
+            let current: ReclaimObject = decode(&bytes)?;
+            let previous: Option<Vec<u8>> = connection
+                .query_row(
+                    "SELECT evidence FROM objects WHERE object = ?1",
+                    [&object],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(database)?;
+            let merged = if let Some(previous) = previous {
+                let mut previous: ReclaimObject = decode(&previous)?;
+                previous.inconsistent |= current.inconsistent
+                    || previous.links != current.links
+                    || previous.allocated != current.allocated;
+                match previous.selected.checked_add(current.selected) {
+                    Some(selected) => previous.selected = selected,
+                    None => {
+                        previous.selected = u64::MAX;
+                        previous.inconsistent = true;
+                    }
+                }
+                previous
+            } else {
+                current
+            };
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO objects(object,evidence) VALUES (?1,?2)",
+                    params![object, encode(&merged)?],
+                )
+                .map_err(database)?;
+        }
+    }
+    connection.execute_batch("COMMIT;").map_err(database)?;
+    let mut statement = connection
+        .prepare("SELECT evidence FROM objects")
+        .map_err(database)?;
+    let mut rows = statement.query([]).map_err(database)?;
+    let mut total = 0u64;
+    let mut incomplete = false;
+    while let Some(row) = rows.next().map_err(database)? {
+        check_cancelled(cancelled)?;
+        let record: ReclaimObject = decode(&row.get::<_, Vec<u8>>(0).map_err(database)?)?;
+        if record.inconsistent {
+            incomplete = true;
+            continue;
+        }
+        match (record.links, record.allocated) {
+            (Some(links), Bytes::Known(bytes)) if links == record.selected => {
+                incomplete |= total.checked_add(bytes).is_none();
+                total = total.saturating_add(bytes);
+            }
+            (Some(links), _) if links > record.selected => {}
+            _ => incomplete = true,
+        }
+    }
+    Ok(if incomplete {
+        Bytes::Partial(total)
+    } else {
+        Bytes::Known(total)
+    })
+}
+
 /// Confirmation is tied to the frozen plan and the selected cleanup mode.
 pub struct ConfirmedIndexedReview(IndexedReview);
 
@@ -797,6 +1060,127 @@ fn key(id: EntryId) -> [u8; 8] {
     id.0.to_be_bytes()
 }
 
+/// Retry only missing allocations from one bounded inventory page in parallel.
+fn observe_missing_page(
+    root: &Entry,
+    members: &[InventoryEntry],
+    parallelism: usize,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<
+    std::collections::BTreeMap<EntryId, Result<crate::scan::Observation, super::CleanupOutcome>>,
+> {
+    observe_missing_page_with(
+        root,
+        members,
+        parallelism,
+        cancelled,
+        super::filesystem::observe_review_member,
+    )
+}
+
+/// Measure only missing evidence on the host that owns a configured indexed root.
+/// The caller must obtain the page from a revision-pinned selection session.
+pub(crate) fn measure_missing_inventory(
+    root: &Entry,
+    members: &[InventoryEntry],
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Vec<crate::api::SelectionMeasurement>> {
+    let captured = NativeCleanupRoot::capture(&root.path)?;
+    if !captured.matches_indexed(root) {
+        return Err(error("indexed root does not match the source filesystem"));
+    }
+    super::filesystem::verify_review_root(root, &captured.resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    let measured = observe_missing_page(root, members, 15, cancelled)?;
+    super::filesystem::verify_review_root(root, &captured.resolved)
+        .map_err(|outcome| io::Error::other(format!("{outcome:?}")))?;
+    Ok(measured
+        .into_iter()
+        .filter_map(|(id, result)| {
+            result
+                .ok()
+                .map(|observed| crate::api::SelectionMeasurement {
+                    id,
+                    allocated: observed.bytes.allocated,
+                    links: observed.links,
+                })
+        })
+        .collect())
+}
+
+fn observe_missing_page_with<F>(
+    root: &Entry,
+    members: &[InventoryEntry],
+    parallelism: usize,
+    cancelled: &impl Fn() -> bool,
+    observe: F,
+) -> io::Result<
+    std::collections::BTreeMap<EntryId, Result<crate::scan::Observation, super::CleanupOutcome>>,
+>
+where
+    F: Fn(&Entry, &Entry) -> Result<crate::scan::Observation, super::CleanupOutcome> + Sync,
+{
+    check_cancelled(cancelled)?;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let jobs = members
+        .iter()
+        .filter(|member| {
+            !matches!(
+                member.indexed.entry.observed_bytes.allocated,
+                Bytes::Known(_)
+            ) || (member.indexed.entry.kind != EntryKind::Directory
+                && member.indexed.links.is_none())
+        })
+        .map(|member| member.indexed.entry.clone())
+        .collect::<std::collections::VecDeque<_>>();
+    let count = jobs.len().min(parallelism);
+    let jobs = Mutex::new(jobs);
+    let stopping = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| -> io::Result<_> {
+        for _ in 0..count {
+            let sender = sender.clone();
+            let jobs = &jobs;
+            let observe = &observe;
+            let stopping = &stopping;
+            scope.spawn(move || {
+                loop {
+                    if stopping.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(entry) = jobs.lock().unwrap().pop_front() else {
+                        break;
+                    };
+                    let result = observe(root, &entry);
+                    if sender.send((entry.id, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut results = std::collections::BTreeMap::new();
+        loop {
+            if cancelled() {
+                stopping.store(true, Ordering::Relaxed);
+            }
+            match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok((id, result)) => {
+                    results.insert(id, result);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        check_cancelled(cancelled)?;
+        Ok(results)
+    })
+}
+
 /// Builds a private, disk-backed review inventory using sequential bounded pages.
 pub struct IndexedEvidence {
     pub(super) connection: Connection,
@@ -824,11 +1208,32 @@ impl IndexedEvidence {
         summary: &SelectionResult,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> Result<Option<Self>, IndexedEvidenceError> {
+        Self::from_session_cancellable_with_source_measurements(
+            directory,
+            client,
+            session,
+            summary,
+            false,
+            || {},
+            cancelled,
+        )
+        .await
+    }
+
+    pub(crate) async fn from_session_cancellable_with_source_measurements(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+        measure_source: bool,
+        scanning: impl Fn(),
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Self>, IndexedEvidenceError> {
         tokio::pin!(cancelled);
         let loaded = tokio::select! {
             biased;
             _ = &mut cancelled => None,
-            result = Self::from_session(directory, client, session, summary) => Some(result),
+            result = Self::from_session_with_source_measurements(directory, client, session, summary, measure_source, scanning) => Some(result),
         };
         if matches!(loaded, Some(Ok(_))) {
             return loaded.expect("checked above").map(Some);
@@ -857,6 +1262,25 @@ impl IndexedEvidence {
         session: &SelectionSession,
         summary: &SelectionResult,
     ) -> Result<Self, IndexedEvidenceError> {
+        Self::from_session_with_source_measurements(
+            directory,
+            client,
+            session,
+            summary,
+            false,
+            || {},
+        )
+        .await
+    }
+
+    pub(crate) async fn from_session_with_source_measurements(
+        directory: &Path,
+        client: &Client,
+        session: &SelectionSession,
+        summary: &SelectionResult,
+        measure_source: bool,
+        scanning: impl Fn(),
+    ) -> Result<Self, IndexedEvidenceError> {
         let mut evidence = Self::new(directory, summary)?;
         let mut offset = 0;
         loop {
@@ -875,14 +1299,27 @@ impl IndexedEvidence {
         }
         let mut after = None;
         loop {
-            let page = client
-                .selection_inventory(&SelectionInventoryRequest {
-                    session: session.session.clone(),
-                    after,
-                    limit: PAGE_LIMIT as u32,
-                })
-                .await?;
+            let request = SelectionInventoryRequest {
+                session: session.session.clone(),
+                after,
+                limit: PAGE_LIMIT as u32,
+            };
+            let page = client.selection_inventory(&request).await?;
             evidence.append_inventory(after, &page)?;
+            if measure_source
+                && page.entries.iter().any(|member| {
+                    !matches!(
+                        member.indexed.entry.observed_bytes.allocated,
+                        Bytes::Known(_)
+                    ) || (member.indexed.entry.kind != EntryKind::Directory
+                        && member.indexed.links.is_none())
+                })
+            {
+                scanning();
+                if let Ok(measured) = client.selection_measured_inventory(&request).await {
+                    evidence.append_source_measurements(&page, &measured)?;
+                }
+            }
             match page.next {
                 Some(next) => after = Some(next),
                 None => break,
@@ -916,6 +1353,7 @@ impl IndexedEvidence {
              CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, path BLOB UNIQUE NOT NULL, depth INTEGER NOT NULL, data BLOB NOT NULL, review_visible INTEGER NOT NULL);
              CREATE INDEX members_owner ON members(owner, id);
              CREATE INDEX members_depth ON members(owner, depth DESC, id);
+             CREATE TABLE source_measurements (id BLOB PRIMARY KEY, data BLOB NOT NULL);
              CREATE TABLE results (id BLOB PRIMARY KEY, data BLOB NOT NULL, outcome BLOB);
              CREATE TABLE result_names (owner BLOB NOT NULL, id BLOB NOT NULL, data BLOB NOT NULL, state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, id));",
         ).map_err(database)?;
@@ -936,6 +1374,41 @@ impl IndexedEvidence {
 
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+
+    fn append_source_measurements(
+        &mut self,
+        expected: &InventoryPage,
+        measured: &crate::api::SelectionMeasuredInventory,
+    ) -> io::Result<()> {
+        if encode(expected)? != encode(&measured.page)?
+            || measured.measurements.len() > expected.entries.len()
+        {
+            return Err(error("source measurement does not match frozen inventory"));
+        }
+        let transaction = self.connection.transaction().map_err(database)?;
+        for measurement in &measured.measurements {
+            let member = expected
+                .entries
+                .iter()
+                .find(|member| member.indexed.entry.id == measurement.id)
+                .ok_or_else(|| error("source measurement is outside frozen inventory"))?;
+            if matches!(
+                member.indexed.entry.observed_bytes.allocated,
+                Bytes::Known(_)
+            ) && (member.indexed.entry.kind == EntryKind::Directory
+                || member.indexed.links.is_some())
+            {
+                return Err(error("source measured already complete evidence"));
+            }
+            transaction
+                .execute(
+                    "INSERT INTO source_measurements (id, data) VALUES (?1, ?2)",
+                    params![key(measurement.id).as_slice(), encode(measurement)?],
+                )
+                .map_err(database)?;
+        }
+        transaction.commit().map_err(database)
     }
 
     /// Indexed byte totals describe observed usage, not guaranteed reclaim.
@@ -1172,6 +1645,50 @@ impl IndexedEvidence {
         rows.map(|row| decode(&row.map_err(database)?)).collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_forget_allocations(&self) -> io::Result<()> {
+        let mut after = None;
+        loop {
+            let page = self.inventory_page(after, PAGE_LIMIT as u32)?;
+            if page.is_empty() {
+                break;
+            }
+            for mut member in page.iter().cloned() {
+                member.indexed.entry.observed_bytes.allocated = Bytes::Unknown;
+                member.indexed.entry.subtree_bytes.allocated = Bytes::Unknown;
+                self.connection
+                    .execute(
+                        "UPDATE members SET data = ?2 WHERE id = ?1",
+                        params![key(member.indexed.entry.id).as_slice(), encode(&member)?],
+                    )
+                    .map_err(database)?;
+            }
+            after = page.last().map(|member| member.indexed.entry.id);
+        }
+        Ok(())
+    }
+
+    /// Check the frozen inventory without touching the filesystem.
+    pub(crate) fn has_missing_allocations(&self) -> io::Result<bool> {
+        let mut after = None;
+        loop {
+            let page = self.inventory_page(after, PAGE_LIMIT as u32)?;
+            if page.is_empty() {
+                return Ok(false);
+            }
+            if page.iter().any(|member| {
+                !matches!(
+                    member.indexed.entry.observed_bytes.allocated,
+                    Bytes::Known(_)
+                ) || (member.indexed.entry.kind != EntryKind::Directory
+                    && member.indexed.links.is_none())
+            }) {
+                return Ok(true);
+            }
+            after = page.last().map(|member| member.indexed.entry.id);
+        }
+    }
+
     /// Read bounded inventory pages in entry-ID order.
     pub fn inventory_page(
         &self,
@@ -1225,6 +1742,7 @@ impl IndexedEvidence {
         };
         Ok(IndexedReviewEntry {
             selected: selected(&item.indexed.entry)?,
+            allocated: self.display_allocation(&item)?,
             item,
         })
     }
@@ -1414,6 +1932,127 @@ impl IndexedEvidence {
             )
             .map_err(database)?;
         u64::try_from(count).map_err(|_| error("invalid member count"))
+    }
+
+    /// Display the best allocation established by the most recent successful
+    /// local verification, without changing the frozen execution evidence.
+    pub(crate) fn display_allocation(&self, member: &InventoryEntry) -> io::Result<Bytes> {
+        let entry = &member.indexed.entry;
+        let original = if entry.kind == EntryKind::Directory {
+            entry.subtree_bytes.allocated
+        } else {
+            entry.observed_bytes.allocated
+        };
+        if matches!(original, Bytes::Known(_)) {
+            return Ok(original);
+        }
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reclaim_objects')", [], |row| row.get(0)
+        ).map_err(database)?;
+        if entry.kind != EntryKind::Directory {
+            if !exists {
+                return Ok(original);
+            }
+            return self
+                .display_object_allocation(entry)
+                .map(|size| match size {
+                    Bytes::Known(_) => size,
+                    _ => original,
+                });
+        }
+        self.connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS display_seen_objects (object BLOB PRIMARY KEY) WITHOUT ROWID; DELETE FROM display_seen_objects;"
+        ).map_err(database)?;
+        let mut total = 0u64;
+        let mut incomplete = entry.coverage != Coverage::Complete;
+        let mut observed_any = false;
+        let mut after = None;
+        loop {
+            let page = self.target_members_page(member.owner, after, PAGE_LIMIT as u32)?;
+            if page.is_empty() {
+                break;
+            }
+            for candidate in &page {
+                let candidate = &candidate.indexed.entry;
+                if !candidate.path.starts_with(&entry.path) {
+                    continue;
+                }
+                let Some(object) = candidate.object else {
+                    incomplete = true;
+                    continue;
+                };
+                let object = encode(&object)?;
+                let inserted = self
+                    .connection
+                    .execute(
+                        "INSERT OR IGNORE INTO display_seen_objects(object) VALUES (?1)",
+                        [&object],
+                    )
+                    .map_err(database)?;
+                if inserted == 0 {
+                    continue;
+                }
+                let value = match candidate.observed_bytes.allocated {
+                    Bytes::Known(_) => candidate.observed_bytes.allocated,
+                    _ if exists => self.display_object_allocation(candidate)?,
+                    _ => candidate.observed_bytes.allocated,
+                };
+                match value {
+                    Bytes::Known(value) => {
+                        observed_any = true;
+                        incomplete |= total.checked_add(value).is_none();
+                        total = total.saturating_add(value);
+                    }
+                    Bytes::Partial(value) => {
+                        observed_any = true;
+                        incomplete = true;
+                        total = total.saturating_add(value);
+                    }
+                    Bytes::Unknown => incomplete = true,
+                }
+            }
+            after = page.last().map(|item| item.indexed.entry.id);
+        }
+        if !observed_any {
+            return Ok(original);
+        }
+        if let Bytes::Partial(previous) = original
+            && previous > total
+        {
+            // Contradictory frozen evidence cannot establish an exact total.
+            total = previous;
+            incomplete = true;
+        }
+        if incomplete {
+            Ok(Bytes::Partial(total))
+        } else {
+            Ok(Bytes::Known(total))
+        }
+    }
+
+    fn display_object_allocation(&self, entry: &Entry) -> io::Result<Bytes> {
+        let Some(object) = entry.object else {
+            return Ok(Bytes::Unknown);
+        };
+        let object = encode(&object)?;
+        let data: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT evidence FROM reclaim_objects WHERE object = ?1",
+                [&object],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)?;
+        let Some(data) = data else {
+            return Ok(Bytes::Unknown);
+        };
+        let record: ReclaimObject = decode(&data)?;
+        Ok(if record.inconsistent {
+            Bytes::Unknown
+        } else {
+            record.allocated
+        })
     }
 
     /// Page the exact frozen members of one outermost target, including itself.
@@ -2174,6 +2813,182 @@ mod execution_tests {
     };
     use std::{fs, ops::ControlFlow};
 
+    #[tokio::test]
+    async fn remote_source_measures_missing_inventory_without_rewriting_frozen_evidence() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply, SelectionAppend, SelectionStart},
+            index::{Change, Update},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Configured(PathBuf, Arc<AtomicBool>);
+        impl Refresh for Configured {
+            fn roots(&self) -> Vec<PathBuf> {
+                if self.1.load(Ordering::Relaxed) {
+                    vec![self.0.clone()]
+                } else {
+                    vec![]
+                }
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let missing = root.join("missing");
+        let known = root.join("known");
+        fs::write(&missing, b"missing allocation").unwrap();
+        fs::write(&known, b"known allocation").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let (mut observation, _) = crate::scan::observe_file(&missing).unwrap();
+        let missing_allocation = observation.bytes.allocated;
+        observation.bytes.allocated = Bytes::Unknown;
+        index
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entries: Vec<_> = [&missing, &known]
+            .iter()
+            .map(|path| read.by_path(&root, path).unwrap().unwrap().entry)
+            .collect();
+        let known_allocation = entries[1].observed_bytes.allocated;
+        let revision = read.watermark();
+        drop(read);
+        fs::write(
+            &known,
+            b"changed after indexing, so a retry must not read this file",
+        )
+        .unwrap();
+
+        let configured = Arc::new(AtomicBool::new(true));
+        let api = Api::new(
+            index,
+            Arc::new(Configured(root.clone(), configured.clone())),
+        )
+        .unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let session = client
+            .selection_start(&SelectionStart {
+                root,
+                root_identity: root_entry.object,
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        client
+            .selection_append(&SelectionAppend {
+                session: session.session.clone(),
+                offset: 0,
+                marks: entries
+                    .iter()
+                    .map(|entry| SelectionMark {
+                        path: entry.path.clone(),
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        let summary = client.selection_finish(&session).await.unwrap();
+        let scanning = AtomicBool::new(false);
+        let evidence = IndexedEvidence::from_session_with_source_measurements(
+            temp.path(),
+            &client,
+            &session,
+            &summary,
+            true,
+            || {
+                scanning.store(true, Ordering::Relaxed);
+            },
+        )
+        .await
+        .unwrap();
+        assert!(scanning.load(Ordering::Relaxed));
+        let review = IndexedReview::new(evidence, revision, None).unwrap();
+        let members = review.evidence.inventory_page(None, 512).unwrap();
+        let missing_member = members
+            .iter()
+            .find(|member| member.indexed.entry.path == missing)
+            .unwrap();
+        assert_eq!(
+            missing_member.indexed.entry.observed_bytes.allocated,
+            Bytes::Unknown
+        );
+        let expected = match (missing_allocation, known_allocation) {
+            (Bytes::Known(a), Bytes::Known(b)) => a + b,
+            other => panic!("fixture allocation unavailable: {other:?}"),
+        };
+        assert_eq!(
+            review.preview_estimate_with_limit(&|| false, 15).unwrap(),
+            Bytes::Known(expected)
+        );
+        let (sorted, _) = review
+            .evidence
+            .review_inventory_page(SortOrder::SizeLargest, None, None, false, 128)
+            .unwrap();
+        assert_eq!(
+            sorted
+                .iter()
+                .find(|item| item.item.indexed.entry.path == missing)
+                .unwrap()
+                .allocated,
+            missing_allocation
+        );
+        assert_eq!(
+            review.evidence.display_allocation(missing_member).unwrap(),
+            missing_allocation
+        );
+        assert!(
+            review.blocked_reason().is_some(),
+            "remote preview cannot grant deletion authority"
+        );
+        let request = SelectionInventoryRequest {
+            session: session.session.clone(),
+            after: None,
+            limit: PAGE_LIMIT as u32,
+        };
+        configured.store(false, Ordering::Relaxed);
+        assert!(
+            client.selection_measured_inventory(&request).await.is_err(),
+            "unconfigured roots cannot trigger filesystem reads"
+        );
+        configured.store(true, Ordering::Relaxed);
+        fs::write(&missing, b"changed after the pinned inventory").unwrap();
+        let changed = client.selection_measured_inventory(&request).await.unwrap();
+        assert!(
+            changed.measurements.is_empty(),
+            "changed missing entries cannot supply measurements"
+        );
+        assert!(client.selection_close(&session).await.unwrap());
+        server.abort();
+    }
+
     #[test]
     fn indexed_review_orders_flat_names_across_page_boundaries() {
         let temp = tempfile::tempdir().unwrap();
@@ -2218,6 +3033,30 @@ mod execution_tests {
         evidence
             .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
             .unwrap();
+        // File lengths do not imply different allocated sizes on real filesystems.
+        // Pin distinct allocations so the ordering test is platform independent.
+        for mut member in evidence.inventory_page(None, 512).unwrap() {
+            let entry = &mut member.indexed.entry;
+            let size = if entry.path.ends_with("src/b") {
+                3
+            } else if entry.path.ends_with("z") {
+                2
+            } else if entry.path.ends_with("src/a") {
+                1
+            } else {
+                0
+            };
+            entry.observed_bytes.allocated = Bytes::Known(size);
+            entry.subtree_bytes.allocated = Bytes::Known(size);
+            let id = entry.id;
+            evidence
+                .connection
+                .execute(
+                    "UPDATE members SET data = ?2 WHERE id = ?1",
+                    params![key(id).as_slice(), encode(&member).unwrap()],
+                )
+                .unwrap();
+        }
         let (first, total) = evidence
             .review_inventory_page(SortOrder::SelectedFirst, None, None, false, 2)
             .unwrap();
@@ -2305,6 +3144,267 @@ mod execution_tests {
             .unwrap()
             .entry;
         assert!(!native.matches_indexed(&replacement));
+    }
+
+    #[test]
+    fn indexed_missing_allocations_are_retried_in_parallel_and_known_are_skipped() {
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("file");
+        fs::write(&path, b"fixture").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let indexed = read.by_path(&root, &path).unwrap().unwrap();
+        let mut known = InventoryEntry {
+            owner: indexed.entry.id,
+            indexed,
+        };
+        known.indexed.entry.observed_bytes.allocated = Bytes::Known(1);
+        known.indexed.links = Some(1);
+        let mut members = vec![known.clone()];
+        for number in 0..4 {
+            let mut missing = known.clone();
+            missing.indexed.entry.id = EntryId(10_000 + number);
+            missing.indexed.entry.observed_bytes.allocated = Bytes::Unknown;
+            members.push(missing);
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let (started, starts) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            observe_missing_page_with(&root_entry, &members, 15, &|| false, move |_, _| {
+                let _ = started.send(());
+                let (lock, ready) = &*worker_gate;
+                let guard = lock.lock().unwrap();
+                drop(ready.wait_while(guard, |released| !*released).unwrap());
+                Err(super::super::CleanupOutcome::Changed("fixture".into()))
+            })
+        });
+        let started_count = (0..4)
+            .take_while(|_| {
+                starts
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok()
+            })
+            .count();
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+        let results = worker.join().unwrap().unwrap();
+        assert_eq!(
+            started_count, 4,
+            "all missing items should start concurrently"
+        );
+        assert_eq!(results.len(), 4, "known allocations must not be retried");
+    }
+
+    #[test]
+    fn indexed_reclaim_fills_only_missing_allocation_from_verified_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("file");
+        fs::write(&path, b"fixture").unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &path).unwrap().unwrap().entry;
+        let expected = match crate::scan::observe_file(&path).unwrap().0.bytes.allocated {
+            Bytes::Known(value) => value,
+            other => panic!("fixture allocation unavailable: {other:?}"),
+        };
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let mut member = evidence
+            .inventory_page(None, 512)
+            .unwrap()
+            .into_iter()
+            .find(|member| member.indexed.entry.path == path)
+            .unwrap();
+        member.indexed.entry.observed_bytes.allocated = Bytes::Unknown;
+        evidence
+            .connection
+            .execute(
+                "UPDATE members SET data = ?2 WHERE id = ?1",
+                params![key(entry.id).as_slice(), encode(&member).unwrap()],
+            )
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+        assert_eq!(review.reclaim_estimate().unwrap(), Bytes::Known(expected));
+        assert_eq!(
+            review.evidence.display_allocation(&member).unwrap(),
+            Bytes::Known(expected)
+        );
+        let pinned = expected.checked_add(123).unwrap();
+        member.indexed.entry.observed_bytes.allocated = Bytes::Known(pinned);
+        member.indexed.links = Some(1);
+        review
+            .evidence
+            .connection
+            .execute(
+                "UPDATE members SET data = ?2 WHERE id = ?1",
+                params![key(entry.id).as_slice(), encode(&member).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            review.reclaim_estimate().unwrap(),
+            Bytes::Known(pinned),
+            "known pinned measurements remain unchanged"
+        );
+        fs::write(&path, b"a changed file with different length").unwrap();
+        assert_eq!(
+            review.preview_estimate_with_limit(&|| false, 15).unwrap(),
+            Bytes::Known(pinned),
+            "preview must not rescan a fully accounted file"
+        );
+        assert!(
+            review.revalidate(summary.watermark).is_err(),
+            "deletion confirmation must still reject the changed file"
+        );
+        member.indexed.entry.observed_bytes.allocated = Bytes::Unknown;
+        review
+            .evidence
+            .connection
+            .execute(
+                "UPDATE members SET data = ?2 WHERE id = ?1",
+                params![key(entry.id).as_slice(), encode(&member).unwrap()],
+            )
+            .unwrap();
+        assert!(review.reclaim_estimate().is_err());
+        assert_eq!(
+            review.evidence.display_allocation(&member).unwrap(),
+            Bytes::Unknown,
+            "a failed revalidation must not reuse old measurements"
+        );
+        let remote = IndexedReview::new(review.into_evidence(), summary.watermark, None).unwrap();
+        assert_eq!(
+            remote.preview_estimate_with_limit(&|| false, 15).unwrap(),
+            Bytes::Partial(0),
+            "an unverified source must not read the similarly named local file"
+        );
+        assert_eq!(
+            remote.evidence.display_allocation(&member).unwrap(),
+            Bytes::Unknown
+        );
+    }
+
+    #[test]
+    fn indexed_directory_display_completes_from_verified_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("root");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("file");
+        fs::write(&path, b"fixture").unwrap();
+        let dir_size = match crate::scan::observe_file(&folder)
+            .unwrap()
+            .0
+            .bytes
+            .allocated
+        {
+            Bytes::Known(value) => value,
+            other => panic!("directory allocation unavailable: {other:?}"),
+        };
+        let file_size = match crate::scan::observe_file(&path).unwrap().0.bytes.allocated {
+            Bytes::Known(value) => value,
+            other => panic!("file allocation unavailable: {other:?}"),
+        };
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read.by_path(&root, &folder).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        stage
+            .append(
+                0,
+                &[SelectionMark {
+                    path: entry.path.clone(),
+                    object: entry.object,
+                    kind: entry.kind,
+                    created: entry.created_at,
+                }],
+            )
+            .unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let mut member = evidence
+            .inventory_page(None, 512)
+            .unwrap()
+            .into_iter()
+            .find(|member| member.indexed.entry.path == folder)
+            .unwrap();
+        member.indexed.entry.observed_bytes.allocated = Bytes::Unknown;
+        member.indexed.entry.subtree_bytes.allocated = Bytes::Partial(file_size);
+        evidence
+            .connection
+            .execute(
+                "UPDATE members SET data = ?2 WHERE id = ?1",
+                params![key(entry.id).as_slice(), encode(&member).unwrap()],
+            )
+            .unwrap();
+        let local = NativeCleanupRoot::capture(&root).unwrap();
+        let review = IndexedReview::new(evidence, summary.watermark, Some(&local)).unwrap();
+        assert_eq!(
+            review.evidence.display_allocation(&member).unwrap(),
+            Bytes::Partial(file_size)
+        );
+        assert_eq!(
+            review.preview_estimate_with_limit(&|| false, 15).unwrap(),
+            Bytes::Known(dir_size + file_size)
+        );
+        assert_eq!(
+            review.evidence.display_allocation(&member).unwrap(),
+            Bytes::Known(dir_size + file_size)
+        );
     }
 
     #[test]
