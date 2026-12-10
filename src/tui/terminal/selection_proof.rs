@@ -116,7 +116,7 @@ impl SummaryProof {
     #[cfg(test)]
     pub fn test_phase(&self) -> &'static str {
         if self.complete {
-            "installed"
+            "result computed"
         } else if self.job.is_some() {
             "summarizing or closing sessions"
         } else if self.source_scopes.is_none() {

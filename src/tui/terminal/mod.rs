@@ -197,6 +197,8 @@ struct Workspace {
     #[cfg(test)]
     observer: Option<std::sync::mpsc::Sender<LoopObservation>>,
     #[cfg(test)]
+    observer_last: Arc<std::sync::Mutex<Option<LoopObservation>>>,
+    #[cfg(test)]
     after_flag: Option<(
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
@@ -3913,6 +3915,10 @@ where
             {
                 previous_observation = Some(observation.clone());
                 next_observation = Instant::now() + Duration::from_millis(100);
+                *workspace
+                    .observer_last
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(observation.clone());
                 let _ = observer.send(observation);
             }
         }
