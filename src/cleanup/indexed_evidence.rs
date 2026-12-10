@@ -2995,8 +2995,9 @@ mod execution_tests {
         let root = temp.path().join("root");
         fs::create_dir_all(root.join("src/empty")).unwrap();
         fs::write(root.join("src/a"), b"a").unwrap();
-        fs::write(root.join("src/b"), b"bbbb").unwrap();
-        fs::write(root.join("z"), b"zz").unwrap();
+        // Use distinct allocated sizes even on filesystems with large clusters.
+        fs::write(root.join("src/b"), vec![b'b'; 128 * 1024]).unwrap();
+        fs::write(root.join("z"), vec![b'z'; 32 * 1024]).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let index = Index::open(temp.path().join("index")).unwrap();
         index
