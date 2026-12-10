@@ -113,6 +113,15 @@ struct TypeDraft {
 }
 
 impl TypeRecovery {
+    fn extend_unresolved(&mut self, scope: MarkScope, keys: BTreeSet<TypeKey>) {
+        if !keys.is_empty() {
+            let current = self.unresolved.entry(scope).or_default();
+            let before = current.len();
+            current.extend(keys);
+            self.unresolved_count += current.len() - before;
+        }
+    }
+
     #[cfg(test)]
     fn insert_unresolved(&mut self, scope: MarkScope, key: TypeKey) {
         if self.unresolved.entry(scope).or_default().insert(key) {
@@ -193,12 +202,7 @@ impl TypeRecovery {
             ..
         } = panel;
         for (scope, keys) in marks {
-            if !keys.is_empty() {
-                let current = self.unresolved.entry(scope).or_default();
-                let before = current.len();
-                current.extend(keys);
-                self.unresolved_count += current.len() - before;
-            }
+            self.extend_unresolved(scope, keys);
         }
         self.drafts.insert(
             key,
@@ -849,6 +853,26 @@ mod unresolved_tests {
         assert!(!recovery.remove_unresolved(&rows[0]));
         assert_eq!(recovery.unresolved_count(), 1);
         assert!(recovery.remove_unresolved(&rows[1]));
+        assert_eq!(recovery.unresolved_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_suspended_cohorts_count_each_key_once() {
+        let scope = MarkScope {
+            source: "root".into(),
+            source_object: None,
+            browse_path: "root".into(),
+            browse_object: None,
+        };
+        let text = TypeKey::Extension("txt".into());
+        let log = TypeKey::Extension("log".into());
+        let mut recovery = TypeRecovery::default();
+        recovery.extend_unresolved(scope.clone(), BTreeSet::from([text.clone()]));
+        recovery.extend_unresolved(scope, BTreeSet::from([text, log]));
+        assert_eq!(recovery.unresolved_count(), 2);
+        for row in recovery.unresolved_rows() {
+            assert!(recovery.remove_unresolved(&row));
+        }
         assert_eq!(recovery.unresolved_count(), 0);
     }
 }
