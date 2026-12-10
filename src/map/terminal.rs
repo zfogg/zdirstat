@@ -409,12 +409,7 @@ impl TerminalText {
             } else {
                 bytes_label(tile.weight)
             };
-            let size_with_age = format!("{size} {}", self.glyphs.age(tile.age.band));
-            let size = if UnicodeWidthStr::width(size_with_age.as_str()) <= width {
-                size_with_age
-            } else {
-                shorten(&size, width)
-            };
+            let size = shorten(&size, width);
             let labels = [(shorten(&name, width), 1), (size, 2)];
             for (label, offset) in labels {
                 if offset >= rect.height() - 1 || label.is_empty() {
