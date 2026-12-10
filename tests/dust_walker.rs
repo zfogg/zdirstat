@@ -2,7 +2,10 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use zdirstat::scan::dust::{DustPAtomicInfo, DustRuntimeErrors, DustWalkData, dust_walk_it};
@@ -22,7 +25,14 @@ fn copied_walker_reports_dust_apparent_totals_and_link_paths() {
     }
     let filetime = None;
     let errors = Arc::new(Mutex::new(DustRuntimeErrors::default()));
-    let data = DustWalkData {
+    let cancelled = AtomicBool::new(false);
+    let stop_after_first = |_: &fs::DirEntry| {
+        cancelled.store(true, Ordering::Relaxed);
+        None
+    };
+    let mut data = DustWalkData {
+        observe: None,
+        cancelled: Some(&cancelled),
         ignore_directories: HashSet::new(),
         filter_regex: &[],
         invert_filter_regex: &[],
@@ -53,4 +63,17 @@ fn copied_walker_reports_dust_apparent_totals_and_link_paths() {
     assert_eq!(child.children.len(), 2);
     assert!(child.children.iter().all(|node| node.size == 7));
     assert!(errors.lock().unwrap().no_permissions.is_empty());
+    cancelled.store(true, Ordering::Relaxed);
+    let cancelled_nodes = dust_walk_it(HashSet::from([PathBuf::from(tree.path())]), &data);
+    assert!(cancelled_nodes.iter().all(|node| node.children.is_empty()));
+
+    cancelled.store(false, Ordering::Relaxed);
+    data.progress_data.num_files.store(0, Ordering::Relaxed);
+    data.observe = Some(&stop_after_first);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| dust_walk_it(HashSet::from([PathBuf::from(tree.path())]), &data));
+    assert_eq!(data.progress_data.num_files.load(Ordering::Relaxed), 1);
 }

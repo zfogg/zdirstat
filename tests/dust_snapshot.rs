@@ -5,6 +5,16 @@ use zdirstat::{
     snapshot::Entry,
 };
 
+#[test]
+fn cancellation_discards_the_dust_snapshot() {
+    let tree = tempfile::tempdir().unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let error = DustSnapshotProvider
+        .dust_try_open_cancellable(tree.path(), &cancelled)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+}
+
 fn comparable(entry: &Entry) -> Entry {
     let mut entry = entry.clone();
     entry.observed_at = None;

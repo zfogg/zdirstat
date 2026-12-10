@@ -10,6 +10,8 @@ fn main() {
     let root = PathBuf::from(std::env::args_os().nth(1).expect("root path"));
     let by_filetime = None;
     let data = DustWalkData {
+        observe: None,
+        cancelled: None,
         ignore_directories: HashSet::new(),
         filter_regex: &[],
         invert_filter_regex: &[],

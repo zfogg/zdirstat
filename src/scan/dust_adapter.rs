@@ -2,9 +2,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use rayon::prelude::*;
-
-use super::dust::{DustPAtomicInfo, DustRuntimeErrors, DustWalkData, dust_walk_it};
+use super::dust::{
+    DustObservation, DustPAtomicInfo, DustRuntimeErrors, DustWalkData, dust_walk_it,
+};
 use super::*;
 
 /// Opens a complete local snapshot using Dust for traversal and native
@@ -13,6 +13,16 @@ use super::*;
 pub struct DustSnapshotProvider;
 
 impl DustSnapshotProvider {
+    /// Try a complete Dust-backed scan that can be stopped by its caller.
+    /// A cancelled walk is discarded and reported as interrupted.
+    pub fn dust_try_open_cancellable(
+        &self,
+        root: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Option<Snapshot>> {
+        dust_try_open_inner(root, true, Some(cancelled))
+    }
+
     /// Open a snapshot while notifying a terminal caller that work continues.
     pub fn dust_open_with_progress(
         &self,
@@ -147,6 +157,22 @@ fn dust_kind_index(kind: EntryKind) -> usize {
 }
 
 fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Snapshot>> {
+    dust_try_open_inner(root, include_allocation, None)
+}
+
+fn dust_try_open_inner(
+    root: &Path,
+    include_allocation: bool,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Option<Snapshot>> {
+    let check_cancelled = || {
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
     let started_at = SystemTime::now();
     let root = absolute_root(root)?;
     let token = native::worker_token()?;
@@ -177,7 +203,38 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
 
     let errors = Arc::new(Mutex::new(DustRuntimeErrors::default()));
     let filetime = None;
+    let observe = |entry: &fs::DirEntry| {
+        #[cfg(windows)]
+        let metadata = entry.metadata().ok();
+        #[cfg(not(windows))]
+        let metadata = None;
+        #[cfg(windows)]
+        let sparse = {
+            use std::os::windows::fs::MetadataExt;
+            metadata
+                .as_ref()
+                .is_some_and(|value| value.file_attributes() & 0x200 != 0)
+        };
+        #[cfg(not(windows))]
+        let sparse = false;
+        let (observation, issues) = native::apply_worker_token(&token)
+            .and_then(|()| {
+                native::observe_owned_with_metadata(
+                    entry.path(),
+                    metadata,
+                    include_allocation,
+                    ntfs_volume,
+                )
+            })
+            .ok()?;
+        issues.is_empty().then_some(DustObservation {
+            observation,
+            sparse,
+        })
+    };
     let data = DustWalkData {
+        observe: Some(&observe),
+        cancelled,
         ignore_directories: HashSet::new(),
         filter_regex: &[],
         invert_filter_regex: &[],
@@ -195,6 +252,7 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         has_any_filter: true,
     };
     let mut roots = dust_walk_it(HashSet::from([root.clone()]), &data);
+    check_cancelled()?;
     let errors = errors.lock().unwrap();
     if roots.len() != 1
         || !errors.no_permissions.is_empty()
@@ -210,21 +268,13 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         return Ok(None);
     }
 
-    let workers = thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(MAX_WORKERS);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .map_err(io::Error::other)?;
-
     let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
     let mut scan = Scan::new(&mut on_event);
     scan.add(None, root_observation, root_issues);
     let mut pending = vec![(0, dust_root)];
     let mut directories = Vec::new();
-    let mut files = Vec::new();
     while let Some((index, dust_directory)) = pending.pop() {
+        check_cancelled()?;
         let directory = scan.nodes[index].entry.clone();
         if check_directory(&directory).is_err() {
             return Ok(None);
@@ -243,7 +293,8 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         if children.len() != dust_directory.children.len() {
             return Ok(None);
         }
-        for child in dust_directory.children {
+        for mut child in dust_directory.children {
+            check_cancelled()?;
             if child.name.parent() != Some(directory.path.as_path()) {
                 return Ok(None);
             }
@@ -257,16 +308,19 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
                 if !child.children.is_empty() {
                     return Ok(None);
                 }
-                #[cfg(windows)]
-                let sparse = {
-                    use std::os::windows::fs::MetadataExt;
-                    metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.file_attributes() & 0x200 != 0)
+                let Some(observed) = child.observation.take() else {
+                    return Ok(None);
                 };
-                #[cfg(not(windows))]
-                let sparse = false;
-                files.push((index, child.name, child.size, metadata, sparse));
+                let DustObservation {
+                    observation,
+                    sparse,
+                } = *observed;
+                if observation.kind != EntryKind::File
+                    || (!sparse && observation.bytes.apparent != Bytes::Known(child.size))
+                {
+                    return Ok(None);
+                }
+                scan.add(Some(index), observation, Vec::new());
                 continue;
             }
             let (observation, issues) = native::observe_with_metadata(&child.name, metadata)?;
@@ -289,39 +343,6 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         }
         directories.push((index, directory));
     }
-    let observations: Vec<_> = pool.install(|| {
-        files
-            .into_par_iter()
-            .map(|(parent, path, dust_size, metadata, sparse)| {
-                let result = native::apply_worker_token(&token).and_then(|()| {
-                    native::observe_owned_with_metadata(
-                        path,
-                        metadata,
-                        include_allocation,
-                        ntfs_volume,
-                    )
-                });
-                (parent, dust_size, sparse, result)
-            })
-            .collect()
-    });
-    for (parent, dust_size, sparse, result) in observations {
-        let Ok((mut observation, issues)) = result else {
-            return Ok(None);
-        };
-        if !issues.is_empty()
-            || observation.kind != EntryKind::File
-            || (!sparse && observation.bytes.apparent != Bytes::Known(dust_size))
-        {
-            return Ok(None);
-        }
-        // Dust's Windows sparse-file path can return allocated bytes instead
-        // of apparent bytes; retain the native measurement for those files.
-        if !sparse {
-            observation.bytes.apparent = Bytes::Known(dust_size);
-        }
-        scan.add(Some(parent), observation, issues);
-    }
     for (index, directory) in directories {
         if check_directory(&directory).is_err() {
             return Ok(None);
@@ -329,6 +350,7 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         scan.nodes[index].entry.coverage = Coverage::Complete;
         scan.nodes[index].retain_missing = false;
     }
+    check_cancelled()?;
     Ok(Some(scan.finish(None, started_at)?.snapshot))
 }
 
