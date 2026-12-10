@@ -210,6 +210,10 @@ impl Api {
             .route("/v1/selection/finish-page", post(selection_finish_page))
             .route("/v1/selection/page", post(selection_page))
             .route("/v1/selection/inventory", post(selection_inventory))
+            .route(
+                "/v1/selection/summary-inventory",
+                post(selection_summary_inventory),
+            )
             .route("/v1/selection/close", post(selection_close))
             .route("/v1/type-members", post(type_members))
             .route("/v1/commit-chunk", post(commit_chunk))
@@ -998,6 +1002,34 @@ async fn selection_inventory(
             let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
             Ok(
                 stage.inventory_with(&read, request.after, request.limit, &|| {
+                    stop.load(Ordering::Relaxed)
+                }),
+            )
+        })
+        .await?;
+    match result {
+        Ok(page) => Ok(Json(page)),
+        Err(index::selection::InventoryError::Index(error)) => Err(error.into()),
+        Err(index::selection::InventoryError::Incomplete(reason)) => {
+            Err(Failure::SelectionIncomplete(reason))
+        }
+        Err(index::selection::InventoryError::Cancelled) => Err(Failure::BadRequest),
+    }
+}
+
+async fn selection_summary_inventory(
+    State(api): State<Api>,
+    request: Result<Json<super::SelectionInventoryRequest>, JsonRejection>,
+) -> Result<Json<index::selection::InventoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let stage = api.inner.selections.get(&request.session)?;
+    let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
+    let stop = Arc::clone(&cancelled.0);
+    let result = api
+        .read(move |read| {
+            let mut stage = stage.lock().map_err(|_| Failure::Internal)?;
+            Ok(
+                stage.summary_inventory_with(&read, request.after, request.limit, &|| {
                     stop.load(Ordering::Relaxed)
                 }),
             )
