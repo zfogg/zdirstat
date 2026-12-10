@@ -2425,12 +2425,9 @@ mod paged_host_races {
         let (ui_paused, ui_pause_wait) = std::sync::mpsc::sync_channel(1);
         let (ui_resume, ui_resume_wait) = std::sync::mpsc::sync_channel(1);
         let (stage_entered, stage_wait) = mpsc::sync_channel(1);
-        let (stage_closed, close_wait) = mpsc::sync_channel(1);
         let (stage_release, stage_continue) = mpsc::sync_channel(1);
         let stage_continue = Arc::new(std::sync::Mutex::new(stage_continue));
         let stage_used = Arc::new(AtomicBool::new(false));
-        let stage_close_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ui_stage_close_count = Arc::clone(&stage_close_count);
         let hold_summary_start = Arc::new(AtomicBool::new(false));
         let ui_hold_summary_start = Arc::clone(&hold_summary_start);
         let (result_entered, result_wait) = mpsc::sync_channel(1);
@@ -2495,7 +2492,7 @@ mod paged_host_races {
                 summary_source_admission,
                 summary_type_admission,
                 summary_result_probe: (injection == 12).then(|| {
-                    Arc::new(move |job_rejected| {
+                    Arc::new(move |job_rejected: Arc<TestSummaryJob>| {
                         if result_probe_used.swap(true, Ordering::AcqRel) {
                             return;
                         }
@@ -2505,10 +2502,10 @@ mod paged_host_races {
                             .unwrap()
                             .recv_timeout(Duration::from_secs(15))
                             .unwrap();
-                    }) as Arc<dyn Fn(Arc<AtomicBool>) + Send + Sync>
+                    }) as Arc<dyn Fn(Arc<TestSummaryJob>) + Send + Sync>
                 }),
                 summary_stage_probe: (injection == 12 || injection == 13).then(|| {
-                    Arc::new(move |open, job_rejected| {
+                    Arc::new(move |open: bool, job_rejected: Arc<TestSummaryJob>| {
                         if injection == 13 && open && !stage_used.swap(true, Ordering::AcqRel) {
                             stage_entered.send(job_rejected).unwrap();
                             stage_continue
@@ -2516,11 +2513,6 @@ mod paged_host_races {
                                 .unwrap()
                                 .recv_timeout(Duration::from_secs(15))
                                 .unwrap();
-                        } else if !open {
-                            ui_stage_close_count.fetch_add(1, Ordering::AcqRel);
-                            if injection == 13 && stage_used.load(Ordering::Acquire) {
-                                let _ = stage_closed.try_send(());
-                            }
                         }
                     }) as TestHostStageProbe
                 }),
@@ -2792,11 +2784,15 @@ mod paged_host_races {
                 .unwrap();
             wait(&|state| state.directory.as_ref() == Some(&a));
             stage_release.send(()).unwrap();
-            close_wait
-                .recv_timeout(Duration::from_secs(15))
-                .expect("cancelled summary did not close its stage");
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !job_rejected.load(Ordering::Acquire) {
+            while job_rejected.closed.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled summary did not close its own stage"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while !job_rejected.rejected.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < deadline,
                     "cancelled summary did not reject its result"
@@ -2836,7 +2832,7 @@ mod paged_host_races {
                 .recv_timeout(Duration::from_secs(25))
                 .expect("summary worker did not reach result barrier");
             assert!(
-                stage_close_count.load(Ordering::Acquire) > 0,
+                job_rejected.closed.load(Ordering::Acquire) > 0,
                 "successful summary must close a known session"
             );
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
@@ -2847,7 +2843,7 @@ mod paged_host_races {
             hold_summary_start.store(true, Ordering::Release);
             result_release.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !job_rejected.load(Ordering::Acquire) {
+            while !job_rejected.rejected.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < deadline,
                     "old summary did not observe cancellation"

@@ -73,7 +73,13 @@ mod type_marks;
 mod type_replay;
 
 #[cfg(test)]
-type TestHostStageProbe = Arc<dyn Fn(bool, Arc<AtomicBool>) + Send + Sync>;
+#[derive(Default)]
+struct TestSummaryJob {
+    rejected: AtomicBool,
+    closed: std::sync::atomic::AtomicUsize,
+}
+#[cfg(test)]
+type TestHostStageProbe = Arc<dyn Fn(bool, Arc<TestSummaryJob>) + Send + Sync>;
 #[cfg(test)]
 type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
 #[cfg(test)]
@@ -131,7 +137,7 @@ struct Workspace {
     #[cfg(test)]
     ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    summary_result_probe: Option<Arc<dyn Fn(Arc<AtomicBool>) + Send + Sync>>,
+    summary_result_probe: Option<Arc<dyn Fn(Arc<TestSummaryJob>) + Send + Sync>>,
     #[cfg(test)]
     summary_stage_probe: Option<TestHostStageProbe>,
     #[cfg(test)]
