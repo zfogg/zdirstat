@@ -260,15 +260,19 @@ fn draw_unresolved_types(
         return;
     }
     let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let footer_text = format!(
-        "{} Unmark  {} Select  Left/Right Scroll  {} Back  ? Help",
-        view.input
-            .key_label(Context::UnresolvedTypes, Action::ToggleMark),
-        view.input
-            .key_label(Context::UnresolvedTypes, Action::Move(super::Direction::Up)),
-        view.input
-            .key_label(Context::UnresolvedTypes, Action::Escape)
-    );
+    let footer_text = if area.height < 3 || area.width < 4 {
+        "Resize to manage marks  Esc Back".to_owned()
+    } else {
+        format!(
+            "{} Unmark  {} Select  Left/Right Scroll  {} Back  ? Help",
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::ToggleMark),
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::Move(super::Direction::Up)),
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::Escape)
+        )
+    };
     frame.render_widget(
         Paragraph::new(view.message.as_deref().unwrap_or(&footer_text)),
         footer,
@@ -5989,6 +5993,12 @@ where
                     Action::First => view.selected = 0,
                     Action::Last => view.selected = view.rows.len().saturating_sub(1),
                     Action::ToggleMark => {
+                        if body.height < 3 || body.width < 4 {
+                            view.message = Some("Resize to manage marks".into());
+                            workspace.unresolved_types = Some(view);
+                            dirty = true;
+                            continue;
+                        }
                         if let (Some(row), Some(map)) = (view.rows.get(view.selected), &mut app) {
                             let duplicates = map
                                 .type_recovery
