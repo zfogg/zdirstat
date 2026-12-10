@@ -156,8 +156,22 @@ fn windows_reflow_details_and_keep_root_and_selection() {
             "{width}x{height} {}",
             line(buf, details_row)
         );
+        if width >= 80 {
+            assert!((0..height).any(|y| line(buf, y).contains("Items: 1 file")));
+        }
     }
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+}
+
+#[test]
+fn directory_details_label_descendant_counts_as_contents() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(
+        (0..40).any(|y| line(terminal.backend().buffer(), y).contains("Contents: 6 files, 1 dirs"))
+    );
 }
 
 #[test]
@@ -426,14 +440,10 @@ fn aggregate_leaves_open_details_with_enter_and_click() {
         Some(TileId::Entry(snapshot::ALIAS))
     );
     assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
-    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 0 B"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 40 B"));
     let buf = terminal.backend().buffer();
-    let direct = (3..23)
-        .find(|&y| line(buf, y).contains("Direct app:"))
-        .unwrap();
-    assert!(line(buf, direct + 1).contains("64 B"));
-    assert!(line(buf, direct + 2).contains("Direct alloc:"));
-    assert!(line(buf, direct + 3).contains("40 B"));
+    assert!((3..23).any(|y| line(buf, y).contains("Items: 1 file")));
+    assert!((3..23).any(|y| line(buf, y).contains("Attributed alloc: 0 B")));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
