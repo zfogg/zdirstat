@@ -120,6 +120,48 @@ fn elevated_windows_mft_matches_sparse_and_compressed_file_allocation() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn direct_mft_queries_verify_file_references_and_page_children() {
+    use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+    use zdirstat::scan::direct_mft::{Cursor, children_page, read_raw_reference};
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = mount.join("sample");
+    let volume = ntfs_mft::Volume::from_mount_point(&mount).unwrap();
+    let mft = volume.raw_mft().unwrap();
+    let root_record = mft
+        .read_record(std::fs::metadata(&root).unwrap().ino())
+        .unwrap()
+        .unwrap();
+    let file_record = mft
+        .read_record(std::fs::metadata(root.join("hello.txt")).unwrap().ino())
+        .unwrap()
+        .unwrap();
+    let parent = root_record.file_reference.get();
+    let file = file_record.file_reference.get();
+    assert_eq!(read_raw_reference(&mft, file).unwrap().real_size, 5);
+    assert_eq!(
+        read_raw_reference(&mft, file ^ (1u64 << 48))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let mut cursor = Cursor::default();
+    let mut names = Vec::new();
+    loop {
+        let page =
+            children_page(&mft, parent, cursor, 128, 1, || ControlFlow::Continue(())).unwrap();
+        names.extend(page.children.into_iter().map(|entry| entry.name));
+        match page.next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert!(names.contains(&std::ffi::OsString::from("hello.txt")));
+    assert!(names.contains(&std::ffi::OsString::from("sub")));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
 fn scans_mounted_ntfs_directory_from_records() {
     let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
     let root = mount.join("sample");
