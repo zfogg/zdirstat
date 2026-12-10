@@ -8,6 +8,11 @@ pub mod ntfs;
 mod ntfs_alloc;
 pub mod ntfs_index;
 mod ntfs_pipeline;
+#[allow(
+    unused_imports,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
 pub mod ntfs_volume;
 mod parallel;

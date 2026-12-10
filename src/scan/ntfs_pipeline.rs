@@ -23,6 +23,40 @@ pub(super) struct Job {
     pub child: Child,
 }
 
+/// Verify one path against the exact MFT reference and parent/name pair.
+/// The caller must pin or validate both readers against the same mounted
+/// volume and root; the returned evidence may still be incomplete.
+#[allow(
+    dead_code,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
+    path: PathBuf,
+    parent_reference: u64,
+    child: Child,
+    volume: u64,
+    mft: &RawMft<'_>,
+    inspector: &mut MftInspector,
+    index: &mut DirectoryIndex<R>,
+) -> io::Result<(Observation, super::ntfs::MftEvidence)> {
+    #[cfg(windows)]
+    index.verify_volume_serial(volume)?;
+    let job = Job {
+        path,
+        parent_reference,
+        child,
+    };
+    let entry = verify_reference(&job, mft, inspector, &mut |job| {
+        index.verify_extended_name(job.parent_reference, &job.child)
+    })?;
+    let evidence = inspector.inspect(&entry);
+    if evidence.changed_or_unreadable {
+        return Err(io::Error::other("NTFS record changed during verification"));
+    }
+    let observation = ntfs_provider::observation(&job.path, &entry, &evidence, volume);
+    Ok((observation, evidence))
+}
+
 pub(super) enum ScanOutput {
     Observation(Observation),
     Vanished(PathBuf, io::Error),
@@ -278,6 +312,41 @@ mod tests {
         for number in 0..20 {
             std::fs::hard_link(&first, root.path().join(format!("hardlink-{number:02}"))).unwrap();
         }
+        let mft = volume.raw_mft().unwrap();
+        let parent = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut selected = None;
+        index
+            .visit_children(
+                parent,
+                || false,
+                |child| {
+                    if child.name == "hardlink-19".encode_utf16().collect::<Vec<_>>() {
+                        selected = Some(child);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let mut inspector = MftInspector::new(&mft).unwrap();
+        let path = root.path().join("hardlink-19");
+        let (observed, _) = verified_mft_link_observation(
+            path.clone(),
+            parent,
+            selected.unwrap(),
+            0,
+            &mft,
+            &mut inspector,
+            &mut index,
+        )
+        .unwrap();
+        assert_eq!(observed.path, path);
         let mut used_mft = false;
         let snapshot = crate::scan::NativeSnapshotProvider
             .scan_with_ntfs(root.path(), None, |event| {
