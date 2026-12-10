@@ -213,6 +213,28 @@ mod paged_host_races {
         assert!(!marks.has_unresolved());
     }
 
+    #[test]
+    fn degraded_epoch_quarantines_type_marks_until_explicit_unmark() {
+        let root = std::path::Path::new("root");
+        let frame = frame(&snapshot(true), EntryId(1), 1);
+        let empty = std::collections::BTreeSet::new();
+        let selected = std::collections::BTreeSet::from([crate::file_type::TypeKey::NoExtension]);
+        let mut marks = super::super::type_marks::TypeMarks::default();
+        marks
+            .update_verified(root, root, &empty, &selected, Some(&frame), EntryId(1))
+            .unwrap();
+        let before = marks.generation();
+        marks.quarantine_all().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks.revisions(), vec![None]);
+        assert!(marks.has_unresolved());
+        assert!(marks.generation() > before);
+        marks
+            .update_verified(root, root, &selected, &empty, None, EntryId(1))
+            .unwrap();
+        assert!(marks.is_empty());
+    }
+
     fn view(frame: Arc<paged_live::PagedSnapshot>) -> PagedView {
         PagedView {
             frame: Some(frame),
@@ -735,6 +757,1601 @@ mod paged_host_races {
             .unwrap();
         ui.join().unwrap();
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_stays_read_only_and_tracks_new_commits() {
+        objectless_root(None, false, false, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_epoch_disarms_tree_focus() {
+        objectless_root(Some(KeyCode::F(2)), false, false, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_epoch_disarms_types_focus() {
+        objectless_root(Some(KeyCode::F(3)), false, false, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_replacement_cannot_restore_native_actions() {
+        objectless_root(None, true, false, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_pages_without_reauthorizing_marks() {
+        objectless_root(None, false, true, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_switches_sources_without_reauthorizing_marks() {
+        objectless_root(None, false, false, true, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_removing_unresolved_type_marks() {
+        objectless_root(None, false, false, false, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_mouse_removal_of_unresolved_type_mark() {
+        objectless_root(None, false, false, false, 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_unmarking_a_disappeared_path() {
+        objectless_root(None, false, false, false, 3).await;
+    }
+
+    async fn objectless_root(
+        prior_focus: Option<KeyCode>,
+        replace_root: bool,
+        paginate: bool,
+        switch_source: bool,
+        mark_type: u8,
+    ) {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::{Change, Index, Update};
+        use crate::scan::Observation;
+        use crate::snapshot::{ByteSizes, Bytes, Coverage};
+        struct Fresh(Vec<PathBuf>);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.0.clone()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let other = temp.path().join("other");
+        if switch_source {
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("other-file"), b"other").unwrap();
+        }
+        let other = if switch_source {
+            fs::canonicalize(other).unwrap()
+        } else {
+            other
+        };
+        let marked = root.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let mut scans = vec![scan];
+        if switch_source {
+            scans.push(db.scan(&other, |_| ControlFlow::Continue(())).unwrap());
+        }
+        db.commit(&scans).unwrap();
+        let mut roots = vec![root.clone()];
+        if switch_source {
+            roots.push(other.clone());
+        }
+        let api = Api::new(db.clone(), Arc::new(Fresh(roots))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (shutdown, shutdown_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_received.await;
+                })
+                .await
+                .unwrap()
+        });
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked_running);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let launch_authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                trusted_cleanup_roots: vec![launch_authority],
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("objectless observation: {error}; last={last:?}")
+                    });
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
+        if mark_type == 1 || mark_type == 2 {
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.types_ready && state.type_mark_feed_ready);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.type_mark_revisions == vec![Some(Revision(1))]);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.input_context.as_deref() == Some("Map"));
+        }
+        if let Some(keycode) = prior_focus {
+            if keycode == KeyCode::F(2) {
+                wait(&|state| state.remote_tree_ready);
+            }
+            events.send(key(keycode, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.input_context.as_deref()
+                    == Some(if keycode == KeyCode::F(2) {
+                        "Tree"
+                    } else {
+                        "Types"
+                    })
+            });
+        }
+        let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
+            path,
+            kind,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(bytes),
+                allocated: Bytes::Known(bytes),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        let commit = db
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation: observation(root.clone(), EntryKind::Directory, 0),
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        api.publish(&[commit]).unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.input_context.as_deref() == Some("Map")
+                && state.revision == Some(Revision(2))
+                && state.marks == 1
+                && state.quarantined == 1
+                && state.trusted_roots_count == 0
+                && state.selection_apparent.as_deref() == Some("Apparent unavailable")
+        });
+        let inputs = std::cell::Cell::new(0);
+        wait(&|state| {
+            inputs.set(state.processed_inputs);
+            state.degraded
+        });
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| {
+            state.processed_inputs > inputs.get()
+                && state.directory.as_ref() == Some(&root)
+                && state.input_context.as_deref() == Some("Map")
+                && state.marks == 1
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked) && state.marks == 1);
+        events
+            .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.help_open);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.help_open && state.degraded && state.marks == 1);
+        wait(&|state| {
+            inputs.set(state.processed_inputs);
+            state.degraded
+        });
+        events
+            .send(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs > inputs.get()
+                && state.active.as_ref() == Some(&marked)
+                && state.marks == 1
+        });
+        wait(&|state| {
+            inputs.set(state.processed_inputs);
+            state.degraded
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs > inputs.get()
+                && state.degraded
+                && !state.review_open
+                && !state.capture_open
+                && state.quarantined == 1
+        });
+        let inputs_before_actions = std::cell::Cell::new(0);
+        wait(&|state| {
+            inputs_before_actions.set(state.processed_inputs);
+            state.degraded
+        });
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::SHIFT))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs >= inputs_before_actions.get() + 3
+                && state.native_action_attempts == 0
+                && !state.review_open
+                && !state.capture_open
+                && state.marks == 1
+                && state.quarantined == 1
+                && state.directory.as_ref() == Some(&root)
+        });
+        if mark_type == 3 {
+            fs::remove_file(&marked).unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && !state.snapshot_children.contains("marked")
+                    && state.quarantined == 1
+            });
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.unresolved_types_open
+                    && state.unresolved_types_selected == Some(0)
+                    && state.unresolved_types_displayed
+            });
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.unresolved_types_open && state.marks == 0 && state.quarantined == 0
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.unresolved_types_open);
+        } else if mark_type != 0 {
+            wait(&|state| {
+                state.degraded
+                    && state.type_mark_revisions == vec![None]
+                    && state
+                        .selection_counts
+                        .as_deref()
+                        .is_some_and(|counts| counts.contains("1 file type"))
+                    && state.selection_apparent.as_deref() == Some("Apparent unavailable")
+            });
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+            events.send(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.unresolved_types_selected == Some(1) && state.unresolved_types_displayed
+            });
+            events
+                .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_help_open);
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open && !state.unresolved_types_help_open);
+            if mark_type == 1 {
+                events
+                    .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                    .unwrap();
+            } else {
+                events
+                    .send(Event::Mouse(crossterm::event::MouseEvent {
+                        kind: crossterm::event::MouseEventKind::Down(
+                            crossterm::event::MouseButton::Left,
+                        ),
+                        column: 0,
+                        row: 39,
+                        modifiers: KeyModifiers::NONE,
+                    }))
+                    .unwrap();
+            }
+            wait(&|state| {
+                state.unresolved_types_open
+                    && state.type_mark_revisions.is_empty()
+                    && state.marks == 1
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                !state.unresolved_types_open && state.marks == 1 && state.quarantined == 1
+            });
+        } else if switch_source {
+            wait(&|state| state.degraded && state.source_root_count == 2 && !state.page_loading);
+            events
+                .send(key(KeyCode::Char(']'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.directory.as_ref() == Some(&other)
+                    && !state.page_loading
+                    && state.quarantined == 1
+                    && !state.retired_paged_busy
+            });
+            events
+                .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.directory.as_ref() == Some(&root)
+                    && !state.page_loading
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
+        } else if paginate {
+            let changes = (0..260)
+                .map(|number| Change::Put {
+                    observation: observation(
+                        root.join(format!("item-{number:03}")),
+                        EntryKind::File,
+                        1,
+                    ),
+                    coverage: Coverage::Complete,
+                })
+                .collect();
+            let commit = db
+                .commit(&[Update::changes(root.clone(), Revision(2), changes)])
+                .unwrap()
+                .unwrap();
+            api.publish(&[commit]).unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && !state.page_loading
+                    && state.snapshot_children.contains("item-000")
+                    && state.quarantined == 1
+            });
+            events
+                .send(key(KeyCode::PageDown, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && !state.page_loading
+                    && state.snapshot_children.contains("item-259")
+                    && state.quarantined == 1
+            });
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.unresolved_types_open && state.marks == 0 && state.quarantined == 0
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.unresolved_types_open);
+            events
+                .send(key(KeyCode::PageUp, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && !state.page_loading
+                    && state.snapshot_children.contains("item-000")
+                    && state.quarantined == 0
+            });
+        } else if replace_root {
+            let old_root = temp.path().join("old-root");
+            fs::rename(&root, &old_root).unwrap();
+            fs::create_dir(&root).unwrap();
+            let replacement = root.join("replacement");
+            fs::write(&replacement, b"new root").unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && state.directory.as_ref() == Some(&root)
+                    && state.quarantined == 1
+            });
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.active.as_ref() == Some(&replacement));
+            let before = std::cell::Cell::new(0);
+            wait(&|state| {
+                before.set(state.processed_inputs);
+                state.degraded
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+                .unwrap();
+            events
+                .send(key(
+                    KeyCode::Enter,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ))
+                .unwrap();
+            events
+                .send(key(KeyCode::Delete, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.processed_inputs >= before.get() + 3
+                    && state.native_action_attempts == 0
+                    && !state.review_open
+                    && !state.capture_open
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&replacement).unwrap(), b"new root");
+            assert_eq!(fs::read(old_root.join("marked")).unwrap(), b"old");
+        } else {
+            for revision in 2..4 {
+                let path = root.join(format!("new-{revision}"));
+                fs::write(&path, b"new").unwrap();
+                let commit = db
+                    .commit(&[Update::changes(
+                        root.clone(),
+                        Revision(revision),
+                        vec![Change::Put {
+                            observation: observation(path, EntryKind::File, 3),
+                            coverage: Coverage::Complete,
+                        }],
+                    )])
+                    .unwrap()
+                    .unwrap();
+                api.publish(&[commit]).unwrap();
+                wait(&|state| {
+                    state.degraded
+                        && state.revision == Some(Revision(revision + 1))
+                        && state.marks == 1
+                        && state.quarantined == 1
+                });
+            }
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.active.as_ref() == Some(&marked));
+            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.marks == 0 && state.quarantined == 0);
+            let before = std::cell::Cell::new(0);
+            wait(&|state| {
+                before.set(state.processed_inputs);
+                state.marks == 0
+            });
+            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
+        }
+        let quit = if prior_focus == Some(KeyCode::F(2)) {
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        } else {
+            key(KeyCode::Char('q'), KeyModifiers::NONE)
+        };
+        events.send(quit).unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("objectless fixture workers did not stop");
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("objectless fixture server did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn root_replacement_during_held_gap_response_never_restores_authority() {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::{Change, Index, Update};
+        use crate::scan::Observation;
+        use crate::snapshot::{ByteSizes, Bytes, Coverage};
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let marked = root.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (shutdown, shutdown_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_received.await;
+                })
+                .await
+                .unwrap()
+        });
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked_running);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let fetch_gate = Arc::clone(&feed.proof_gate);
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let launch_authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let file_authority = root.clone();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                trusted_cleanup_roots: vec![launch_authority],
+                local_file_root: Some(file_authority),
+                native_dry_run: true,
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("objectless observation: {error}; last={last:?}")
+                    });
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1))
+                && state.directory.as_ref() == Some(&root)
+                && state.paged_connected
+                && !state.paged_refreshing
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
+        let (entered, seen) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        fetch_gate.pause_root_fetch_for_test(entered, released);
+        let root_observation = Observation {
+            path: root.clone(),
+            kind: EntryKind::Directory,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(0),
+                allocated: Bytes::Known(0),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        let commit = db
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation: root_observation,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        api.publish(&[commit]).unwrap();
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(15)).unwrap(),
+            Revision(2)
+        );
+        wait(&|state| state.page_loading && state.quarantined == 1);
+        let old_root = temp.path().join("old-root");
+        fs::rename(&root, &old_root).unwrap();
+        fs::create_dir(&root).unwrap();
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"new root").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        let _ = release.send(());
+        wait(&|state| {
+            state.revision == Some(Revision(3))
+                && state.directory.as_ref() == Some(&root)
+                && state.marks == 1
+                && state.quarantined == 1
+                && state.trusted_roots_count == 0
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&replacement));
+        let before = std::cell::Cell::new(0);
+        wait(&|state| {
+            before.set(state.processed_inputs);
+            true
+        });
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs >= before.get() + 3
+                && state.native_authorized_attempts == 0
+                && !state.review_open
+                && !state.capture_open
+                && state.quarantined == 1
+        });
+        assert_eq!(fs::read(&replacement).unwrap(), b"new root");
+        assert_eq!(fs::read(old_root.join("marked")).unwrap(), b"old");
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("objectless fixture workers did not stop");
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("objectless fixture server did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_gap_revokes_previously_authorized_native_actions() {
+        use crate::api::{Api, Gap, ListenerConfig, Refresh, RefreshReply, StreamEvent};
+        use crate::index::Index;
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            extract::{Request, WebSocketUpgrade, ws::Message},
+            http::{Response, StatusCode},
+            routing::get,
+        };
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let original = root.join("original");
+        fs::write(&original, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let upstream = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let upstream_address = upstream
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (upstream_shutdown, upstream_stopped) = tokio::sync::oneshot::channel();
+        let upstream_server = tokio::spawn(async move {
+            upstream
+                .serve(async {
+                    let _ = upstream_stopped.await;
+                })
+                .await
+                .unwrap()
+        });
+        let base = format!("http://{upstream_address}");
+        let (trigger, gate) = tokio::sync::watch::channel(false);
+        let streams = Arc::new(AtomicUsize::new(0));
+        let gap_cutoff = Arc::new(AtomicUsize::new(0));
+        let gap_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let routes = Router::new()
+            .route(
+                "/v1/stream",
+                get({
+                    let streams = Arc::clone(&streams);
+                    let gap_cutoff = Arc::clone(&gap_cutoff);
+                    let gap_sent = Arc::clone(&gap_sent);
+                    let db = db.clone();
+                    move |ws: WebSocketUpgrade| {
+                        let streams = Arc::clone(&streams);
+                        let gap_cutoff = Arc::clone(&gap_cutoff);
+                        let gap_sent = Arc::clone(&gap_sent);
+                        let db = db.clone();
+                        let mut gate = gate.clone();
+                        async move {
+                            ws.on_upgrade(move |mut socket| async move {
+                                let stream = streams.fetch_add(1, Ordering::SeqCst) + 1;
+                                let watermark = db.read().unwrap().watermark();
+                                let ready =
+                                    serde_json::to_string(&StreamEvent::Ready { watermark })
+                                        .unwrap();
+                                if socket.send(Message::Text(ready.into())).await.is_err() {
+                                    return;
+                                }
+                                if gate.wait_for(|value| *value).await.is_err() {
+                                    return;
+                                }
+                                if stream <= gap_cutoff.load(Ordering::SeqCst) {
+                                    gap_sent.store(true, Ordering::SeqCst);
+                                    let watermark = db.read().unwrap().watermark();
+                                    let gap = serde_json::to_string(&StreamEvent::Resnapshot {
+                                        watermark,
+                                        reason: Gap::ReplayLimit,
+                                    })
+                                    .unwrap();
+                                    let _ = socket.send(Message::Text(gap.into())).await;
+                                    return;
+                                }
+                                while socket.recv().await.is_some() {}
+                            })
+                        }
+                    }
+                }),
+            )
+            .fallback({
+                let base = base.clone();
+                move |request: Request| {
+                    let base = base.clone();
+                    async move {
+                        let method = request.method().clone();
+                        let path = request.uri().to_string();
+                        let bytes = match to_bytes(request.into_body(), 32 * 1024 * 1024).await {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                return Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        };
+                        match reqwest::Client::new()
+                            .request(method, format!("{base}{path}"))
+                            .header("content-type", "application/json")
+                            .body(bytes)
+                            .send()
+                            .await
+                        {
+                            Ok(response) => {
+                                let status = response.status();
+                                let body = response.bytes().await.unwrap_or_default();
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(body))
+                                    .unwrap()
+                            }
+                            Err(_) => Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(Body::empty())
+                                .unwrap(),
+                        }
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (proxy_shutdown, proxy_stopped) = tokio::sync::oneshot::channel();
+        let proxy = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .with_graceful_shutdown(async {
+                    let _ = proxy_stopped.await;
+                })
+                .await
+                .unwrap()
+        });
+        let client = Client::new(&endpoint, None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let file_root = root.clone();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                trusted_cleanup_roots: vec![authority],
+                local_file_root: Some(file_root),
+                native_dry_run: true,
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("generic gap observation: {error}; streams={}, gap_sent={}, last={last:?}", streams.load(Ordering::SeqCst), gap_sent.load(Ordering::SeqCst))
+                    });
+                if predicate(&state) {
+                    break state;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.paged_connected && !state.paged_refreshing
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&original));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1);
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        wait(&|state| {
+            state.native_action_attempts == 2
+                && state.native_authorized_attempts == 2
+                && state.trusted_roots_count == 1
+                && state.paged_connected
+                && !state.paged_refreshing
+                && streams.load(Ordering::SeqCst) >= 2
+        });
+        let old_root = temp.path().join("old-root");
+        fs::rename(&root, &old_root).unwrap();
+        fs::create_dir(&root).unwrap();
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"new root").unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+            .unwrap();
+        gap_cutoff.store(streams.load(Ordering::SeqCst), Ordering::SeqCst);
+        trigger.send(true).unwrap();
+        wait(&|state| {
+            state.revision == Some(Revision(2))
+                && state.directory.as_ref() == Some(&root)
+                && !state.degraded
+                && state.trusted_roots_count == 0
+                && state.marks == 1
+                && state.quarantined == 1
+        });
+        // The old path is absent from the replacement root. It must remain
+        // possible to explicitly remove the quarantined mark without ever
+        // binding it to the replacement file.
+        events
+            .send(key(KeyCode::F(3), KeyModifiers::CONTROL))
+            .unwrap();
+        wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.marks == 0 && state.quarantined == 0);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.unresolved_types_open);
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&replacement));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        wait(&|state| state.native_action_attempts == 4 && state.native_authorized_attempts == 2);
+        assert_eq!(fs::read(&replacement).unwrap(), b"new root");
+        assert_eq!(fs::read(old_root.join("original")).unwrap(), b"old");
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("generic gap workers did not stop");
+        let _ = proxy_shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), proxy)
+            .await
+            .expect("proxy did not stop")
+            .unwrap();
+        let _ = upstream_shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), upstream_server)
+            .await
+            .expect("upstream did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_browse_uses_fresh_read_only_pages() {
+        objectless_browse(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_browse_discards_replaced_child_response() {
+        objectless_browse(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_cancel_and_replacement_never_rebinds() {
+        objectless_browse(true, true).await;
+    }
+
+    async fn objectless_browse(replace_during_fetch: bool, cancel_first: bool) {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::{Change, Index, Update};
+        use crate::scan::Observation;
+        use crate::snapshot::{ByteSizes, Bytes, Coverage};
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let marked = root.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (shutdown, shutdown_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_received.await;
+                })
+                .await
+                .unwrap()
+        });
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked_running);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let query_client = client.clone();
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let fetch_gate = Arc::clone(&feed.proof_gate);
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("objectless observation: {error}; last={last:?}")
+                    });
+                if predicate(&state) {
+                    break state;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1);
+        let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
+            path,
+            kind,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(bytes),
+                allocated: Bytes::Known(bytes),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        let commit = db
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation: observation(root.clone(), EntryKind::Directory, 0),
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        api.publish(&[commit]).unwrap();
+        wait(&|state| {
+            state.degraded && state.revision == Some(Revision(2)) && state.quarantined == 1
+        });
+        let branch = root.join("branch");
+        let child = branch.join("child");
+        fs::create_dir(&branch).unwrap();
+        fs::write(&child, vec![42u8; 128]).unwrap();
+        let commit = db
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(2),
+                vec![
+                    Change::Put {
+                        observation: observation(branch.clone(), EntryKind::Directory, 0),
+                        coverage: Coverage::Complete,
+                    },
+                    Change::Put {
+                        observation: observation(child.clone(), EntryKind::File, 128),
+                        coverage: Coverage::Complete,
+                    },
+                ],
+            )])
+            .unwrap()
+            .unwrap();
+        api.publish(&[commit]).unwrap();
+        let page = query_client
+            .directory(&DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: Some(Revision(3)),
+            })
+            .await
+            .unwrap();
+        let branch_id = page
+            .children
+            .iter()
+            .find(|entry| entry.entry.path == branch)
+            .unwrap()
+            .entry
+            .id;
+        let target = |state: &LoopObservation| {
+            state.active.as_ref() == Some(&branch)
+                || matches!(state.selected_tile_id, Some(crate::map::TileId::Group(group)) if group.anchor == branch_id)
+        };
+        let mut state = wait(&|state| {
+            state.degraded && state.revision == Some(Revision(3)) && state.quarantined == 1
+        });
+        for direction in [
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+        ] {
+            if target(&state) {
+                break;
+            }
+            let before = state.processed_inputs;
+            events.send(key(direction, KeyModifiers::NONE)).unwrap();
+            state = wait(&|state| state.processed_inputs > before);
+        }
+        assert!(
+            target(&state),
+            "could not select branch or its group: {state:?}"
+        );
+        if matches!(state.selected_tile_id, Some(crate::map::TileId::Group(_))) {
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open);
+            events
+                .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                !state.group_open
+                    && matches!(state.selected_tile_id, Some(crate::map::TileId::Group(_)))
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open);
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open && state.active.as_ref() == Some(&branch));
+        }
+        let (entered, seen) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        fetch_gate.pause_fetch_for_test(branch_id, entered, released);
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(15)).unwrap(),
+            Revision(3)
+        );
+        if replace_during_fetch {
+            let cancel_release = if cancel_first {
+                let (entered, seen) = std::sync::mpsc::channel();
+                let (release, released) = tokio::sync::oneshot::channel();
+                fetch_gate.pause_root_fetch_for_test(entered, released);
+                events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+                assert_eq!(
+                    seen.recv_timeout(Duration::from_secs(15)).unwrap(),
+                    Revision(3)
+                );
+                Some(release)
+            } else {
+                None
+            };
+            fs::rename(&branch, root.join("old-branch")).unwrap();
+            fs::create_dir(&branch).unwrap();
+            fs::write(&child, b"replacement").unwrap();
+            let commit = db
+                .commit(&[Update::changes(
+                    root.clone(),
+                    Revision(3),
+                    vec![
+                        Change::Remove {
+                            path: branch.clone(),
+                            at: std::time::SystemTime::now(),
+                        },
+                        Change::Put {
+                            observation: observation(branch.clone(), EntryKind::Directory, 0),
+                            coverage: Coverage::Complete,
+                        },
+                        Change::Put {
+                            observation: observation(child.clone(), EntryKind::File, 11),
+                            coverage: Coverage::Complete,
+                        },
+                    ],
+                )])
+                .unwrap()
+                .unwrap();
+            api.publish(&[commit]).unwrap();
+            wait(&|state| state.observed == Some(Revision(4)) && state.page_loading);
+            let _ = release.send(());
+            if let Some(cancel_release) = cancel_release {
+                let _ = cancel_release.send(());
+            }
+            wait(&|state| {
+                assert_ne!(
+                    state.directory.as_ref(),
+                    Some(&branch),
+                    "stale branch was displayed"
+                );
+                state.degraded
+                    && state.directory.as_ref() == Some(&root)
+                    && state.revision == Some(Revision(4))
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&child).unwrap(), b"replacement");
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10))
+                .expect("event loop exit")
+                .unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("objectless fixture workers did not stop");
+            let _ = shutdown.send(());
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("objectless fixture server did not stop")
+                .unwrap();
+            return;
+        }
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.directory.as_ref() == Some(&root)
+                && !state.page_loading
+                && state.quarantined == 1
+        });
+        let _ = release.send(());
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.directory.as_ref() == Some(&branch)
+                && state.revision == Some(Revision(3))
+                && state.quarantined == 1
+        });
+        events
+            .send(key(KeyCode::Char('['), KeyModifiers::CONTROL))
+            .unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.directory.as_ref() == Some(&root)
+                && state.revision == Some(Revision(3))
+                && state.quarantined == 1
+        });
+        assert_eq!(fs::read(&marked).unwrap(), b"old");
+        assert_eq!(fs::read(&child).unwrap(), vec![42u8; 128]);
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("objectless fixture workers did not stop");
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("objectless fixture server did not stop")
+            .unwrap();
     }
 
     #[test]
@@ -1869,7 +3486,7 @@ mod paged_host_races {
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let feed = PagedFeed::start(
+        let mut feed = PagedFeed::start(
             Client::new(&endpoint, None, None).unwrap(),
             DirectoryRequest {
                 root,
@@ -1898,6 +3515,30 @@ mod paged_host_races {
         })
         .await
         .unwrap();
+        let initial_frame = initial.frame.as_ref().unwrap();
+        assert!(feed.update_interest(
+            initial_frame.snapshot.root().path.clone(),
+            initial_frame.page.watermark,
+            initial_frame.request.clone(),
+            initial_frame.snapshot.entries().cloned().collect(),
+            0,
+            true,
+        ));
+        let initial = time::timeout(Duration::from_secs(20), async {
+            loop {
+                feed.poll_stage();
+                let view = updates.borrow_and_update().clone();
+                if view.connected && !view.refreshing && feed.interest_ready(&view) {
+                    break view;
+                }
+                tokio::select! {
+                    changed = updates.changed() => { changed.unwrap(); }
+                    _ = time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("initial semantic replay interest did not become ready");
         let mut map = app(Arc::new(initial.frame.as_ref().unwrap().snapshot.clone()));
         map.state.select(crate::map::TileId::Entry(selected_id));
         let area = Rect::new(0, 0, 80, 24);
@@ -1944,10 +3585,18 @@ mod paged_host_races {
         assert_eq!(current.state.viewport(), viewport);
         release.send(true).unwrap();
         assert_eq!(
-            time::timeout(Duration::from_secs(180), ack_seen.recv())
-                .await
-                .unwrap()
-                .unwrap(),
+            time::timeout(Duration::from_secs(180), async {
+                loop {
+                    workspace.paged.as_mut().unwrap().poll_stage();
+                    tokio::select! {
+                        ack = ack_seen.recv() => break ack,
+                        _ = time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap(),
             "{\"ack\":2}"
         );
         assert!(served_bytes.load(Ordering::SeqCst) > 16 * 1024 * 1024);
@@ -4303,6 +5952,124 @@ mod paged_host_races {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quarantined_fresh_root_restarts_feed_waiting_for_interests() {
+        use crate::{
+            api::{Api, ListenerConfig, Refresh, RefreshReply},
+            index::Index,
+        };
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let child_id = db
+            .read()
+            .unwrap()
+            .by_path(&root, &child)
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        let api = Api::new(db, Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let feed = PagedFeed::start(
+            client,
+            DirectoryRequest {
+                root,
+                directory: Some(child_id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let mut views = feed.view.clone();
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = views.borrow_and_update().clone();
+                if let Some(frame) = view.frame {
+                    break frame;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (entered, arrived) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        feed.proof_gate.pause_root_fetch_for_test(entered, released);
+        let (incremented, increment_seen) = std::sync::mpsc::channel();
+        let (continue_reset, reset_gate) = std::sync::mpsc::channel();
+        let reset = std::thread::spawn(move || {
+            let result = feed.fresh_root_with_test_hook(|| {
+                feed.refresh();
+                incremented.send(()).unwrap();
+                reset_gate.recv().unwrap();
+            });
+            (feed, result)
+        });
+        increment_seen
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        continue_reset.send(()).unwrap();
+        let (feed, first_result) = reset.join().unwrap();
+        let (_, first_generation) = first_result.unwrap();
+        assert_eq!(
+            arrived.recv_timeout(Duration::from_secs(15)).unwrap(),
+            first.page.watermark
+        );
+        let (_, second_generation) = feed.fresh_root_after_quarantine().unwrap();
+        let _ = release.send(());
+        assert!(second_generation > first_generation);
+        let next = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = views.borrow_and_update().clone();
+                if view.fresh_root_generation == Some(second_generation) {
+                    break view;
+                }
+                views.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = next.frame.unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(fresh.request.directory, None);
+        assert_eq!(next.observed, Some(fresh.page.watermark));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saved_source_replays_real_stream_before_return() {
         source_replay_case(false).await;
         source_replay_case(true).await;
@@ -5429,6 +7196,8 @@ mod paged_host_races {
         let root = fs::canonicalize(temp.path()).unwrap();
         let path = root.join("marked");
         fs::write(&path, b"fixture").unwrap();
+        let other = root.join("other");
+        fs::write(&other, b"other fixture").unwrap();
         let source = Arc::new(
             NativeSnapshotProvider
                 .scan(&root, None, |_| ControlFlow::Continue(()))
@@ -5444,7 +7213,26 @@ mod paged_host_races {
             ..Workspace::default()
         };
         workspace.selection.flag_filesystem(mark);
+        let other_entry = source.entries().find(|entry| entry.path == other).unwrap();
+        workspace.selection.flag_filesystem(
+            FilesystemMark::from_snapshot(&source, other_entry.id, vec![]).unwrap(),
+        );
         workspace.quarantined_marks.insert(path.clone());
+        let unresolved = unresolved_selection_count(&workspace, &map);
+        assert_eq!(unresolved, 1);
+        map.untrusted_selection(
+            &workspace.selection,
+            0,
+            unresolved,
+            &workspace.quarantined_marks,
+            false,
+        );
+        assert!(!map.flags.contains(&entry.id));
+        assert!(map.flags.contains(&other_entry.id));
+        assert_eq!(
+            map.selection_test_apparent().as_deref(),
+            Some("Apparent unavailable")
+        );
         workspace
             .open_review_inner(Some(&mut map), false, Some(CleanupMode::Permanent))
             .unwrap();
@@ -6163,6 +7951,177 @@ mod paged_host_races {
     }
 
     #[test]
+    fn idle_quarantine_redraw_does_not_rebuild_selection() {
+        let snapshot = snapshot(true);
+        let mut map = app(snapshot.clone());
+        let mut workspace = Workspace::default();
+        for id in [EntryId(2), EntryId(3)] {
+            workspace
+                .selection
+                .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, id, vec![]).unwrap());
+        }
+        let first = workspace.selection.filesystem()[0].path().to_path_buf();
+        let second = workspace.selection.filesystem()[1].path().to_path_buf();
+        workspace.quarantined_marks.insert(first.clone());
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        for _ in 0..100 {
+            assert!(!refresh_selection_display(&mut workspace, &mut map));
+        }
+        assert!(!workspace.quarantined_marks.insert(first.clone()));
+        assert!(!workspace.quarantined_marks.remove(&second));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        // The count is unchanged, but a different path lost its proof.
+        workspace.quarantined_marks.remove(&first);
+        workspace.quarantined_marks.insert(second);
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        workspace.quarantined_marks.retain(|_| false);
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        map.replace_snapshot(Arc::new((*snapshot).clone()));
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        workspace.quarantine_all_marks = true;
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(map.flags.is_empty());
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+    }
+
+    #[test]
+    fn unavailable_mark_view_never_removes_a_shifted_row() {
+        let snapshot = snapshot(true);
+        let mut map = app(snapshot.clone());
+        let mut workspace = Workspace::default();
+        for id in [EntryId(2), EntryId(3)] {
+            workspace
+                .selection
+                .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, id, vec![]).unwrap());
+        }
+        let first = workspace.selection.filesystem()[0].path().to_path_buf();
+        let second = workspace.selection.filesystem()[1].path().to_path_buf();
+        let mut view = UnresolvedTypes {
+            rows: vec![],
+            selected: 0,
+            horizontal: 0,
+            message: None,
+            input: Input::new(false),
+            help: ShortcutHelp::default(),
+            displayed: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_unresolved_types(
+                    frame,
+                    frame.area(),
+                    &mut view,
+                    &workspace.selection,
+                    Glyphs::Ascii,
+                )
+            })
+            .unwrap();
+        workspace
+            .selection
+            .unflag(&crate::cleanup::CleanupTarget::Filesystem(first));
+        unmark_unresolved(&mut workspace, &mut map, &mut view);
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert_eq!(workspace.selection.filesystem()[0].path(), second);
+    }
+
+    #[test]
+    fn unresolved_type_view_keeps_selection_visible_when_narrow_and_scrolled() {
+        let mut recovery = crate::tui::types::TypeRecovery::default();
+        recovery.insert_unresolved_for_test(
+            "source".into(),
+            "long-directory-tail".into(),
+            crate::file_type::TypeKey::Extension("txt".into()),
+        );
+        let mut view = UnresolvedTypes {
+            rows: recovery.unresolved_rows(),
+            selected: 0,
+            horizontal: 0,
+            message: None,
+            input: Input::new(false),
+            help: ShortcutHelp::default(),
+            displayed: None,
+        };
+        for width in [16, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw_unresolved_types(
+                        frame,
+                        frame.area(),
+                        &mut view,
+                        &CleanupSelection::default(),
+                        Glyphs::Ascii,
+                    )
+                })
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
+            view.horizontal = 18;
+            terminal
+                .draw(|frame| {
+                    draw_unresolved_types(
+                        frame,
+                        frame.area(),
+                        &mut view,
+                        &CleanupSelection::default(),
+                        Glyphs::Ascii,
+                    )
+                })
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("tail"));
+            view.horizontal = 0;
+        }
+    }
+
+    #[test]
+    fn untrusted_pointer_selects_tiles_but_does_not_open_controls() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut map = app(snapshot(true));
+        let _ = draw(&mut map);
+        let area = Rect::new(0, 0, 100, 32);
+        let pane = map.painted.pane;
+        let cells = map.painted.cells.as_ref().unwrap();
+        let (x, y) = (pane.y..pane.bottom())
+            .flat_map(|y| (pane.x..pane.right()).map(move |x| (x, y)))
+            .find(|&(x, y)| cells.hit_test(x, y) == Some(crate::map::TileId::Entry(EntryId(2))))
+            .expect("directory tile must be visible");
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        map.read_only_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y), area);
+        map.read_only_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y), area);
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        let root = map.state.root();
+        if let Some((button, _)) = map.painted.open {
+            map.read_only_mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y),
+                area,
+            );
+            map.read_only_mouse(
+                mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y),
+                area,
+            );
+            assert_eq!(map.state.root(), root);
+        }
+    }
+
+    #[test]
     fn page_loading_blocks_map_pointer_but_keeps_help_and_exit_available() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let old = snapshot(true);
@@ -6202,6 +8161,11 @@ mod paged_host_races {
             Some(&workspace),
             Some(&map),
             &key(KeyCode::Char('q'), KeyModifiers::NONE)
+        ));
+        assert!(!page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL)
         ));
         assert!(page_input_blocked(
             Some(&workspace),

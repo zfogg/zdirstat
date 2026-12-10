@@ -70,7 +70,7 @@ pub struct TypePaint {
     pub focus: Style,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct MarkScope {
     source: PathBuf,
     source_object: Option<ObjectId>,
@@ -78,11 +78,31 @@ struct MarkScope {
     browse_object: Option<ObjectId>,
 }
 
+/// A single quarantined cohort, including the original scope incarnation.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct UnresolvedTypeMark {
+    scope: std::sync::Arc<MarkScope>,
+    pub(super) key: TypeKey,
+}
+
+impl UnresolvedTypeMark {
+    pub(super) fn source(&self) -> &std::path::Path {
+        &self.scope.source
+    }
+    pub(super) fn browse(&self) -> &std::path::Path {
+        &self.scope.browse_path
+    }
+    pub(super) fn identities(&self) -> (Option<ObjectId>, Option<ObjectId>) {
+        (self.scope.source_object, self.scope.browse_object)
+    }
+}
+
 /// Sparse marks captured before an irrecoverable history gap. They need
 /// ordered continuity evidence; installing a new window cannot activate them.
 #[derive(Default)]
 pub(super) struct TypeRecovery {
     unresolved: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    unresolved_count: usize,
     drafts: HashMap<MarkScope, TypeDraft>,
 }
 
@@ -93,6 +113,85 @@ struct TypeDraft {
 }
 
 impl TypeRecovery {
+    fn extend_unresolved(&mut self, scope: MarkScope, keys: BTreeSet<TypeKey>) {
+        if !keys.is_empty() {
+            let current = self.unresolved.entry(scope).or_default();
+            let before = current.len();
+            current.extend(keys);
+            self.unresolved_count += current.len() - before;
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_unresolved(&mut self, scope: MarkScope, key: TypeKey) {
+        if self.unresolved.entry(scope).or_default().insert(key) {
+            self.unresolved_count += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_unresolved_for_test(
+        &mut self,
+        source: PathBuf,
+        browse_path: PathBuf,
+        key: TypeKey,
+    ) {
+        let scope = MarkScope {
+            source,
+            source_object: None,
+            browse_path,
+            browse_object: None,
+        };
+        self.insert_unresolved(scope, key);
+    }
+    pub(super) fn unresolved_rows(&self) -> Vec<UnresolvedTypeMark> {
+        let mut scopes: Vec<_> = self.unresolved.iter().collect();
+        scopes.sort_by(|(a, _), (b, _)| {
+            let object = |value: Option<ObjectId>| value.map(|id| (id.volume, id.file));
+            (
+                &a.source,
+                &a.browse_path,
+                object(a.source_object),
+                object(a.browse_object),
+            )
+                .cmp(&(
+                    &b.source,
+                    &b.browse_path,
+                    object(b.source_object),
+                    object(b.browse_object),
+                ))
+        });
+        let mut rows = Vec::new();
+        for (scope, keys) in scopes {
+            let scope = std::sync::Arc::new(scope.clone());
+            rows.extend(keys.iter().cloned().map(|key| UnresolvedTypeMark {
+                scope: scope.clone(),
+                key,
+            }));
+        }
+        rows
+    }
+
+    pub(super) fn remove_unresolved(&mut self, row: &UnresolvedTypeMark) -> bool {
+        let Some(keys) = self.unresolved.get_mut(row.scope.as_ref()) else {
+            return false;
+        };
+        if !keys.remove(&row.key) {
+            return false;
+        }
+        self.unresolved_count -= 1;
+        if keys.is_empty() {
+            self.unresolved.remove(row.scope.as_ref());
+        }
+        true
+    }
+
+    pub(super) fn contains_unresolved(&self, row: &UnresolvedTypeMark) -> bool {
+        self.unresolved
+            .get(row.scope.as_ref())
+            .is_some_and(|keys| keys.contains(&row.key))
+    }
+
     pub(super) fn suspend(&mut self, panel: TypePanel) {
         let key = panel.mark_scope();
         let TypePanel {
@@ -103,9 +202,7 @@ impl TypeRecovery {
             ..
         } = panel;
         for (scope, keys) in marks {
-            if !keys.is_empty() {
-                self.unresolved.entry(scope).or_default().extend(keys);
-            }
+            self.extend_unresolved(scope, keys);
         }
         self.drafts.insert(
             key,
@@ -151,7 +248,7 @@ impl TypeRecovery {
     }
 
     pub(super) fn unresolved_count(&self) -> usize {
-        self.unresolved.values().map(BTreeSet::len).sum()
+        self.unresolved_count
     }
 }
 
@@ -728,5 +825,54 @@ fn display_metric(index: &FileTypeIndex, metric: ByteMetric) -> ByteMetric {
         ByteMetric::Apparent
     } else {
         metric
+    }
+}
+
+#[cfg(test)]
+mod unresolved_tests {
+    use super::*;
+
+    #[test]
+    fn removing_one_incarnation_keeps_an_identical_path_and_key_quarantined() {
+        let scope = |file| MarkScope {
+            source: "root".into(),
+            source_object: Some(ObjectId { volume: 1, file }),
+            browse_path: "root".into(),
+            browse_object: Some(ObjectId { volume: 1, file }),
+        };
+        let key = TypeKey::Extension("txt".into());
+        let mut recovery = TypeRecovery::default();
+        recovery.insert_unresolved(scope(1), key.clone());
+        recovery.insert_unresolved(scope(1), key.clone());
+        assert_eq!(recovery.unresolved_count(), 1);
+        recovery.insert_unresolved(scope(2), key);
+        assert_eq!(recovery.unresolved_count(), 2);
+        let rows = recovery.unresolved_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(recovery.remove_unresolved(&rows[0]));
+        assert!(!recovery.remove_unresolved(&rows[0]));
+        assert_eq!(recovery.unresolved_count(), 1);
+        assert!(recovery.remove_unresolved(&rows[1]));
+        assert_eq!(recovery.unresolved_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_suspended_cohorts_count_each_key_once() {
+        let scope = MarkScope {
+            source: "root".into(),
+            source_object: None,
+            browse_path: "root".into(),
+            browse_object: None,
+        };
+        let text = TypeKey::Extension("txt".into());
+        let log = TypeKey::Extension("log".into());
+        let mut recovery = TypeRecovery::default();
+        recovery.extend_unresolved(scope.clone(), BTreeSet::from([text.clone()]));
+        recovery.extend_unresolved(scope, BTreeSet::from([text, log]));
+        assert_eq!(recovery.unresolved_count(), 2);
+        for row in recovery.unresolved_rows() {
+            assert!(recovery.remove_unresolved(&row));
+        }
+        assert_eq!(recovery.unresolved_count(), 0);
     }
 }
