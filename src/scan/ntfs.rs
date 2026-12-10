@@ -369,7 +369,7 @@ pub fn read_scoped_records<R: io::Read + io::Seek>(
     let mut discovered = HashSet::new();
     let mut retained = std::mem::size_of::<RawMftEntry>();
     let mut count = 0u64;
-    index.walk(
+    index.walk_for_mft_verification(
         root,
         root,
         MAX_PENDING_DIRECTORIES,
@@ -661,4 +661,34 @@ fn reserve_record_batch(entries: &mut Vec<RawMftEntry>, additional: usize) -> io
             .map_err(io::Error::other)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod scoped_record_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a valid NTFS filesystem"]
+    fn buffered_reference_reader_rejects_stale_sequences() {
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        let mut reader = MftInspector::new(&mft).unwrap();
+        assert_eq!(
+            reader
+                .read_reference(&mft, root)
+                .unwrap()
+                .file_reference
+                .get(),
+            root
+        );
+        assert_eq!(
+            reader
+                .read_reference(&mft, root ^ (1 << 48))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }
