@@ -225,6 +225,7 @@ fn open_read(path: &Path) -> Result<Read, Error> {
     Ok(Read {
         connection,
         watermark,
+        _pinned: None,
     })
 }
 
@@ -1332,6 +1333,7 @@ mod tests {
         let read = Read {
             connection,
             watermark: Revision(2),
+            _pinned: None,
         };
         assert!(matches!(
             read.commits_after(Revision(0), MAX_PAGE_ROWS + 1),

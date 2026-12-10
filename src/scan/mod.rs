@@ -3,6 +3,7 @@
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
+pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;

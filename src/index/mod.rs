@@ -419,12 +419,21 @@ pub struct Index {
     pinned: Option<std::sync::Arc<PinnedDatabase>>,
 }
 
-#[derive(Debug)]
 struct PinnedDatabase {
     // Keep the original object alive so its identity cannot be reused while this
     // view is active, even if another process replaces the path.
     _file: std::fs::File,
     identity: crate::snapshot::ObjectId,
+    // Retain temporary index storage until every cloned reader has stopped.
+    _owner: Option<std::sync::Arc<dyn Send + Sync>>,
+}
+
+impl fmt::Debug for PinnedDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedDatabase")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Index {
@@ -444,6 +453,13 @@ impl Index {
 
     /// Open an existing index and reject subsequent reads if its file is replaced.
     pub fn open_existing_pinned(database: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_existing_pinned_with_owner(database, None)
+    }
+
+    pub(crate) fn open_existing_pinned_with_owner(
+        database: impl AsRef<Path>,
+        owner: Option<std::sync::Arc<dyn Send + Sync>>,
+    ) -> Result<Self, Error> {
         let database = dunce::canonicalize(database).map_err(Error::Scan)?;
         let file = std::fs::File::open(&database).map_err(Error::Scan)?;
         let identity = Self::opened_database_identity(&file)?;
@@ -455,6 +471,7 @@ impl Index {
             pinned: Some(std::sync::Arc::new(PinnedDatabase {
                 _file: file,
                 identity,
+                _owner: owner,
             })),
         };
         drop(index.read()?);
@@ -514,8 +531,9 @@ impl Index {
 
     pub fn read(&self) -> Result<Read, Error> {
         self.check_pinned()?;
-        let read = storage::read(&self.database)?;
+        let mut read = storage::read(&self.database)?;
         self.check_pinned()?;
+        read._pinned = self.pinned.clone();
         Ok(read)
     }
 
@@ -658,6 +676,8 @@ impl Index {
 pub struct Read {
     connection: rusqlite::Connection,
     watermark: Revision,
+    // A pinned read can outlive the Index that created it.
+    _pinned: Option<std::sync::Arc<PinnedDatabase>>,
 }
 
 impl Read {
