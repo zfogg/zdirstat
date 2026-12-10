@@ -23,6 +23,60 @@ fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Administrator access to a writable NTFS volume"]
+fn elevated_windows_mft_matches_sparse_and_compressed_file_allocation() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(fixture.path()).unwrap();
+    let sparse = root.join("sparse.bin");
+    std::fs::File::create(&sparse).unwrap();
+    assert!(
+        std::process::Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&sparse)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sparse)
+        .unwrap();
+    file.set_len(1024 * 1024).unwrap();
+    file.seek(SeekFrom::Start(512 * 1024)).unwrap();
+    file.write_all(&[1; 4096]).unwrap();
+    drop(file);
+    let compressed = root.join("compressed.bin");
+    std::fs::write(&compressed, vec![b'x'; 1024 * 1024]).unwrap();
+    assert!(
+        std::process::Command::new("compact")
+            .args(["/c", "/i"])
+            .arg(&compressed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let native = zdirstat::scan::NativeSnapshotProvider
+        .scan(&root, None, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let mut used_mft = false;
+    let mft = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used_mft, "MFT scan fell back to native traversal");
+    for path in [&sparse, &compressed] {
+        let native = native.entries().find(|entry| &entry.path == path).unwrap();
+        let mft = mft.entries().find(|entry| &entry.path == path).unwrap();
+        assert_eq!(mft.observed_bytes, native.observed_bytes, "{path:?}");
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
@@ -107,6 +161,38 @@ fn indexer_scans_mounted_ntfs_from_records() {
         zdirstat::snapshot::Bytes::Unknown
     );
     drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and its sparse-fixture"]
+fn sparse_file_uses_physical_mft_run_allocation() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap())
+        .join("sparse-fixture");
+    let file = root.join("sparse.bin");
+    let native = std::fs::metadata(&file).unwrap();
+    let mut used_mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used_mft);
+    let entry = snapshot.entries().find(|entry| entry.path == file).unwrap();
+    assert_eq!(
+        entry.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(native.len())
+    );
+    assert_eq!(
+        entry.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(native.blocks() * 512)
+    );
+    assert_eq!(
+        entry.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Known(4096)
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

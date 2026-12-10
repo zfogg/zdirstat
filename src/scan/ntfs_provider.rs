@@ -93,21 +93,26 @@ fn observation(
         EntryKind::File
     };
     let data = evidence.metadata.map(|metadata| metadata.unnamed_data);
-    let size = if evidence.changed_or_unreadable {
-        None
-    } else {
-        match data {
-            Some(MftFieldState::Present { complete: true }) => Some(entry.real_size),
-            Some(MftFieldState::Absent) => Some(0),
-            _ => None,
-        }
-    };
-    let allocated = if entry.is_compressed || entry.is_sparse || entry.is_resident {
+    let size =
+        if evidence.changed_or_unreadable || (entry.is_reparse_point && kind == EntryKind::File) {
+            None
+        } else {
+            match data {
+                Some(MftFieldState::Present { complete: true }) => Some(entry.real_size),
+                Some(MftFieldState::Absent) => Some(0),
+                _ => None,
+            }
+        };
+    let allocated = if size.is_none() {
         Bytes::Unknown
-    } else if size.is_some() {
+    } else if entry.is_compressed || entry.is_sparse {
+        evidence
+            .physical_allocation
+            .map_or(Bytes::Unknown, Bytes::Known)
+    } else if entry.is_resident {
+        resident_allocation(entry.real_size)
+    } else {
         Bytes::Known(entry.allocated_size)
-    } else {
-        Bytes::Unknown
     };
     let timestamps_complete = !evidence.changed_or_unreadable
         && evidence
@@ -130,6 +135,37 @@ fn observation(
         observed_at: SystemTime::now(),
         modified_at: timestamp(entry.si_modified),
         created_at: timestamp(entry.si_created),
+    }
+}
+
+fn resident_allocation(size: u64) -> Bytes {
+    #[cfg(windows)]
+    {
+        // NTFS reports resident allocations in 8-byte units. The open file may
+        // have reserved more than its current EOF, so only claim a lower bound.
+        size.checked_add(7)
+            .map_or(Bytes::Unknown, |value| Bytes::Partial(value & !7))
+    }
+    #[cfg(not(windows))]
+    {
+        // Drivers differ in how they report resident data as allocated blocks.
+        let _ = size;
+        Bytes::Unknown
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_lower_bound_agrees_with_windows_allocation_units() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(fixture.path(), [0u8; 9]).unwrap();
+        let native = native::observe(fixture.path()).unwrap().0;
+        assert_eq!(native.bytes.allocated, Bytes::Known(16));
+        assert_eq!(resident_allocation(9), Bytes::Partial(16));
+        assert_eq!(resident_allocation(u64::MAX), Bytes::Unknown);
     }
 }
 

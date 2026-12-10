@@ -2,6 +2,7 @@
 
 mod native;
 pub mod ntfs;
+mod ntfs_alloc;
 mod ntfs_provider;
 mod parallel;
 #[cfg(windows)]

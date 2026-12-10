@@ -67,6 +67,8 @@ pub struct MftEvidence {
     pub metadata: Option<ntfs_mft::MftMetadata>,
     /// The two observations differed, or the verification read failed.
     pub changed_or_unreadable: bool,
+    /// Physical bytes validated from the unnamed sparse/compressed runlist.
+    pub physical_allocation: Option<u64>,
 }
 
 /// Inspect record attributes and detect records that changed during a live scan.
@@ -96,6 +98,11 @@ pub fn inspect_records_cancellable(
     );
     let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
     let mut output = Vec::with_capacity(records.entries.len());
+    let mut raw_reader = mft
+        .byte_reader()
+        .ok()
+        .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader));
+    let mut raw_record = vec![0u8; mft.file_record_size()];
     for (index, entry) in records.entries.iter().enumerate() {
         if index % 256 == 0 && progress(index as u64, records.entries.len() as u64).is_break() {
             return Err(io::Error::new(
@@ -116,14 +123,37 @@ pub fn inspect_records_cancellable(
                     || entry.si_mft_modified != current.si_mft_modified
                     || entry.hard_link_count != current.hard_link_count
                     || names(entry) != names(current);
+                let physical_allocation = if !changed
+                    && (entry.is_sparse || entry.is_compressed)
+                    && matches!(
+                        inspected.metadata.unnamed_data,
+                        ntfs_mft::MftFieldState::Present { complete: true }
+                    ) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    raw_reader.as_mut().and_then(|reader| {
+                        let offset = entry.record_number.checked_mul(raw_record.len() as u64)?;
+                        reader.seek(SeekFrom::Start(offset)).ok()?;
+                        reader.read_exact(&mut raw_record).ok()?;
+                        super::ntfs_alloc::physical_allocation(
+                            &raw_record,
+                            entry.sequence_number,
+                            entry.real_size,
+                            mft.cluster_size(),
+                        )
+                    })
+                } else {
+                    None
+                };
                 MftEvidence {
                     metadata: Some(inspected.metadata),
                     changed_or_unreadable: changed,
+                    physical_allocation,
                 }
             }
             Err(_) => MftEvidence {
                 metadata: None,
                 changed_or_unreadable: true,
+                physical_allocation: None,
             },
         });
     }
