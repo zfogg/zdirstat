@@ -252,6 +252,7 @@ fn same_age_neighbors_keep_their_labels_boundaries_and_pick_ids() {
                 assert!(names.contains("beta"));
                 assert!(sizes.contains("51 B"));
                 assert!(sizes.contains("49 B"));
+                assert!(!sizes.contains(_fill));
                 assert_eq!(painted[0][usize::from(split)].symbol, corner);
                 assert_eq!(painted[2][usize::from(split - 1)].symbol, border);
                 assert_eq!(painted[2][usize::from(split)].symbol, border);
