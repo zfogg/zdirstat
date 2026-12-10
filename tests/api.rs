@@ -487,6 +487,20 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let initial = client.status().await.unwrap();
     assert_eq!(initial.pid, server.0.id());
     assert_eq!(initial.roots[0].root, root);
+    #[cfg(windows)]
+    {
+        let extended = fs::canonicalize(&root).unwrap();
+        assert_ne!(extended, root);
+        client.snapshot(&extended).await.unwrap();
+        assert!(matches!(
+            client.refresh(&extended).await.unwrap(),
+            RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh
+        ));
+        assert!(matches!(
+            client.refresh(&extended.join("..")).await,
+            Err(Error::Response { status: 403, .. })
+        ));
+    }
     assert!(matches!(
         client.refresh(dir).await,
         Err(Error::Response { status: 403, .. })

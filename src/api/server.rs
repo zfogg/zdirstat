@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -631,7 +631,10 @@ async fn snapshot(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let configured = api.inner.refresh.roots().contains(&root);
+    let roots = api.inner.refresh.roots();
+    let configured_root = matching_root(&roots, &root);
+    let configured = configured_root.is_some();
+    let root = configured_root.unwrap_or(root);
     api.read(move |read| {
         let snapshot = read.snapshot(&root)?;
         let snapshot = match snapshot {
@@ -1706,9 +1709,7 @@ async fn refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    if !api.inner.refresh.roots().contains(&root) {
-        return Err(Failure::RefreshScope);
-    }
+    let root = matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
     let reply = request_refresh(&api, root);
     let code = match reply {
         RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
@@ -1728,13 +1729,12 @@ async fn reconcile(
     let wait = RECONCILE_WAIT;
     #[cfg(test)]
     let wait = api.inner.reconcile_wait;
-    if !api.inner.refresh.roots().contains(&root)
-        || path
-            .as_ref()
-            .is_some_and(|path| !super::mutation_path_in_scope(&root, path))
-    {
-        return Err(Failure::RefreshScope);
-    }
+    let configured =
+        matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
+    let path = path
+        .map(|path| matching_scoped_path(&root, &configured, &path).ok_or(Failure::RefreshScope))
+        .transpose()?;
+    let root = configured;
     let (completion, completed) = tokio::sync::oneshot::channel();
     let accepted = match path {
         Some(path) => api.inner.refresh.reconcile_path(&root, &path, completion),
@@ -1750,6 +1750,27 @@ async fn reconcile(
         Err(_) => ReconcileReply::StillRunning,
     };
     Ok(Json(reply))
+}
+
+// This is a lexical spelling equivalence, not a filesystem lookup: it does not
+// expand symlinks or grant scope to a different directory.
+fn matching_root(roots: &[PathBuf], requested: &Path) -> Option<PathBuf> {
+    roots
+        .iter()
+        .find(|root| *root == requested || dunce::simplified(root) == dunce::simplified(requested))
+        .cloned()
+}
+
+fn matching_scoped_path(
+    requested_root: &Path,
+    configured_root: &Path,
+    path: &Path,
+) -> Option<PathBuf> {
+    let relative = dunce::simplified(path)
+        .strip_prefix(dunce::simplified(requested_root))
+        .ok()?;
+    let mapped = configured_root.join(relative);
+    super::mutation_path_in_scope(configured_root, &mapped).then_some(mapped)
 }
 
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
@@ -2143,6 +2164,30 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[test]
+    fn equivalent_root_spelling_never_expands_mutation_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let configured = dunce::canonicalize(temp.path()).unwrap();
+        let requested = std::fs::canonicalize(temp.path()).unwrap();
+        assert_eq!(
+            matching_root(std::slice::from_ref(&configured), &requested),
+            Some(configured.clone())
+        );
+        assert_eq!(
+            matching_scoped_path(&requested, &configured, &requested.join("child")),
+            Some(configured.join("child"))
+        );
+        assert!(
+            matching_scoped_path(
+                &requested,
+                &configured,
+                &requested.join("..").join("outside")
+            )
+            .is_none()
+        );
+        assert!(matching_scoped_path(&requested, &configured, &requested).is_none());
     }
 
     #[test]
