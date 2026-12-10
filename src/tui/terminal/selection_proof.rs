@@ -13,6 +13,13 @@ use crate::{
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
+fn sender_cancelled(sender: &watch::Sender<bool>) -> bool {
+    *sender.borrow()
+}
+fn receiver_cancelled(receiver: &watch::Receiver<bool>) -> bool {
+    *receiver.borrow()
+}
+
 struct SummaryOutput {
     result: SelectionResult,
     source: Option<SourceProofLease>,
@@ -101,7 +108,8 @@ impl SummaryProof {
     }
 
     pub fn valid(&self) -> bool {
-        !*self.cancel.borrow()
+        let cancelled = sender_cancelled(&self.cancel);
+        !cancelled
             && self.source.as_ref().is_none_or(SourceProofLease::valid)
             && self.types.as_ref().is_none_or(TypeProofWorker::valid)
     }
@@ -131,7 +139,8 @@ impl SummaryProof {
         gates.sort_unstable_by_key(|gate| Arc::as_ptr(gate) as usize);
         gates.dedup_by(|left, right| Arc::ptr_eq(left, right));
         let guards: Vec<_> = gates.iter().map(|gate| gate.display_guard()).collect();
-        if *self.cancel.borrow()
+        let cancelled = sender_cancelled(&self.cancel);
+        if cancelled
             || gates.iter().zip(&guards).any(|(gate, guard)| {
                 if proofs.iter().any(|proof| Arc::ptr_eq(proof, gate)) {
                     !guard.is_valid()
@@ -246,7 +255,8 @@ impl SummaryProof {
                 scopes,
                 &mut cancel,
             ));
-            if *cancel.borrow()
+            let cancelled = receiver_cancelled(&cancel);
+            if cancelled
                 || source.as_ref().is_some_and(|proof| !proof.valid())
                 || types.as_ref().is_some_and(|proof| !proof.valid())
             {
@@ -265,5 +275,35 @@ impl SummaryProof {
 impl Drop for SummaryProof {
     fn drop(&mut self) {
         self.cancel.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::{paged_live::PagedView, paged_proof::PagedProofGate};
+    #[test]
+    fn cancellation_snapshot_releases_watch_before_gate_invalidation() {
+        let gate = Arc::new(PagedProofGate::default());
+        let (_updates, view) = watch::channel(PagedView::default());
+        assert!(gate.arm(&view, Arc::new(|_| true)));
+        let (cancel, receiver) = watch::channel(false);
+        let signal = cancel.clone();
+        gate.attach(Arc::new(move || {
+            signal.send_replace(true);
+        }));
+        assert!(!sender_cancelled(&cancel));
+        assert!(!receiver_cancelled(&receiver));
+        let worker_gate = gate.clone();
+        let (done, completed) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            worker_gate.begin_transition();
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("invalidation blocked on cancellation read");
+        assert!(!gate.valid());
+        assert!(sender_cancelled(&cancel));
     }
 }
