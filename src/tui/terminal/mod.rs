@@ -454,6 +454,7 @@ type TestMultiHandoff = (
 struct LoopObservation {
     processed_inputs: u64,
     source_root_count: usize,
+    retired_paged_busy: bool,
     unresolved_types_open: bool,
     unresolved_types_help_open: bool,
     unresolved_types_selected: Option<usize>,
@@ -4517,6 +4518,9 @@ where
             let observation = LoopObservation {
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
+                retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {
+                    worker.0.as_ref().is_some_and(|thread| !thread.is_finished())
+                }),
                 unresolved_types_open: workspace.unresolved_types.is_some(),
                 unresolved_types_help_open: workspace.unresolved_types.as_ref().is_some_and(|view| view.help.is_open()),
                 unresolved_types_selected: workspace.unresolved_types.as_ref().map(|view| view.selected),

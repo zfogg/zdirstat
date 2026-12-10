@@ -1150,6 +1150,7 @@ mod paged_host_races {
                     && state.directory.as_ref() == Some(&other)
                     && !state.page_loading
                     && state.quarantined == 1
+                    && !state.retired_paged_busy
             });
             events
                 .send(key(KeyCode::Char('['), KeyModifiers::NONE))
