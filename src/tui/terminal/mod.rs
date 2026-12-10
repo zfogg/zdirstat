@@ -65,7 +65,6 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 #[cfg(test)]
 mod tests;
 
-#[allow(dead_code, reason = "Ancestor recovery integration in progress")]
 mod paged_recovery;
 mod saved_sources;
 mod selection_proof;
