@@ -117,7 +117,7 @@ if [ -n "$stage" ]; then
     config_dir="$stage/config"
     data="$stage/state"
     definition="$stage/$(basename -- "$definition")"
-    if [ "$backend" = launchctl ]; then logs="$data/logs/service.<pid>.log"; fi
+    logs="$data/logs/service.<pid>.log"
 fi
 config=$config_dir/config.toml
 executable=$program/zdirstat

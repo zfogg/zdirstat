@@ -65,6 +65,83 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     ))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_scoped_root<R: io::Read + io::Seek>(
+    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    root: &Path,
+    mount: &Path,
+    expected: u64,
+    root_object: ObjectId,
+    mut progress: impl FnMut() -> ControlFlow<()>,
+) -> io::Result<()> {
+    use super::ntfs_index::{Namespace, Visit};
+    use std::{os::unix::fs::MetadataExt, path::Component};
+    let canonical_root = std::fs::canonicalize(root)?;
+    let mount = std::fs::canonicalize(mount)?;
+    let metadata = std::fs::metadata(&mount)?;
+    if metadata.dev() != root_object.volume {
+        return Err(io::Error::other("scan root and NTFS mount differ"));
+    }
+    let relative = canonical_root
+        .strip_prefix(&mount)
+        .map_err(|_| io::Error::other("scan root is outside its NTFS mount"))?;
+    let mut reference = index.root_reference()?;
+    if metadata.ino() != (reference & 0x0000_ffff_ffff_ffff) {
+        return Err(io::Error::other(
+            "native mount identity does not match NTFS root",
+        ));
+    }
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid scoped root component"));
+        };
+        let name: Vec<u16> = name
+            .to_str()
+            .ok_or_else(|| {
+                io::Error::other("scoped root name is not representable as NTFS UTF-16")
+            })?
+            .encode_utf16()
+            .collect();
+        let mut matched = None;
+        let mut ambiguous = false;
+        let mut cancelled = false;
+        let status = index.visit_children(
+            reference,
+            || false,
+            |child| {
+                if progress().is_break() {
+                    cancelled = true;
+                    return ControlFlow::Break(());
+                }
+                if child.namespace != Namespace::Dos && child.directory && child.name == name {
+                    if matched.is_some_and(|previous| previous != child.reference) {
+                        ambiguous = true;
+                    }
+                    matched = Some(child.reference);
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        if cancelled {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS root verification cancelled",
+            ));
+        }
+        if status != Visit::Complete || ambiguous {
+            return Err(io::Error::other("ambiguous NTFS scoped root"));
+        }
+        reference = matched
+            .ok_or_else(|| io::Error::other("native scoped root is missing from NTFS index"))?;
+    }
+    if reference != expected || (reference & 0x0000_ffff_ffff_ffff) != root_object.file as u64 {
+        return Err(io::Error::other(
+            "native scoped root does not match its NTFS reference",
+        ));
+    }
+    Ok(())
+}
+
 fn present_complete(state: MftFieldState) -> bool {
     matches!(state, MftFieldState::Present { complete: true })
 }
@@ -171,6 +248,60 @@ mod tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod scoped_identity_tests {
+    use super::*;
+    use std::{io::BufReader, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn rejects_scoped_root_identity_or_sequence_mismatch() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let metadata = std::fs::metadata(&root).unwrap();
+        let object = ObjectId {
+            volume: metadata.dev(),
+            file: u128::from(metadata.ino()),
+        };
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(metadata.ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let reader = super::super::ntfs_volume::open(&volume).unwrap();
+        let mut index =
+            super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        verify_scoped_root(&mut index, &root, &mount, reference, object, || {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(
+            verify_scoped_root(
+                &mut index,
+                &root,
+                &mount,
+                reference ^ (1 << 48),
+                object,
+                || ControlFlow::Continue(())
+            )
+            .is_err()
+        );
+        let wrong_volume = ObjectId {
+            volume: object.volume.wrapping_add(1),
+            ..object
+        };
+        assert!(
+            verify_scoped_root(&mut index, &root, &mount, reference, wrong_volume, || {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        );
+    }
+}
+
 /// Attempt an MFT snapshot; callers can fall back before any events are emitted.
 pub(super) fn scan(
     root: &Path,
@@ -195,7 +326,38 @@ pub(super) fn scan(
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_record = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
-    let mft = volume.raw_mft().map_err(io::Error::other)?;
+    let scoped = root_record != 5;
+    let mut scoped_reader = if scoped {
+        Some(super::ntfs_volume::open(&volume)?)
+    } else {
+        None
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let pinned_device = scoped_reader
+        .as_ref()
+        .map(|reader| reader.pin_device())
+        .transpose()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let pinned_volume = {
+        use std::os::fd::AsRawFd;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        pinned_device
+            .as_ref()
+            .map(|file| {
+                Volume::from_device_path(format!("{prefix}/{}", file.as_raw_fd()))
+                    .map_err(io::Error::other)
+            })
+            .transpose()?
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mft_volume = pinned_volume.as_ref().unwrap_or(&volume);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let mft_volume = &volume;
+    let mft = mft_volume.raw_mft().map_err(io::Error::other)?;
     let workers = NonZeroUsize::new(
         thread::available_parallelism()
             .map_or(1, |v| v.get())
@@ -207,7 +369,6 @@ pub(super) fn scan(
     // subtree, enumerate its directory indexes so unrelated volume records do
     // not dominate latency or memory. Any unsafe observation falls back to
     // native traversal before snapshot observations have been emitted.
-    let scoped = root_record != 5;
     let mut scoped_files = 0usize;
     let records = if scoped {
         if on_event(ScanEvent::Started(&root)).is_break() {
@@ -226,11 +387,22 @@ pub(super) fn scan(
                 "NTFS scan root identity does not match the MFT",
             ));
         }
-        let reader = super::ntfs_volume::open(&volume)?;
+        let reader = scoped_reader.take().expect("scoped volume reader");
         let mut index = super::ntfs_index::DirectoryIndex::new(std::io::BufReader::with_capacity(
             1024 * 1024,
             reader,
         ))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        verify_scoped_root(
+            &mut index,
+            &root,
+            volume
+                .mount_point()
+                .ok_or_else(|| io::Error::other("missing NTFS mount root"))?,
+            root_entry.file_reference.get(),
+            root_object,
+            || on_event(ScanEvent::Discovering),
+        )?;
         #[cfg(windows)]
         if index.volume_serial() != root_object.volume {
             return Err(io::Error::other(
@@ -291,7 +463,7 @@ pub(super) fn scan(
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
     }
-    let incomplete = records.unaccounted_count != 0
+    let incomplete_evidence = records.unaccounted_count != 0
         || records.unknown_bitmap_slots != 0
         || records
             .entries
@@ -340,22 +512,24 @@ pub(super) fn scan(
             "filesystem scan cancelled",
         ));
     }
+    // Live MFT enumeration is not atomic. Without journal continuity or a
+    // stable snapshot, omissions must not be committed as confirmed deletions.
     for node in &mut scan.nodes {
         if node.entry.kind == EntryKind::Directory {
-            node.entry.coverage = if incomplete {
-                Coverage::Partial
-            } else {
-                Coverage::Complete
-            };
-            node.retain_missing = incomplete;
+            node.entry.coverage = Coverage::Partial;
+            node.retain_missing = true;
         }
     }
-    if incomplete {
+    if incomplete_evidence {
         scan.issue(
             &root,
             &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
         );
     }
+    scan.issue(
+        &root,
+        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
+    );
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
         return Err(io::Error::new(

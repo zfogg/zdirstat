@@ -1,5 +1,4 @@
 use std::{
-    env,
     ffi::OsString,
     fs, io,
     net::{Ipv4Addr, Ipv6Addr},
@@ -313,27 +312,6 @@ impl api::Refresh for ReadOnlyRefresh {
     }
 }
 
-fn default_data_dir() -> Result<PathBuf, FrameError> {
-    let home = env::home_dir();
-    let absolute_env = |name| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let state = if cfg!(windows) {
-        absolute_env("LOCALAPPDATA").or_else(|| home.map(|home| home.join("AppData").join("Local")))
-    } else if cfg!(target_os = "macos") {
-        home.map(|home| home.join("Library").join("Application Support"))
-    } else {
-        absolute_env("XDG_STATE_HOME")
-            .or_else(|| home.map(|home| home.join(".local").join("state")))
-    };
-    Ok(state
-        .ok_or("cannot resolve a foreground data directory; specify --data-dir")?
-        .join("zdirstat")
-        .join("foreground"))
-}
-
 pub(super) struct Interrupt {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
@@ -581,14 +559,9 @@ pub(super) fn open_existing(
 
 pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
     if let Some(path) = args.get_one::<PathBuf>("index-file") {
-        return Ok(path.clone());
+        return Ok(crate::local_input::expand_home(path)?);
     }
-    let managed = crate::daemon_cli::defaults(false, false)?.join("index.sqlite3");
-    Ok(if managed.is_file() {
-        managed
-    } else {
-        default_data_dir()?.join("index.sqlite3")
-    })
+    Ok(crate::index_cli::default_data_dir()?.join("index.sqlite3"))
 }
 
 fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError> {

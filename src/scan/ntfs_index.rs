@@ -81,6 +81,16 @@ impl<R: Read + Seek> DirectoryIndex<R> {
     pub fn visit_children(
         &mut self,
         parent: u64,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_impl(parent, true, cancelled, visit)
+    }
+
+    fn visit_children_impl(
+        &mut self,
+        parent: u64,
+        verify_target: bool,
         mut cancelled: impl FnMut() -> bool,
         mut visit: impl FnMut(Child) -> ControlFlow<()>,
     ) -> io::Result<Visit> {
@@ -103,10 +113,15 @@ impl<R: Read + Seek> DirectoryIndex<R> {
             .directory_index(&mut self.reader)
             .map_err(io::Error::other)?;
         let mut entries = index.entries();
-        let mut resolver = self
-            .ntfs
-            .file_resolver(&mut self.reader)
-            .map_err(io::Error::other)?;
+        let mut resolver = if verify_target {
+            Some(
+                self.ntfs
+                    .file_resolver(&mut self.reader)
+                    .map_err(io::Error::other)?,
+            )
+        } else {
+            None
+        };
         loop {
             if cancelled() {
                 return Err(io::Error::new(
@@ -141,17 +156,19 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                 NtfsFileNamespace::Win32AndDos => Namespace::Win32AndDos,
             };
             let name = key.name().u16_iter().collect();
-            let valid = resolver
-                .with_file(&mut self.reader, number, |file, _| {
-                    file.flags().contains(NtfsFileFlags::IN_USE)
-                        && file.sequence_number() == sequence
-                        && file.is_directory() == indexed_directory
-                })
-                .map_err(io::Error::other)?;
-            if !valid {
-                return Err(io::Error::other(
-                    "NTFS directory index has a stale child reference",
-                ));
+            if let Some(resolver) = &mut resolver {
+                let valid = resolver
+                    .with_file(&mut self.reader, number, |file, _| {
+                        file.flags().contains(NtfsFileFlags::IN_USE)
+                            && file.sequence_number() == sequence
+                            && file.is_directory() == indexed_directory
+                    })
+                    .map_err(io::Error::other)?;
+                if !valid {
+                    return Err(io::Error::other(
+                        "NTFS directory index has a stale child reference",
+                    ));
+                }
             }
             if visit(Child {
                 reference: packed(number, sequence),
@@ -174,6 +191,32 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         root: u64,
         root_token: T,
         max_pending: usize,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(&T, Child) -> io::Result<Option<T>>,
+    ) -> io::Result<()> {
+        self.walk_impl(root, root_token, max_pending, true, cancelled, visit)
+    }
+
+    // Only the scoped MFT collector may use this path. Its callback must
+    // verify every accepted child against the MFT before recording or
+    // descending into it; DOS aliases and reserved records may be ignored.
+    pub(crate) fn walk_for_mft_verification<T>(
+        &mut self,
+        root: u64,
+        root_token: T,
+        max_pending: usize,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(&T, Child) -> io::Result<Option<T>>,
+    ) -> io::Result<()> {
+        self.walk_impl(root, root_token, max_pending, false, cancelled, visit)
+    }
+
+    fn walk_impl<T>(
+        &mut self,
+        root: u64,
+        root_token: T,
+        max_pending: usize,
+        verify_target: bool,
         mut cancelled: impl FnMut() -> bool,
         mut visit: impl FnMut(&T, Child) -> io::Result<Option<T>>,
     ) -> io::Result<()> {
@@ -186,7 +229,7 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         let mut pending = std::collections::VecDeque::from([(root, root_token)]);
         while let Some((parent, token)) = pending.pop_front() {
             let mut failure = None;
-            self.visit_children(parent, &mut cancelled, |child| {
+            self.visit_children_impl(parent, verify_target, &mut cancelled, |child| {
                 let reference = child.reference;
                 let directory = child.directory;
                 match visit(&token, child) {

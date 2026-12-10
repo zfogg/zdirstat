@@ -133,6 +133,8 @@ impl CleanupSelection {
                 target: CleanupTarget::Docker(Box::new(object.object_ref.clone())),
                 reasons: vec![format!("{:?}", object.disposition)],
                 members: Vec::new(),
+                member_sizes: Vec::new(),
+                source_root: None,
                 coverage: None,
                 estimate: Bytes::Unknown,
                 allocated: Bytes::Unknown,
@@ -159,6 +161,10 @@ pub struct CleanupRow {
     pub reasons: Vec<String>,
     /// Exact reviewed descendants for a whole-directory operation.
     pub members: Vec<PathBuf>,
+    /// Allocated sizes for the corresponding reviewed descendants.
+    pub member_sizes: Vec<Bytes>,
+    /// Source root captured when this filesystem path was selected.
+    pub source_root: Option<PathBuf>,
     pub coverage: Option<Coverage>,
     /// Allocated filesystem bytes or a standalone Docker estimate.
     pub estimate: Bytes,
@@ -190,6 +196,13 @@ impl CleanupRow {
     }
 }
 
+pub(crate) type AllocationUpdate = (std::path::PathBuf, Option<crate::scan::Observation>);
+pub(crate) type AllocationReceiver = std::sync::mpsc::Receiver<AllocationUpdate>;
+pub(crate) type AllocationScan = (
+    AllocationReceiver,
+    std::collections::BTreeSet<std::path::PathBuf>,
+);
+
 #[derive(Debug)]
 pub struct CleanupPlan {
     mode: CleanupMode,
@@ -199,6 +212,28 @@ pub struct CleanupPlan {
 }
 
 impl CleanupPlan {
+    pub(crate) fn reuse_allocation_evidence(&mut self) {
+        if filesystem::reuse_allocation_evidence(&mut self.rows) {
+            self.filesystem_estimate =
+                filesystem::apply_allocation_retries(&mut self.rows, &Default::default());
+        }
+    }
+
+    pub(crate) fn retry_allocations(&self) -> Option<AllocationScan> {
+        filesystem::retry_allocations(&self.rows)
+    }
+
+    pub(crate) fn apply_allocation_retries(
+        &mut self,
+        observations: &std::collections::BTreeMap<
+            std::path::PathBuf,
+            Option<crate::scan::Observation>,
+        >,
+    ) {
+        self.filesystem_estimate =
+            filesystem::apply_allocation_retries(&mut self.rows, observations);
+    }
+
     pub fn mode(&self) -> CleanupMode {
         self.mode
     }

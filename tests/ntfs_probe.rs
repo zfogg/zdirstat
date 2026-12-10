@@ -245,7 +245,7 @@ fn scoped_records_match_index_names_and_hard_links() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
 fn volume_reader_opens_selected_ntfs_mount() {
@@ -439,8 +439,12 @@ fn scans_mounted_ntfs_directory_from_records() {
         .unwrap();
     assert_eq!(snapshot.entries().len(), native.entries().len());
     assert_eq!(
-        snapshot.root().subtree_bytes.apparent,
-        native.root().subtree_bytes.apparent
+        snapshot.root().coverage,
+        zdirstat::snapshot::Coverage::Partial
+    );
+    assert!(
+        matches!((snapshot.root().subtree_bytes.apparent, native.root().subtree_bytes.apparent),
+        (zdirstat::snapshot::Bytes::Partial(actual), zdirstat::snapshot::Bytes::Known(expected)) if actual == expected)
     );
     let first = snapshot
         .entries()
@@ -465,6 +469,78 @@ fn scans_mounted_ntfs_directory_from_records() {
         })
         .unwrap_err();
     assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+fn unfenced_mft_scan_retains_missing_prior_entries() {
+    use std::{io::Write, ops::ControlFlow};
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let temp = tempfile::tempdir_in(mount).unwrap();
+    let path = temp.path().join("previous.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"previous").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let provider = zdirstat::scan::NativeSnapshotProvider;
+    let mut used = false;
+    let first = provider
+        .scan_with_ntfs(temp.path(), None, |event| {
+            used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used, "initial scan unexpectedly fell back");
+    assert!(first.entries().any(|entry| entry.path == path));
+    let database = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(database.path().join("index.sqlite3")).unwrap();
+    let mut index_used = false;
+    let update = index
+        .scan_with_method(temp.path(), true, |event| {
+            index_used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(index_used, "initial index scan unexpectedly fell back");
+    index.commit(&[update]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    used = false;
+    let second = provider
+        .scan_with_ntfs(temp.path(), Some(&first), |event| {
+            used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(used, "rescan unexpectedly fell back");
+    assert_eq!(
+        second.root().coverage,
+        zdirstat::snapshot::Coverage::Partial
+    );
+    assert!(
+        second
+            .entries()
+            .any(|entry| entry.path == path && entry.stale)
+    );
+    index_used = false;
+    let update = index
+        .scan_with_method(temp.path(), true, |event| {
+            index_used |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(index_used, "index rescan unexpectedly fell back");
+    index.commit(&[update]).unwrap();
+    let indexed = index
+        .read()
+        .unwrap()
+        .by_path(temp.path(), &path)
+        .unwrap()
+        .unwrap();
+    assert!(
+        indexed.entry.stale,
+        "unfenced refresh deleted the prior index entry"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

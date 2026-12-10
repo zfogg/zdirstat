@@ -106,6 +106,7 @@ struct Workspace {
     initial_preview_feed: bool,
     local_scan: Option<LocalScanFeed>,
     force_follow_root: Option<PathBuf>,
+    local_after_scan: bool,
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
     paged_view: PagedView,
@@ -583,6 +584,7 @@ type TestMultiHandoff = (
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
+    local_enabled: bool,
     processed_inputs: u64,
     source_root_count: usize,
     retired_paged_busy: bool,
@@ -2129,6 +2131,7 @@ pub fn run_existing_appearance(
 pub fn run_local_scanning(
     root: PathBuf,
     database: Option<PathBuf>,
+    refresh: bool,
     ntfs_mft: bool,
     mut options: Options,
     mut renderer: impl FrameSource,
@@ -2152,20 +2155,24 @@ pub fn run_local_scanning(
             app.set_vim(vim);
             app.set_config_available(true);
             app.input.set_types_available(true);
-            app.input.set_workspace_available(database.is_none(), false);
+            app.input.set_workspace_available(false, false);
             // Draw before starting traversal, so the first visible frame never waits on a scan.
             terminal.try_draw(|frame| -> io::Result<()> {
                 let area = frame.area();
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let local = database.is_none();
-            let feed = match database {
-                Some(database) => LocalScanFeed::start_index(root, database)?,
-                None => LocalScanFeed::start(root, ntfs_mft)?,
+            let local = database.is_none() || refresh;
+            let feed = match (database, refresh) {
+                (Some(database), true) => {
+                    LocalScanFeed::start_local_refresh(root, database, ntfs_mft)?
+                }
+                (Some(database), false) => LocalScanFeed::start_index(root, database)?,
+                (None, _) => LocalScanFeed::start(root, ntfs_mft)?,
             };
             let workspace = Workspace {
-                local,
+                local: false,
+                local_after_scan: local,
                 local_scan: Some(feed),
                 reconcile: index,
                 ..Workspace::default()
@@ -4764,6 +4771,17 @@ where
                     {
                         return Err(io::Error::other(problem.clone()).into());
                     }
+                    if !latest.active
+                        && latest.problem.is_none()
+                        && latest.snapshot.is_some()
+                        && workspace.local_after_scan
+                    {
+                        workspace.local_after_scan = false;
+                        workspace.local = true;
+                        if let Some(map) = app.as_mut() {
+                            map.input.set_workspace_available(true, false);
+                        }
+                    }
                     local_scan_state = Some(latest);
                     dirty = true;
                 }
@@ -4891,6 +4909,7 @@ where
             && let Some(observer) = &workspace.observer
         {
             let observation = LoopObservation {
+                local_enabled: workspace.local,
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
                 retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {

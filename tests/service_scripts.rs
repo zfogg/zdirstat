@@ -206,6 +206,11 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
                 String::from_utf8_lossy(&result.stderr)
             );
             assert!(String::from_utf8_lossy(&result.stdout).contains("State staged"));
+            #[cfg(unix)]
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .contains(&stage.join("state/logs").display().to_string())
+            );
             if run == 0 {
                 fs::write(&configuration, "# preserve me\n").unwrap();
                 fs::write(&binary, b"updated executable").unwrap();

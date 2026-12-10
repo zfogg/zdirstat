@@ -529,7 +529,7 @@ async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(fixture.path()).unwrap();
-    let index = Index::open(&root.join("index.sqlite")).unwrap();
+    let index = Index::open(root.join("index.sqlite")).unwrap();
     let snapshot = NativeSnapshotProvider.open(&root).unwrap();
     let api = Api::new(index, Arc::new(FakeRefresh(root.clone()))).unwrap();
     let bound = ListenerConfig {
@@ -1073,36 +1073,51 @@ async fn confirmed_cleanup_refreshes_the_committed_map_for_live_subscribers() {
 
     let updated = next_commit(&mut stream).await;
     assert_eq!(updated.revision, Revision(2));
-    let snapshot = client
-        .snapshot(&root)
-        .await
-        .unwrap()
-        .snapshot
-        .unwrap()
-        .into_snapshot()
-        .unwrap();
-    assert_eq!(snapshot.entries().len(), 2);
-    assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
-    assert!(
-        !snapshot
-            .entries()
-            .any(|entry| entry.path.ends_with("remove-me"))
-    );
-    let children = client
-        .query(&QueryRequest {
-            root: root.clone(),
-            watermark: Some(updated.revision),
-            query: Query::Page {
-                after: None,
-                limit: 1,
-                filter: PageFilter::Children {
-                    directory: snapshot.root().id,
-                },
-            },
-        })
-        .await
-        .unwrap();
-    assert_eq!(children.watermark, updated.revision);
+    // Watcher reconciliation can publish another revision between snapshot
+    // and page requests. Query the snapshot's own watermark, and retry a
+    // changed watermark rather than treating normal concurrent commits as a
+    // cleanup failure.
+    let children = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let response = client.snapshot(&root).await.unwrap();
+            assert!(response.watermark >= updated.revision);
+            let snapshot = response.snapshot.unwrap().into_snapshot().unwrap();
+            assert_eq!(snapshot.entries().len(), 2);
+            assert!(snapshot.entries().any(|entry| entry.path.ends_with("keep")));
+            assert!(
+                !snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("remove-me"))
+            );
+            match client
+                .query(&QueryRequest {
+                    root: root.clone(),
+                    watermark: Some(response.watermark),
+                    query: Query::Page {
+                        after: None,
+                        limit: 1,
+                        filter: PageFilter::Children {
+                            directory: snapshot.root().id,
+                        },
+                    },
+                })
+                .await
+            {
+                Ok(children) => {
+                    assert_eq!(children.watermark, response.watermark);
+                    break children;
+                }
+                Err(Error::Response {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code == "watermark_changed" => tokio::task::yield_now().await,
+                Err(error) => panic!("cleanup page query failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("cleanup index never reached a stable revision");
     assert!(children.next.is_none());
     assert_eq!(children.entries.len(), 1);
     assert_eq!(children.entries[0].entry.path, root.join("keep"));
