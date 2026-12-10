@@ -208,6 +208,14 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
+        &[
+            "--tui",
+            "--indexed",
+            "--trust-local-cleanup-root",
+            ".",
+            "--trust-local-cleanup-root",
+            "other",
+        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
@@ -232,6 +240,12 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "0"][..],
         &["--fps", "24"],
         &["--indexed", "--tui", "--refresh-index"],
+        &["--trust-local-cleanup-index"],
+        &["--tui", "--trust-local-cleanup-index"],
+        &["--indexed", "--trust-local-cleanup-index"],
+        &["--trust-local-cleanup-root", "."],
+        &["--tui", "--trust-local-cleanup-root", "."],
+        &["--indexed", "--trust-local-cleanup-root", "."],
         &["--root", "."][..],
         &["--tui", ".", "--root", "other"],
         &["--tui", "--indexed", "--root", "other"],
@@ -759,7 +773,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             assert!(!export.exists());
         }
     }
-    for args in [&[][..], &["--tui"], &["--candidates"]] {
+    for args in [&[][..], &["--tui"]] {
         let result = render(root).args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
@@ -770,6 +784,19 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             "{error}"
         );
     }
+    let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["cleanup", "--candidates"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("permission denied")
+            && error.contains(denied_path.file_name().unwrap().to_str().unwrap()),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

@@ -34,7 +34,7 @@ dunce = "1.0.5"
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 font8x8 = "0.3.1"
 futures-util = { version = "0.3", features = ["sink"] }
-gotel = { git = "https://github.com/zfogg/gotel", rev = "1edc69e6b422947c5bd79cdb7fcb4a83d0365a40", default-features = false, features = [
+gotel = { git = "https://github.com/zfogg/gotel", rev = "1edc69e6b422947c5bd79cdb7fcb4a83d0365a40", version = "0.14.4", default-features = false, features = [
   "db-rusqlite",
   "http-axum",
   "http-headers",

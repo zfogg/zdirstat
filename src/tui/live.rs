@@ -264,7 +264,8 @@ async fn follow(
                         break;
                     }
                 }
-                Ok(StreamEvent::Resnapshot { .. }) | Err(Error::UnexpectedRevision { .. }) => {
+                Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })
+                | Err(Error::UnexpectedRevision { .. }) => {
                     disconnected(
                         &mut state,
                         &updates,

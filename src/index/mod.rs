@@ -1,13 +1,18 @@
 //! Persistent root-scoped index. See docs/index.md for writer and reader contracts.
 
+pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
 mod queries;
 mod replay;
+pub(crate) use replay::SemanticCursor;
+
+pub use replay::{SemanticEvent, SemanticSubtree};
+pub mod selection;
 pub(crate) mod staging;
 mod storage;
-
 pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
+pub mod type_stage;
 mod writer;
 
 pub(crate) use storage::{NativePath, Stamp, decode_issue_kind};
@@ -341,6 +346,13 @@ impl Index {
     /// Open a committed reader without creating, migrating or writing the index.
     pub fn read_existing(database: impl AsRef<Path>) -> Result<Read, Error> {
         storage::read(database.as_ref())
+    }
+
+    pub(crate) fn staging_directory(&self) -> &Path {
+        self.database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
     }
 
     pub fn read(&self) -> Result<Read, Error> {

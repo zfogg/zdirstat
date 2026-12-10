@@ -46,6 +46,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RESPONSE: usize = 512 * 1024 * 1024;
+const MAX_SEMANTIC_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -94,6 +95,7 @@ type Socket = Box<dyn Transport>;
 
 #[derive(Clone)]
 pub struct Client {
+    identity: Arc<()>,
     authority: Authority,
     host: String,
     port: u16,
@@ -146,6 +148,7 @@ impl Client {
         });
         let tls = secure.then(|| build_tls(ca_file)).transpose()?;
         Ok(Self {
+            identity: Arc::new(()),
             authority,
             host,
             port,
@@ -157,6 +160,10 @@ impl Client {
     pub async fn status(&self) -> Result<Status, Error> {
         self.request(Method::GET, "/v1/status", Bytes::new(), false)
             .await
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
     }
 
     pub fn endpoint(&self) -> String {
@@ -187,6 +194,216 @@ impl Client {
         self.post("/v1/commit-chunk", &request, false).await
     }
 
+    pub async fn semantic_replay(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v1/semantic-replay", request, false).await
+    }
+
+    pub async fn semantic_replay_v2(
+        &self,
+        request: &super::SemanticReplayRequest,
+    ) -> Result<super::SemanticReplayPage, Error> {
+        self.post("/v2/semantic-replay", request, false).await
+    }
+
+    pub async fn selection_start(
+        &self,
+        request: &super::SelectionStart,
+    ) -> Result<super::SelectionSession, Error> {
+        self.post("/v1/selection/start", request, false).await
+    }
+    pub async fn selection_append(
+        &self,
+        request: &super::SelectionAppend,
+    ) -> Result<super::SelectionOffset, Error> {
+        self.post("/v1/selection/append", request, false).await
+    }
+    pub async fn selection_finish(
+        &self,
+        request: &super::SelectionSession,
+    ) -> Result<crate::index::selection::SelectionResult, Error> {
+        self.post("/v1/selection/finish", request, false).await
+    }
+    pub async fn selection_finish_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionFinishPage, Error> {
+        self.post("/v1/selection/finish-page", request, false).await
+    }
+
+    pub async fn selection_page(
+        &self,
+        request: &super::SelectionPageRequest,
+    ) -> Result<crate::index::selection::SelectionPage, Error> {
+        self.post("/v1/selection/page", request, false).await
+    }
+    pub async fn selection_summary_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<crate::index::selection::InventoryPage, Error> {
+        self.post("/v1/selection/summary-inventory", request, false)
+            .await
+    }
+
+    pub async fn selection_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<crate::index::selection::InventoryPage, Error> {
+        self.post("/v1/selection/inventory", request, false).await
+    }
+
+    pub async fn selection_close(&self, request: &super::SelectionSession) -> Result<bool, Error> {
+        self.post("/v1/selection/close", request, false).await
+    }
+
+    pub async fn scoped_search(
+        &self,
+        request: &super::ScopedSearchRequest,
+    ) -> Result<super::ScopedSearchPage, Error> {
+        self.post("/v1/scoped-search", request, false).await
+    }
+
+    pub async fn sorted_directory(
+        &self,
+        request: &super::SortedDirectoryRequest,
+    ) -> Result<super::SortedDirectoryPage, Error> {
+        self.post("/v1/sorted-directory", request, false).await
+    }
+
+    pub async fn candidate_session_start(
+        &self,
+        request: &super::CandidateSessionStart,
+    ) -> Result<super::CandidateSession, Error> {
+        self.post("/v1/candidate-session/start", request, false)
+            .await
+    }
+    pub async fn candidate_session_build(
+        &self,
+        request: &super::CandidateBuildRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateBuildPage, Error> {
+        self.post("/v1/candidate-session/build", request, false)
+            .await
+    }
+    pub async fn candidate_rank_start(
+        &self,
+        request: &super::CandidateRankStart,
+    ) -> Result<super::CandidateRankToken, Error> {
+        self.post("/v1/candidate-session/rank-start", request, false)
+            .await
+    }
+    pub async fn candidate_rank(
+        &self,
+        request: &super::CandidateRankRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateRankPage, Error> {
+        self.post("/v1/candidate-session/rank", request, false)
+            .await
+    }
+    pub async fn candidate_lookup(
+        &self,
+        request: &super::CandidateLookupRequest,
+    ) -> Result<super::CandidateLookup, Error> {
+        self.post("/v1/candidate-session/lookup", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_start(
+        &self,
+        request: &super::CandidateEstimateStart,
+    ) -> Result<super::CandidateEstimateToken, Error> {
+        self.post("/v1/candidate-session/estimate-start", request, false)
+            .await
+    }
+    pub async fn candidate_estimate_append(
+        &self,
+        request: &super::CandidateEstimateAppend,
+    ) -> Result<super::CandidateEstimateOffset, Error> {
+        self.post("/v1/candidate-session/estimate-append", request, false)
+            .await
+    }
+    pub async fn candidate_estimate(
+        &self,
+        request: &super::CandidateEstimateRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateEstimatePage, Error> {
+        self.post("/v1/candidate-session/estimate", request, false)
+            .await
+    }
+
+    pub async fn candidate_search_start(
+        &self,
+        request: &super::CandidateSearchStart,
+    ) -> Result<super::CandidateSearchToken, Error> {
+        self.post("/v1/candidate-session/search-start", request, false)
+            .await
+    }
+    pub async fn candidate_search(
+        &self,
+        request: &super::CandidateSearchRequest,
+    ) -> Result<crate::index::candidate_stage::CandidateSearchPage, Error> {
+        self.post("/v1/candidate-session/search", request, false)
+            .await
+    }
+
+    pub async fn candidate_session_close(
+        &self,
+        request: &super::CandidateSessionRef,
+    ) -> Result<super::CandidateClosed, Error> {
+        self.post("/v1/candidate-session/close", request, false)
+            .await
+    }
+
+    pub async fn type_session_start(
+        &self,
+        request: &super::TypeSessionStart,
+    ) -> Result<super::TypeSession, Error> {
+        self.post("/v1/type-session/start", request, false).await
+    }
+    pub async fn type_session_build(
+        &self,
+        request: &super::TypeBuildRequest,
+    ) -> Result<crate::index::type_stage::TypeBuildPage, Error> {
+        self.post("/v1/type-session/build", request, false).await
+    }
+    pub async fn type_rank_start(
+        &self,
+        request: &super::TypeRankStart,
+    ) -> Result<super::TypeRankToken, Error> {
+        self.post("/v1/type-session/rank-start", request, false)
+            .await
+    }
+    pub async fn type_rank(
+        &self,
+        request: &super::TypeRankRequest,
+    ) -> Result<crate::index::type_stage::TypeRankPage, Error> {
+        self.post("/v1/type-session/rank", request, false).await
+    }
+    pub async fn type_lookup(
+        &self,
+        request: &super::TypeLookupRequest,
+    ) -> Result<super::TypeLookup, Error> {
+        self.post("/v1/type-session/lookup", request, false).await
+    }
+    pub async fn type_session_close(
+        &self,
+        request: &super::TypeSessionRef,
+    ) -> Result<super::TypeClosed, Error> {
+        self.post("/v1/type-session/close", request, false).await
+    }
+
+    pub async fn type_summary(
+        &self,
+        request: &super::TypeSummaryRequest,
+    ) -> Result<super::TypeSummary, Error> {
+        self.post("/v1/type-summary", request, false).await
+    }
+
+    pub async fn type_members(
+        &self,
+        request: &super::TypeMembersRequest,
+    ) -> Result<super::TypeMembers, Error> {
+        self.post("/v1/type-members", request, false).await
+    }
+
     pub async fn refresh(&self, root: &Path) -> Result<RefreshReply, Error> {
         self.post("/v1/refresh", &RootRequest { root: root.into() }, true)
             .await
@@ -197,7 +414,12 @@ impl Client {
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
     /// and verify the affected paths against a later committed snapshot.
     pub async fn reconcile_after_mutation(&self, root: &Path) -> Result<(), Error> {
-        self.reconcile_mutation(root, None).await
+        self.reconcile_mutation(root, None, false).await
+    }
+
+    /// Reconcile a local scan using its configured root spelling.
+    pub async fn reconcile_after_local_mutation(&self, root: &Path) -> Result<(), Error> {
+        self.reconcile_mutation(root, None, true).await
     }
 
     /// Force observation after editing or deleting one path.
@@ -209,7 +431,7 @@ impl Client {
         let relative = dunce::simplified(path)
             .strip_prefix(dunce::simplified(root))
             .map_err(|_| Error::Reconcile("path is outside the selected root".into()))?;
-        self.reconcile_mutation(root, Some(relative)).await
+        self.reconcile_mutation(root, Some(relative), false).await
     }
 
     pub(crate) fn local_endpoint(&self) -> bool {
@@ -220,16 +442,23 @@ impl Client {
                 .is_ok_and(|ip| ip.is_loopback())
     }
 
-    async fn reconcile_mutation(&self, root: &Path, relative: Option<&Path>) -> Result<(), Error> {
+    async fn reconcile_mutation(
+        &self,
+        root: &Path,
+        relative: Option<&Path>,
+        local_spelling: bool,
+    ) -> Result<(), Error> {
         if !telemetry::enabled() {
-            return self.request_reconciliation(root, relative).await;
+            return self
+                .request_reconciliation(root, relative, local_spelling)
+                .await;
         }
         static COUNT: Count = Count::new("zdirstat.reconcile.count", "{request}");
         static DURATION: Distribution = Distribution::seconds("zdirstat.reconcile.duration");
         let start = Instant::now();
         let operation = telemetry::operation("refresh.reconcile");
         let result = self
-            .request_reconciliation(root, relative)
+            .request_reconciliation(root, relative, local_spelling)
             .with_context(operation.context().clone())
             .await;
         let (label, outcome) = match &result {
@@ -248,20 +477,32 @@ impl Client {
         &self,
         root: &Path,
         relative: Option<&Path>,
+        local_spelling: bool,
     ) -> Result<(), Error> {
         let status = self.status().await?;
-        let Some(root) = status
+        let exact = status
             .roots
-            .into_iter()
-            .find(|registered| dunce::simplified(&registered.root) == dunce::simplified(root))
-        else {
+            .iter()
+            .find(|entry| entry.configured == Some(true) && entry.root == root);
+        let candidate = exact.or_else(|| {
+            if !local_spelling {
+                return None;
+            }
+            let mut equivalent = status.roots.iter().filter(|entry| {
+                entry.configured == Some(true)
+                    && dunce::simplified(&entry.root) == dunce::simplified(root)
+            });
+            let first = equivalent.next()?;
+            equivalent.next().is_none().then_some(first)
+        });
+        let Some(root) = candidate else {
             return Err(Error::Reconcile(
                 "cleanup root is outside the server's configured scope".into(),
             ));
         };
         let path = relative.map(|path| root.root.join(path));
         let request = ReconcileRequest {
-            root: root.root,
+            root: root.root.clone(),
             path,
         };
         let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -289,6 +530,16 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, false).await
+    }
+
+    /// Subscribe with oversized commits announced for bounded semantic replay.
+    /// Use `recv_deferred` and acknowledge only after applying each revision.
+    pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, true).await
+    }
+
+    async fn subscribe_mode(&self, after: Revision, semantic: bool) -> Result<Subscription, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.upgrade",
             &Context::current(),
@@ -297,9 +548,12 @@ impl Client {
         operation.attribute("http.route", "/v1/stream");
         let result = timeout(CONNECT_TIMEOUT, async {
             let scheme = if self.tls.is_some() { "wss" } else { "ws" };
-            let mut request = format!("{scheme}://{}/v1/stream?after={}", self.authority, after.0)
-                .into_client_request()
-                .map_err(protocol)?;
+            let mut request = format!(
+                "{scheme}://{}/v1/stream?after={}&semantic={semantic}",
+                self.authority, after.0
+            )
+            .into_client_request()
+            .map_err(protocol)?;
             request
                 .headers_mut()
                 .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
@@ -320,6 +574,7 @@ impl Client {
             Ok(Subscription {
                 stream,
                 received: after,
+                pending: None,
                 finished: false,
             })
         })
@@ -420,7 +675,11 @@ impl Client {
             let result = async {
                 let response = sender.send_request(request).await.map_err(http_error)?;
                 let status = response.status();
-                let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+                let response_limit = match path {
+                    "/v1/semantic-replay" | "/v2/semantic-replay" => MAX_SEMANTIC_RESPONSE,
+                    _ => MAX_RESPONSE,
+                };
+                let bytes = Limited::new(response.into_body(), response_limit)
                     .collect()
                     .await
                     .map_err(protocol)?
@@ -520,18 +779,70 @@ fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
 pub struct Subscription {
     stream: WebSocketStream<Socket>,
     received: Revision,
+    pending: Option<Revision>,
     finished: bool,
 }
 
 impl Subscription {
     /// Receive in wire order. The consumer persists its own watermark after applying a commit.
     pub async fn recv(&mut self) -> Result<StreamEvent, Error> {
+        let event = self.recv_deferred().await?;
+        if let StreamEvent::Commit { commit } = &event {
+            self.acknowledge(commit.revision).await?;
+        }
+        Ok(event)
+    }
+
+    /// Receive a revision without acknowledging it. A caller must apply the
+    /// complete commit and acknowledge it before receiving another event.
+    pub async fn recv_deferred(&mut self) -> Result<StreamEvent, Error> {
         if self.finished {
             return Err(Error::Disconnected);
+        }
+        if self.pending.is_some() {
+            return Err(protocol("a committed revision is awaiting acknowledgement"));
         }
         timeout(STREAM_TIMEOUT, self.receive())
             .await
             .map_err(|_| Error::Timeout)?
+    }
+
+    /// Acknowledge exactly the pending revision after successful application.
+    pub async fn acknowledge(&mut self, revision: Revision) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "acknowledgement does not match the pending revision",
+            ));
+        }
+        let ack = serde_json::to_string(&StreamAck { ack: revision }).map_err(protocol)?;
+        timeout(STREAM_TIMEOUT, self.stream.send(Message::Text(ack.into())))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(websocket_error)?;
+        self.received = revision;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Renew a paged revision's delivery deadline without acknowledging it.
+    pub async fn replay_progress(&mut self, revision: Revision, ordinal: u64) -> Result<(), Error> {
+        if self.pending != Some(revision) {
+            return Err(protocol(
+                "replay progress does not match the pending revision",
+            ));
+        }
+        let message = serde_json::to_string(&super::StreamReplayProgress {
+            progress: revision,
+            ordinal,
+        })
+        .map_err(protocol)?;
+        timeout(
+            STREAM_TIMEOUT,
+            self.stream.send(Message::Text(message.into())),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(websocket_error)
     }
 
     async fn receive(&mut self) -> Result<StreamEvent, Error> {
@@ -556,15 +867,18 @@ impl Subscription {
                                     received: commit.revision,
                                 });
                             }
-                            let ack = serde_json::to_string(&StreamAck {
-                                ack: commit.revision,
-                            })
-                            .map_err(protocol)?;
-                            self.stream
-                                .send(Message::Text(ack.into()))
-                                .await
-                                .map_err(websocket_error)?;
-                            self.received = commit.revision;
+                            self.pending = Some(commit.revision);
+                        }
+                        StreamEvent::CommitPaged { revision } => {
+                            let expected = Revision(self.received.0.saturating_add(1));
+                            if *revision != expected {
+                                self.finished = true;
+                                return Err(Error::UnexpectedRevision {
+                                    expected,
+                                    received: *revision,
+                                });
+                            }
+                            self.pending = Some(*revision);
                         }
                         StreamEvent::Resnapshot { .. } => self.finished = true,
                         _ => {}

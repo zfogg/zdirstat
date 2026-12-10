@@ -10,6 +10,8 @@ The version 1 rules in `src/file_type/mod.rs` are shared with the persistent ext
 
 The pinned SQLite adapter reads the snapshot and suffix keys in one transaction. For a nested browse, it loads the whole snapshot to preserve the map's existing attribution and limits suffix-key decoding to the native descendant range. A version 1 database uses the shared classifier against its pinned snapshot. The pane paints cached rows and does no database work.
 
+Ranked remote sessions page completed cohorts in the selected global sort and search order. Cohort marks stay scoped to the verified browse directory as the window changes. Cleanup review checks every marked cohort against the same revision before resolving its members. The legacy remote summary adapter supports browse scopes of up to 1,024 groups and reports File Types as unavailable above that limit.
+
 The final suffix is used for other names, including unfamiliar extensions such as `.custom`. A lone leading dot, a trailing dot, and a wholly numeric ASCII suffix leave a path in No extension. For example, `.profile`, `log.`, and `report.v1.2` have no extension. `.config.toml` belongs to `.toml`. Extension keys preserve native spelling apart from ASCII case folding. Escaping a label for display never changes group membership.
 
 Add a registered compound rule to `COMPOUND_SUFFIXES` and cover the added rule, a shorter overlapping suffix, and a false match in the classifier tests. Changes to cohort boundaries require a rule version change and an index migration to rebuild existing keys.

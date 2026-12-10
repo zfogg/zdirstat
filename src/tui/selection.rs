@@ -12,16 +12,55 @@ pub(super) struct SelectionSummary {
     files: u64,
     directories: u64,
     other: u64,
+    type_groups: u64,
     unresolved: usize,
     sizes: ByteSizes,
 }
 
 impl SelectionSummary {
+    pub(super) fn pending(selection: &CleanupSelection, type_groups: usize) -> Option<Self> {
+        let marks = selection.filesystem();
+        if marks.is_empty() && type_groups == 0 {
+            return None;
+        }
+        let files = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::File)
+            .count();
+        let directories = marks
+            .iter()
+            .filter(|mark| mark.kind() == EntryKind::Directory)
+            .count();
+        Some(Self {
+            files: files as u64,
+            directories: directories as u64,
+            other: (marks.len() - files - directories) as u64,
+            type_groups: type_groups as u64,
+            unresolved: 0,
+            sizes: ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            },
+        })
+    }
+
+    pub(super) fn indexed(result: &crate::index::selection::SelectionResult) -> Self {
+        Self {
+            files: result.files,
+            directories: result.directories,
+            other: result.other,
+            type_groups: 0,
+            unresolved: usize::try_from(result.unresolved).unwrap_or(usize::MAX),
+            sizes: result.sizes,
+        }
+    }
+
     pub(super) fn from_counts(counts: Counts, sizes: ByteSizes) -> Self {
         Self {
             files: counts.files,
             directories: counts.directories,
             other: 0,
+            type_groups: 0,
             unresolved: 0,
             sizes,
         }
@@ -78,6 +117,7 @@ impl SelectionSummary {
             files: files as u64,
             directories: directories as u64,
             other: (marks.len() - files - directories) as u64,
+            type_groups: 0,
             unresolved,
             sizes,
         })
@@ -89,6 +129,11 @@ impl SelectionSummary {
         } else {
             String::new()
         };
+        let groups = if self.type_groups > 0 {
+            format!(" | {} file types", self.type_groups)
+        } else {
+            String::new()
+        };
         let files = if self.files == 1 { "file" } else { "files" };
         let directories = if self.directories == 1 {
             "directory"
@@ -96,7 +141,7 @@ impl SelectionSummary {
             "directories"
         };
         format!(
-            "{} {files} | {} {directories}{others}",
+            "{} {files} | {} {directories}{others}{groups}",
             self.files, self.directories
         )
     }
@@ -131,8 +176,13 @@ impl SelectionSummary {
         } else {
             String::new()
         };
+        let groups = if self.type_groups > 0 {
+            format!(" {} types", self.type_groups)
+        } else {
+            String::new()
+        };
         format!(
-            "Selection {}f {}d{other} | {}",
+            "Selection {}f {}d{other}{groups} | {}",
             self.files,
             self.directories,
             self.size(metric, true)
@@ -160,6 +210,18 @@ mod tests {
             input::{Action, Context},
         },
     };
+
+    #[test]
+    fn pending_types_only_stays_visible_with_unknown_bytes() {
+        let summary = SelectionSummary::pending(&CleanupSelection::default(), 2).unwrap();
+        assert!(summary.counts().contains("2 file types"));
+        assert!(
+            summary
+                .size(ByteMetric::Apparent, false)
+                .contains("unavailable")
+        );
+        assert!(SelectionSummary::pending(&CleanupSelection::default(), 0).is_none());
+    }
 
     fn render(app: &mut MapApp<'_, TerminalMapSource>, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -201,6 +263,7 @@ mod tests {
             files: 1,
             directories: 0,
             other: 0,
+            type_groups: 0,
             unresolved: 0,
             sizes: ByteSizes {
                 apparent: Bytes::Known(1536),

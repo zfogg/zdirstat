@@ -1,6 +1,7 @@
 //! Read-only filesystem cleanup evidence shared by reports, search and plan review.
 
-mod rules;
+pub(crate) mod metrics;
+pub(crate) mod rules;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -541,6 +542,84 @@ impl Report {
         }
         Some(total.unwrap_or(Bytes::Known(0)))
     }
+}
+
+/// Return effective issue paths after applying committed subtree scan overlays.
+/// Existing scan report limits are enforced; errors mean evidence is unavailable.
+pub fn effective_index_issue_paths(
+    read: &Read,
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<PathBuf>, index::Error> {
+    check_cancelled(cancelled)?;
+    let initial = read
+        .completed_scan(root)?
+        .ok_or(index::Error::Invalid("candidate scan evidence unavailable"))?
+        .issues;
+    let scans = read.completed_subtree_scans_with(root, cancelled)?;
+    let mut resets = HashMap::<PathBuf, usize>::new();
+    for (index, scan) in scans.iter().enumerate() {
+        check_cancelled(cancelled)?;
+        resets.insert(scan.path.clone(), index + 1);
+    }
+    let mut result = Vec::new();
+    let mut add =
+        |issues: Vec<crate::snapshot::ScanIssue>, source: usize| -> Result<(), index::Error> {
+            for issue in issues {
+                check_cancelled(cancelled)?;
+                let mut replaced = false;
+                for ancestor in issue.path.ancestors() {
+                    check_cancelled(cancelled)?;
+                    if resets.get(ancestor).is_some_and(|&later| later > source) {
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    result.push(issue.path);
+                }
+            }
+            Ok(())
+        };
+    add(initial, 0)?;
+    for (index, scan) in scans.into_iter().enumerate() {
+        check_cancelled(cancelled)?;
+        add(scan.scan.issues, index + 1)?;
+    }
+    Ok(result)
+}
+
+/// Resolve the effective issue overlay to its nearest committed ancestors.
+/// Existing scan report limits are enforced; an error means evidence is unavailable.
+pub fn indexed_issue_ancestors(
+    read: &Read,
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HashSet<PathBuf>, index::Error> {
+    let mut known = HashSet::new();
+    for issue in effective_index_issue_paths(read, root, cancelled)? {
+        check_cancelled(cancelled)?;
+        for path in issue.ancestors() {
+            if !path.starts_with(root) {
+                break;
+            }
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                continue;
+            }
+            if read
+                .by_path(root, path)?
+                .is_some_and(|row| row.entry.path == path)
+            {
+                known.insert(path.to_path_buf());
+                break;
+            }
+        }
+    }
+    Ok(known)
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), index::Error> {

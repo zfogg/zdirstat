@@ -31,10 +31,7 @@ panels:
         session_id = $session_id
         AND service_name IN ('zdirstat-cli', 'zdirstat-tui')
         AND name IN (
-          'zdirstat-cli.cleanup.execute',
-          'zdirstat-tui.cleanup.execute',
-          'zdirstat-cli.cleanup.refresh',
-          'zdirstat-tui.cleanup.refresh'
+          'zdirstat.cleanup.execute', 'zdirstat.cleanup.refresh'
         )
         AND start_ns >= epoch_ns(current_timestamp) - 1800000000000
       GROUP BY

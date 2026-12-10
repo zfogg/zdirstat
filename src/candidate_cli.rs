@@ -26,15 +26,15 @@ pub(super) fn arguments() -> [Arg; 7] {
         Arg::new("candidates")
             .long("candidates")
             .action(ArgAction::SetTrue)
-            .conflicts_with("indexed")
             .conflicts_with_all([
-                "tui",
-                "volumes",
-                "output-file",
-                "format",
-                "width",
-                "height",
-                "metric",
+                "path",
+                "docker-list",
+                "docker-context",
+                "docker-object",
+                "preview",
+                "execute",
+                "permanent",
+                "refresh-index",
             ])
             .help("Review read-only filesystem cleanup candidates"),
         path("candidate-index")

@@ -24,7 +24,7 @@ use zdirstat::{
     png_export::{PngOptions, write_png_file},
     snapshot::{ByteMetric, Coverage, Snapshot},
     telemetry::{self, KeyValue, Mode, Outcome, Severity},
-    tui::{self, FrameError},
+    tui::{self, FrameError, TerminalMapSource},
     util::env::Environment,
     volumes,
 };
@@ -86,13 +86,25 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .requires_all(["tui", "indexed"])
                 .help("Allow editing and desktop opening for verified files under the local indexed root"),
+            Arg::new("trust-local-cleanup-index")
+                .long("trust-local-cleanup-index")
+                .action(ArgAction::SetTrue)
+                .requires_all(["tui", "indexed"])
+                .help("Assert that the indexed root was scanned on this machine for reviewed cleanup"),
+            Arg::new("trust-local-cleanup-root")
+                .long("trust-local-cleanup-root")
+                .value_name("PATH")
+                .value_parser(PathBufValueParser::new())
+                .action(ArgAction::Append)
+                .requires_all(["tui", "indexed"])
+                .help("Assert that this indexed source root was scanned on this machine for reviewed cleanup (repeatable)"),
             Arg::new("root")
                 .long("root")
                 .value_name("PATH")
                 .value_parser(PathBufValueParser::new())
                 .action(ArgAction::Append)
                 .requires("tui")
-                .conflicts_with_all(["path", "scan", "indexed", "volumes", "view", "candidates"])
+                .conflicts_with_all(["path", "scan", "indexed", "volumes", "view"])
                 .help("Open a local root in the map (repeatable; switch roots with [ and ])"),
             Arg::new("volumes")
                 .long("volumes")
@@ -152,10 +164,9 @@ fn command() -> Command {
                 .help("Color policy for terminal output and PNG")
                 .long_help("Use terminal capabilities and NO_COLOR in auto mode. Plain text files are always unstyled. PNG uses the selected palette unless color is set to never."),
         ])
-        .args(candidate_cli::arguments())
         .args(api_cli::indexed_args())
         .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat --candidates ~/src")
+        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
 }
 
 // Keep the former explicit scan forms. Without --scan, render and tui can
@@ -526,13 +537,18 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
         Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
         Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
         Some(("config", _)) => (Mode::Cli, "config"),
-        Some(("cleanup", _)) => (Mode::Cli, "cleanup"),
+        Some(("cleanup", cleanup)) => (
+            Mode::Cli,
+            if cleanup.get_flag("candidates") {
+                "candidates"
+            } else {
+                "cleanup"
+            },
+        ),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };
-            let route = if matches.get_flag("candidates") {
-                "candidates"
-            } else if matches.contains_id("view") {
+            let route = if matches.contains_id("view") {
                 match matches.get_one::<String>("view").map(String::as_str) {
                     Some("list") => "list",
                     Some("locate") => "locate",
@@ -611,6 +627,16 @@ fn dispatch(
         return finish(daemon_cli::run(daemon), appearance);
     }
     if let Some(("cleanup", cleanup)) = matches.subcommand() {
+        if cleanup.get_flag("candidates") {
+            let root = cleanup
+                .get_one::<PathBuf>("candidate-root")
+                .or_else(|| cleanup.get_one::<PathBuf>("root"))
+                .map_or_else(|| Path::new("."), PathBuf::as_path);
+            let result =
+                candidate_cli::report(cleanup, root, |snapshot| report_scan(snapshot, appearance))
+                    .and_then(|report| candidate_cli::write(cleanup, &report, &mut stdout.lock()));
+            return finish(result, appearance);
+        }
         return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
     }
     let options = matches;
@@ -618,12 +644,6 @@ fn dispatch(
         .get_one::<PathBuf>("path")
         .or_else(|| options.get_one::<PathBuf>("scan"))
         .map_or_else(|| Path::new("."), PathBuf::as_path);
-    if options.get_flag("candidates") {
-        let result =
-            candidate_cli::report(options, root, |snapshot| report_scan(snapshot, appearance))
-                .and_then(|report| candidate_cli::write(options, &report, &mut stdout.lock()));
-        return finish(result, appearance);
-    }
     let metric = match options.get_one::<String>("metric").map(String::as_str) {
         Some("apparent") => ByteMetric::Apparent,
         _ => ByteMetric::Allocated,
@@ -666,14 +686,16 @@ fn dispatch(
                 .get_flag("refresh-index")
                 .then(|| api_cli::client(&config, options))
                 .transpose()?;
-            tui::run_map_configured_at(
-                snapshots,
+            tui::run_local_appearance(
+                &snapshots,
                 map_options,
+                TerminalMapSource::new(output_palette),
                 config,
                 config_cli::scope(options),
-                appearance,
+                output_palette,
                 fps,
                 reconcile,
+                appearance,
             )
         })();
         return finish(result, appearance);
@@ -710,32 +732,38 @@ fn dispatch(
     if options.get_flag("tui") && options.get_flag("indexed") {
         let result = (|| {
             let config = config_cli::startup(options)?;
-            let scope = config_cli::scope(options);
             let client = api_cli::client(&config, options)?;
-            let absolute = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = std::fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             let local_files = options
                 .get_flag("local-file-actions")
-                .then(|| local_input::resolve_directory(&absolute))
+                .then(|| local_input::resolve_directory(&root))
                 .transpose()?;
-            let result = tui::run_indexed_with_local_files_appearance(
+            let cleanup_root = options
+                .get_flag("trust-local-cleanup-index")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            let cleanup_roots = options
+                .get_many::<PathBuf>("trust-local-cleanup-root")
+                .into_iter()
+                .flatten()
+                .map(|path| std::path::absolute(local_input::expand_home(path)?))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            tui::run_indexed_appearance_with_cleanup_roots(
                 client,
-                absolute,
+                root,
                 canonical,
                 local_files,
+                cleanup_root,
+                cleanup_roots,
                 map_options,
-                config.clone(),
-                scope.clone(),
-                appearance,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
                 fps,
-            );
-            if matches!(&result, Err(error) if error.is::<tui::IndexedMapLimit>())
-                && !options.get_flag("local-file-actions")
-            {
-                api_cli::open_directory_view(config, options, root, map_options, scope, appearance)
-            } else {
-                result
-            }
+                appearance,
+            )
         })();
         return finish(result, appearance);
     }
@@ -793,14 +821,16 @@ fn dispatch(
                     .get_flag("refresh-index")
                     .then(|| api_cli::client(&config, options))
                     .transpose()?;
-                tui::run_map_configured_at(
-                    vec![snapshot],
+                tui::run_local_appearance(
+                    std::slice::from_ref(&snapshot),
                     map_options,
+                    TerminalMapSource::new(output_palette),
                     config,
                     config_cli::scope(options),
-                    appearance,
+                    output_palette,
                     fps,
                     reconcile,
+                    appearance,
                 )
             }
         };

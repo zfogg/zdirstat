@@ -68,6 +68,9 @@ impl<R: FrameSource> MapApp<'_, R> {
         } else {
             self.tree_context().unwrap_or_else(|| {
                 if self.panels.focus() == Pane::Types {
+                    if self.remote_types && !self.remote_types_ready {
+                        return Context::Types;
+                    }
                     self.types
                         .as_ref()
                         .map_or(Context::Types, |panel| panel.context())
@@ -112,6 +115,9 @@ impl<R: FrameSource> MapApp<'_, R> {
             },
             Event::Resize(_, _) => Ok(Outcome::Redraw),
             Event::Paste(text) if self.panels.focus() == Pane::Types => {
+                if self.remote_types && !self.remote_types_ready {
+                    return Ok(Outcome::Wait);
+                }
                 if self.types.as_mut().is_some_and(|types| types.paste(&text)) {
                     Ok(Outcome::Redraw)
                 } else {
@@ -211,7 +217,9 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.input.clear();
             }
             _ if self.list.is_some() => return Ok(self.list_action(action, area)),
-            Action::ToggleTree if self.indexed_page => return Ok(Outcome::Wait),
+            Action::ToggleTree if self.indexed_page && self.remote_tree.is_none() => {
+                return Ok(Outcome::Wait);
+            }
             Action::ToggleTree => {
                 self.panels.toggle(Pane::Tree);
                 if self.panels.visible(Pane::Tree) {
@@ -256,6 +264,9 @@ impl<R: FrameSource> MapApp<'_, R> {
                 self.reset_input();
             }
             _ if self.panels.focus() == Pane::Types => {
+                if self.remote_types && !self.remote_types_ready {
+                    return Ok(Outcome::Wait);
+                }
                 let pane = self.type_pane(area);
                 let vim = self.input.vim();
                 let intent = self.types.as_mut().map_or(TypeIntent::Unhandled, |types| {
@@ -274,6 +285,10 @@ impl<R: FrameSource> MapApp<'_, R> {
                         Outcome::Redraw
                     }
                     TypeIntent::ReviewCleanup => Outcome::Review,
+                    TypeIntent::RankedWindow(navigation) => {
+                        self.ranked_navigation = Some(navigation);
+                        Outcome::Redraw
+                    }
                     _ => Outcome::Redraw,
                 });
             }
@@ -282,7 +297,7 @@ impl<R: FrameSource> MapApp<'_, R> {
             Action::PermanentlyDeleteSelection => {
                 return Ok(self.review_marks(CleanupMode::Permanent));
             }
-            Action::Parent | Action::Escape => {
+            Action::Parent | Action::Escape | Action::HistoryBack => {
                 if !self.state.history_back() && !self.state.back(&self.snapshot) {
                     return Ok(if action == Action::Escape {
                         Outcome::Quit

@@ -4,8 +4,6 @@ Details appear beside the map in a wide pane and below it in a split pane. A sma
 
 Details show a compact byte and coverage summary, followed by individual fields. Sizes use IEC units. Timestamps show local calendar time to the second and a relative age. **d** exposes fields that do not fit in the smaller pane.
 
-To inspect several local roots in one terminal, run `zdirstat --tui --root PATH --root OTHER_PATH`. **[** and **]** switch roots and restore each root’s selection and viewport. The active path is relative to its owning root, shown as **.** when the root itself is selected. The owner is displayed separately when several roots are open.
-
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |
@@ -16,7 +14,6 @@ To inspect several local roots in one terminal, run `zdirstat --tui --root PATH 
 | Inspect a file in a list  | **Enter** on the focused row                        | Click the row                           |
 | Previous map page         | **Backspace** or **Ctrl+[**                         | Click a breadcrumb ancestor             |
 | Toggle a path mark        | **Tab** on the focused map tile                     |                                         |
-| Next map page             | **Ctrl+]**                                          |                                         |
 | Switch tile age texture   | **a**                                               |                                         |
 | Toggle shortcuts          | **?**                                               |                                         |
 | Quit                      | **q**, **Ctrl+C**, or **Esc** at the scan root      |                                         |
@@ -35,11 +32,11 @@ Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current 
 
 ## Indexed sessions
 
-Run `zdirstat --indexed --tui [PATH]` to open a committed snapshot from the daemon and request catch-up. The status line reports the displayed revision, first scan, refreshing, partial scan, or stale and disconnected data. While disconnected the map retains the last displayed snapshot and reconnects from the last successfully applied revision. A stream gap triggers a fresh snapshot. Each batch applies in order, including updates received with help, Config, or cleanup review open. The FPS ceiling affects drawing independently of daemon commits and WebSocket publication. When the root exceeds the full snapshot limit, the TUI opens the bounded directory map. Use Page Up and Page Down to browse its pages. If you enabled local file actions, open a smaller configured root to retain verified editing.
+Run `zdirstat --indexed --tui [PATH]` to open a committed snapshot from the daemon and request catch-up. The status line reports the displayed revision, first scan, refreshing, partial scan, or stale and disconnected data. While disconnected the map retains the last displayed snapshot and reconnects from the last successfully applied revision. A stream gap triggers a fresh snapshot. Each batch applies in order, including updates received with help, Config, or cleanup review open. The FPS ceiling affects drawing independently of daemon commits and WebSocket publication.
 
 Press **/** to open search for the indexed root. Press **Enter** on a result to return to the map at that path. Scope, filters, pagination, and map viewport remain available when you return. Press **F5** for cleanup candidates, **F6** within candidates to switch filesystem and Docker inventory, **F7** for volumes, and **F4** for Config.
 
-**Tab** flags the focused path in the map or tree. Use **Space** in search and cleanup candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem reviews are previews. Open a local scan of the same directory to execute local filesystem cleanup. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed.
+**Tab** flags the focused path in the map or tree. Use **Space** in search and cleanup candidates. **Delete** opens a frozen review of the flagged paths and marked file-type cohorts. Indexed filesystem cleanup requires the explicit local-index assertion and identity checks described below; otherwise the review remains read-only. With `zdirstat --tui --refresh-index [PATH]`, confirmed local cleanup refreshes the map and requests a full reconciliation of that root through the configured API. The result indicates whether reconciliation completed, is still running, or failed.
 
 The map's Selection section counts explicit path marks across directories and shows their combined bytes in the map's current metric. Marked directories contribute their subtree totals. Nested marks add no extra bytes, and hard links use the same attributed bytes as the treemap. A partial total has a `+` suffix in the narrow layout. Marks with no usable size evidence report unavailable.
 
@@ -71,7 +68,13 @@ Press **F3** to show file types. The tree and types share the upper row when bot
 
 Indexed maps allow native edit and desktop opening only with
 `--local-file-actions`, a loopback endpoint and native identity verification
-within the explicitly opened local root. Indexed cleanup remains preview-only.
+within the explicitly opened local root. `--trust-local-cleanup-index` separately
+asserts that the selected indexed root was scanned on this machine; use it only
+when that provenance is known. With this assertion, reviewed indexed cleanup
+also requires a loopback endpoint and matching native root identity. To authorize
+additional indexed source roots, pass `--trust-local-cleanup-root PATH` for each
+root only when it was scanned on this machine. Without an explicit assertion
+for every selected source, combined indexed filesystem cleanup remains preview-only.
 
 Run the opt-in Linux terminal smoke test with Neovim, Vim and tmux installed.
 

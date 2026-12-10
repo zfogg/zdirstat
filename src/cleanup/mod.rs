@@ -1,6 +1,10 @@
 //! Shared selection, review and execution for native files and Docker.
 
 mod filesystem;
+mod indexed_docker;
+mod indexed_evidence;
+mod indexed_scopes;
+mod indexed_union;
 mod instrumentation;
 
 use std::{
@@ -14,6 +18,22 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
+pub use indexed_docker::{
+    ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
+    MixedDockerState, MixedIndexedResults, MixedIndexedReview,
+};
+pub(crate) use indexed_evidence::MAX_REASON_BYTES;
+pub use indexed_evidence::{
+    ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
+    IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
+    IndexedReview, NativeCleanupRoot,
+};
+pub(crate) use indexed_scopes::normalize_indexed_scopes_for_summary;
+pub use indexed_scopes::{IndexedScopeMarks, normalize_indexed_scopes};
+pub use indexed_union::{
+    ConfirmedIndexedUnion, IndexedReviewUnion, IndexedUnionResults, IndexedUnionScopeResult,
+    IndexedUnionUntouched,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CleanupMode {
@@ -126,6 +146,7 @@ impl CleanupSelection {
             mode,
             rows,
             filesystem_estimate,
+            read_only: false,
         }
     }
 }
@@ -168,6 +189,7 @@ pub struct CleanupPlan {
     mode: CleanupMode,
     rows: Vec<CleanupRow>,
     filesystem_estimate: Bytes,
+    read_only: bool,
 }
 
 impl CleanupPlan {
@@ -179,12 +201,19 @@ impl CleanupPlan {
         &self.rows
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Change the operation and required confirmation. The reviewed paths,
     /// exact directory members, and identities stay frozen.
     pub fn with_mode(mut self, mode: CleanupMode) -> Self {
         self.mode = mode;
         for row in &mut self.rows {
             row.apply_mode(mode);
+            if self.read_only && row.blocked.is_none() {
+                row.blocked = Some("read-only preview; execution unavailable");
+            }
         }
         self
     }
@@ -195,9 +224,22 @@ impl CleanupPlan {
         self.filesystem_estimate
     }
 
+    /// Keep every selected row visible while permanently disabling execution
+    /// for this plan, including after switching cleanup modes.
+    pub fn into_read_only_preview(mut self) -> Self {
+        self.read_only = true;
+        for row in &mut self.rows {
+            if row.blocked.is_none() {
+                row.blocked = Some("read-only preview; execution unavailable");
+            }
+        }
+        self
+    }
+
     pub fn confirm(self, input: &str) -> Result<ConfirmedCleanup, Self> {
-        let accepted =
-            input == self.mode.confirmation() && self.rows.iter().any(|row| row.blocked.is_none());
+        let accepted = !self.read_only
+            && input == self.mode.confirmation()
+            && self.rows.iter().any(|row| row.blocked.is_none());
         instrumentation::confirmation(self.mode, accepted, input.is_empty());
         if accepted {
             Ok(ConfirmedCleanup(self))
@@ -210,7 +252,7 @@ impl CleanupPlan {
 #[derive(Debug)]
 pub struct ConfirmedCleanup(CleanupPlan);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CleanupOutcome {
     Trashed,
     Removed,

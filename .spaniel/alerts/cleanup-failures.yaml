@@ -11,17 +11,15 @@ query: |
       ),
       0
     ) + count(*) FILTER (
-      WHERE json_extract_string(attributes, '$."cleanup.outcome"') = 'failed' AND name IN ('zdirstat-cli.cleanup.refresh', 'zdirstat-tui.cleanup.refresh')
+      WHERE json_extract_string(attributes, '$."cleanup.outcome"') = 'failed' AND name IN ('zdirstat.cleanup.refresh')
+    ) + count(*) FILTER (
+      WHERE json_extract_string(attributes, '$."cleanup.execution_error"') = 'true' AND name = 'zdirstat.cleanup.execute'
     ) AS value
   FROM spans
   WHERE
     service_name IN ('zdirstat-cli', 'zdirstat-tui')
     AND name IN (
-      'zdirstat-cli.cleanup.execute',
-      'zdirstat-tui.cleanup.execute',
-      'zdirstat-cli.cleanup.refresh',
-      'zdirstat-tui.cleanup.refresh'
-    )
+    'zdirstat.cleanup.execute', 'zdirstat.cleanup.refresh')
     AND status_code = 2
     AND start_ns >= epoch_ns(current_timestamp) - 300000000000
 condition:
