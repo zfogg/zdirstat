@@ -1797,7 +1797,7 @@ pub(super) async fn follow(
         let mut replay_interests = false;
         loop {
             #[cfg(test)]
-            proof_gate.set_test_phase(6);
+            proof_gate.set_test_phase(if loading.is_some() { 8 } else { 6 });
             let event = tokio::select! {
                 changed = interests.changed() => {
                     if changed.is_err() { return; }
