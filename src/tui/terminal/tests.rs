@@ -3767,8 +3767,12 @@ mod paged_host_races {
         let root = fs::canonicalize(root).unwrap();
         let a = root.join("a");
         let b = root.join("b");
+        let c = root.join("c");
+        let d = root.join("d");
         fs::write(&a, b"a").unwrap();
         fs::write(&b, b"b").unwrap();
+        fs::write(&c, b"c").unwrap();
+        fs::write(&d, b"d").unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         db.commit(&[scan]).unwrap();
@@ -3828,6 +3832,18 @@ mod paged_host_races {
             .find(|entry| entry.path == b)
             .unwrap()
             .id;
+        let c_id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == c)
+            .unwrap()
+            .id;
+        let d_id = first
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == d)
+            .unwrap()
+            .id;
         let mut map = app(Arc::new(first.snapshot.clone()));
         map.revision = Some(first.page.watermark);
         map.state.open_group(
@@ -3835,11 +3851,30 @@ mod paged_host_races {
                 parent: first.snapshot.root().id,
                 anchor: a_id,
             }),
-            vec![a_id, b_id],
+            vec![a_id, b_id, c_id, d_id],
         );
-        map.state.select(crate::map::TileId::Entry(b_id));
+        map.state.select(crate::map::TileId::Entry(c_id));
         map.state.viewport_mut().zoom(true, (0.5, 0.5));
         let viewport = map.state.viewport();
+        assert!(feed.update_interest(
+            root.clone(),
+            first.page.watermark,
+            first.request.clone(),
+            first.snapshot.entries().cloned().collect(),
+            0,
+            true
+        ));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = receiver.borrow_and_update().clone();
+                if feed.interest_ready(&view) {
+                    break;
+                }
+                receiver.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
         let mut workspace = Workspace {
             displayed_page: Some(first.clone()),
             paged: Some(feed),
@@ -3849,14 +3884,19 @@ mod paged_host_races {
         let mut map = Some(map);
         let mut live = LiveView::default();
         let mut dirty = false;
-        fs::remove_file(&b).unwrap();
+        fs::remove_file(&c).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let commit = db.commit(&[scan]).unwrap().unwrap();
         let revision = commit.revision;
         api.publish(&[commit]).unwrap();
+        let mut saw_invalidation = false;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let next = receiver.borrow_and_update().clone();
+                saw_invalidation |= next
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == c_id && change.disappeared);
                 accept_paged_view(&mut workspace, &mut map, &mut live, next, "map", &mut dirty)
                     .unwrap();
                 if workspace
@@ -3873,9 +3913,10 @@ mod paged_host_races {
         .unwrap();
         let map = map.as_ref().unwrap();
         assert!(map.state.group().is_none());
-        assert_eq!(map.state.selection(), Some(crate::map::TileId::Entry(a_id)));
+        assert!(saw_invalidation);
+        assert_eq!(map.state.selection(), Some(crate::map::TileId::Entry(b_id)));
         assert_eq!(map.state.viewport(), viewport);
-        assert!(map.snapshot.entry(b_id).is_none());
+        assert!(map.snapshot.entry(c_id).is_none());
         server.abort();
     }
 

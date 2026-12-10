@@ -189,6 +189,11 @@ struct Workspace {
     summary_failed: Option<(SelectionKey, u64)>,
     summary_retry_at: Option<Instant>,
     invalidated_page_ids: HashSet<crate::snapshot::EntryId>,
+    invalidated_group_selection: Option<(
+        crate::map::TileId,
+        Vec<crate::snapshot::EntryId>,
+        crate::snapshot::EntryId,
+    )>,
     gap_barrier: Option<(Revision, u64)>,
     #[cfg(test)]
     observed_path: Option<PathBuf>,
@@ -2282,6 +2287,7 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.summary_failed = None;
         workspace.summary_retry_at = None;
         workspace.invalidated_page_ids.clear();
+        workspace.invalidated_group_selection = None;
         workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
         workspace.flags_changed = true;
         if let Some(map) = app.as_mut() {
@@ -2564,6 +2570,11 @@ fn accept_paged_view<R: FrameSource>(
         && let Some(crate::map::TileId::Entry(selected)) = map.state.selection()
         && workspace.invalidated_page_ids.contains(&selected)
     {
+        if let Some((group, members)) = map.state.group()
+            && members.contains(&selected)
+        {
+            workspace.invalidated_group_selection = Some((group, members.to_vec(), selected));
+        }
         map.state.clear_selection();
         *dirty = true;
     }
@@ -2604,6 +2615,11 @@ fn accept_paged_view<R: FrameSource>(
                     && (change.disappeared || change.replaced || change.moved || change.unresolved)
             })
         {
+            if let Some((group, members)) = map.state.group()
+                && members.contains(&selected)
+            {
+                workspace.invalidated_group_selection = Some((group, members.to_vec(), selected));
+            }
             map.state.clear_selection();
             *dirty = true;
         }
@@ -2647,7 +2663,20 @@ fn accept_paged_view<R: FrameSource>(
             let pending = workspace.refresh_page.take();
             let plan = pending.as_ref().map(|pending| &pending.plan);
             let owned_plan = if plan.is_none() {
-                PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark)
+                PagedRefresh::capture(&map.state, &map.snapshot, frame.page.watermark).map(
+                    |mut plan| {
+                        if map.state.selection().is_none()
+                            && let Some((group, members, selected)) =
+                                &workspace.invalidated_group_selection
+                            && map.state.group().is_some_and(|(id, current)| {
+                                id == *group && current == members.as_slice()
+                            })
+                        {
+                            plan.set_group_fallback_pivot(*selected);
+                        }
+                        plan
+                    },
+                )
             } else {
                 None
             };
@@ -2841,6 +2870,7 @@ fn accept_paged_view<R: FrameSource>(
                 live_state.revision = Some(frame.page.watermark);
                 workspace.displayed_page = Some(Arc::clone(frame));
                 workspace.invalidated_page_ids.clear();
+                workspace.invalidated_group_selection = None;
                 if workspace.gap_barrier.is_some()
                     && let (Some(search), Some(client)) = (&mut workspace.search, &workspace.client)
                 {
@@ -5632,6 +5662,14 @@ where
                 Outcome::Redraw
             })
         })?;
+        if let (Some(workspace), Some(before), Some(map)) =
+            (&mut workspace, previous_state.as_ref(), app.as_ref())
+            && (before.selection() != map.state.selection()
+                || before.root() != map.state.root()
+                || before.group() != map.state.group())
+        {
+            workspace.invalidated_group_selection = None;
+        }
         if let (Some(workspace), Some(map), Some((generation, scope, before))) =
             (&mut workspace, &mut app, previous_type_marks)
             && let Some(panel) = map.types.as_ref()
