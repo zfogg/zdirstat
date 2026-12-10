@@ -67,6 +67,7 @@ pub enum Action {
     PreviousMatch,
     ClearQuery,
     ToggleMark,
+    ClearUnresolvedTypeMarks,
     ReviewCleanup,
     EditSelectedFile,
     OpenNative,
@@ -282,6 +283,7 @@ const TREE: &[Binding] = &[
 const TYPE_ACTIONS: &[Binding] = &[
     ACTIVATE,
     binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+    binding!(ClearUnresolvedTypeMarks, "Clear unresolved type marks", "U" => [key(Char('U'))]),
 ];
 const CLEANUP_PREVIEW: &[Binding] = &[
     binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
@@ -706,6 +708,7 @@ impl Input {
                         | PermanentlyDeleteSelection
                         | ToggleConfirmation
                         | ToggleMark
+                        | ClearUnresolvedTypeMarks
                         | ToggleTree
                         | ToggleTypes
                 ) || context == Context::CleanupConfirm && row.action == Activate)
@@ -757,6 +760,34 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod file_action_tests {
     use super::*;
+
+    #[test]
+    fn clear_unresolved_type_marks_is_scoped_and_ignores_repeat() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            let upper = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT);
+            assert_eq!(
+                input.resolve(upper, Context::Types),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert!(input.shortcuts(Context::Types).any(|row| {
+                row.action == ClearUnresolvedTypeMarks
+                    && row.key == "U"
+                    && row.label == "Clear unresolved type marks"
+            }));
+            let mut repeat = upper;
+            repeat.kind = KeyEventKind::Repeat;
+            assert_eq!(input.resolve(repeat, Context::Types), None);
+            assert_ne!(
+                input.resolve(upper, Context::Tree),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert_ne!(
+                input.resolve(upper, Context::Map),
+                Some(ClearUnresolvedTypeMarks)
+            );
+        }
+    }
 
     #[test]
     fn indexed_page_keys_are_registered_only_when_available() {
