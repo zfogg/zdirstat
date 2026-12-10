@@ -369,6 +369,7 @@ pub fn read_records_cancellable(
                         ));
                     }
                 }
+                reserve_record_batch(&mut entries, batch.entries.len())?;
                 entries.extend(batch.entries);
                 Ok(())
             })
@@ -432,4 +433,25 @@ pub fn read_records_cancellable(
         unaccounted_count,
         unknown_bitmap_slots,
     })
+}
+
+// Vec's default doubling can reserve nearly as much unused space as the
+// records themselves. Grow more gradually and report allocation failure so
+// the caller can safely fall back before publishing observations. This does
+// not bound the memory used by path reconstruction or snapshot accounting.
+fn reserve_record_batch(entries: &mut Vec<RawMftEntry>, additional: usize) -> io::Result<()> {
+    let needed = entries
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| io::Error::other("NTFS record capacity overflow"))?;
+    if needed > entries.capacity() {
+        let grown = entries
+            .capacity()
+            .saturating_add(entries.capacity() / 4)
+            .max(needed);
+        entries
+            .try_reserve_exact(grown - entries.len())
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
