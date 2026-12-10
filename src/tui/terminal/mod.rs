@@ -187,6 +187,8 @@ struct LoopObservation {
     search_open: bool,
     review_targets: Option<u64>,
     types_ready: bool,
+    type_pending: bool,
+    input_context: Option<String>,
     types_marked: usize,
     type_mark_revisions: Vec<Option<Revision>>,
     review_reasons: Vec<String>,
@@ -3594,6 +3596,8 @@ where
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_target_count()),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
+                type_pending: workspace.type_pending.is_some(),
+                input_context: app.as_ref().map(|map| format!("{:?}", map.context())),
                 types_marked: app
                     .as_ref()
                     .and_then(|map| map.types.as_ref())

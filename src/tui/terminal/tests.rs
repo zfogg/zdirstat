@@ -2324,7 +2324,7 @@ mod paged_host_races {
         };
         let roots = vec![a.clone(), b.clone()];
         let mut selection = CleanupSelection::default();
-        if injection < 3 || injection == 6 {
+        if injection < 3 {
             selection.flag_docker(crate::docker::DockerObject::dangling_test_image(
                 "sha256:multi-root-fixture",
             ));
@@ -2414,6 +2414,9 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
+        if injection == 6 {
+            wait(&|state| state.types_ready);
+        }
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
@@ -2488,12 +2491,25 @@ mod paged_host_races {
         }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| !state.review_open);
+        if injection == 6 {
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+        }
         events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.types_ready);
+        wait(&|state| {
+            state.types_ready && (injection != 6 || state.input_context.as_deref() == Some("Types"))
+        });
         events
             .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.types_marked == 1 && state.type_mark_revisions == vec![state.revision]);
+        wait(&|state| {
+            state.types_marked == 1
+                && if injection == 6 {
+                    state.type_mark_revisions.len() == 2
+                        && state.type_mark_revisions.contains(&state.revision)
+                } else {
+                    state.type_mark_revisions == vec![state.revision]
+                }
+        });
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
@@ -2650,12 +2666,45 @@ mod paged_host_races {
         if injection == 6 {
             wait(&|state| {
                 state.review_targets == Some(2)
-                    && state.review_docker == Some(1)
+                    && state.review_docker == Some(0)
                     && state.review_state.is_some_and(|view| view.0 && !view.2)
                     && state.review_reasons.iter().any(|reason| {
                         reason.contains("Marked file type") && reason.contains("Selected path")
                     })
             });
+            events
+                .send(key(KeyCode::Char('p'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state
+                    .review_state
+                    .is_some_and(|view| view.0 && view.1 == CleanupMode::Permanent && !view.2)
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|view| view.3));
+            events
+                .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_state.is_some_and(|view| view.4));
+            events
+                .send(Event::Paste("DELETE PERMANENTLY".into()))
+                .unwrap();
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_results_ready);
+            assert!(!marked.exists() && !b.join("other").exists());
+            let read = db.read().unwrap();
+            assert!(read.by_path(&a, &marked).unwrap().is_none());
+            assert!(read.by_path(&b, &b.join("other")).unwrap().is_none());
+            drop(read);
+            assert!(refresh.refreshed.lock().unwrap().contains(&a));
+            assert!(refresh.refreshed.lock().unwrap().contains(&b));
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             let closed = wait(&|state| !state.review_open || state.review_closed);
             if closed.review_open {
