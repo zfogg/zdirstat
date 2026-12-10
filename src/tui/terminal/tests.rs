@@ -213,6 +213,28 @@ mod paged_host_races {
         assert!(!marks.has_unresolved());
     }
 
+    #[test]
+    fn degraded_epoch_quarantines_type_marks_until_explicit_unmark() {
+        let root = std::path::Path::new("root");
+        let frame = frame(&snapshot(true), EntryId(1), 1);
+        let empty = std::collections::BTreeSet::new();
+        let selected = std::collections::BTreeSet::from([crate::file_type::TypeKey::NoExtension]);
+        let mut marks = super::super::type_marks::TypeMarks::default();
+        marks
+            .update_verified(root, root, &empty, &selected, Some(&frame), EntryId(1))
+            .unwrap();
+        let before = marks.generation();
+        marks.quarantine_all().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks.revisions(), vec![None]);
+        assert!(marks.has_unresolved());
+        assert!(marks.generation() > before);
+        marks
+            .update_verified(root, root, &selected, &empty, None, EntryId(1))
+            .unwrap();
+        assert!(marks.is_empty());
+    }
+
     fn view(frame: Arc<paged_live::PagedSnapshot>) -> PagedView {
         PagedView {
             frame: Some(frame),
@@ -698,6 +720,189 @@ mod paged_host_races {
         if replace_target {
             assert_eq!(fs::read(&marked).unwrap(), b"new target");
         }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_stays_read_only_and_tracks_new_commits() {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::{Change, Index, Update};
+        use crate::scan::Observation;
+        use crate::snapshot::{ByteSizes, Bytes, Coverage};
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let marked = root.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("objectless observation: {error}; last={last:?}")
+                    });
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1);
+        let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
+            path,
+            kind,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(bytes),
+                allocated: Bytes::Known(bytes),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        let commit = db
+            .commit(&[Update::changes(
+                root.clone(),
+                Revision(1),
+                vec![Change::Put {
+                    observation: observation(root.clone(), EntryKind::Directory, 0),
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        api.publish(&[commit]).unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.revision == Some(Revision(2))
+                && state.marks == 1
+                && state.quarantined == 1
+        });
+        let inputs = std::cell::Cell::new(0);
+        wait(&|state| {
+            inputs.set(state.processed_inputs);
+            state.degraded
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs > inputs.get()
+                && state.degraded
+                && !state.review_open
+                && !state.capture_open
+                && state.quarantined == 1
+        });
+        for revision in 2..4 {
+            let path = root.join(format!("new-{revision}"));
+            fs::write(&path, b"new").unwrap();
+            let commit = db
+                .commit(&[Update::changes(
+                    root.clone(),
+                    Revision(revision),
+                    vec![Change::Put {
+                        observation: observation(path, EntryKind::File, 3),
+                        coverage: Coverage::Complete,
+                    }],
+                )])
+                .unwrap()
+                .unwrap();
+            api.publish(&[commit]).unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(revision + 1))
+                    && state.marks == 1
+                    && state.quarantined == 1
+            });
+        }
+        assert_eq!(fs::read(&marked).unwrap(), b"old");
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();

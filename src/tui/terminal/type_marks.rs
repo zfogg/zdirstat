@@ -322,6 +322,21 @@ impl TypeMarks {
         }))
     }
 
+    /// Preserve visible marks but discard every proof when continuity is lost.
+    pub(super) fn quarantine_all(&mut self) -> io::Result<()> {
+        if self.marks.values().any(Option::is_some) {
+            let generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("file-type mark generation exhausted"))?;
+            for mark in self.marks.values_mut() {
+                *mark = None;
+            }
+            self.generation = generation;
+        }
+        Ok(())
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }

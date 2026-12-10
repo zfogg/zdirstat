@@ -155,6 +155,7 @@ struct Workspace {
     #[cfg(test)]
     multi_ui_pause: Option<TestUiPause>,
     interest_blocked: bool,
+    degraded_source: Option<PathBuf>,
     flags_changed: bool,
     file_message: Option<String>,
     edit_refresh: Option<Job<EditRefresh>>,
@@ -261,6 +262,14 @@ struct LoopObservation {
     review_open: bool,
     review_attempts: usize,
     page_loading: bool,
+    degraded: bool,
+    paged_phase: Option<&'static str>,
+    paged_connected: bool,
+    paged_refreshing: bool,
+    paged_problem: Option<String>,
+    paged_gap: String,
+    paged_pending: String,
+    paged_frame: String,
     viewport_scale_bits: Option<u64>,
     search_open: bool,
     review_targets: Option<u64>,
@@ -2332,6 +2341,44 @@ fn begin_untrusted_reset<R: FrameSource>(
     }
 }
 
+/// Fence an unprovable ancestry before processing any further input.
+fn update_degraded_epoch<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live: &mut LiveView,
+    dirty: &mut bool,
+) -> Result<bool, FrameError> {
+    let Some(map) = app.as_ref() else {
+        return Ok(false);
+    };
+    let Some(revision) = map.revision else {
+        return Ok(false);
+    };
+    if workspace.paged.is_none() || workspace.gap_barrier.is_some() {
+        return Ok(false);
+    }
+    let source = map.snapshot.root().path.clone();
+    let verified = paged_recovery::ancestry(&map.snapshot, map.state.root()).is_some();
+    if !verified && workspace.degraded_source.as_ref() != Some(&source) {
+        workspace.type_marks.quarantine_all()?;
+        workspace.saved_sources = Default::default();
+        // A later same-looking path cannot restore launch-time native authority
+        // after an interval in which its ancestry was not provable.
+        workspace.trusted_cleanup_roots.clear();
+        workspace.local_file_root = None;
+        workspace.local = false;
+        workspace.degraded_source = Some(source);
+        begin_untrusted_reset(workspace, app, live, (revision, u64::MAX - 1), dirty);
+        return Ok(true);
+    }
+    if verified && workspace.degraded_source.as_ref() == Some(&source) {
+        workspace.degraded_source = None;
+        workspace.file_message =
+            Some("Directory identity restored; old marks remain unresolved".into());
+    }
+    Ok(false)
+}
+
 /// Capture only identities that were actually visible when marked, or whose
 /// post-images were delivered by ordered replay. Never recover an old mark by
 /// querying the latest index at its path.
@@ -2346,6 +2393,25 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     }
     let root = map.snapshot.root();
     let marks = workspace.selection.filesystem();
+    if workspace.degraded_source.as_ref() == Some(&root.path) {
+        // No previous path identity can authorize an action in this epoch.
+        // Empty interests let the worker advance the read-only stream while
+        // the terminal keeps all old marks quarantined.
+        workspace.interest_blocked = true;
+        workspace.file_message = Some("Directory identity unavailable; read-only root view".into());
+        let _ = feed.update_interest(
+            root.path.clone(),
+            revision,
+            frame.request.clone(),
+            Vec::new(),
+            marks
+                .len()
+                .saturating_add(workspace.type_marks.len())
+                .saturating_add(1),
+            true,
+        );
+        return;
+    }
     if marks.is_empty() {
         workspace.mark_evidence.clear();
         workspace.quarantined_marks.clear();
@@ -2541,6 +2607,21 @@ fn accept_paged_view<R: FrameSource>(
     pane: &'static str,
     dirty: &mut bool,
 ) -> Result<bool, FrameError> {
+    if workspace.degraded_source.is_some()
+        && workspace.gap_barrier.is_none()
+        && let (Some(before), Some(after)) =
+            (app.as_ref().and_then(|map| map.revision), next.observed)
+        && after > before
+    {
+        workspace.type_marks.quarantine_all()?;
+        let token = (after, next.transition_epoch);
+        begin_untrusted_reset(workspace, app, live_state, token, dirty);
+        if let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision) {
+            feed.acknowledge_identities(revision, next.transition_epoch);
+        }
+        workspace.paged_view = next;
+        return Ok(true);
+    }
     if next.identity_changes.iter().any(|change| change.unresolved)
         && let Some(revision) = next.transition_revision
     {
@@ -3996,6 +4077,11 @@ where
             poll_source_jump(workspace, &mut app, &mut live_state, interval, &mut dirty)?;
             poll_source_roots(workspace, &mut app, &mut dirty)?;
         }
+        if let Some(workspace) = &mut workspace
+            && update_degraded_epoch(workspace, &mut app, &mut live_state, &mut dirty)?
+        {
+            continue;
+        }
         // Input in the preceding turn may have changed a cursor or mark.
         // Fence that displayed identity before considering a newer frame.
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
@@ -4015,6 +4101,11 @@ where
             if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)? {
                 continue;
             }
+        }
+        if let Some(workspace) = &mut workspace
+            && update_degraded_epoch(workspace, &mut app, &mut live_state, &mut dirty)?
+        {
+            continue;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
             sync_paged_interests(workspace, map);
@@ -4065,6 +4156,14 @@ where
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
+                degraded: workspace.degraded_source.is_some(),
+                paged_phase: workspace.paged.as_ref().map(|feed| feed.proof_gate.test_phase()),
+                paged_connected: workspace.paged_view.connected,
+                paged_refreshing: workspace.paged_view.refreshing,
+                paged_problem: workspace.paged_view.problem.clone(),
+                paged_gap: format!("{:?}", workspace.gap_barrier),
+                paged_pending: format!("{:?}", workspace.pending_page),
+                paged_frame: format!("{:?}", workspace.paged_view.frame.as_ref().map(|frame| (&frame.request, frame.page.watermark))),
                 viewport_scale_bits: app.as_ref().map(|map| map.state.viewport().scale().to_bits()),
                 search_open: workspace.search_open,
                 review_targets: workspace
@@ -5552,6 +5651,25 @@ where
             reader.as_mut().expect("reader active").request()?;
         }
         let kind = metrics::event_kind(&event);
+        if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.degraded_source.is_some())
+        {
+            use crossterm::event::KeyCode;
+            let draft = config_open
+                || workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.search_open)
+                || app.as_ref().is_some_and(|map| map.tree.editor.is_some());
+            let safe = matches!(
+                event,
+                Event::Resize(..) | Event::FocusGained | Event::FocusLost
+            ) || matches!(event, Event::Key(key) if key.modifiers.is_empty() && (key.code == KeyCode::Esc
+                    || (!draft && matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down))));
+            if !safe {
+                continue;
+            }
+        }
         if let Event::Resize(width, height) = event {
             metrics::viewport(width, height);
             area = Rect::new(0, 0, width, height);
