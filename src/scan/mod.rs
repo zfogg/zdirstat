@@ -1,13 +1,29 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "the bounded worker pipeline is used on non-Windows hosts"
+    )
+)]
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
+pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
+mod ntfs_bulk;
+#[cfg(windows)]
+mod ntfs_extents;
 pub mod ntfs_index;
 mod ntfs_pipeline;
+#[allow(
+    unused_imports,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
 pub mod ntfs_volume;
 mod parallel;

@@ -21,6 +21,7 @@ set_action() {
 }
 
 action= scope= install_scope= binary= source_config= stage= run_as= name=zdirstat
+validate_config= check_root= check_method=
 for arg in "$@"; do
     case "$arg" in
         --help|-h) usage; exit 0 ;;
@@ -30,6 +31,9 @@ for arg in "$@"; do
         --name=*) name=${arg#*=} ;;
         --binary=*) binary=${arg#*=} ;;
         --config=*) source_config=${arg#*=} ;;
+        --validate-config) validate_config=1 ;;
+        --check-root) check_root=1 ;;
+        --check-method) check_method=1 ;;
         --stage=*) stage=${arg#*=} ;;
         --run-as=*) run_as=${arg#*=} ;;
         *) die "Unknown option: $arg. See --help." ;;
@@ -43,10 +47,12 @@ if [ "$action" = install ]; then
     scope=$install_scope
     [ -n "$scope" ] || die "Choose --install=user or --install=system."
 else
-    [ -z "$binary$source_config$stage$run_as" ] || die "Install options require --install."
+    [ -z "$binary$source_config$stage$run_as$validate_config$check_root$check_method" ] || die "Install options require --install."
     scope=${scope:-user}
 fi
 case "$scope" in system|user) ;; *) die "Invalid service scope: $scope" ;; esac
+[ -z "$check_root$check_method" ] || [ -n "$validate_config" ] || die "Config checks require --validate-config."
+[ -z "$validate_config" ] || [ -n "$source_config" ] || die "Config validation requires --config."
 uid=$(id -u)
 if [ "$scope" = user ]; then
     [ -z "$run_as" ] || die "--run-as applies to system installations."
@@ -195,8 +201,15 @@ install_files() {
         chown "$identity:$group" "$data"
         chmod 700 "$data"
     fi
-    if [ -e "$config" ] && [ -n "$source_config" ] && ! cmp -s "$source_config" "$config"; then
-        die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
+    if [ -e "$config" ] && [ -n "$source_config" ]; then
+        if [ -n "$validate_config" ]; then
+            set -- service __validate-install-config --existing "$config" --candidate "$source_config" --scope "$scope"
+            [ -z "$check_root" ] || set -- "$@" --check-root
+            [ -z "$check_method" ] || set -- "$@" --check-method
+            "$binary" "$@" || die "Existing configuration at $config cannot be used for this install."
+        elif ! cmp -s "$source_config" "$config"; then
+            die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
+        fi
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT

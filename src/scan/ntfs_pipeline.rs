@@ -21,6 +21,224 @@ pub(super) struct Job {
     pub path: PathBuf,
     pub parent_reference: u64,
     pub child: Child,
+    vanished: bool,
+}
+
+/// Verify one path against the exact MFT reference and parent/name pair.
+/// The caller must pin or validate both readers against the same mounted
+/// volume and root; the returned evidence may still be incomplete.
+#[allow(
+    dead_code,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
+    path: PathBuf,
+    parent_reference: u64,
+    child: Child,
+    volume: u64,
+    mft: &RawMft<'_>,
+    inspector: &mut MftInspector,
+    index: &mut DirectoryIndex<R>,
+) -> io::Result<(Observation, super::ntfs::MftEvidence)> {
+    #[cfg(windows)]
+    index.verify_volume_serial(volume)?;
+    let job = Job {
+        path,
+        parent_reference,
+        child,
+        vanished: false,
+    };
+    let entry = verify_reference(&job, mft, inspector, &mut |job| {
+        index.verify_extended_name(job.parent_reference, &job.child)
+    })?;
+    let evidence = inspector.inspect(&entry);
+    if evidence.changed_or_unreadable {
+        return Err(io::Error::other("NTFS record changed during verification"));
+    }
+    let observation = ntfs_provider::observation(&job.path, &entry, &evidence, volume);
+    Ok((observation, evidence))
+}
+
+pub(super) enum ScanOutput {
+    Observation(Observation),
+    Vanished(PathBuf, io::Error),
+    #[cfg(any(windows, test))]
+    Progress,
+}
+
+/// Discover a scoped tree first, then read its distinct MFT slots in order.
+/// Directory verification occurs before descent and each discovered link is
+/// checked again against the selected record before any result is published.
+#[cfg(any(windows, test))]
+pub(super) fn run_scoped_batched<R: Read + Seek>(
+    index: DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    volume: &Volume,
+    volume_id: u64,
+    publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
+) -> io::Result<()> {
+    run_scoped_batched_with(
+        index,
+        root,
+        root_reference,
+        volume,
+        volume_id,
+        publish,
+        || Ok(()),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn run_scoped_batched_with<R: Read + Seek>(
+    mut index: DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    volume: &Volume,
+    volume_id: u64,
+    mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
+    before_records: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::collections::BTreeMap;
+    let mft = volume.raw_mft().map_err(io::Error::other)?;
+    let cancelled = AtomicBool::new(false);
+    let mut jobs = Vec::new();
+    #[cfg(windows)]
+    let mut inspector = MftInspector::for_discovery(&mft, volume, volume_id)?;
+    #[cfg(not(windows))]
+    let mut inspector = MftInspector::new(&mft)?;
+    discover_with(
+        &mut index,
+        root,
+        root_reference,
+        &mft,
+        &mut inspector,
+        &cancelled,
+        &mut |job| {
+            jobs.push(job);
+            if jobs.len() % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
+            Ok(())
+        },
+        &mut |_| Ok(()),
+    )?;
+    before_records()?;
+    let mut observations: Vec<Option<ScanOutput>> =
+        std::iter::repeat_with(|| None).take(jobs.len()).collect();
+    let mut by_slot: BTreeMap<u64, (u64, Vec<usize>)> = BTreeMap::new();
+    for (position, job) in jobs.iter().enumerate() {
+        if job.vanished {
+            observations[position] = Some(ScanOutput::Vanished(
+                job.path.clone(),
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "NTFS directory vanished during discovery",
+                ),
+            ));
+            continue;
+        }
+        let reference = job.child.reference;
+        let group = by_slot
+            .entry(reference & 0x0000_ffff_ffff_ffff)
+            .or_insert_with(|| (reference, Vec::new()));
+        if group.0 != reference {
+            return Err(io::Error::other(
+                "NTFS slot changed during directory discovery",
+            ));
+        }
+        group.1.push(position);
+    }
+    let references: Vec<_> = by_slot.values().map(|group| group.0).collect();
+    let mut processed = 0usize;
+    let mut extended_index = None;
+    super::ntfs_bulk::visit_selected(volume, &mft, volume_id, &references, |reference, record| {
+        processed += 1;
+        if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let record = match record {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for &position in &by_slot[&(reference & 0x0000_ffff_ffff_ffff)].1 {
+                    let job = &jobs[position];
+                    if job.child.directory {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "NTFS directory changed during discovery",
+                        ));
+                    }
+                    observations[position] = Some(ScanOutput::Vanished(
+                        job.path.clone(),
+                        io::Error::new(error.kind(), error.to_string()),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let entry = &record.entry;
+        let evidence = super::ntfs::MftEvidence {
+            metadata: Some(record.metadata),
+            changed_or_unreadable: false,
+            physical_allocation: None,
+        };
+        for &position in &by_slot[&(reference & 0x0000_ffff_ffff_ffff)].1 {
+            let job = &jobs[position];
+            let matched = entry.links.iter().any(|link| {
+                link.namespace != FileNameNamespace::Dos
+                    && link.parent_reference.get() == job.parent_reference
+                    && link.file_name.as_utf16() == job.child.name
+            }) || (entry.namespace != FileNameNamespace::Dos
+                && entry.parent_reference.get() == job.parent_reference
+                && entry.file_name.as_utf16() == job.child.name);
+            let extended_match = if matched {
+                true
+            } else {
+                if extended_index.is_none() {
+                    let candidate = DirectoryIndex::new(super::ntfs_volume::open(volume)?)?;
+                    #[cfg(windows)]
+                    candidate.verify_volume_serial(volume_id)?;
+                    extended_index = Some(candidate);
+                }
+                extended_index
+                    .as_mut()
+                    .unwrap()
+                    .verify_extended_name(job.parent_reference, &job.child)?
+            };
+            if entry.is_directory != job.child.directory || !extended_match {
+                let error = io::Error::other("NTFS index and MFT names changed or disagree");
+                if job.child.directory || entry.is_directory {
+                    return Err(error);
+                }
+                observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
+                continue;
+            }
+            observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
+                &job.path, entry, &evidence, volume_id,
+            )));
+        }
+        Ok(())
+    })?;
+    for observation in &observations {
+        let observation = observation
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing NTFS observation"))?;
+        if matches!(observation, ScanOutput::Observation(entry) if entry.kind == crate::snapshot::EntryKind::File)
+            && publish(Event::Discovered).is_break()
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+    }
+    if publish(Event::DiscoveryFinished).is_break() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+    }
+    for observation in observations.into_iter().flatten() {
+        if publish(Event::Processed(observation)).is_break() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+    }
+    Ok(())
 }
 
 /// Drive a scoped scan after the caller has verified the root and source.
@@ -30,6 +248,10 @@ pub(super) struct Job {
 #[expect(
     clippy::too_many_arguments,
     reason = "scan source, worker limits and publication are independent"
+)]
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "non-Windows scoped scans use the worker pipeline")
 )]
 pub(super) fn run_scoped<R, F, P>(
     mut index: DirectoryIndex<R>,
@@ -45,7 +267,7 @@ pub(super) fn run_scoped<R, F, P>(
 where
     R: Read + Seek + Send,
     F: Fn() -> io::Result<Volume> + Sync,
-    P: FnMut(Event<Observation>) -> std::ops::ControlFlow<()>,
+    P: FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
 {
     bounded_pipeline::run(
         cancelled,
@@ -71,9 +293,35 @@ pub(super) fn discover<R: Read + Seek>(
     cancelled: &AtomicBool,
     submit: &mut dyn FnMut(Job) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut inspector = MftInspector::new(mft)?;
+    discover_with(
+        index,
+        root,
+        root_reference,
+        mft,
+        &mut inspector,
+        cancelled,
+        submit,
+        &mut |_| Ok(()),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inspector and hook support source identity and race tests"
+)]
+fn discover_with<R: Read + Seek>(
+    index: &mut DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    mft: &RawMft<'_>,
+    reader: &mut MftInspector,
+    cancelled: &AtomicBool,
+    submit: &mut dyn FnMut(Job) -> io::Result<()>,
+    before_directory: &mut dyn FnMut(&Job) -> io::Result<()>,
+) -> io::Result<()> {
     const MAX_DIRECTORIES: usize = 262_144;
     const MAX_NAMES_BYTES: usize = 256 * 1024 * 1024;
-    let mut reader = MftInspector::new(mft)?;
     let mut directories = HashSet::from([root_reference]);
     let mut names = HashSet::new();
     let mut paths = HashSet::from([root.to_owned()]);
@@ -109,10 +357,11 @@ pub(super) fn discover<R: Read + Seek>(
             {
                 return Err(io::Error::other("invalid NTFS path component"));
             }
-            let job = Job {
+            let mut job = Job {
                 path: parent_path.join(name),
                 parent_reference: *parent_reference,
                 child,
+                vanished: false,
             };
             names_bytes = names_bytes.saturating_add(job.path.as_os_str().len().saturating_mul(2));
             if names_bytes > MAX_NAMES_BYTES {
@@ -128,8 +377,15 @@ pub(super) fn discover<R: Read + Seek>(
             // worker verifies their full reference, parent, name and kind
             // before emitting any discovery or observation event.
             let descend = if job.child.directory {
-                let entry = verify_reference(&job, mft, &mut reader, &mut |_| Ok(false))?;
-                !entry.is_reparse_point
+                before_directory(&job)?;
+                match verify_reference(&job, mft, reader, &mut |_| Ok(false)) {
+                    Ok(entry) => !entry.is_reparse_point,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        job.vanished = true;
+                        false
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 false
             };
@@ -147,10 +403,14 @@ pub(super) fn discover<R: Read + Seek>(
 }
 
 /// Run with a separately opened and verified volume for this worker.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "non-Windows scoped scans use the worker pipeline")
+)]
 pub(super) fn worker(
     volume: Volume,
     volume_id: u64,
-    drive: &mut Drive<'_, Job, Observation>,
+    drive: &mut Drive<'_, Job, ScanOutput>,
 ) -> io::Result<()> {
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut inspector = MftInspector::new(&mft)?;
@@ -159,7 +419,19 @@ pub(super) fn worker(
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        verify_and_size(
+        let path = job.path.clone();
+        if job.vanished {
+            discovered(false)?;
+            return Ok(ScanOutput::Vanished(
+                path,
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "NTFS directory vanished during discovery",
+                ),
+            ));
+        }
+        let directory = job.child.directory;
+        let result = verify_and_size(
             job,
             volume_id,
             &mft,
@@ -177,13 +449,25 @@ pub(super) fn worker(
                     .unwrap()
                     .verify_extended_name(job.parent_reference, &job.child)
             },
-        )
+        );
+        match result {
+            Ok(observation) => Ok(ScanOutput::Observation(observation)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !directory => {
+                discovered(false)?;
+                Ok(ScanOutput::Vanished(path, error))
+            }
+            Err(error) => Err(error),
+        }
     })
 }
 
 /// Verify the full record reference and its parent/name/type before sizing.
 /// The caller must verify the worker's volume against the selected root and
 /// keep directory coverage partial until journal continuity is established.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "non-Windows scoped scans use the worker pipeline")
+)]
 pub(super) fn verify_and_size(
     job: Job,
     volume: u64,
@@ -246,6 +530,198 @@ mod tests {
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn vanished_directory_is_reported_without_descending() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let missing = root.path().join("vanishing");
+        std::fs::create_dir(&missing).unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut jobs = Vec::new();
+        discover_with(
+            &mut index,
+            root.path(),
+            root_reference,
+            &mft,
+            &mut MftInspector::new(&mft).unwrap(),
+            &AtomicBool::new(false),
+            &mut |job| {
+                jobs.push(job);
+                Ok(())
+            },
+            &mut |job| {
+                assert_eq!(job.path, missing);
+                std::fs::remove_dir(&missing)
+            },
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].path, missing);
+        assert!(jobs[0].vanished);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scan_reports_file_vanishing_after_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let missing = root.path().join("vanishing-file");
+        std::fs::write(&missing, b"data").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut vanished = Vec::new();
+        run_scoped_batched_with(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            |event| {
+                match event {
+                    Event::Processed(ScanOutput::Vanished(path, error)) => {
+                        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                        vanished.push(path);
+                    }
+                    Event::Processed(ScanOutput::Observation(_)) => {
+                        panic!("vanished file was published")
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            || std::fs::remove_file(&missing),
+        )
+        .unwrap();
+        assert_eq!(vanished, [missing]);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scan_rejects_renamed_file_after_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let original = root.path().join("original");
+        let renamed = root.path().join("renamed");
+        std::fs::write(&original, b"data").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut changed = Vec::new();
+        run_scoped_batched_with(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            |event| {
+                match event {
+                    Event::Processed(ScanOutput::Vanished(path, _)) => changed.push(path),
+                    Event::Processed(ScanOutput::Observation(_)) => {
+                        panic!("stale name was published")
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            || std::fs::rename(&original, &renamed),
+        )
+        .unwrap();
+        assert_eq!(changed, [original]);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scoped_scan_preserves_hard_links_and_cancels() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, b"data").unwrap();
+        for number in 0..20 {
+            std::fs::hard_link(&first, root.path().join(format!("hardlink-{number:02}"))).unwrap();
+        }
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("child"), b"nested").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut paths = Vec::new();
+        let mut discovery_finished = false;
+        run_scoped_batched(index, root.path(), root_reference, &volume, 0, |event| {
+            match event {
+                Event::DiscoveryFinished => discovery_finished = true,
+                Event::Processed(ScanOutput::Observation(entry)) => {
+                    assert!(discovery_finished);
+                    paths.push((entry.path, entry.object));
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(paths.len(), 23);
+        let file_objects: Vec<_> = paths
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(root.path()) && path != &sub)
+            .map(|(_, object)| *object)
+            .collect();
+        assert_eq!(file_objects.len(), 21);
+        assert!(file_objects.iter().all(|object| *object == file_objects[0]));
+        assert!(paths.iter().any(|(path, _)| *path == first));
+        assert!(
+            paths.iter().position(|(path, _)| *path == sub).unwrap()
+                < paths
+                    .iter()
+                    .position(|(path, _)| *path == sub.join("child"))
+                    .unwrap()
+        );
+        for number in 0..260 {
+            std::fs::write(root.path().join(format!("cancel-{number:03}")), b"").unwrap();
+        }
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut saw_progress = false;
+        let error = run_scoped_batched(index, root.path(), root_reference, &volume, 0, |event| {
+            if matches!(event, Event::Processed(ScanOutput::Progress)) {
+                saw_progress = true;
+                ControlFlow::Break(())
+            } else {
+                panic!("cancelled discovery published an observation")
+            }
+        })
+        .unwrap_err();
+        assert!(saw_progress);
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
     fn mounted_pipeline_verifies_many_hard_links() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = tempfile::tempdir_in(&mount).unwrap();
@@ -263,6 +739,41 @@ mod tests {
         for number in 0..20 {
             std::fs::hard_link(&first, root.path().join(format!("hardlink-{number:02}"))).unwrap();
         }
+        let mft = volume.raw_mft().unwrap();
+        let parent = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut selected = None;
+        index
+            .visit_children(
+                parent,
+                || false,
+                |child| {
+                    if child.name == "hardlink-19".encode_utf16().collect::<Vec<_>>() {
+                        selected = Some(child);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let mut inspector = MftInspector::new(&mft).unwrap();
+        let path = root.path().join("hardlink-19");
+        let (observed, _) = verified_mft_link_observation(
+            path.clone(),
+            parent,
+            selected.unwrap(),
+            0,
+            &mft,
+            &mut inspector,
+            &mut index,
+        )
+        .unwrap();
+        assert_eq!(observed.path, path);
         let mut used_mft = false;
         let snapshot = crate::scan::NativeSnapshotProvider
             .scan_with_ntfs(root.path(), None, |event| {
@@ -306,6 +817,59 @@ mod tests {
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn vanished_file_becomes_an_issue_without_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let path = root.path().join("removed");
+        std::fs::write(&path, b"gone").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let parent = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let mut index =
+            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut child = None;
+        index
+            .visit_children(
+                parent,
+                || false,
+                |entry| {
+                    child = Some(entry);
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let job = Job {
+            path: path.clone(),
+            parent_reference: parent,
+            child: child.unwrap(),
+            vanished: false,
+        };
+        std::fs::remove_file(&path).unwrap();
+        let mut job = Some(job);
+        worker(volume, 0, &mut |process| {
+            let mut classified = None;
+            let result = process(
+                job.take().unwrap(),
+                &AtomicBool::new(false),
+                &mut |is_file| {
+                    classified = Some(is_file);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(classified, Some(false));
+            assert!(matches!(result, ScanOutput::Vanished(ref missing, _) if missing == &path));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
     fn stale_file_job_is_rejected_before_discovery() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
@@ -338,6 +902,7 @@ mod tests {
             path: root.join("hello.txt"),
             parent_reference: parent,
             child,
+            vanished: false,
         };
         let mut inspector = MftInspector::new(&mft).unwrap();
         let mut discovered = false;
@@ -388,7 +953,11 @@ mod tests {
                 match event {
                     Event::Discovered => found += 1,
                     Event::DiscoveryFinished => {}
-                    Event::Processed(entry) => entries.push(entry),
+                    Event::Processed(ScanOutput::Observation(entry)) => entries.push(entry),
+                    Event::Processed(ScanOutput::Vanished(path, error)) => {
+                        panic!("unexpected missing {path:?}: {error}")
+                    }
+                    Event::Processed(ScanOutput::Progress) => {}
                 }
                 ControlFlow::Continue(())
             },
