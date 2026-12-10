@@ -571,12 +571,15 @@ SELECT
 ) AS present;
 
 -- name: AppendScanNode :exec
-INSERT INTO scan_nodes(position, pending, path, node)
+INSERT INTO scan_nodes(position, pending, path, path_order, node)
 VALUES
-  (:position, :pending, :path, :node);
+  (:position, :pending, :path, :path_order, :node);
 
 -- name: FindScanNodeByPath :one
 SELECT position, node FROM scan_nodes WHERE path = :path;
+
+-- name: PageScanNodesByPath :many
+SELECT path_order, node FROM scan_nodes WHERE path_order > :after ORDER BY path_order LIMIT :limit;
 
 -- name: ReadScanNode :one
 SELECT

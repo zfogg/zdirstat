@@ -5062,19 +5062,21 @@ pub struct AppendScanNode<'a> {
     position: i64,
     pending: i64,
     path: &'a [u8],
+    path_order: &'a [u8],
     node: &'a [u8],
 }
 impl TypedQuery for AppendScanNode<'_> {
     const NAME: &'static str = "AppendScanNode";
-    const SQL: &'static str = r#"INSERT INTO scan_nodes(position, pending, path, node)
+    const SQL: &'static str = r#"INSERT INTO scan_nodes(position, pending, path, path_order, node)
 VALUES
-  (:position, :pending, :path, :node)"#;
+  (:position, :pending, :path, :path_order, :node)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 4] = [
+        let params: [(&str, &dyn rusqlite::ToSql); 5] = [
             (":position", &self.position),
             (":pending", &self.pending),
             (":path", &self.path),
+            (":path_order", &self.path_order),
             (":node", &self.node),
         ];
         params
@@ -5082,70 +5084,100 @@ VALUES
 }
 impl WriteQuery for AppendScanNode<'_> {}
 impl<'a> AppendScanNode<'a> {
-    pub const fn builder() -> AppendScanNodeBuilder<'a, ((), (), (), ())> {
+    pub const fn builder() -> AppendScanNodeBuilder<'a, ((), (), (), (), ())> {
         AppendScanNodeBuilder {
-            fields: ((), (), (), ()),
+            fields: ((), (), (), (), ()),
             _phantom: std::marker::PhantomData,
         }
     }
 }
-pub struct AppendScanNodeBuilder<'a, Fields = ((), (), (), ())> {
+pub struct AppendScanNodeBuilder<'a, Fields = ((), (), (), (), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
-impl<'a, Pending, Path, Node> AppendScanNodeBuilder<'a, ((), Pending, Path, Node)> {
-    pub fn position(self, position: i64) -> AppendScanNodeBuilder<'a, (i64, Pending, Path, Node)> {
-        let ((), pending, path, node) = self.fields;
+impl<'a, Pending, Path, PathOrder, Node>
+    AppendScanNodeBuilder<'a, ((), Pending, Path, PathOrder, Node)>
+{
+    pub fn position(
+        self,
+        position: i64,
+    ) -> AppendScanNodeBuilder<'a, (i64, Pending, Path, PathOrder, Node)> {
+        let ((), pending, path, path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, path, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a, Position, Path, Node> AppendScanNodeBuilder<'a, (Position, (), Path, Node)> {
-    pub fn pending(self, pending: i64) -> AppendScanNodeBuilder<'a, (Position, i64, Path, Node)> {
-        let (position, (), path, node) = self.fields;
+impl<'a, Position, Path, PathOrder, Node>
+    AppendScanNodeBuilder<'a, (Position, (), Path, PathOrder, Node)>
+{
+    pub fn pending(
+        self,
+        pending: i64,
+    ) -> AppendScanNodeBuilder<'a, (Position, i64, Path, PathOrder, Node)> {
+        let (position, (), path, path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, path, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a, Position, Pending, Node> AppendScanNodeBuilder<'a, (Position, Pending, (), Node)> {
+impl<'a, Position, Pending, PathOrder, Node>
+    AppendScanNodeBuilder<'a, (Position, Pending, (), PathOrder, Node)>
+{
     pub fn path(
         self,
         path: &'a [u8],
-    ) -> AppendScanNodeBuilder<'a, (Position, Pending, &'a [u8], Node)> {
-        let (position, pending, (), node) = self.fields;
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, &'a [u8], PathOrder, Node)> {
+        let (position, pending, (), path_order, node) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, path, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a, Position, Pending, Path> AppendScanNodeBuilder<'a, (Position, Pending, Path, ())> {
+impl<'a, Position, Pending, Path, Node>
+    AppendScanNodeBuilder<'a, (Position, Pending, Path, (), Node)>
+{
+    pub fn path_order(
+        self,
+        path_order: &'a [u8],
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, Path, &'a [u8], Node)> {
+        let (position, pending, path, (), node) = self.fields;
+        let _phantom = self._phantom;
+        AppendScanNodeBuilder {
+            fields: (position, pending, path, path_order, node),
+            _phantom,
+        }
+    }
+}
+impl<'a, Position, Pending, Path, PathOrder>
+    AppendScanNodeBuilder<'a, (Position, Pending, Path, PathOrder, ())>
+{
     pub fn node(
         self,
         node: &'a [u8],
-    ) -> AppendScanNodeBuilder<'a, (Position, Pending, Path, &'a [u8])> {
-        let (position, pending, path, ()) = self.fields;
+    ) -> AppendScanNodeBuilder<'a, (Position, Pending, Path, PathOrder, &'a [u8])> {
+        let (position, pending, path, path_order, ()) = self.fields;
         let _phantom = self._phantom;
         AppendScanNodeBuilder {
-            fields: (position, pending, path, node),
+            fields: (position, pending, path, path_order, node),
             _phantom,
         }
     }
 }
-impl<'a> AppendScanNodeBuilder<'a, (i64, i64, &'a [u8], &'a [u8])> {
+impl<'a> AppendScanNodeBuilder<'a, (i64, i64, &'a [u8], &'a [u8], &'a [u8])> {
     pub fn build(self) -> AppendScanNode<'a> {
-        let (position, pending, path, node) = self.fields;
+        let (position, pending, path, path_order, node) = self.fields;
         AppendScanNode {
             position,
             pending,
             path,
+            path_order,
             node,
         }
     }
@@ -5206,6 +5238,76 @@ impl<'a> FindScanNodeByPathBuilder<'a, (&'a [u8],)> {
     pub fn build(self) -> FindScanNodeByPath<'a> {
         let (path,) = self.fields;
         FindScanNodeByPath { path }
+    }
+}
+pub struct PageScanNodesByPathRow {
+    pub path_order: Vec<u8>,
+    pub node: Vec<u8>,
+}
+impl PageScanNodesByPathRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path_order: row.get(0)?,
+            node: row.get(1)?,
+        })
+    }
+}
+pub struct PageScanNodesByPath<'a> {
+    after: &'a [u8],
+    limit: i64,
+}
+impl TypedQuery for PageScanNodesByPath<'_> {
+    const NAME: &'static str = "PageScanNodesByPath";
+    const SQL: &'static str = r#"SELECT path_order, node FROM scan_nodes WHERE path_order > :after ORDER BY path_order LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 2] =
+            [(":after", &self.after), (":limit", &self.limit)];
+        params
+    }
+}
+impl ReadQuery for PageScanNodesByPath<'_> {
+    type Row = PageScanNodesByPathRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageScanNodesByPathRow::from_row;
+}
+impl<'a> PageScanNodesByPath<'a> {
+    pub const fn builder() -> PageScanNodesByPathBuilder<'a, ((), ())> {
+        PageScanNodesByPathBuilder {
+            fields: ((), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageScanNodesByPathBuilder<'a, Fields = ((), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Limit> PageScanNodesByPathBuilder<'a, ((), Limit)> {
+    pub fn after(self, after: &'a [u8]) -> PageScanNodesByPathBuilder<'a, (&'a [u8], Limit)> {
+        let ((), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesByPathBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, After> PageScanNodesByPathBuilder<'a, (After, ())> {
+    pub fn limit(self, limit: i64) -> PageScanNodesByPathBuilder<'a, (After, i64)> {
+        let (after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageScanNodesByPathBuilder {
+            fields: (after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageScanNodesByPathBuilder<'a, (&'a [u8], i64)> {
+    pub fn build(self) -> PageScanNodesByPath<'a> {
+        let (after, limit) = self.fields;
+        PageScanNodesByPath { after, limit }
     }
 }
 pub struct ReadScanNodeRow {

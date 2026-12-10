@@ -420,6 +420,79 @@ impl Index {
         };
         drop(read);
 
+        if !ntfs_mft {
+            let staging = self
+                .database
+                .parent()
+                .ok_or(Error::Invalid("index has no staging directory"))?;
+            let mut observed = 0_u32;
+            let mut issues = 0_u32;
+            let mut scan_bytes = 0_usize;
+            let mut limit_error = None;
+            let staged = NativeSnapshotProvider.scan_walk_staged(
+                &path,
+                &ancestors,
+                worker_limit,
+                staging,
+                |event| {
+                    scan_bytes += match &event {
+                        ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
+                        ScanEvent::Issue(issue) => {
+                            issue.path.as_os_str().len() + issue.message.len()
+                        }
+                        _ => 0,
+                    };
+                    if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
+                        limit_error = Some(Error::limit(
+                            "indexed scan",
+                            storage::MAX_MATERIALIZED_BYTES,
+                            "path and issue bytes",
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                    match &event {
+                        ScanEvent::Observed(_) => {
+                            if observed == storage::MAX_ENTRIES {
+                                limit_error = Some(Error::limit(
+                                    "indexed scan",
+                                    storage::MAX_ENTRIES,
+                                    "entries",
+                                ));
+                                return ControlFlow::Break(());
+                            }
+                            observed += 1;
+                        }
+                        ScanEvent::Issue(_) => {
+                            if issues == storage::MAX_SCAN_ISSUES {
+                                limit_error = Some(Error::limit(
+                                    "indexed scan",
+                                    storage::MAX_SCAN_ISSUES,
+                                    "issues",
+                                ));
+                                return ControlFlow::Break(());
+                            }
+                            issues += 1;
+                        }
+                        _ => {}
+                    }
+                    progress(event)
+                },
+            );
+            if let Some(error) = limit_error {
+                return Err(error);
+            }
+            let staged = staged?;
+            let read = self.read()?;
+            let refresh = writer::Refresh::prepare_staged(
+                staged, &read, &root, &path, subtree, parent, staging,
+            )?;
+            return Ok(Update {
+                root,
+                expected,
+                changes: writer::Changes::Refresh(Box::new(refresh)),
+            });
+        }
+
         let mut records = Vec::new();
         let mut prior_error = None;
         let mut load_prior = || -> io::Result<Option<Snapshot>> {
@@ -443,11 +516,10 @@ impl Index {
         let mut issues = 0;
         let mut scan_bytes = 0usize;
         let mut limit_error = None;
-        let staging = Some(
-            self.database
-                .parent()
-                .ok_or(Error::Invalid("index has no staging directory"))?,
-        );
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
         let mut visit = |event: ScanEvent<'_>| {
             scan_bytes += match &event {
                 ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
@@ -489,25 +561,14 @@ impl Index {
             }
             progress(event)
         };
-        let next = if ntfs_mft {
-            NativeSnapshotProvider.scan_index_with_ntfs(
-                &path,
-                PriorSnapshot::Deferred(&mut load_prior),
-                &ancestors,
-                worker_limit,
-                staging,
-                &mut visit,
-            )
-        } else {
-            NativeSnapshotProvider.scan_with_ancestors(
-                &path,
-                PriorSnapshot::Deferred(&mut load_prior),
-                &ancestors,
-                worker_limit,
-                staging,
-                &mut visit,
-            )
-        };
+        let next = NativeSnapshotProvider.scan_index_with_ntfs(
+            &path,
+            PriorSnapshot::Deferred(&mut load_prior),
+            &ancestors,
+            worker_limit,
+            Some(staging),
+            &mut visit,
+        );
         if let Some(error) = limit_error {
             return Err(error);
         }
@@ -548,7 +609,7 @@ impl Index {
                 &tree.observations,
                 subtree,
                 parent,
-                staging.expect("index staging directory is present"),
+                staging,
             )?)),
         })
     }
@@ -574,5 +635,237 @@ pub struct Read {
 impl Read {
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+}
+
+#[cfg(test)]
+mod staged_scan_tests {
+    use super::*;
+    use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn staged_walk_refresh_preserves_identity_and_removes_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"data").unwrap();
+        fs::hard_link(root.join("sub/file"), root.join("alias")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let before = read
+            .by_path(&root, &root.join("sub/file"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        let native = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        for entry in native.entries() {
+            assert_eq!(
+                read.by_path(&root, &entry.path).unwrap().unwrap().entry.id,
+                entry.id
+            );
+        }
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            2
+        );
+        drop(read);
+        fs::remove_file(root.join("alias")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let after = read
+            .by_path(&root, &root.join("sub/file"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(before.id, after.id);
+        assert!(read.by_path(&root, &root.join("alias")).unwrap().is_none());
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            1
+        );
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .subtree_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(4)
+        );
+    }
+
+    #[test]
+    fn staged_partial_directory_retains_old_child_but_replacement_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        for replaced in [false, true] {
+            let mut staged = NativeSnapshotProvider
+                .scan_walk_staged(&root, &[], 2, temp.path(), |_| ControlFlow::Continue(()))
+                .unwrap();
+            let (parent_position, mut parent) =
+                staged.stage.find(&root.join("sub")).unwrap().unwrap();
+            let (file_position, _) = staged.stage.find(&root.join("sub/file")).unwrap().unwrap();
+            staged.stage.rewind(file_position).unwrap();
+            parent.retain_missing = true;
+            parent.entry.coverage = Coverage::Partial;
+            if replaced {
+                let mut object = parent.entry.object.expect("native directory identity");
+                object.file ^= 1;
+                parent.entry.object = Some(object);
+            }
+            staged
+                .stage
+                .finish_directory(parent_position, &parent)
+                .unwrap();
+            let read = index.read().unwrap();
+            let expected = read.root_revision(&root).unwrap();
+            let refresh = writer::Refresh::prepare_staged(
+                staged,
+                &read,
+                &root,
+                &root,
+                None,
+                None,
+                temp.path(),
+            )
+            .unwrap();
+            drop(read);
+            index
+                .commit(&[Update {
+                    root: root.clone(),
+                    expected,
+                    changes: writer::Changes::Refresh(Box::new(refresh)),
+                }])
+                .unwrap()
+                .unwrap();
+            let read = index.read().unwrap();
+            let file = read.by_path(&root, &root.join("sub/file")).unwrap();
+            if replaced {
+                assert!(file.is_none());
+            } else {
+                let file = file.unwrap().entry;
+                assert!(file.stale);
+                assert_eq!(file.coverage, Coverage::Unobserved);
+            }
+        }
+    }
+
+    #[test]
+    fn staged_walk_rejects_revision_changed_during_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"data").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let first = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit(&[first]).unwrap().unwrap().revision;
+        let mut committed = false;
+        let scan = index
+            .prepare_scan_mode(&root, None, 2, false, |event| {
+                if !committed && matches!(event, ScanEvent::Observed(_)) {
+                    let (mut observation, _) = crate::scan::observe_file(&file).unwrap();
+                    observation.bytes.apparent = crate::snapshot::Bytes::Known(99);
+                    observation.observed_at =
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+                    let update = Update::changes(
+                        root.clone(),
+                        revision,
+                        vec![Change::Put {
+                            observation,
+                            coverage: Coverage::Complete,
+                        }],
+                    );
+                    index.commit(&[update]).unwrap().unwrap();
+                    committed = true;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(committed);
+        assert!(matches!(index.commit(&[scan]), Err(Error::Conflict { .. })));
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(99)
+        );
+    }
+
+    #[test]
+    fn staged_walk_cancellation_and_missing_root_preserve_prior_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"data").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let first = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit(&[first]).unwrap().unwrap().revision;
+        let cancelled = index.prepare_scan_mode(&root, None, 2, false, |event| {
+            if matches!(event, ScanEvent::Observed(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(
+            matches!(cancelled, Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(
+            index.read().unwrap().root_revision(&root).unwrap(),
+            revision
+        );
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&root).unwrap();
+        let missing = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[missing]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        assert!(read.by_path(&root, &root).unwrap().unwrap().entry.stale);
+        let child = read.by_path(&root, &file).unwrap().unwrap().entry;
+        assert!(child.stale);
+        assert_eq!(child.coverage, Coverage::Unobserved);
     }
 }

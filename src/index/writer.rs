@@ -11,7 +11,7 @@ use crate::{
     snapshot::{ByteSizes, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Debug)]
@@ -40,6 +40,167 @@ struct RefreshedEntry {
 }
 
 impl Refresh {
+    pub fn prepare_staged(
+        staged: crate::scan::StagedScan,
+        read: &Read,
+        root: &Path,
+        path: &Path,
+        subtree: Option<EntryId>,
+        parent: Option<EntryId>,
+        staging_directory: &Path,
+    ) -> Result<Self, Error> {
+        let crate::scan::StagedScan {
+            stage,
+            issues,
+            failed_paths,
+            root_error,
+            times,
+        } = staged;
+        let root_key = NativePath::new(root);
+        let scan_key = NativePath::new(path);
+        let missing_root = stage.find(path)?.is_none();
+        if missing_root && by_path(&read.connection, &root_key, &scan_key)?.is_none() {
+            return Err(
+                root_error.map_or_else(|| Error::Invalid("scan root is missing"), Error::Scan)
+            );
+        }
+        let mut entries = tempfile::Builder::new()
+            .prefix("zdirstat-refresh-")
+            .tempfile_in(staging_directory)?;
+        let mut output = BufWriter::new(entries.as_file_mut());
+        let mut entry_count = 0;
+        let mut path_bytes = issues
+            .iter()
+            .map(|issue| issue.path.as_os_str().len() + issue.message.len())
+            .sum::<usize>();
+        stage.visit_nodes_by_path::<Error>(|node| {
+            let entry = &node.entry;
+            path_bytes = path_bytes.saturating_add(entry.path.as_os_str().len());
+            let key = NativePath::new(&entry.path);
+            let previous = by_path(&read.connection, &root_key, &key)?;
+            let parent_path = node
+                .parent
+                .map(|position| {
+                    stage
+                        .get(position)
+                        .map(|parent| NativePath::new(&parent.entry.path))
+                })
+                .transpose()?;
+            let metadata = Metadata {
+                kind: entry.kind,
+                object: entry.object,
+                links: node.links,
+                bytes: entry.observed_bytes,
+                observed: entry.observed_at.map(Stamp::from),
+                object_observed: entry.observed_at.map(Stamp::from),
+                modified: entry.modified_at.map(Stamp::from),
+                created: entry.created_at.map(Stamp::from),
+                stale: false,
+                direct: entry.coverage,
+            };
+            bincode::serialize_into(
+                &mut output,
+                &RefreshedEntry {
+                    parent: parent_path,
+                    path: key,
+                    metadata,
+                    previous,
+                },
+            )?;
+            entry_count += 1;
+            Ok(())
+        })?;
+
+        visit_prior_records(read, &root_key, path, |record| {
+            let native_path = record.path.decode()?;
+            if stage.find(&native_path)?.is_none()
+                && retain_staged_prior(
+                    &stage,
+                    read,
+                    &root_key,
+                    path,
+                    &failed_paths,
+                    missing_root,
+                    &record,
+                )?
+            {
+                path_bytes = path_bytes.saturating_add(native_path.as_os_str().len());
+                let parent_path = if native_path == path {
+                    None
+                } else {
+                    record
+                        .parent
+                        .map(|id| {
+                            by_id(&read.connection, &root_key, id).and_then(|entry| {
+                                entry
+                                    .map(|entry| entry.path)
+                                    .ok_or(Error::Invalid("retained entry parent is missing"))
+                            })
+                        })
+                        .transpose()?
+                };
+                let mut metadata = record.data.metadata.clone();
+                metadata.stale = true;
+                metadata.direct = Coverage::Unobserved;
+                bincode::serialize_into(
+                    &mut output,
+                    &RefreshedEntry {
+                        parent: parent_path,
+                        path: record.path.clone(),
+                        metadata,
+                        previous: Some(record),
+                    },
+                )?;
+                entry_count += 1;
+            }
+            Ok(())
+        })?;
+        if entry_count > MAX_ENTRIES as usize {
+            return Err(Error::limit(
+                "indexed scan with retained entries",
+                MAX_ENTRIES,
+                "entries",
+            ));
+        }
+        if path_bytes > MAX_MATERIALIZED_BYTES as usize {
+            return Err(Error::limit(
+                "indexed scan with retained entries",
+                MAX_MATERIALIZED_BYTES,
+                "path and issue bytes",
+            ));
+        }
+        let mut removed_count = 0;
+        visit_prior_records(read, &root_key, path, |record| {
+            let native_path = record.path.decode()?;
+            if stage.find(&native_path)?.is_none()
+                && !retain_staged_prior(
+                    &stage,
+                    read,
+                    &root_key,
+                    path,
+                    &failed_paths,
+                    missing_root,
+                    &record,
+                )?
+            {
+                bincode::serialize_into(&mut output, &record)?;
+                removed_count += 1;
+            }
+            Ok(())
+        })?;
+        output.flush()?;
+        drop(output);
+        Ok(Self {
+            path: path.to_path_buf(),
+            subtree,
+            parent,
+            scan: Scan::new(times, &issues),
+            entries,
+            entry_count,
+            removed_count,
+        })
+    }
+
     pub fn prepare(
         old: Vec<Record>,
         snapshot: &Snapshot,
@@ -129,6 +290,76 @@ impl Refresh {
             entry_count,
             removed_count,
         })
+    }
+}
+
+fn visit_prior_records(
+    read: &Read,
+    root: &NativePath,
+    scope: &Path,
+    mut visit: impl FnMut(Record) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after = 0_i64;
+    loop {
+        let page = PageEntries::builder()
+            .root(&root.0)
+            .after(after)
+            .limit(512)
+            .build()
+            .map(&read.connection, Ok::<_, rusqlite::Error>)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for row in page {
+            after = row.id;
+            let item = record(row.id, row.path, row.parent, &row.data)?;
+            if item.path.decode()?.starts_with(scope) {
+                visit(item)?;
+            }
+        }
+    }
+}
+
+fn retain_staged_prior(
+    stage: &super::staging::DiskTree,
+    read: &Read,
+    root: &NativePath,
+    scope: &Path,
+    failed_paths: &HashSet<PathBuf>,
+    missing_root: bool,
+    record: &Record,
+) -> Result<bool, Error> {
+    let mut current = record.clone();
+    loop {
+        let current_path = current.path.decode()?;
+        if current_path == scope {
+            return Ok(missing_root);
+        }
+        let Some(parent_id) = current.parent else {
+            return Ok(false);
+        };
+        let Some(parent) = by_id(&read.connection, root, parent_id)? else {
+            return Ok(false);
+        };
+        let parent_path = parent.path.decode()?;
+        if current_path.parent() != Some(parent_path.as_path()) {
+            return Err(Error::Invalid("invalid retained entry ancestry"));
+        }
+        if let Some((_, observed)) = stage.find(&parent_path)? {
+            let compatible = parent
+                .data
+                .metadata
+                .object
+                .zip(observed.entry.object)
+                .is_none_or(|(old, new)| old == new);
+            return Ok(observed.entry.kind == EntryKind::Directory
+                && compatible
+                && (observed.retain_missing || failed_paths.contains(&current_path)));
+        }
+        if parent.data.metadata.kind != EntryKind::Directory {
+            return Ok(false);
+        }
+        current = parent;
     }
 }
 

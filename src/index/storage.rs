@@ -392,7 +392,12 @@ impl Record {
     }
 }
 
-fn record(id: i64, path: Vec<u8>, parent: Option<i64>, bytes: &[u8]) -> Result<Record, Error> {
+pub(super) fn record(
+    id: i64,
+    path: Vec<u8>,
+    parent: Option<i64>,
+    bytes: &[u8],
+) -> Result<Record, Error> {
     Ok(Record {
         id: EntryId(id as u64),
         path: NativePath(path),

@@ -93,6 +93,16 @@ pub(crate) struct ScanTree {
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
 }
 
+/// Native traversal retained on disk for index reconciliation. Unlike a
+/// `ScanTree`, this has not constructed or accounted an in-memory snapshot.
+pub(crate) struct StagedScan {
+    pub stage: DiskTree,
+    pub issues: Vec<ScanIssue>,
+    pub failed_paths: HashSet<PathBuf>,
+    pub root_error: Option<io::Error>,
+    pub times: SnapshotTimes,
+}
+
 pub(crate) enum PriorSnapshot<'a> {
     Ready(Option<&'a Snapshot>),
     Deferred(&'a mut dyn FnMut() -> io::Result<Option<Snapshot>>),
@@ -119,6 +129,158 @@ impl LocalSnapshotProvider for NativeSnapshotProvider {
 }
 
 impl NativeSnapshotProvider {
+    pub(crate) fn scan_walk_staged(
+        &self,
+        root: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        staging_directory: &Path,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<StagedScan> {
+        if !telemetry::enabled() {
+            return self.scan_walk_staged_impl(
+                root,
+                ancestors,
+                worker_limit,
+                staging_directory,
+                on_event,
+            );
+        }
+        let (operation_name, scope) = if ancestors.is_empty() {
+            ("scan", "root")
+        } else {
+            ("scan.subtree", "subtree")
+        };
+        let operation = telemetry::operation(operation_name);
+        let attached = operation.attach();
+        let started = Instant::now();
+        let mut counts = [0_u64; 4];
+        let mut issue_count = 0;
+        let mut partial = false;
+        let mut cancelled = false;
+        let result =
+            self.scan_walk_staged_impl(root, ancestors, worker_limit, staging_directory, |event| {
+                match &event {
+                    ScanEvent::Observed(observation) => {
+                        let index = match observation.kind {
+                            EntryKind::File => 0,
+                            EntryKind::Directory => 1,
+                            EntryKind::Symlink => 2,
+                            EntryKind::Other => 3,
+                        };
+                        counts[index] += 1;
+                    }
+                    ScanEvent::Issue(_) => {
+                        issue_count += 1;
+                        partial = true;
+                    }
+                    ScanEvent::DirectoryFinished { coverage, .. }
+                        if *coverage != Coverage::Complete =>
+                    {
+                        partial = true
+                    }
+                    _ => {}
+                }
+                let flow = on_event(event);
+                cancelled |= flow.is_break();
+                flow
+            });
+        let scope = KeyValue::new("scan.scope", scope);
+        let elapsed = started.elapsed().as_secs_f64();
+        for (kind, count) in ["file", "directory", "symlink", "other"]
+            .into_iter()
+            .zip(counts)
+        {
+            ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
+        }
+        if elapsed > 0.0 {
+            THROUGHPUT.record(
+                counts.iter().sum::<u64>() as f64 / elapsed,
+                std::slice::from_ref(&scope),
+            );
+        }
+        if let Ok(scan) = &result {
+            issue_count = scan.issues.len() as u64;
+        }
+        if partial {
+            PARTIAL.add(1, std::slice::from_ref(&scope));
+            operation.event(
+                Severity::Warn,
+                "scan incomplete",
+                std::slice::from_ref(&scope),
+            );
+        }
+        ISSUES.add(issue_count, &[scope]);
+        drop(attached);
+        operation.finish(if cancelled {
+            Outcome::Cancelled
+        } else if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        });
+        result
+    }
+
+    fn scan_walk_staged_impl(
+        &self,
+        root: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        staging_directory: &Path,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<StagedScan> {
+        let started_at = SystemTime::now();
+        let root = absolute_root(root)?;
+        for ancestor in ancestors {
+            check_directory(ancestor)?;
+        }
+        let mut scan = Scan::new(&mut on_event);
+        scan.enclosing = ancestors;
+        scan.stage = Some(DiskTree::new(staging_directory)?);
+        scan.emit(ScanEvent::Started(&root));
+        let mut root_error = None;
+        if !scan.cancelled {
+            match native::observe(&root) {
+                Ok((observation, issues)) => {
+                    scan.add(None, observation, issues);
+                    scan.walk(worker_limit)?;
+                    scan.emit(ScanEvent::DiscoveryFinished);
+                    scan.emit(ScanEvent::TraversalFinished);
+                }
+                Err(error) => {
+                    scan.issue(&root, &error);
+                    root_error = Some(error);
+                }
+            }
+        }
+        if scan.cancelled {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "filesystem scan cancelled",
+            ));
+        }
+        let stage = scan.stage.take().expect("staged scan owns a disk stage");
+        if root_error.is_none() && stage.find(&root)?.is_none() {
+            return Err(io::Error::other("scan staging is missing its root"));
+        }
+        for ancestor in ancestors {
+            check_directory(ancestor)?;
+        }
+        let finished_at = SystemTime::now();
+        Ok(StagedScan {
+            stage,
+            issues: scan.issues,
+            failed_paths: scan.failed_paths,
+            root_error,
+            times: SnapshotTimes {
+                started_at,
+                finished_at,
+                reference_at: finished_at,
+            },
+        })
+    }
+
     /// Prefer raw NTFS records and fall back to ordinary traversal when the
     /// selected volume cannot be opened or decoded safely.
     pub fn scan_with_ntfs(
@@ -413,10 +575,10 @@ fn absolute_root(root: &Path) -> io::Result<PathBuf> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Node {
-    entry: Entry,
-    links: Option<u64>,
-    parent: Option<usize>,
-    retain_missing: bool,
+    pub(crate) entry: Entry,
+    pub(crate) links: Option<u64>,
+    pub(crate) parent: Option<usize>,
+    pub(crate) retain_missing: bool,
 }
 
 impl Node {
@@ -1064,6 +1226,36 @@ mod tests {
         replacement.entry.path = PathBuf::from("file-1025");
         stage.append(&replacement, false).unwrap();
         assert_eq!(stage.find(Path::new("file-1025")).unwrap().unwrap().0, 1024);
+    }
+
+    #[test]
+    fn staged_walk_keeps_observations_and_parents_without_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/file"), b"data").unwrap();
+        std::fs::create_dir_all(root.join("sub-")).unwrap();
+        std::fs::write(root.join("sub-/other"), b"x").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let scan = NativeSnapshotProvider
+            .scan_walk_staged(&root, &[], 2, dir.path(), |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(scan.root_error.is_none());
+        assert!(scan.issues.is_empty());
+        let (_, file) = scan.stage.find(&root.join("sub/file")).unwrap().unwrap();
+        let parent = scan.stage.get(file.parent.unwrap()).unwrap();
+        assert_eq!(parent.path(), root.join("sub"));
+        assert_eq!(file.entry.observed_bytes.apparent, Bytes::Known(4));
+        let mut paths = Vec::new();
+        scan.stage
+            .visit_nodes_by_path::<io::Error>(|node| {
+                paths.push(node.entry.path);
+                Ok(())
+            })
+            .unwrap();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted);
     }
 
     #[test]

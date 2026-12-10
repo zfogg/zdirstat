@@ -7,8 +7,8 @@ use crate::scan::Node;
 
 use super::{
     generated::{
-        AppendScanNode, FindScanNodeByPath, NextScanDirectory, PageScanNodes, ReadScanNode,
-        RewindScanNodes, StoreScannedDirectory,
+        AppendScanNode, FindScanNodeByPath, NextScanDirectory, PageScanNodes, PageScanNodesByPath,
+        ReadScanNode, RewindScanNodes, StoreScannedDirectory,
     },
     queries::{self, ReadQuery, WriteQuery},
 };
@@ -60,6 +60,7 @@ impl DiskTree {
             .position(self.len as i64)
             .pending(i64::from(pending))
             .path(&super::storage::NativePath::new(node.path()).0)
+            .path_order(&path_order(node.path()))
             .node(&bytes)
             .build()
             .execute(&self.connection)
@@ -133,10 +134,14 @@ impl DiskTree {
 
     /// Visit the staged observations in traversal order without loading the
     /// entire stage into memory. The visitor may stop on its first error.
-    pub(crate) fn visit_nodes(
+    pub(crate) fn visit_nodes(&self, visit: impl FnMut(Node) -> io::Result<()>) -> io::Result<()> {
+        self.try_visit_nodes(visit)
+    }
+
+    pub(crate) fn try_visit_nodes<E: From<io::Error>>(
         &self,
-        mut visit: impl FnMut(Node) -> io::Result<()>,
-    ) -> io::Result<()> {
+        mut visit: impl FnMut(Node) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut visited = 0;
         let mut after = -1;
         while visited < self.len {
@@ -147,10 +152,35 @@ impl DiskTree {
                 .map(&self.connection, Ok::<_, rusqlite::Error>)
                 .map_err(io::Error::other)?;
             if page.is_empty() {
-                return Err(io::Error::other("incomplete index scan staging data"));
+                return Err(io::Error::other("incomplete index scan staging data").into());
             }
             for row in page {
                 after = row.position;
+                visit(bincode::deserialize(&row.node).map_err(io::Error::other)?)?;
+                visited += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_nodes_by_path<E: From<io::Error>>(
+        &self,
+        mut visit: impl FnMut(Node) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut visited = 0;
+        let mut after = Vec::new();
+        while visited < self.len {
+            let page = PageScanNodesByPath::builder()
+                .after(&after)
+                .limit(STAGE_BATCH as i64)
+                .build()
+                .map(&self.connection, Ok::<_, rusqlite::Error>)
+                .map_err(io::Error::other)?;
+            if page.is_empty() {
+                return Err(io::Error::other("incomplete index scan path index").into());
+            }
+            for row in page {
+                after = row.path_order;
                 visit(bincode::deserialize(&row.node).map_err(io::Error::other)?)?;
                 visited += 1;
             }
@@ -168,4 +198,16 @@ impl DiskTree {
         })?;
         Ok(nodes)
     }
+}
+
+// A component terminator sorts a directory and its descendants before a
+// sibling whose name merely shares that directory's prefix. Filesystem path
+// components cannot contain NUL, so the encoding remains unambiguous.
+fn path_order(path: &Path) -> Vec<u8> {
+    let mut key = Vec::new();
+    for component in path.components() {
+        key.extend_from_slice(component.as_os_str().as_encoded_bytes());
+        key.push(0);
+    }
+    key
 }
