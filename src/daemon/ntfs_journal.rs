@@ -253,4 +253,46 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    #[ignore = "requires an Administrator token and an active NTFS USN journal"]
+    fn reads_live_create_rename_and_delete() {
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let mut journal = JournalWatch::open(&root).unwrap();
+        let old = root.join("old.txt");
+        let new = root.join("new.txt");
+        let mut observed = Vec::new();
+        let mut wait_for = |journal: &mut JournalWatch, predicate: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                journal.poll(|event| observed.push(event)).unwrap();
+                if observed.iter().any(predicate) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "journal event did not arrive: {observed:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        std::fs::write(&old, b"hello").unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(event.kind, EventKind::Create(_)) && event.paths.contains(&old)
+        });
+        std::fs::rename(&old, &new).unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+            ) && event.paths == [old.clone(), new.clone()]
+        });
+        std::fs::remove_file(&new).unwrap();
+        wait_for(&mut journal, &|event| {
+            matches!(event.kind, EventKind::Remove(_)) && event.paths.contains(&new)
+        });
+    }
 }

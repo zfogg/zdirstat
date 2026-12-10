@@ -18,3 +18,14 @@ On Windows 10.0.26300, NTFS, Ryzen 7 5800X (8 cores / 16 logical processors), a 
 | `rg --files --hidden --no-ignore` (discovery only) | 2.346, 1.211, 2.094 | 2.094  |
 
 The samples varied substantially while Windows tests and a Linux build were also running; they are not cold-cache measurements or a full-drive benchmark. An independent filesystem sum and zdirstat both reported 140,000 apparent file bytes. Dust reported 8,016,608 bytes, which includes 7,876,608 apparent bytes for the 81 directory entries. This fixture contains no hard links, sparse files, inaccessible paths, or compressed files; those semantics are verified by scanner tests rather than the timing comparison.
+
+## NTFS MFT comparison
+
+On WSL2 Linux 6.18, an AMD Ryzen 7 5800X with 16 visible CPUs and 31 GiB RAM scanned a warm, disposable 64 MiB NTFS image mounted through ntfs-3g 2021.8.22. The test root held 20 directories and 5,000 files of 1,024 bytes each; it had no sparse or compressed files. Four interleaved optimized runs of `scan_compare` measured the snapshot provider only, without rendering:
+
+| Provider         | Seconds                        | Median |
+| ---------------- | ------------------------------ | ------ |
+| Parallel MFT     | 0.0307, 0.0302, 0.0273, 0.0245 | 0.0288 |
+| Native traversal | 0.2044, 0.1419, 0.1390, 0.1248 | 0.1405 |
+
+Both produced 5,021 entries, 5,120,000 apparent bytes, 20,480,000 allocated bytes, and complete coverage. Four warm end-to-end CLI runs including map rendering had medians of 1.0991 seconds for MFT and 1.2898 seconds for native traversal. Dust 1.2.7 with `--apparent-size --depth 0` took a median 0.2733 seconds, but outputs a ranked summary and counts directory bytes, so its time and total are a traversal reference, not an equivalent map comparison. These are warm small-image measurements, not cold or full-volume results. Reproduce the scan-only comparison with `cargo run --release --locked --example scan_compare -- PATH` and a readable NTFS backing device.

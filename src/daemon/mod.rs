@@ -414,7 +414,7 @@ enum WatchBackend {
         _watcher: RecommendedWatcher,
     },
     #[cfg(windows)]
-    Journal(ntfs_journal::JournalWatch),
+    Journal(Box<ntfs_journal::JournalWatch>),
 }
 
 impl RootWatch {
@@ -456,7 +456,7 @@ impl RootWatch {
                 .transpose()
                 .ok()
                 .flatten()
-                .map(WatchBackend::Journal);
+                .map(|journal| WatchBackend::Journal(Box::new(journal)));
             #[cfg(not(windows))]
             let journal: Option<WatchBackend> = None;
             #[cfg(not(windows))]
