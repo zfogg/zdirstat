@@ -1039,6 +1039,15 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_browse_uses_fresh_read_only_pages() {
+        objectless_browse(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_browse_discards_replaced_child_response() {
+        objectless_browse(true).await;
+    }
+
+    async fn objectless_browse(replace_during_fetch: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
         use crate::scan::Observation;
@@ -1297,6 +1306,72 @@ mod paged_host_races {
             seen.recv_timeout(Duration::from_secs(15)).unwrap(),
             Revision(3)
         );
+        if replace_during_fetch {
+            fs::rename(&branch, root.join("old-branch")).unwrap();
+            fs::create_dir(&branch).unwrap();
+            fs::write(&child, b"replacement").unwrap();
+            let commit = db
+                .commit(&[Update::changes(
+                    root.clone(),
+                    Revision(3),
+                    vec![
+                        Change::Remove {
+                            path: branch.clone(),
+                            at: std::time::SystemTime::now(),
+                        },
+                        Change::Put {
+                            observation: observation(branch.clone(), EntryKind::Directory, 0),
+                            coverage: Coverage::Complete,
+                        },
+                        Change::Put {
+                            observation: observation(child.clone(), EntryKind::File, 11),
+                            coverage: Coverage::Complete,
+                        },
+                    ],
+                )])
+                .unwrap()
+                .unwrap();
+            api.publish(&[commit]).unwrap();
+            wait(&|state| state.observed == Some(Revision(4)) && state.page_loading);
+            let _ = release.send(());
+            wait(&|state| {
+                assert_ne!(
+                    state.directory.as_ref(),
+                    Some(&branch),
+                    "stale branch was displayed"
+                );
+                state.degraded
+                    && state.directory.as_ref() == Some(&root)
+                    && state.revision == Some(Revision(4))
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&child).unwrap(), b"replacement");
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10))
+                .expect("event loop exit")
+                .unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("objectless fixture workers did not stop");
+            let _ = shutdown.send(());
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("objectless fixture server did not stop")
+                .unwrap();
+            return;
+        }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         wait(&|state| {
             state.degraded
