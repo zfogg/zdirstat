@@ -62,6 +62,7 @@ pub enum ScanEvent<'a> {
     MftProgress {
         processed: u64,
         total: u64,
+        verifying: bool,
     },
     /// A regular file discovered by directory enumeration; further files may be found.
     FileFound,
@@ -117,7 +118,7 @@ impl NativeSnapshotProvider {
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
         let mut emitted = false;
-        let result = ntfs_provider::scan(root, previous, |event| {
+        let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
             emitted |= !matches!(event, ScanEvent::MftProgress { .. });
             on_event(event)
         });
@@ -125,6 +126,47 @@ impl NativeSnapshotProvider {
             Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
                 self.scan(root, previous, on_event)
             }
+            result => result.map(|tree| tree.snapshot),
+        }
+    }
+
+    pub(crate) fn scan_index_with_ntfs(
+        &self,
+        root: &Path,
+        previous: PriorSnapshot<'_>,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        staging_directory: Option<&Path>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<ScanTree> {
+        // Subtree reconciliation remains a bounded native scan; reading an
+        // entire volume for a single changed branch would defeat the hint.
+        if !ancestors.is_empty() {
+            return self.scan_with_ancestors(
+                root,
+                previous,
+                ancestors,
+                worker_limit,
+                staging_directory,
+                on_event,
+            );
+        }
+        let previous = previous.load()?;
+        let mut emitted = false;
+        let result = ntfs_provider::scan(root, previous.as_deref(), worker_limit, |event| {
+            emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+            on_event(event)
+        });
+        match result {
+            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => self
+                .scan_with_ancestors(
+                    root,
+                    PriorSnapshot::Ready(previous.as_deref()),
+                    ancestors,
+                    worker_limit,
+                    staging_directory,
+                    on_event,
+                ),
             result => result,
         }
     }

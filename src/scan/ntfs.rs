@@ -77,13 +77,33 @@ pub fn inspect_records(
     mft: &RawMft<'_>,
     records: &MftRecords,
 ) -> ntfs_mft::MftResult<Vec<MftEvidence>> {
-    let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())?.resolve_extensions(true);
-    let reader = std::io::BufReader::with_capacity(1024 * 1024, mft.byte_reader()?);
-    let mut stream = ntfs_mft::MftStream::from_reader(reader, options)?;
-    Ok(records
-        .entries
-        .iter()
-        .map(|entry| match stream.read_record(entry.record_number) {
+    inspect_records_cancellable(mft, records, |_, _| std::ops::ControlFlow::Continue(()))
+        .map_err(ntfs_mft::MftError::Io)
+}
+
+/// Inspect MFT metadata while reporting progress and honoring cancellation.
+pub fn inspect_records_cancellable(
+    mft: &RawMft<'_>,
+    records: &MftRecords,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<Vec<MftEvidence>> {
+    let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
+        .map_err(io::Error::other)?
+        .resolve_extensions(true);
+    let reader = std::io::BufReader::with_capacity(
+        1024 * 1024,
+        mft.byte_reader().map_err(io::Error::other)?,
+    );
+    let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    let mut output = Vec::with_capacity(records.entries.len());
+    for (index, entry) in records.entries.iter().enumerate() {
+        if index % 256 == 0 && progress(index as u64, records.entries.len() as u64).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        output.push(match stream.read_record(entry.record_number) {
             Ok(inspected) => {
                 let current = &inspected.entry;
                 let changed = entry.file_reference != current.file_reference
@@ -105,8 +125,9 @@ pub fn inspect_records(
                 metadata: None,
                 changed_or_unreadable: true,
             },
-        })
-        .collect())
+        });
+    }
+    Ok(output)
 }
 
 fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
@@ -180,6 +201,7 @@ pub fn paths_under(
     let mut directories = VecDeque::from([0]);
     let mut visited_directories = HashSet::from([entries[root].file_reference.get()]);
     let mut seen_paths = HashSet::from([root_path.to_owned()]);
+    let mut path_bytes = root_path.as_os_str().len().saturating_mul(2);
     while let Some(parent) = directories.pop_front() {
         let parent_entry = &entries[paths[parent].record_index];
         if let Some(links) = children.get(&parent_entry.file_reference.get()) {
@@ -202,6 +224,10 @@ pub fn paths_under(
                     return Err(io::Error::other("invalid NTFS path component"));
                 }
                 let path = paths[parent].path.join(name);
+                path_bytes = path_bytes.saturating_add(path.as_os_str().len().saturating_mul(2));
+                if path_bytes > 1024 * 1024 * 1024 {
+                    return Err(io::Error::other("NTFS paths exceed the 1 GiB scan limit"));
+                }
                 if !seen_paths.insert(path.clone()) {
                     return Err(io::Error::other("duplicate NTFS path"));
                 }
@@ -234,25 +260,89 @@ pub fn read_records(
     workers: NonZeroUsize,
     mut progress: impl FnMut(u64, u64),
 ) -> ntfs_mft::MftResult<MftRecords> {
+    read_records_cancellable(mft, workers, |done, total| {
+        progress(done, total);
+        std::ops::ControlFlow::Continue(())
+    })
+    .map_err(ntfs_mft::MftError::Io)
+}
+
+/// Like [`read_records`], allowing cancellation and bounding retained record data.
+pub fn read_records_cancellable(
+    mft: &RawMft<'_>,
+    workers: NonZeroUsize,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<MftRecords> {
+    const MAX_RECORD_BYTES: usize = 1024 * 1024 * 1024;
     let options = RawMftScanOptions::builder()
         .start_record(0)
         .collect_dos_file_name_links(false)
         .build();
     let total = mft.record_count();
     let mut entries = Vec::new();
+    let mut retained = 0usize;
     mft.parallel()
         .rich()
         .workers(workers)
         .scan_options(options)
-        .for_each_batch(|batch| {
-            progress(batch.chunk.end_record.min(total), total);
+        .try_for_each_batch(|batch| {
+            if progress(batch.chunk.end_record.min(total), total).is_break() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scan cancelled",
+                ));
+            }
+            for entry in &batch.entries {
+                let names = entry.file_name.as_utf16().len()
+                    + entry
+                        .links
+                        .iter()
+                        .map(|link| link.file_name.as_utf16().len())
+                        .sum::<usize>()
+                    + entry
+                        .alternate_data_streams
+                        .iter()
+                        .map(|stream| stream.name.as_utf16().len())
+                        .sum::<usize>();
+                let bytes = std::mem::size_of::<RawMftEntry>()
+                    .saturating_add(
+                        entry
+                            .links
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ntfs_mft::RawMftLink>()),
+                    )
+                    .saturating_add(
+                        entry
+                            .alternate_data_streams
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ntfs_mft::AdsInfo>()),
+                    )
+                    .saturating_add(names.saturating_mul(2));
+                retained = retained.saturating_add(bytes);
+                if retained > MAX_RECORD_BYTES {
+                    return Err(io::Error::other(
+                        "NTFS MFT records exceed the 1 GiB scan limit",
+                    ));
+                }
+            }
             entries.extend(batch.entries);
+            Ok(())
+        })
+        .map_err(|error| match error {
+            ntfs_mft::ScanError::Scanner(error) => io::Error::other(error),
+            ntfs_mft::ScanError::Consumer(error) => error,
         })?;
 
     let returned: HashSet<u64> = entries.iter().map(|entry| entry.record_number).collect();
     let mut unaccounted_slots = Vec::new();
     let mut unknown_bitmap_slots = 0;
     for number in 0..total {
+        if number % 8192 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
         match mft.bitmap_usage(number) {
             Some(true) if !returned.contains(&number) => match mft.read_record(number) {
                 Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some() => {}

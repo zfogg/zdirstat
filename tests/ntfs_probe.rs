@@ -53,6 +53,60 @@ fn scans_mounted_ntfs_directory_from_records() {
         zdirstat::snapshot::Bytes::Known(5)
     );
     assert_eq!(first.object, alias.object);
+    let cancelled = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            if matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. }) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn indexer_scans_mounted_ntfs_from_records() {
+    use std::time::{Duration, Instant};
+    use zdirstat::daemon::{RefreshHandle, Runtime, Settings};
+
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = mount.join("sample");
+    let temp = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        ntfs_mft: true,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let runtime = Runtime::start(index.clone(), settings, handle, |_| Ok(()), |_| {}).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let entry = loop {
+        if let Some(entry) = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("hello.txt"))
+            .unwrap()
+        {
+            break entry.entry;
+        }
+        assert!(Instant::now() < deadline, "MFT index did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The NTFS reader deliberately leaves resident allocation unknown; native
+    // Linux traversal reports blocks, making this an assertion of provider choice.
+    assert_eq!(
+        entry.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(5)
+    );
+    assert_eq!(
+        entry.observed_bytes.allocated,
+        zdirstat::snapshot::Bytes::Unknown
+    );
+    drop(runtime);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

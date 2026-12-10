@@ -32,6 +32,7 @@ fn path_arg(name: &'static str, help: &'static str) -> Arg {
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
+        .arg(crate::ntfs_flag(false))
         .arg(path_arg("config", "Managed TOML file"))
         .arg(path_arg(
             "data-dir",
@@ -82,6 +83,7 @@ struct FileConfig {
 #[serde(default, deny_unknown_fields)]
 struct RefreshConfig {
     roots: Vec<PathBuf>,
+    ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
 }
@@ -156,6 +158,7 @@ impl FileConfig {
         };
         Ok(Settings {
             roots: self.daemon.roots.clone(),
+            ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
             reconcile_interval: self
                 .daemon
@@ -217,7 +220,7 @@ impl ApiConfig {
     }
 }
 
-struct ManagedRefresh(RefreshHandle);
+pub(super) struct ManagedRefresh(pub(super) RefreshHandle);
 
 impl Refresh for ManagedRefresh {
     fn roots(&self) -> Vec<PathBuf> {
@@ -314,9 +317,18 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn serve(shutdown: Shutdown, config_path: &Path, data_dir: &Path, label: &str) -> RunResult {
+async fn serve(
+    shutdown: Shutdown,
+    config_path: &Path,
+    data_dir: &Path,
+    label: &str,
+    ntfs_mft: Option<bool>,
+) -> RunResult {
     let config = FileConfig::read(config_path)?;
-    let settings = config.refresh_settings(config_path, data_dir)?;
+    let mut settings = config.refresh_settings(config_path, data_dir)?;
+    if let Some(ntfs_mft) = ntfs_mft {
+        settings.ntfs_mft = ntfs_mft;
+    }
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
     config.api.client()?;
@@ -452,13 +464,14 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
+    let ntfs_mft = matches.get_one::<bool>("ntfs-mft").copied();
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
         #[cfg(windows)]
         let _log = service::redirect_logs(&data)?;
         env::set_current_dir(&data)?;
-        let result = asynchronous()?.block_on(serve(shutdown, &config, &data, &label));
+        let result = asynchronous()?.block_on(serve(shutdown, &config, &data, &label, ntfs_mft));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");
         }

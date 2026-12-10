@@ -385,6 +385,17 @@ impl Index {
         root: &Path,
         subtree: Option<EntryId>,
         worker_limit: usize,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode(root, subtree, worker_limit, cfg!(windows), progress)
+    }
+
+    pub(crate) fn prepare_scan_mode(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
+        worker_limit: usize,
+        ntfs_mft: bool,
         mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
@@ -432,58 +443,71 @@ impl Index {
         let mut issues = 0;
         let mut scan_bytes = 0usize;
         let mut limit_error = None;
-        let next = NativeSnapshotProvider.scan_with_ancestors(
-            &path,
-            PriorSnapshot::Deferred(&mut load_prior),
-            &ancestors,
-            worker_limit,
-            Some(
-                self.database
-                    .parent()
-                    .ok_or(Error::Invalid("index has no staging directory"))?,
-            ),
-            |event| {
-                scan_bytes += match &event {
-                    ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
-                    ScanEvent::Issue(issue) => issue.path.as_os_str().len() + issue.message.len(),
-                    _ => 0,
-                };
-                if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-                    limit_error = Some(Error::limit(
-                        "indexed scan",
-                        storage::MAX_MATERIALIZED_BYTES,
-                        "path and issue bytes",
-                    ));
-                    return ControlFlow::Break(());
-                }
-                match &event {
-                    ScanEvent::Observed(_) => {
-                        if observed == storage::MAX_ENTRIES {
-                            limit_error = Some(Error::limit(
-                                "indexed scan",
-                                storage::MAX_ENTRIES,
-                                "entries",
-                            ));
-                            return ControlFlow::Break(());
-                        }
-                        observed += 1;
-                    }
-                    ScanEvent::Issue(_) => {
-                        if issues == storage::MAX_SCAN_ISSUES {
-                            limit_error = Some(Error::limit(
-                                "indexed scan",
-                                storage::MAX_SCAN_ISSUES,
-                                "issues",
-                            ));
-                            return ControlFlow::Break(());
-                        }
-                        issues += 1;
-                    }
-                    _ => {}
-                }
-                progress(event)
-            },
+        let staging = Some(
+            self.database
+                .parent()
+                .ok_or(Error::Invalid("index has no staging directory"))?,
         );
+        let mut visit = |event: ScanEvent<'_>| {
+            scan_bytes += match &event {
+                ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
+                ScanEvent::Issue(issue) => issue.path.as_os_str().len() + issue.message.len(),
+                _ => 0,
+            };
+            if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
+                limit_error = Some(Error::limit(
+                    "indexed scan",
+                    storage::MAX_MATERIALIZED_BYTES,
+                    "path and issue bytes",
+                ));
+                return ControlFlow::Break(());
+            }
+            match &event {
+                ScanEvent::Observed(_) => {
+                    if observed == storage::MAX_ENTRIES {
+                        limit_error = Some(Error::limit(
+                            "indexed scan",
+                            storage::MAX_ENTRIES,
+                            "entries",
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                    observed += 1;
+                }
+                ScanEvent::Issue(_) => {
+                    if issues == storage::MAX_SCAN_ISSUES {
+                        limit_error = Some(Error::limit(
+                            "indexed scan",
+                            storage::MAX_SCAN_ISSUES,
+                            "issues",
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                    issues += 1;
+                }
+                _ => {}
+            }
+            progress(event)
+        };
+        let next = if ntfs_mft {
+            NativeSnapshotProvider.scan_index_with_ntfs(
+                &path,
+                PriorSnapshot::Deferred(&mut load_prior),
+                &ancestors,
+                worker_limit,
+                staging,
+                &mut visit,
+            )
+        } else {
+            NativeSnapshotProvider.scan_with_ancestors(
+                &path,
+                PriorSnapshot::Deferred(&mut load_prior),
+                &ancestors,
+                worker_limit,
+                staging,
+                &mut visit,
+            )
+        };
         if let Some(error) = limit_error {
             return Err(error);
         }

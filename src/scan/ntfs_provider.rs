@@ -104,8 +104,9 @@ fn observation(
 pub(super) fn scan(
     root: &Path,
     previous: Option<&Snapshot>,
+    worker_limit: usize,
     mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-) -> io::Result<Snapshot> {
+) -> io::Result<ScanTree> {
     let started = SystemTime::now();
     let root = absolute_root(root)?;
     if previous.is_some_and(|snapshot| snapshot.root().path != root) {
@@ -127,23 +128,24 @@ pub(super) fn scan(
     let workers = NonZeroUsize::new(
         thread::available_parallelism()
             .map_or(1, |v| v.get())
-            .min(MAX_WORKERS),
+            .min(MAX_WORKERS)
+            .min(worker_limit.max(1)),
     )
     .unwrap();
-    let mut cancelled = false;
-    let records = ntfs::read_records(&mft, workers, |processed, total| {
-        if !cancelled {
-            cancelled = on_event(ScanEvent::MftProgress { processed, total }).is_break();
-        }
-    })
-    .map_err(io::Error::other)?;
-    if cancelled {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "filesystem scan cancelled",
-        ));
-    }
-    let evidence = ntfs::inspect_records(&mft, &records).map_err(io::Error::other)?;
+    let records = ntfs::read_records_cancellable(&mft, workers, |processed, total| {
+        on_event(ScanEvent::MftProgress {
+            processed,
+            total,
+            verifying: false,
+        })
+    })?;
+    let evidence = ntfs::inspect_records_cancellable(&mft, &records, |processed, total| {
+        on_event(ScanEvent::MftProgress {
+            processed,
+            total,
+            verifying: true,
+        })
+    })?;
     let paths = ntfs::paths_under(&records.entries, root_record, &root)?;
     #[cfg(windows)]
     if u128::from(records.entries[paths[0].record_index].file_reference.get()) != root_object.file {
@@ -210,5 +212,22 @@ pub(super) fn scan(
         );
     }
     scan.emit(ScanEvent::TraversalFinished);
-    scan.finish(previous, started).map(|tree| tree.snapshot)
+    let direct: HashMap<_, _> = scan
+        .nodes
+        .iter()
+        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
+        .collect();
+    let mut tree = scan.finish(previous, started)?;
+    tree.observations = tree
+        .snapshot
+        .entries()
+        .filter(|entry| !entry.stale)
+        .filter_map(|entry| {
+            direct
+                .get(&entry.path)
+                .copied()
+                .map(|value| (entry.id, value))
+        })
+        .collect();
+    Ok(tree)
 }

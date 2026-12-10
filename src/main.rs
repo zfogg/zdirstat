@@ -37,6 +37,23 @@ mod daemon_cli;
 mod local_input;
 mod query_cli;
 
+fn ntfs_flag(default: bool) -> Arg {
+    let arg = Arg::new("ntfs-mft")
+        .long("ntfs-mft")
+        .value_name("BOOL")
+        .action(ArgAction::Set)
+        .value_parser(clap_builder::value_parser!(bool))
+        .num_args(0..=1)
+        .require_equals(true)
+        .default_missing_value("true")
+        .help("Prefer NTFS MFT scanning and journal watching when available");
+    if default {
+        arg.default_value(if cfg!(windows) { "true" } else { "false" })
+    } else {
+        arg
+    }
+}
+
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
         Arg::new(id)
@@ -69,16 +86,7 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
-            Arg::new("ntfs-mft")
-                .long("ntfs-mft")
-                .value_name("BOOL")
-                .action(ArgAction::Set)
-                .value_parser(clap_builder::value_parser!(bool))
-                .num_args(0..=1)
-                .require_equals(true)
-                .default_missing_value("true")
-                .default_value(if cfg!(windows) { "true" } else { "false" })
-                .help("Prefer an NTFS MFT scan when the volume is accessible"),
+            ntfs_flag(true),
             Arg::new("fps")
                 .long("fps")
                 .value_name("FPS")

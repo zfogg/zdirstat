@@ -21,6 +21,7 @@ installs preserve that config. The default configuration has no scan roots.
 roots = ["/absolute/path/to/scan"]
 reconcile_seconds = 900
 observations_per_second = 1000
+# ntfs_mft = true
 
 [api]
 port = 8118
@@ -40,6 +41,12 @@ such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
 accounting and revision. An unavailable root with an existing snapshot retains
 its last-known entries. Configuration, index state, and service identity are
 specific to the selected scope and instance.
+
+`ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
+also be overridden with `zdirstat daemon --ntfs-mft[=true|false]` or
+`zdirstat server --ntfs-mft[=true|false]`. The foreground server starts
+watching its roots and performs its first scan when a client requests one.
+On restart it reconciles any previously indexed roots to catch offline changes.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports

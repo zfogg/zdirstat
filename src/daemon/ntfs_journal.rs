@@ -32,6 +32,10 @@ struct Events {
 }
 
 impl Events {
+    fn relevant(reason: Reason) -> bool {
+        reason.bits() & !Reason::CLOSE.bits() != 0
+    }
+
     fn translate(
         &mut self,
         reason: Reason,
@@ -157,6 +161,11 @@ impl JournalWatch {
 
     fn path(&self, record: &ntfs_reader::UsnRecord) -> Option<PathBuf> {
         let path = self.journal.resolve_path(record)?;
+        // The crate may fall back to the file's current path after its parent
+        // disappeared; a deleted or moved object can then have a different name.
+        if path.file_name() != Some(record.name.as_os_str()) {
+            return None;
+        }
         let relative = path.strip_prefix(&self.device).ok()?;
         Some(self.mount.join(relative))
     }
@@ -170,6 +179,9 @@ impl JournalWatch {
                 .map_err(io::Error::other)?;
             for record in &page.records {
                 let reason = record.reason;
+                if !Events::relevant(reason) {
+                    continue;
+                }
                 let path = self.path(record);
                 if reason.contains(Reason::RENAME_NEW_NAME) {
                     // The crate matcher returns the old leaf name; our state also

@@ -97,7 +97,7 @@ struct ScanProgress {
     found: u64,
     sized: u64,
     finding: bool,
-    mft_progress: Option<(u64, u64)>,
+    mft_progress: Option<(u64, u64, bool)>,
     last_draw: Instant,
     width: usize,
 }
@@ -122,9 +122,11 @@ impl ScanProgress {
             return;
         }
         match event {
-            ScanEvent::MftProgress { processed, total } => {
-                self.mft_progress = Some((*processed, *total))
-            }
+            ScanEvent::MftProgress {
+                processed,
+                total,
+                verifying,
+            } => self.mft_progress = Some((*processed, *total, *verifying)),
             ScanEvent::Started(_) => self.mft_progress = None,
             ScanEvent::FileFound => self.found += 1,
             ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
@@ -146,9 +148,14 @@ impl ScanProgress {
             return;
         }
         let columns = crossterm::terminal::size().map_or(80, |(width, _)| width as usize);
-        let text = if let Some((processed, total)) = self.mft_progress {
+        let text = if let Some((processed, total, verifying)) = self.mft_progress {
+            let phase = if verifying {
+                "Checking MFT"
+            } else {
+                "Scanning MFT"
+            };
             format!(
-                "MFT {processed}/{total} records; {}/{} files sized",
+                "{phase} {processed}/{total} records; {}/{} files sized",
                 self.sized, self.found
             )
         } else {

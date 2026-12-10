@@ -54,6 +54,8 @@ static ACTIVE: InFlight = InFlight::new("zdirstat.daemon.active", "{job}");
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub roots: Vec<PathBuf>,
+    /// Prefer NTFS MFT scans and the USN journal where available.
+    pub ntfs_mft: bool,
     pub reconcile_interval: Duration,
     pub observations_per_second: NonZeroU32,
     /// The daemon's own state (journal, logs, and control files) should not
@@ -65,6 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            ntfs_mft: cfg!(windows),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
             state_directory: None,
@@ -103,6 +106,7 @@ struct RootState {
     queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
     request_parent: Option<Context>,
+    on_demand: bool,
 }
 
 struct ReconcileRequest {
@@ -179,7 +183,17 @@ pub struct RefreshHandle(Arc<Shared>);
 
 impl RefreshHandle {
     pub fn new(mut roots: Vec<PathBuf>) -> io::Result<Self> {
-        for root in &mut roots {
+        Self::new_with_mode(&mut roots, false)
+    }
+
+    /// Keep foreground API path spelling and defer a new root's first scan
+    /// until a client asks for it. Subsequent changes are watched normally.
+    pub fn new_on_demand(mut roots: Vec<PathBuf>) -> io::Result<Self> {
+        Self::new_with_mode(&mut roots, true)
+    }
+
+    fn new_with_mode(roots: &mut Vec<PathBuf>, on_demand: bool) -> io::Result<Self> {
+        for root in roots.iter_mut() {
             if !root.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -188,7 +202,12 @@ impl RefreshHandle {
             }
             // Keep the recorded path of an offline/removable root. Existing
             // roots are resolved once so watches and the index agree on identity.
-            match dunce::canonicalize(&*root) {
+            let resolved = if on_demand {
+                std::fs::canonicalize(&*root)
+            } else {
+                dunce::canonicalize(&*root)
+            };
+            match resolved {
                 Ok(resolved) if resolved.is_dir() => *root = resolved,
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -206,19 +225,24 @@ impl RefreshHandle {
             *root = root.components().collect();
         }
         let now = Instant::now();
-        let roots = roots
+        let roots = std::mem::take(roots)
             .into_iter()
             .map(|root| {
                 let state = RootState {
                     pending: BTreeSet::new(),
                     retries: BTreeMap::new(),
                     ready_at: now,
-                    reconcile_at: now,
+                    reconcile_at: if on_demand {
+                        now + Duration::from_secs(365 * 24 * 3600)
+                    } else {
+                        now
+                    },
                     active: false,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
                     request_parent: None,
+                    on_demand,
                 };
                 (root, state)
             })
@@ -244,13 +268,21 @@ impl RefreshHandle {
         };
         if state.active
             || state.queued_reconcile.is_some()
-            || state.last_completed.is_none()
+            || (state.last_completed.is_none() && !state.on_demand)
             || !state.retries.is_empty()
             || !state.pending.is_empty()
         {
             return RefreshRequest::AlreadyPending;
         }
         let now = Instant::now();
+        if state.on_demand {
+            state.enqueue(root, root.to_path_buf(), now);
+            state.ready_at = now;
+            state.request_parent = telemetry::enabled().then(Context::current);
+            drop(states);
+            self.0.wake();
+            return RefreshRequest::Queued;
+        }
         if state.reconcile_at > now {
             return RefreshRequest::Fresh;
         }
@@ -337,6 +369,9 @@ impl Runtime {
                     .completed_scan(root)
                     .map_err(io::Error::other)?
                     .map(|scan| scan.times.finished_at);
+                if state.on_demand && state.last_completed.is_some() {
+                    state.reconcile_at = Instant::now();
+                }
             }
         }
         drop(read);
@@ -389,6 +424,7 @@ impl RootWatch {
         root_id: usize,
         shared: &Arc<Shared>,
         state_directory: Option<&Path>,
+        ntfs_mft: bool,
     ) {
         let identity = resolved_root(&self.path)
             .and_then(|()| observe_file(&self.path))
@@ -415,11 +451,16 @@ impl RootWatch {
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
             #[cfg(windows)]
-            let journal = ntfs_journal::JournalWatch::open(&self.path)
+            let journal = ntfs_mft
+                .then(|| ntfs_journal::JournalWatch::open(&self.path))
+                .transpose()
                 .ok()
+                .flatten()
                 .map(WatchBackend::Journal);
             #[cfg(not(windows))]
             let journal: Option<WatchBackend> = None;
+            #[cfg(not(windows))]
+            let _ = ntfs_mft;
             let watch = journal.map_or_else(
                 || {
                     notify::recommended_watcher(move |event: notify::Result<Event>| {
@@ -695,7 +736,13 @@ fn work(
             let now = Instant::now();
             if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
                 for (id, watch) in watches.iter_mut().enumerate() {
-                    watch.check(&sender, id, shared, settings.state_directory.as_deref());
+                    watch.check(
+                        &sender,
+                        id,
+                        shared,
+                        settings.state_directory.as_deref(),
+                        settings.ntfs_mft,
+                    );
                 }
                 sample_state(shared, now);
                 watch_at = now + WATCH_CHECK;
@@ -735,7 +782,7 @@ fn work(
                         &mut status,
                         &mut retries,
                         progress,
-                        inspect_root,
+                        (inspect_root, settings.ntfs_mft),
                     );
                     shared.wake();
                     ScanOutcome {
@@ -987,8 +1034,9 @@ fn refresh(
     status: &mut Progress,
     retries: &mut BTreeSet<PathBuf>,
     report: &impl Fn(Progress),
-    inspect: impl Fn(&Path) -> io::Result<Option<ObjectId>>,
+    options: (impl Fn(&Path) -> io::Result<Option<ObjectId>>, bool),
 ) -> Result<Update, Error> {
+    let (inspect, ntfs_mft) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let previous_object = previous.as_ref().and_then(|entry| entry.entry.object);
@@ -1046,7 +1094,7 @@ fn refresh(
     let mut last_report = Instant::now();
     let root = status.root.clone();
     let mut changed = false;
-    let update = index.prepare_scan(&root, subtree, 1, |event| {
+    let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
         }
@@ -1182,7 +1230,7 @@ fn inspect_root(root: &Path) -> io::Result<Option<ObjectId>> {
 }
 
 fn resolved_root(root: &Path) -> io::Result<()> {
-    if dunce::canonicalize(root)? != root {
+    if dunce::canonicalize(root)? != dunce::simplified(root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "configured root no longer resolves to its indexed path",
@@ -1414,6 +1462,57 @@ mod tests {
     }
 
     #[test]
+    fn file_create_and_delete_update_the_index_without_scanning_siblings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let file = root.join("new.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: file.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+        };
+        let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
+        let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
+            .unwrap()
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(&file).unwrap();
+        let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
+            .unwrap()
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn restart_preserves_offline_volume_then_reconciles_the_returning_volume() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("mount");
@@ -1455,12 +1554,15 @@ mod tests {
             &mut status,
             &mut retries,
             &|_| {},
-            |_| {
-                Ok(Some(ObjectId {
-                    volume: mounted.volume ^ 1,
-                    file: mounted.file,
-                }))
-            },
+            (
+                |_| {
+                    Ok(Some(ObjectId {
+                        volume: mounted.volume ^ 1,
+                        file: mounted.file,
+                    }))
+                },
+                false,
+            ),
         )
         .unwrap();
         assert!(
@@ -1487,7 +1589,7 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            inspect_root,
+            (inspect_root, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
@@ -1515,7 +1617,7 @@ mod tests {
             &mut status,
             &mut BTreeSet::new(),
             &|_| {},
-            inspect_root,
+            (inspect_root, false),
         )
         .unwrap();
         index.commit(&[update]).unwrap();

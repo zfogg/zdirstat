@@ -466,6 +466,27 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     // Add a path while no stream is subscribed. A redirected TUI fails the
     // terminal check before starting its live worker.
     fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let observed = client
+                .snapshot(&root)
+                .await
+                .unwrap()
+                .snapshot
+                .and_then(|snapshot| snapshot.into_snapshot().ok())
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+                });
+            if observed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("foreground server did not index the watched file");
     let tui = binary(dir)
         .args(["--indexed", "--tui", "--endpoint", &endpoint])
         .arg(&root)
@@ -500,7 +521,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     .await
     .unwrap();
     let latest = client.snapshot(&root).await.unwrap();
-    assert_eq!(latest.watermark, Revision(2));
+    assert!(latest.watermark >= Revision(2));
 
     drop(server);
     let unavailable = binary(dir)
@@ -516,14 +537,33 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let client = Client::new(&endpoint, None, None).unwrap();
     let mut late = client.subscribe(Revision(0)).await.unwrap();
     assert_eq!(next_commit(&mut late).await.revision, Revision(1));
-    let caught_up = next_commit(&mut late).await;
-    assert_eq!(caught_up.revision, Revision(2));
-    assert!(caught_up.roots[0].entries.iter().any(|delta| {
-        matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
-            if entry.entry.path.ends_with("added-with-no-subscriber"))
-    }));
+    let mut found = false;
+    loop {
+        let caught_up = next_commit(&mut late).await;
+        found |= caught_up
+            .roots
+            .iter()
+            .flat_map(|root| &root.entries)
+            .any(|delta| {
+                matches!(delta, zdirstat::index::EntryDelta::Upsert(entry)
+                if entry.entry.path.ends_with("added-with-no-subscriber"))
+            });
+        if caught_up.revision >= latest.watermark {
+            break;
+        }
+    }
+    assert!(found);
     let reopened = client.snapshot(&root).await.unwrap();
-    assert_eq!(reopened, latest);
+    assert!(reopened.watermark >= latest.watermark);
+    assert!(
+        reopened
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap()
+            .entries()
+            .any(|entry| entry.path.ends_with("added-with-no-subscriber"))
+    );
 }
 
 #[tokio::test]
