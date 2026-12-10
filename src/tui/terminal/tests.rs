@@ -770,6 +770,11 @@ mod paged_host_races {
         objectless_root(None, false, false, false, 2).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_allows_unmarking_a_disappeared_path() {
+        objectless_root(None, false, false, false, 3).await;
+    }
+
     async fn objectless_root(
         prior_focus: Option<KeyCode>,
         replace_root: bool,
@@ -926,7 +931,7 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
-        if mark_type != 0 {
+        if mark_type == 1 || mark_type == 2 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
             wait(&|state| state.types_ready && state.type_mark_feed_ready);
             events
@@ -1063,7 +1068,32 @@ mod paged_host_races {
                 && state.quarantined == 1
                 && state.directory.as_ref() == Some(&root)
         });
-        if mark_type != 0 {
+        if mark_type == 3 {
+            fs::remove_file(&marked).unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+                .unwrap();
+            wait(&|state| {
+                state.degraded
+                    && state.revision == Some(Revision(3))
+                    && !state.snapshot_children.contains("marked")
+                    && state.quarantined == 1
+            });
+            events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.unresolved_types_open
+                    && state.unresolved_types_selected == Some(0)
+                    && state.unresolved_types_displayed
+            });
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.unresolved_types_open && state.marks == 0 && state.quarantined == 0
+            });
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| !state.unresolved_types_open);
+        } else if mark_type != 0 {
             wait(&|state| {
                 state.degraded
                     && state.type_mark_revisions == vec![None]
@@ -1074,7 +1104,11 @@ mod paged_host_races {
                     && state.selection_apparent.as_deref() == Some("Apparent unavailable")
             });
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
-            wait(&|state| state.unresolved_types_open);
+            wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+            events.send(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                state.unresolved_types_selected == Some(1) && state.unresolved_types_displayed
+            });
             events
                 .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
                 .unwrap();
@@ -7842,6 +7876,47 @@ mod paged_host_races {
     }
 
     #[test]
+    fn unavailable_mark_view_never_removes_a_shifted_row() {
+        let snapshot = snapshot(true);
+        let mut map = app(snapshot.clone());
+        let mut workspace = Workspace::default();
+        for id in [EntryId(2), EntryId(3)] {
+            workspace
+                .selection
+                .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, id, vec![]).unwrap());
+        }
+        let first = workspace.selection.filesystem()[0].path().to_path_buf();
+        let second = workspace.selection.filesystem()[1].path().to_path_buf();
+        let mut view = UnresolvedTypes {
+            rows: vec![],
+            selected: 0,
+            horizontal: 0,
+            message: None,
+            input: Input::new(false),
+            help: ShortcutHelp::default(),
+            displayed: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_unresolved_types(
+                    frame,
+                    frame.area(),
+                    &mut view,
+                    &workspace.selection,
+                    Glyphs::Ascii,
+                )
+            })
+            .unwrap();
+        workspace
+            .selection
+            .unflag(&crate::cleanup::CleanupTarget::Filesystem(first));
+        unmark_unresolved(&mut workspace, &mut map, &mut view);
+        assert_eq!(workspace.selection.filesystem().len(), 1);
+        assert_eq!(workspace.selection.filesystem()[0].path(), second);
+    }
+
+    #[test]
     fn unresolved_type_view_keeps_selection_visible_when_narrow_and_scrolled() {
         let mut recovery = crate::tui::types::TypeRecovery::default();
         recovery.insert_unresolved_for_test(
@@ -7856,16 +7931,33 @@ mod paged_host_races {
             message: None,
             input: Input::new(false),
             help: ShortcutHelp::default(),
+            displayed: None,
         };
         for width in [16, 80] {
             let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
             terminal
-                .draw(|frame| draw_unresolved_types(frame, frame.area(), &view, Glyphs::Ascii))
+                .draw(|frame| {
+                    draw_unresolved_types(
+                        frame,
+                        frame.area(),
+                        &mut view,
+                        &CleanupSelection::default(),
+                        Glyphs::Ascii,
+                    )
+                })
                 .unwrap();
             assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
-            view.horizontal = 15;
+            view.horizontal = 18;
             terminal
-                .draw(|frame| draw_unresolved_types(frame, frame.area(), &view, Glyphs::Ascii))
+                .draw(|frame| {
+                    draw_unresolved_types(
+                        frame,
+                        frame.area(),
+                        &mut view,
+                        &CleanupSelection::default(),
+                        Glyphs::Ascii,
+                    )
+                })
                 .unwrap();
             assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), ">");
             let text: String = terminal

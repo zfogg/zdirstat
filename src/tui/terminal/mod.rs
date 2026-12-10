@@ -245,16 +245,91 @@ struct UnresolvedTypes {
     message: Option<String>,
     input: Input,
     help: ShortcutHelp,
+    displayed: Option<UnresolvedTarget>,
+}
+
+#[derive(Clone)]
+enum UnresolvedTarget {
+    Filesystem(PathBuf),
+    Type(super::types::UnresolvedTypeMark),
+}
+
+fn unmark_unresolved<R: FrameSource>(
+    workspace: &mut Workspace,
+    map: &mut MapApp<'_, R>,
+    view: &mut UnresolvedTypes,
+) {
+    let removed = match view.displayed.clone() {
+        Some(UnresolvedTarget::Filesystem(path)) => {
+            if !workspace
+                .selection
+                .filesystem()
+                .iter()
+                .any(|mark| mark.path() == path)
+            {
+                return;
+            }
+            workspace
+                .selection
+                .unflag(&crate::cleanup::CleanupTarget::Filesystem(path.clone()));
+            workspace.mark_evidence.remove(&path);
+            workspace.quarantined_marks.remove(&path);
+            if workspace.selection.filesystem().is_empty() {
+                workspace.quarantine_all_marks = false;
+            }
+            true
+        }
+        Some(UnresolvedTarget::Type(row)) => {
+            if !map.type_recovery.contains_unresolved(&row) {
+                return;
+            }
+            let duplicates = map
+                .type_recovery
+                .marked_scopes()
+                .filter(|(source, browse, key)| {
+                    *source == row.source() && *browse == row.browse() && *key == &row.key
+                })
+                .count();
+            let result = if duplicates <= 1 {
+                workspace
+                    .type_marks
+                    .forget(row.source(), row.browse(), &row.key)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                view.message = Some(format!("Could not remove mark: {error}"));
+                return;
+            }
+            if !map.type_recovery.remove_unresolved(&row) {
+                return;
+            }
+            if let Some(index) = view.rows.iter().position(|candidate| candidate == &row) {
+                view.rows.remove(index);
+            }
+            true
+        }
+        None => false,
+    };
+    if removed {
+        workspace.flags_changed = true;
+        workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+        workspace.summary_job = None;
+        view.message = None;
+        view.displayed = None;
+    }
 }
 
 fn draw_unresolved_types(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
-    view: &UnresolvedTypes,
+    view: &mut UnresolvedTypes,
+    selection: &CleanupSelection,
     glyphs: super::Glyphs,
 ) {
     let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
-    frame.render_widget(Paragraph::new("Unavailable file-type marks"), header);
+    view.displayed = None;
+    frame.render_widget(Paragraph::new("Unavailable path and type marks"), header);
     if area.height < 2 {
         return;
     }
@@ -281,21 +356,16 @@ fn draw_unresolved_types(
         return;
     }
     let list = Rect::new(area.x, area.y + 1, area.width, height);
+    let total = selection.filesystem().len().saturating_add(view.rows.len());
+    view.selected = view.selected.min(total.saturating_sub(1));
     let start = view
         .selected
         .saturating_sub(usize::from(height).saturating_sub(1));
-    if view.rows.is_empty() {
-        frame.render_widget(Paragraph::new("No unavailable file-type marks"), list);
+    if total == 0 {
+        frame.render_widget(Paragraph::new("No unavailable marks"), list);
         return;
     }
-    for (line, (index, row)) in view
-        .rows
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(usize::from(height))
-        .enumerate()
-    {
+    for (line, index) in (start..total).take(usize::from(height)).enumerate() {
         let y = list.y + line as u16;
         let marker = Rect::new(list.x, y, list.width.min(2), 1);
         frame.render_widget(
@@ -306,27 +376,43 @@ fn draw_unresolved_types(
             continue;
         }
         let text_area = Rect::new(list.x + 2, y, list.width - 2, 1);
-        let kind = match &row.key {
-            crate::file_type::TypeKey::NoExtension => "(no extension)".to_owned(),
-            crate::file_type::TypeKey::Extension(value) => {
-                format!(".{}", crate::map::escape_label(value, glyphs))
-            }
-        };
-        let (source_id, browse_id) = row.identities();
-        let identity = |id: Option<crate::snapshot::ObjectId>| {
-            id.map_or_else(
-                || "?".to_owned(),
-                |id| format!("{:x}:{:x}", id.volume, id.file),
+        let (text, target) = if let Some(mark) = selection.filesystem().get(index) {
+            (
+                format!(
+                    "Path  {}  [{}]",
+                    crate::map::escape_label(mark.path().as_os_str(), glyphs),
+                    crate::map::escape_label(mark.source_root().as_os_str(), glyphs)
+                ),
+                UnresolvedTarget::Filesystem(mark.path().to_path_buf()),
             )
+        } else {
+            let row = &view.rows[index - selection.filesystem().len()];
+            let kind = match &row.key {
+                crate::file_type::TypeKey::NoExtension => "(no extension)".to_owned(),
+                crate::file_type::TypeKey::Extension(value) => {
+                    format!(".{}", crate::map::escape_label(value, glyphs))
+                }
+            };
+            let (source_id, browse_id) = row.identities();
+            let identity = |id: Option<crate::snapshot::ObjectId>| {
+                id.map_or_else(
+                    || "?".to_owned(),
+                    |id| format!("{:x}:{:x}", id.volume, id.file),
+                )
+            };
+            let text = format!(
+                "Type {}  {}  [{}]  scope {} / {}",
+                kind,
+                crate::map::escape_label(row.browse().as_os_str(), glyphs),
+                crate::map::escape_label(row.source().as_os_str(), glyphs),
+                identity(source_id),
+                identity(browse_id)
+            );
+            (text, UnresolvedTarget::Type(row.clone()))
         };
-        let text = format!(
-            "{}  {}  [{}]  scope {} / {}",
-            kind,
-            crate::map::escape_label(row.browse().as_os_str(), glyphs),
-            crate::map::escape_label(row.source().as_os_str(), glyphs),
-            identity(source_id),
-            identity(browse_id)
-        );
+        if index == view.selected {
+            view.displayed = Some(target);
+        }
         frame.render_widget(Paragraph::new(text).scroll((0, view.horizontal)), text_area);
     }
 }
@@ -364,6 +450,8 @@ struct LoopObservation {
     source_root_count: usize,
     unresolved_types_open: bool,
     unresolved_types_help_open: bool,
+    unresolved_types_selected: Option<usize>,
+    unresolved_types_displayed: bool,
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
@@ -2548,11 +2636,8 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         // Empty interests let the worker advance the read-only stream while
         // the terminal keeps all old marks quarantined.
         workspace.interest_blocked = true;
-        workspace.file_message = Some(if map.type_recovery.unresolved_count() > 0 {
-            "Directory identity unavailable; read-only view · F3 unavailable types".into()
-        } else {
-            "Directory identity unavailable; read-only root view".into()
-        });
+        workspace.file_message =
+            Some("Directory identity unavailable; read-only view · F3 unavailable marks".into());
         let _ = feed.update_interest(
             root.path.clone(),
             revision,
@@ -4384,6 +4469,8 @@ where
                 source_root_count: workspace.source_roots.len(),
                 unresolved_types_open: workspace.unresolved_types.is_some(),
                 unresolved_types_help_open: workspace.unresolved_types.as_ref().is_some_and(|view| view.help.is_open()),
+                unresolved_types_selected: workspace.unresolved_types.as_ref().map(|view| view.selected),
+                unresolved_types_displayed: workspace.unresolved_types.as_ref().is_some_and(|view| view.displayed.is_some()),
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -5806,8 +5893,9 @@ where
                             frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
                         }
                     }
-                    if let Some(view) = workspace.as_mut().and_then(|workspace| workspace.unresolved_types.as_mut()) {
-                        draw_unresolved_types(frame, body, view, options.glyphs);
+                    if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.unresolved_types.is_some()) {
+                        let view = workspace.unresolved_types.as_mut().expect("unavailable marks view");
+                        draw_unresolved_types(frame, body, view, &workspace.selection, options.glyphs);
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
                         view.help.draw(body, frame.buffer_mut(), style, &view.input, Context::UnresolvedTypes);
                         Ok(())
@@ -5953,6 +6041,12 @@ where
                 continue;
             }
             let mut close = false;
+            let total = workspace
+                .selection
+                .filesystem()
+                .len()
+                .saturating_add(view.rows.len());
+            let previous_selected = view.selected;
             let action = match &event {
                 Event::Key(key) => view.input.resolve(*key, Context::UnresolvedTypes),
                 Event::Mouse(mouse)
@@ -5981,7 +6075,7 @@ where
                     Action::Escape | Action::ToggleTypes => close = true,
                     Action::Move(Direction::Up) => view.selected = view.selected.saturating_sub(1),
                     Action::Move(Direction::Down) => {
-                        view.selected = (view.selected + 1).min(view.rows.len().saturating_sub(1))
+                        view.selected = (view.selected + 1).min(total.saturating_sub(1))
                     }
                     Action::PageUp => {
                         view.selected = view
@@ -5992,7 +6086,7 @@ where
                         view.selected = view
                             .selected
                             .saturating_add(usize::from(body.height.saturating_sub(2)).max(1))
-                            .min(view.rows.len().saturating_sub(1))
+                            .min(total.saturating_sub(1))
                     }
                     Action::Move(Direction::Left) => {
                         view.horizontal = view.horizontal.saturating_sub(4)
@@ -6001,7 +6095,7 @@ where
                         view.horizontal = view.horizontal.saturating_add(4)
                     }
                     Action::First => view.selected = 0,
-                    Action::Last => view.selected = view.rows.len().saturating_sub(1),
+                    Action::Last => view.selected = total.saturating_sub(1),
                     Action::ToggleMark => {
                         if body.height < 3 || body.width < 4 {
                             view.message = Some("Resize to manage marks".into());
@@ -6009,35 +6103,8 @@ where
                             dirty = true;
                             continue;
                         }
-                        if let (Some(row), Some(map)) = (view.rows.get(view.selected), &mut app) {
-                            let duplicates = map
-                                .type_recovery
-                                .marked_scopes()
-                                .filter(|(source, browse, key)| {
-                                    *source == row.source()
-                                        && *browse == row.browse()
-                                        && *key == &row.key
-                                })
-                                .count();
-                            let result = if duplicates <= 1 {
-                                workspace
-                                    .type_marks
-                                    .forget(row.source(), row.browse(), &row.key)
-                            } else {
-                                Ok(())
-                            };
-                            if let Err(error) = result {
-                                view.message = Some(format!("Could not remove mark: {error}"));
-                            } else if map.type_recovery.remove_unresolved(row) {
-                                view.rows.remove(view.selected);
-                                view.selected =
-                                    view.selected.min(view.rows.len().saturating_sub(1));
-                                workspace.flags_changed = true;
-                                workspace.selection_generation =
-                                    workspace.selection_generation.wrapping_add(1);
-                                workspace.summary_job = None;
-                                view.message = None;
-                            }
+                        if let Some(map) = &mut app {
+                            unmark_unresolved(workspace, map, &mut view);
                         }
                     }
                     _ => {}
@@ -6053,9 +6120,12 @@ where
                 let height = usize::from(body.height.saturating_sub(2));
                 let start = view.selected.saturating_sub(height.saturating_sub(1));
                 let index = start.saturating_add(usize::from(mouse.row - body.y - 1));
-                if index < view.rows.len() {
+                if index < total {
                     view.selected = index;
                 }
+            }
+            if view.selected != previous_selected || matches!(event, Event::Resize(..)) {
+                view.displayed = None;
             }
             if close {
                 if let Some(map) = &mut app {
@@ -6109,6 +6179,7 @@ where
                     message: None,
                     input,
                     help: ShortcutHelp::default(),
+                    displayed: None,
                 });
                 dirty = true;
                 continue;

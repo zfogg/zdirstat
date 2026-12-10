@@ -79,7 +79,7 @@ struct MarkScope {
 }
 
 /// A single quarantined cohort, including the original scope incarnation.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct UnresolvedTypeMark {
     scope: std::sync::Arc<MarkScope>,
     pub(super) key: TypeKey,
@@ -166,6 +166,12 @@ impl TypeRecovery {
             self.unresolved.remove(row.scope.as_ref());
         }
         true
+    }
+
+    pub(super) fn contains_unresolved(&self, row: &UnresolvedTypeMark) -> bool {
+        self.unresolved
+            .get(row.scope.as_ref())
+            .is_some_and(|keys| keys.contains(&row.key))
     }
 
     pub(super) fn suspend(&mut self, panel: TypePanel) {
