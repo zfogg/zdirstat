@@ -418,6 +418,152 @@ mod paged_host_races {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_open_directory_recovers_to_verified_parent_without_input() {
+        use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
+        use crate::index::Index;
+        struct Fresh(PathBuf);
+        impl Refresh for Fresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch/child")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let child = branch.join("child");
+        let marked = child.join("marked");
+        fs::write(&marked, b"old").unwrap();
+        let db = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        db.commit(&[scan]).unwrap();
+        let api = Api::new(db.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..ListenerConfig::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound
+            .addresses()
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let server =
+            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let request = DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        };
+        let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let (events, input) = std::sync::mpsc::channel();
+        let (observations, output) = std::sync::mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let (finished, done) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("event loop observation");
+                if predicate(&state) {
+                    break;
+                }
+            }
+        };
+        wait(&|state| {
+            state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&root)
+        });
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&branch));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&branch));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&child));
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.directory.as_ref() == Some(&child));
+        events
+            .send(key(KeyCode::Right, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.active.as_ref() == Some(&marked));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        fs::remove_dir_all(&child).unwrap();
+        let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let change = db.commit(&[scan]).unwrap().unwrap();
+        api.publish(&[change]).unwrap();
+        wait(&|state| {
+            state.directory.as_ref() == Some(&branch)
+                && state.revision == Some(Revision(2))
+                && state.marks == 1
+                && state.quarantined == 1
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state
+                .message
+                .as_deref()
+                .is_some_and(|text| text.contains("unresolved history"))
+                && !state.capture_open
+        });
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("event loop exit")
+            .unwrap();
+        ui.join().unwrap();
+        server.abort();
+    }
+
     #[test]
     fn untrusted_tree_cursor_cannot_authorize_global_actions() {
         use crate::tui::{
