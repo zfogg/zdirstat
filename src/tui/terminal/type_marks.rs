@@ -329,6 +329,10 @@ impl TypeMarks {
         self.marks.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.marks.len()
+    }
+
     /// Reject missing and duplicate ledger entries, including an old
     /// quarantined mark and a new mark with the same visible path/key.
     #[allow(dead_code, reason = "Wired when the replay coordinator is activated")]

@@ -219,6 +219,7 @@ struct LoopObservation {
     search_open: bool,
     review_targets: Option<u64>,
     selection_counts: Option<String>,
+    selection_apparent: Option<String>,
     types_ready: bool,
     type_mark_feed_ready: bool,
     type_pending: bool,
@@ -3731,6 +3732,7 @@ where
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_target_count()),
                 selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
+                selection_apparent: app.as_ref().and_then(MapApp::selection_test_apparent),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
                 type_mark_feed_ready: workspace
                     .displayed_page
@@ -4511,7 +4513,7 @@ where
             });
             if stale {
                 workspace.summary_job = None;
-                map.sync_selection(&workspace.selection);
+                map.pending_remote_selection(&workspace.selection, workspace.type_marks.len());
                 dirty = true;
             }
             if ready && has_marks {
@@ -4530,7 +4532,10 @@ where
                             workspace.file_message =
                                 Some(format!("Selection summary unavailable: {error}"));
                             workspace.summary_job = None;
-                            map.sync_selection(&workspace.selection);
+                            map.pending_remote_selection(
+                                &workspace.selection,
+                                workspace.type_marks.len(),
+                            );
                             dirty = true;
                         }
                     }
@@ -4920,9 +4925,14 @@ where
                 if let Some(map) = &mut app
                     && (workspace.flags_changed || map.flags_dirty)
                 {
-                    map.sync_selection(&workspace.selection);
                     if map.remote_tree.is_some() {
+                        map.pending_remote_selection(
+                            &workspace.selection,
+                            workspace.type_marks.len(),
+                        );
                         workspace.summary_job = None;
+                    } else {
+                        map.sync_selection(&workspace.selection);
                     }
                 }
                 if let Some(search) = &mut workspace.search
@@ -5469,7 +5479,7 @@ where
                 workspace.summary_job = None;
                 workspace.summary_failed = None;
                 workspace.summary_retry_at = None;
-                map.sync_selection(&workspace.selection);
+                map.pending_remote_selection(&workspace.selection, workspace.type_marks.len());
                 dirty = true;
             }
         }

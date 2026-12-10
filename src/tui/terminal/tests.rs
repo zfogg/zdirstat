@@ -2685,6 +2685,9 @@ mod paged_host_races {
                     state.type_mark_revisions == vec![state.revision]
                 }
         });
+        if injection >= 6 {
+            wait(&|state| state.selection_apparent.as_deref() == Some("Apparent 21 B"));
+        }
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         events
             .send(key(KeyCode::Char('/'), KeyModifiers::NONE))
