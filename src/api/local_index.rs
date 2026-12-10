@@ -40,6 +40,7 @@ pub struct LocalDirectory {
     pub source: crate::snapshot::Entry,
     pub directory: crate::snapshot::Entry,
     pub revision: Revision,
+    pub require_exact_revision: bool,
 }
 
 impl LocalIndex {
@@ -117,6 +118,7 @@ impl LocalIndex {
                     source,
                     directory: entry.entry,
                     revision: read.watermark(),
+                    require_exact_revision: false,
                 });
             }
         }
