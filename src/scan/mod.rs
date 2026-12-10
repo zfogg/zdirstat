@@ -42,6 +42,9 @@ static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
 
+pub(crate) const UNFENCED_NTFS_ISSUE: &str =
+    "NTFS scan is provisional: journal continuity was not verified";
+
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;
 const ZERO: ByteSizes = ByteSizes {

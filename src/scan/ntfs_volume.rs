@@ -33,6 +33,15 @@ impl<R: Read + Seek> AlignedReader<R> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl AlignedReader<File> {
+    /// Keep the exact opened device alive while another reader reopens its
+    /// descriptor. The clone is an identity anchor, not a concurrent cursor.
+    pub(crate) fn pin_device(&self) -> io::Result<File> {
+        self.inner.try_clone()
+    }
+}
+
 impl<R: Read + Seek> Read for AlignedReader<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
@@ -150,39 +159,68 @@ fn open_platform(volume: &ntfs_mft::Volume) -> io::Result<(File, usize)> {
         os::unix::ffi::{OsStrExt, OsStringExt},
         path::PathBuf,
     };
-    let device = if let Some(path) = volume.device_path() {
-        path.to_path_buf()
-    } else {
-        let mount = volume
-            .mount_point()
-            .ok_or_else(|| io::Error::other("missing NTFS mount"))?;
-        let content = std::fs::read("/proc/self/mountinfo")?;
-        let mut found = None;
-        for line in content.split(|&c| c == b'\n') {
-            let Some(split) = line.windows(3).position(|v| v == b" - ") else {
-                continue;
-            };
-            let left: Vec<_> = line[..split].split(|&c| c == b' ').collect();
-            let right: Vec<_> = line[split + 3..].split(|&c| c == b' ').collect();
-            if left.len() < 5 || right.len() < 2 {
-                continue;
-            }
-            if unescape_mount(left[4])? != mount.as_os_str().as_bytes() {
-                continue;
-            }
-            if !matches!(right[0], b"ntfs" | b"ntfs3" | b"fuseblk") {
-                return Err(io::Error::other("mount is not NTFS"));
-            }
-            let source = PathBuf::from(std::ffi::OsString::from_vec(unescape_mount(right[1])?));
-            if !source.is_absolute() {
-                return Err(io::Error::other("NTFS mount source is not a device path"));
-            }
-            found = Some(source);
-            break;
+    if let Some(path) = volume.device_path() {
+        return Ok((File::open(path)?, 4096));
+    }
+    let mount = volume
+        .mount_point()
+        .ok_or_else(|| io::Error::other("missing NTFS mount"))?;
+    let content = std::fs::read("/proc/self/mountinfo")?;
+    for line in content.split(|&c| c == b'\n') {
+        let Some(split) = line.windows(3).position(|v| v == b" - ") else {
+            continue;
+        };
+        let left: Vec<_> = line[..split].split(|&c| c == b' ').collect();
+        let right: Vec<_> = line[split + 3..].split(|&c| c == b' ').collect();
+        if left.len() < 5
+            || right.len() < 2
+            || unescape_mount(left[4])? != mount.as_os_str().as_bytes()
+        {
+            continue;
         }
-        found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "NTFS mount not found"))?
-    };
-    Ok((File::open(device)?, 4096))
+        if !matches!(right[0], b"ntfs" | b"ntfs3" | b"fuseblk") {
+            return Err(io::Error::other("mount is not NTFS"));
+        }
+        let source = PathBuf::from(std::ffi::OsString::from_vec(unescape_mount(right[1])?));
+        if !source.is_absolute() {
+            return Err(io::Error::other("NTFS mount source is not a device path"));
+        }
+        let identity = parse_mount_device(left[2])?;
+        let file = File::open(source)?;
+        verify_mount_device(&file, identity)?;
+        return Ok((file, 4096));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "NTFS mount not found",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mount_device(input: &[u8]) -> io::Result<(u32, u32)> {
+    let value = std::str::from_utf8(input).map_err(io::Error::other)?;
+    let (major, minor) = value
+        .split_once(':')
+        .ok_or_else(|| io::Error::other("invalid mount device identity"))?;
+    Ok((
+        major.parse().map_err(io::Error::other)?,
+        minor.parse().map_err(io::Error::other)?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_mount_device(file: &File, (major, minor): (u32, u32)) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_block_device()
+        || libc::major(metadata.rdev()) != major
+        || libc::minor(metadata.rdev()) != minor
+    {
+        return Err(io::Error::other(
+            "opened NTFS device does not match the mounted block device",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -212,44 +250,19 @@ fn unescape_mount(input: &[u8]) -> io::Result<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 fn open_platform(volume: &ntfs_mft::Volume) -> io::Result<(File, usize)> {
-    use std::{
-        ffi::{CString, OsString},
-        mem::MaybeUninit,
-        os::{
-            fd::AsRawFd,
-            unix::ffi::{OsStrExt, OsStringExt},
-        },
-        path::{Path, PathBuf},
-    };
-    let path = if let Some(path) = volume.device_path() {
-        path.to_path_buf()
-    } else {
-        let mount = volume
-            .mount_point()
-            .ok_or_else(|| io::Error::other("missing NTFS mount"))?;
-        let input = CString::new(mount.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        let mut info = MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: input is NUL terminated and info is writable statfs storage.
-        if unsafe { libc::statfs(input.as_ptr(), info.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful statfs initialized the structure.
-        let info = unsafe { info.assume_init() };
-        let field = |value: &[libc::c_char]| -> io::Result<OsString> {
-            let end = value
-                .iter()
-                .position(|&c| c == 0)
-                .ok_or_else(|| io::Error::other("invalid mount field"))?;
-            Ok(OsString::from_vec(
-                value[..end].iter().map(|&c| c as u8).collect(),
-            ))
-        };
-        if PathBuf::from(field(&info.f_mntonname)?) != mount || field(&info.f_fstypename)? != "ntfs"
-        {
-            return Err(io::Error::other("mount is not the selected NTFS volume"));
-        }
-        PathBuf::from(field(&info.f_mntfromname)?)
-    };
+    use std::{os::fd::AsRawFd, path::Path};
+    // A mounted source path can be replaced after mounting. Until the native
+    // mount-to-device identity can be verified, fall back rather than attribute
+    // a different raw filesystem to the requested root.
+    let path = volume
+        .device_path()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot verify the raw device backing this macOS mount",
+            )
+        })?
+        .to_path_buf();
     let raw = if path.parent() == Some(Path::new("/dev")) {
         let name = path
             .file_name()
@@ -336,6 +349,30 @@ mod tests {
         reader.read_exact(&mut output).unwrap();
         assert_eq!(output, [13, 14, 15, 16, 17]);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_device_validation_rejects_unverified_sources() {
+        assert_eq!(parse_mount_device(b"7:2").unwrap(), (7, 2));
+        assert!(parse_mount_device(b"7:2:3").is_err());
+        let image = tempfile::NamedTempFile::new().unwrap();
+        assert!(verify_mount_device(image.as_file(), (7, 2)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn mounted_device_rejects_a_mismatched_identity() {
+        let mount = std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap();
+        let volume = ntfs_mft::Volume::from_mount_point(mount).unwrap();
+        let reader = open(&volume).unwrap();
+        let metadata = reader.inner.metadata().unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let major = libc::major(metadata.rdev());
+        let minor = libc::minor(metadata.rdev());
+        assert!(verify_mount_device(&reader.inner, (major, minor)).is_ok());
+        assert!(verify_mount_device(&reader.inner, (major, minor.wrapping_add(1))).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn mount_escapes_preserve_native_bytes() {
