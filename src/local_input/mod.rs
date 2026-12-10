@@ -58,7 +58,7 @@ fn open_input(
     if metadata.is_dir() {
         let volume_root = platform::is_volume_root(&path, &metadata)
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
-        check_root_access(&path, volume_root, platform::is_elevated)?;
+        check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
         strict_directory_scan(&path, |on_event| {
             NativeSnapshotProvider.scan(&path, None, |event| {
                 // The strict reader owns permission failures and cancellation.
@@ -97,7 +97,7 @@ pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError>
     }
     let volume_root = platform::is_volume_root(&path, &metadata)
         .map_err(|error| path_error("check filesystem root for", &path, error))?;
-    check_root_access(&path, volume_root, platform::is_elevated)?;
+    check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
     Ok(path)
 }
 
@@ -107,12 +107,14 @@ fn check_root_access(
     is_elevated: impl FnOnce() -> io::Result<bool>,
 ) -> Result<(), FrameError> {
     if volume_root {
+        let simplified = zdirstat::util::format::simplify_windows_verbatim_path(path);
+        let path = simplified.display();
         let elevated = is_elevated().map_err(|error| {
-            format!("scan {path:?}: could not check process elevation: {error}")
+            format!("scan \"{path}\": could not check process elevation: {error}")
         })?;
         if !elevated {
             return Err(format!(
-                "scan {path:?}: a filesystem root requires an already elevated process. {}",
+                "scan \"{path}\": a filesystem root requires an already elevated process. {}",
                 platform::RELAUNCH
             )
             .into());
@@ -154,7 +156,7 @@ fn path_error(action: &str, path: &Path, error: io::Error) -> FrameError {
 }
 
 fn permission_error(action: &str, path: &Path, message: &str) -> String {
-    let guidance = match platform::is_elevated() {
+    let guidance = match zdirstat::util::elevation::is_elevated() {
         Ok(true) => {
             "The process is already elevated. Check filesystem permissions or choose a readable path."
         }
@@ -191,6 +193,16 @@ mod tests {
             failed.contains("could not check process elevation")
                 && failed.contains("token probe failed")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_denial_displays_a_normal_windows_path() {
+        let message = check_root_access(Path::new(r"\\?\C:\"), true, || Ok(false))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(r#"scan "C:\""#), "{message}");
+        assert!(!message.contains(r"\\?\"), "{message}");
     }
 
     #[test]
@@ -253,9 +265,9 @@ mod tests {
         let root = current.ancestors().last().unwrap();
         let metadata = fs::metadata(root).unwrap();
         assert!(platform::is_volume_root(root, &metadata).unwrap());
-        let elevated = platform::is_elevated().unwrap();
+        let elevated = zdirstat::util::elevation::is_elevated().unwrap();
         assert_eq!(
-            check_root_access(root, true, platform::is_elevated).is_ok(),
+            check_root_access(root, true, zdirstat::util::elevation::is_elevated).is_ok(),
             elevated
         );
         if !elevated {
