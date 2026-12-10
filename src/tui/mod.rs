@@ -4,6 +4,7 @@ pub mod candidates;
 mod cleanup;
 pub mod cleanup_job;
 pub mod cleanup_review;
+pub mod colors;
 mod config;
 #[cfg(windows)]
 mod console_modes;
@@ -198,7 +199,42 @@ pub struct MapFrame {
     /// Map-local glyphs from these same cells. An empty symbol marks the
     /// continuation of a wide grapheme.
     pub symbols: Vec<Vec<Cow<'static, str>>>,
+    /// Size bands for numeric cells in `symbols`.
+    pub size_colors: Vec<Vec<Option<crate::util::format::SizeColor>>>,
     pub age_legend: String,
+}
+
+/// Recolor only the numeric portion of a rendered size, respecting clipping and wide labels.
+fn paint_size_number(
+    buf: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    line: &str,
+    formatted: &str,
+    style: ratatui::style::Style,
+) {
+    use unicode_width::UnicodeWidthStr;
+    let Some(start) = line.rfind(formatted) else {
+        return;
+    };
+    let digits = formatted
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .count();
+    let column = line[..start].width();
+    for offset in 0..digits {
+        let x = usize::from(area.x) + column + offset;
+        if x >= usize::from(area.right()) {
+            break;
+        }
+        let cell = &mut buf[(x as u16, area.y)];
+        if cell
+            .symbol()
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+        {
+            cell.set_style(style);
+        }
+    }
 }
 
 pub type FrameError = Box<dyn std::error::Error + Send + Sync>;
@@ -226,6 +262,10 @@ pub trait FrameSource {
     fn set_theme(&mut self, _theme: crate::palette::Theme) {}
 
     fn style(&self, _role: StyleRole) -> Option<Style> {
+        None
+    }
+
+    fn size_style(&self, _color: colors::SizeColor) -> Option<Style> {
         None
     }
 }

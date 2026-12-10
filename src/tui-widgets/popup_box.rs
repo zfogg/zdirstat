@@ -1,4 +1,5 @@
 //! Reusable, centered modal messages for terminal views.
+use super::input::{Context, Input, KeyboardShortcutTextColorized};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -29,8 +30,23 @@ impl PopupBox {
             Color::Red
         };
         let style = Style::default().fg(color);
-        Paragraph::new(self.message)
-            .style(style)
+        let input = Input::new(false);
+        let lines = self
+            .message
+            .lines()
+            .map(|line| {
+                if line.contains("Esc") || line.contains("Enter:") {
+                    line.colorize_shortcuts(
+                        &input,
+                        Context::Map,
+                        style.add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ratatui::text::Line::styled(line.to_owned(), style)
+                }
+            })
+            .collect::<Vec<_>>();
+        Paragraph::new(lines)
             .wrap(Wrap { trim: true })
             .block(
                 Block::default()
