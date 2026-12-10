@@ -261,6 +261,7 @@ impl TypeRecovery {
 
     pub(super) fn clear_unresolved(&mut self, panel: Option<&mut TypePanel>) {
         self.unresolved.clear();
+        self.unresolved_count = 0;
         if let Some(panel) = panel {
             panel.unresolved_marks = 0;
         }

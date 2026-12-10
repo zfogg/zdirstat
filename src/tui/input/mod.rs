@@ -526,7 +526,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
-        .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
+        .chain((vim && context == Editor(Mode::Normal)).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
 
@@ -688,11 +688,15 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        self.bindings(context).map(|(group, row)| Shortcut {
+        self.bindings(context).map(move |(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
-            vim: if self.vim { row.vim.label } else { "" },
+            vim: if self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless)) {
+                row.vim.label
+            } else {
+                ""
+            },
             label: row.label,
         })
     }
@@ -802,29 +806,6 @@ mod file_action_tests {
     use super::*;
 
     #[test]
-    fn pane_cycle_and_marks_are_distinct_in_browse_contexts() {
-        for vim in [false, true] {
-            let mut input = Input::new(vim);
-            input.set_workspace_available(true, true);
-            input.set_types_available(true);
-            for context in [Context::Map, Context::Tree, Context::Types] {
-                assert_eq!(
-                    input.resolve(KeyEvent::new(Tab, KeyModifiers::NONE), context),
-                    Some(FocusNext)
-                );
-                assert_eq!(
-                    input.resolve(KeyEvent::new(BackTab, KeyModifiers::SHIFT), context),
-                    Some(FocusPrevious)
-                );
-                assert_eq!(
-                    input.resolve(KeyEvent::new(Char(' '), KeyModifiers::NONE), context),
-                    Some(ToggleMark)
-                );
-            }
-        }
-    }
-
-    #[test]
     fn clear_unresolved_type_marks_is_scoped_and_ignores_repeat() {
         for vim in [false, true] {
             let mut input = Input::new(vim);
@@ -849,6 +830,29 @@ mod file_action_tests {
                 input.resolve(upper, Context::Map),
                 Some(ClearUnresolvedTypeMarks)
             );
+        }
+    }
+
+    #[test]
+    fn pane_cycle_and_marks_are_distinct_in_browse_contexts() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            input.set_workspace_available(true, true);
+            input.set_types_available(true);
+            for context in [Context::Map, Context::Tree, Context::Types] {
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Tab, KeyModifiers::NONE), context),
+                    Some(FocusNext)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(BackTab, KeyModifiers::SHIFT), context),
+                    Some(FocusPrevious)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Char(' '), KeyModifiers::NONE), context),
+                    Some(ToggleMark)
+                );
+            }
         }
     }
 
