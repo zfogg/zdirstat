@@ -420,15 +420,20 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_open_directory_recovers_to_verified_parent_without_input() {
-        removed_open_directory(false).await;
+        removed_open_directory(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_promoted_root_recovers_to_verified_parent_without_input() {
-        removed_open_directory(true).await;
+        removed_open_directory(true, false).await;
     }
 
-    async fn removed_open_directory(promote: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_open_directory_recovers_to_verified_parent_without_input() {
+        removed_open_directory(false, true).await;
+    }
+
+    async fn removed_open_directory(promote: bool, replace: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
         struct Fresh(PathBuf);
@@ -550,7 +555,14 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
-        fs::remove_dir_all(if promote { &branch } else { &child }).unwrap();
+        if replace {
+            // Rename first so the replacement cannot reuse the original inode.
+            fs::rename(&child, branch.join("old-child")).unwrap();
+            fs::create_dir(&child).unwrap();
+            fs::write(&marked, b"replacement").unwrap();
+        } else {
+            fs::remove_dir_all(if promote { &branch } else { &child }).unwrap();
+        }
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let change = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[change]).unwrap();
@@ -580,6 +592,9 @@ mod paged_host_races {
                     && state.marks == 1
                     && state.quarantined == 1
             });
+        }
+        if replace {
+            assert_eq!(fs::read(&marked).unwrap(), b"replacement");
         }
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
