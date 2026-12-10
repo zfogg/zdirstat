@@ -3,8 +3,7 @@
 #[allow(dead_code)]
 mod bounded_pipeline;
 pub mod direct_mft;
-#[cfg(all(windows, test))]
-mod dust;
+pub mod dust;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;

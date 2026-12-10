@@ -14,7 +14,7 @@ pub use worker::{
     indexed_refresh_callback,
 };
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crossterm::event::Event;
 use ratatui::{
@@ -47,6 +47,7 @@ pub enum ReviewEvent {
 
 pub struct CleanupReview {
     plan: Option<CleanupPlan>,
+    roots: Vec<PathBuf>,
     mode: CleanupMode,
     choice: Option<bool>,
     editor: Option<LineEditor>,
@@ -57,6 +58,9 @@ pub struct CleanupReview {
     limit: usize,
     page: usize,
     display: Option<ReviewLines>,
+    allocation_scan: Option<std::sync::mpsc::Receiver<(PathBuf, Option<crate::scan::Observation>)>>,
+    allocation_results: std::collections::BTreeMap<PathBuf, Option<crate::scan::Observation>>,
+    allocation_pending: std::collections::BTreeSet<PathBuf>,
 }
 
 struct ReviewLines {
@@ -69,10 +73,23 @@ struct ReviewLines {
 }
 
 impl CleanupReview {
-    pub fn new(plan: CleanupPlan) -> Self {
+    pub fn new(mut plan: CleanupPlan) -> Self {
+        plan.reuse_allocation_evidence();
         let mode = plan.mode();
+        let (allocation_scan, allocation_pending) = plan.retry_allocations().map_or_else(
+            || (None, Default::default()),
+            |(receiver, pending)| (Some(receiver), pending),
+        );
+        let mut roots: Vec<_> = plan
+            .rows()
+            .iter()
+            .filter_map(|row| row.source_root.clone())
+            .collect();
+        roots.sort();
+        roots.dedup();
         Self {
             plan: Some(plan),
+            roots,
             mode,
             choice: None,
             editor: None,
@@ -83,7 +100,43 @@ impl CleanupReview {
             limit: 0,
             page: 1,
             display: None,
+            allocation_scan,
+            allocation_results: std::collections::BTreeMap::new(),
+            allocation_pending,
         }
+    }
+
+    pub(super) fn poll_allocations(&mut self) -> bool {
+        let Some(receiver) = &self.allocation_scan else {
+            return false;
+        };
+        let mut changed = false;
+        let mut finished = false;
+        loop {
+            match receiver.try_recv() {
+                Ok((path, observation)) => {
+                    self.allocation_pending.remove(&path);
+                    self.allocation_results.insert(path, observation);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if changed && let Some(plan) = &mut self.plan {
+            plan.apply_allocation_retries(&self.allocation_results);
+        }
+        if finished {
+            self.allocation_scan = None;
+            self.allocation_pending.clear();
+        }
+        if changed || finished {
+            self.display = None;
+        }
+        changed || finished
     }
 
     pub(super) fn with_default_no(mut self) -> Self {
@@ -130,6 +183,8 @@ impl CleanupReview {
                 + 1
                 + usize::from(plan.is_read_only())
                 + usize::from(self.choice.is_some())
+                + usize::from(self.roots.len() == 1)
+                + usize::from(!plan.rows().is_empty())
         } else if let Some(results) = &self.results {
             results.items.len() + results.refresh.len()
         } else {
@@ -152,6 +207,8 @@ impl CleanupReview {
     }
 
     pub fn finish(&mut self, results: CleanupResults) {
+        self.allocation_scan = None;
+        self.allocation_pending.clear();
         self.plan = None;
         self.editor = None;
         self.choice = None;
@@ -311,7 +368,7 @@ impl CleanupReview {
             .unwrap_or_else(|| {
                 let (title, summary, rows) = self.content(glyphs);
                 let width = if area.width >= 12 && area.height >= 6 {
-                    area.width.saturating_sub(4)
+                    area.width.saturating_sub(5)
                 } else {
                     area.width
                 };
@@ -335,15 +392,33 @@ impl CleanupReview {
         let footer = Rect::new(inner.x, footer_top, inner.width, footer_rows);
         let mut y = inner.y;
         for line in &display.summary {
-            if y >= footer_top {
+            if y >= footer_top.saturating_sub(1) {
                 break;
             }
+            let is_header = line == &table_header(false);
+            if is_header && y.saturating_add(2) < footer_top {
+                y += 1;
+            }
+            let line_style = if self.choice.is_some() && line.ends_with('?') {
+                question_style(style)
+            } else {
+                accent
+            };
+            if self.choice.is_some() && line.ends_with('?') {
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), line_style);
+            }
             Line::raw(line.as_str())
-                .style(accent)
+                .style(line_style)
                 .render(Rect::new(inner.x, y, inner.width, 1), buf);
             y += 1;
         }
-        if y.saturating_add(1) < footer_top && !display.summary.is_empty() {
+        if y.saturating_add(1) < footer_top
+            && !display.summary.is_empty()
+            && !display
+                .summary
+                .iter()
+                .any(|line| line == &table_header(false))
+        {
             y += 1;
         }
         let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
@@ -363,7 +438,11 @@ impl CleanupReview {
                 .take(usize::from(body.height))
                 .map(|line| Line::raw(line.as_str()))
                 .collect::<Vec<_>>();
-            render_rows(visible, body, buf, style);
+            let list = Rect::new(body.x, body.y, body.width.saturating_sub(1), body.height);
+            render_rows(visible, list, buf, style);
+            if self.limit > 0 && body.width > 0 {
+                draw_scrollbar(body, buf, self.scroll, self.limit, accent, glyphs);
+            }
         }
         let controls = if inner.width < 55 {
             if let Some(yes) = self.choice {
@@ -393,12 +472,9 @@ impl CleanupReview {
             "Enter  Confirm    p  Permanent    t  Trash    Esc  Cancel"
         };
         let control_line = if let Some(yes) = self.choice {
-            choice_line(yes, inner.width, accent)
+            choice_line(yes, inner.width, style, accent)
         } else {
-            Line::from(vec![Span::styled(
-                controls,
-                accent.add_modifier(Modifier::BOLD),
-            )])
+            shortcut_line(controls, style, accent)
         };
         control_line.render(Rect::new(footer.x, footer.y, footer.width, 1), buf);
         if footer.height > 1 {
@@ -416,8 +492,7 @@ impl CleanupReview {
             } else {
                 "Review the selected paths before confirming".to_owned()
             };
-            Line::raw(scroll)
-                .style(accent)
+            shortcut_line(&scroll, style, accent)
                 .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
         }
         self.display = Some(display);
@@ -442,7 +517,10 @@ impl CleanupReview {
             header = format!("{title} results | Esc Close");
             for item in &results.items {
                 let outcome = escape_label(format!("{:?}", item.outcome).as_ref(), glyphs);
-                lines.push(format!("{outcome}  {}", target(&item.target, glyphs)));
+                lines.push(format!(
+                    "{outcome}  {}",
+                    target(&item.target, &self.roots, glyphs)
+                ));
             }
             for refresh in &results.refresh {
                 let path = display_path(&refresh.root, glyphs);
@@ -468,12 +546,21 @@ impl CleanupReview {
             if plan.is_read_only() {
                 summary.push("Read-only preview; execution unavailable".into());
             }
+            if self.roots.len() == 1 {
+                summary.push(format!("Root: {}", display_path(&self.roots[0], glyphs)));
+            }
             summary.push(format!(
                 "Estimated reclaim  {}",
-                crate::util::format::format_byte_measure(
-                    plan.filesystem_estimate(),
-                    crate::util::format::ByteUnits::Iec
-                )
+                if !self.allocation_pending.is_empty()
+                    && !matches!(plan.filesystem_estimate(), crate::snapshot::Bytes::Known(_))
+                {
+                    format!("Scanning{}", crate::util::format::ellipsis(glyphs))
+                } else {
+                    crate::util::format::format_byte_measure(
+                        plan.filesystem_estimate(),
+                        crate::util::format::ByteUnits::Iec,
+                    )
+                }
             ));
             if self.choice.is_some() {
                 summary.push(match self.mode {
@@ -487,25 +574,52 @@ impl CleanupReview {
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
             }
+            if !plan.rows().is_empty() {
+                summary.push(table_header(false));
+            }
+            let mut current_root: Option<&Path> = None;
             for row in plan.rows() {
-                lines.push(target(&row.target, glyphs));
+                if self.roots.len() > 1
+                    && let Some(root) = row.source_root.as_deref()
+                    && current_root != Some(root)
+                {
+                    lines.push(format!("Root: {}", display_path(root, glyphs)));
+                    current_root = Some(root);
+                }
+                let label = match &row.target {
+                    CleanupTarget::Filesystem(path) => {
+                        relative_path(path, row.source_root.as_deref(), glyphs)
+                    }
+                    _ => target(&row.target, &self.roots, glyphs),
+                };
+                let size = if matches!(row.target, CleanupTarget::Docker(_)) {
+                    row.estimate
+                } else {
+                    row.allocated
+                };
+                let scanning = match &row.target {
+                    CleanupTarget::Filesystem(path) => self
+                        .allocation_pending
+                        .iter()
+                        .any(|pending| pending.starts_with(path)),
+                    _ => false,
+                };
+                lines.push(review_size_path(size, &label, scanning, glyphs));
                 if let Some(reason) = row.blocked {
                     lines.push(format!("  Blocked  {reason}"));
                 }
                 if let Some(coverage) = row.coverage {
-                    lines.push(format!(
-                        "  {} | allocated {} | reclaim {} | {} descendants",
-                        coverage.as_str(),
-                        crate::util::format::format_byte_measure(
-                            row.allocated,
-                            crate::util::format::ByteUnits::Iec
-                        ),
-                        crate::util::format::format_byte_measure(
-                            row.estimate,
-                            crate::util::format::ByteUnits::Iec
-                        ),
-                        row.members.len()
-                    ));
+                    if coverage.as_str() != "complete" {
+                        lines.push(format!(
+                            "  {} | reclaim {} | {} descendants",
+                            coverage.as_str(),
+                            crate::util::format::format_byte_measure(
+                                row.estimate,
+                                crate::util::format::ByteUnits::Iec
+                            ),
+                            row.members.len()
+                        ));
+                    }
                     if row.unselected_links {
                         lines.push("  Other hard links exist; this target alone cannot reclaim shared space.".into());
                     }
@@ -513,7 +627,17 @@ impl CleanupReview {
                 lines.extend(
                     row.members
                         .iter()
-                        .map(|path| format!("  {}", display_path(path, glyphs))),
+                        .zip(&row.member_sizes)
+                        .map(|(path, size)| {
+                            review_size_path(
+                                *size,
+                                &relative_path(path, row.source_root.as_deref(), glyphs),
+                                self.allocation_pending
+                                    .iter()
+                                    .any(|pending| pending.starts_with(path)),
+                                glyphs,
+                            )
+                        }),
                 );
             }
         } else {
@@ -526,7 +650,37 @@ impl CleanupReview {
     }
 }
 
-fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
+#[cfg(test)]
+#[test]
+fn incomplete_sizes_show_scanning_then_partial_without_plus() {
+    use crate::snapshot::Bytes;
+    assert!(
+        review_size_path(Bytes::Partial(1024), "file", true, Glyphs::Utf8).contains("Scanning…")
+    );
+    assert!(review_size_path(Bytes::Unknown, "file", true, Glyphs::Ascii).contains("Scanning..."));
+    assert!(
+        review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains("partial")
+    );
+    assert!(!review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains('+'));
+}
+
+fn table_header(indexed: bool) -> String {
+    format!(
+        "{}{:>12}  Item",
+        if indexed { "  " } else { "" },
+        "Allocated"
+    )
+}
+
+fn question_style(style: Style) -> Style {
+    if matches!(style.fg, None | Some(Color::Reset)) {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style.fg(Color::Black).bg(Color::Rgb(255, 191, 64))
+    }
+}
+
+fn choice_line(yes: bool, width: u16, style: Style, accent: Style) -> Line<'static> {
     let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
         accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else if review_is_light(accent) {
@@ -550,7 +704,7 @@ fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
     } else {
         "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             if yes { "[Yes]" } else { " Yes " },
             if yes { selected } else { accent },
@@ -560,8 +714,80 @@ fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
             if yes { " No " } else { "[No]" },
             if yes { accent } else { selected },
         ),
-        Span::styled(prompt, accent),
-    ])
+    ];
+    spans.extend(shortcut_line(prompt, style, accent).spans);
+    Line::from(spans)
+}
+
+fn shortcut_line(text: &str, style: Style, accent: Style) -> Line<'static> {
+    let mut spans = Vec::new();
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        let key = matches!(
+            word,
+            "Esc"
+                | "Enter"
+                | "Tab"
+                | "y"
+                | "n"
+                | "p"
+                | "t"
+                | "i"
+                | "Up"
+                | "Down"
+                | "PgUp"
+                | "PgDn"
+                | "Up/Down"
+                | "PgUp/PgDn"
+        );
+        let trailing = &part[word.len()..];
+        if !word.is_empty() {
+            spans.push(Span::styled(
+                word.to_owned(),
+                if key { accent } else { style },
+            ));
+        }
+        if !trailing.is_empty() {
+            spans.push(Span::styled(trailing.to_owned(), style));
+        }
+    }
+    Line::from(spans)
+}
+
+fn draw_scrollbar(
+    area: Rect,
+    buf: &mut Buffer,
+    position: usize,
+    limit: usize,
+    style: Style,
+    glyphs: Glyphs,
+) {
+    if area.is_empty() || limit == 0 {
+        return;
+    }
+    let height = usize::from(area.height);
+    let total = limit.saturating_add(height);
+    let thumb = (height.saturating_mul(height) / total).max(1).min(height);
+    let start = position
+        .min(limit)
+        .saturating_mul(height - thumb)
+        .checked_div(limit)
+        .unwrap_or(0);
+    let (track, handle) = match glyphs {
+        Glyphs::Utf8 => ("│", "█"),
+        Glyphs::Ascii => ("|", "#"),
+    };
+    let x = area.right() - 1;
+    for row in 0..height {
+        let symbol = if (start..start + thumb).contains(&row) {
+            handle
+        } else {
+            track
+        };
+        let cell = &mut buf[(x, area.y + row as u16)];
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
 }
 
 fn review_is_light(style: Style) -> bool {
@@ -654,9 +880,81 @@ fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {
     rows
 }
 
-fn target(target: &CleanupTarget, glyphs: Glyphs) -> String {
+fn relative_path(path: &Path, root: Option<&Path>, glyphs: Glyphs) -> String {
+    let relative = root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        display_path(relative, glyphs)
+    }
+}
+
+fn root_for_path<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .map(PathBuf::as_path)
+}
+
+fn short_size(size: crate::snapshot::Bytes) -> String {
+    if !matches!(size, crate::snapshot::Bytes::Known(_)) {
+        return "?".into();
+    }
+    let value =
+        crate::util::format::format_compact_byte_measure(size, crate::util::format::ByteUnits::Iec)
+            .replace(" KiB", "K")
+            .replace(" MiB", "M")
+            .replace(" GiB", "G")
+            .replace(" TiB", "T")
+            .replace(" B", "");
+    if value == "unknown" {
+        "?".into()
+    } else if value.len() > 3 {
+        "...".into()
+    } else {
+        value
+    }
+}
+
+fn size_path(size: crate::snapshot::Bytes, path: &str) -> String {
+    review_size_path(size, path, false, Glyphs::Ascii)
+}
+
+fn review_size_path(
+    size: crate::snapshot::Bytes,
+    path: &str,
+    scanning: bool,
+    glyphs: Glyphs,
+) -> String {
+    use crate::snapshot::Bytes;
+    let size = match size {
+        Bytes::Known(_) => crate::util::format::format_compact_byte_measure(
+            size,
+            crate::util::format::ByteUnits::Iec,
+        ),
+        _ if scanning => format!("Scanning{}", crate::util::format::ellipsis(glyphs)),
+        Bytes::Partial(_) => "partial".to_owned(),
+        Bytes::Unknown => "unavailable".to_owned(),
+    };
+    format!("{size:>12}  {path}")
+}
+
+fn target(target: &CleanupTarget, roots: &[PathBuf], glyphs: Glyphs) -> String {
     match target {
-        CleanupTarget::Filesystem(path) => display_path(path, glyphs),
+        CleanupTarget::Filesystem(path) => {
+            let root = root_for_path(path, roots);
+            let relative = relative_path(path, root, glyphs);
+            if roots.len() > 1
+                && let Some(root) = root
+            {
+                format!("[{}] {relative}", display_path(root, glyphs))
+            } else {
+                relative
+            }
+        }
         CleanupTarget::Docker(object) => escape_label(
             format!("{:?} {}", object.kind(), object.id()).as_ref(),
             glyphs,
@@ -672,6 +970,78 @@ mod provider_preview_tests {
         docker::DockerObject,
     };
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn multiple_roots_stay_identifiable_and_paths_are_relative_with_sizes() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("first"), temp.path().join("second")];
+        let mut selection = CleanupSelection::default();
+        let mut snapshots = Vec::new();
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("same.txt"), vec![1; 4096]).unwrap();
+            let snapshot = NativeSnapshotProvider.open(root).unwrap();
+            let entry = snapshot
+                .entries()
+                .find(|entry| entry.path.ends_with("same.txt"))
+                .unwrap();
+            selection.flag_filesystem(
+                FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap(),
+            );
+            snapshots.push(snapshot);
+        }
+        let review = CleanupReview::new(selection.plan(Some(&snapshots[0]), CleanupMode::Trash));
+        let (_, summary, lines) = review.content(Glyphs::Utf8);
+        assert!(
+            summary
+                .iter()
+                .any(|line| line.contains("Allocated") && line.contains("Item"))
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("same.txt"))
+                .count(),
+            2
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.contains("same.txt"))
+                .all(|line| !line.contains("first") && !line.contains("second"))
+        );
+        for root in roots {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&display_path(&root, Glyphs::Utf8)))
+            );
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("KiB") && line.contains("same.txt"))
+        );
+    }
+
+    #[test]
+    fn scrollbar_is_only_drawn_when_the_list_overflows() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 5));
+        let area = Rect::new(0, 0, 10, 5);
+        draw_scrollbar(area, &mut buffer, 0, 0, Style::default(), Glyphs::Utf8);
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| cell.symbol() != "│" && cell.symbol() != "█")
+        );
+        draw_scrollbar(area, &mut buffer, 3, 10, Style::default(), Glyphs::Utf8);
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "│"));
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "█"));
+    }
 
     #[test]
     fn long_confirmation_list_scrolls_without_moving_the_footer_or_coloring_paths() {
@@ -797,7 +1167,7 @@ mod provider_preview_tests {
 fn cleanup_review_displays_windows_paths_without_verbatim_prefix_or_escaped_separators() {
     let target = CleanupTarget::Filesystem(r"\\?\C:\Windows\System32\example.dll".into());
     assert_eq!(
-        self::target(&target, Glyphs::Utf8),
+        self::target(&target, &[], Glyphs::Utf8),
         r"C:\Windows\System32\example.dll"
     );
 }
