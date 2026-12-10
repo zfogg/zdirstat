@@ -5299,49 +5299,46 @@ where
             && panel.index().scope() == &scope
         {
             let after: std::collections::BTreeSet<_> = panel.marked_keys().cloned().collect();
-            let feed_ready = workspace
-                .displayed_page
-                .as_ref()
-                .zip(workspace.paged.as_ref())
-                .is_some_and(|(frame, feed)| {
+            // Keep the same published view locked through baseline capture: a
+            // later view must not silently authenticate this input event.
+            let view = workspace.paged.as_ref().map(|feed| feed.view.borrow());
+            let frame =
+                workspace.displayed_page.as_ref().filter(|frame| {
                     map.revision == Some(frame.page.watermark)
                         && scope.revision == map.revision
-                        && scope.source == frame.snapshot.root().path
-                        && multi_feed_ready(feed, &feed.view.borrow(), frame.page.watermark, frame)
+                        && frame.snapshot.root().path == scope.source
+                        && frame.snapshot.root().object == scope.source_object
+                        && frame.snapshot.entry(scope.root).is_some_and(|browse| {
+                            browse.path == scope.browse_path && browse.object == scope.browse_object
+                        })
+                        && workspace.paged.as_ref().zip(view.as_ref()).is_some_and(
+                            |(feed, view)| {
+                                multi_feed_ready(feed, view, frame.page.watermark, frame)
+                            },
+                        )
                 });
             #[cfg(test)]
-            let feed_ready = feed_ready && !workspace.test_block_type_mark.load(Ordering::Acquire);
-            let reject_new = workspace.paged.is_some()
-                && !feed_ready
-                && after.difference(&before).next().is_some();
-            let frame = workspace.displayed_page.as_ref().filter(|frame| {
-                map.revision == Some(frame.page.watermark)
-                    && scope.revision == map.revision
-                    && frame.snapshot.root().path == scope.source
-                    && frame.snapshot.root().object == scope.source_object
-                    && frame.snapshot.entry(scope.root).is_some_and(|browse| {
-                        browse.path == scope.browse_path && browse.object == scope.browse_object
-                    })
-                    && workspace.paged.as_ref().is_some_and(|feed| {
-                        let view = feed.view.borrow();
-                        multi_feed_ready(feed, &view, frame.page.watermark, frame)
-                    })
-            });
-            let result = if reject_new {
-                Err("Index is catching up; retry marking the file type".to_string())
+            let frame = frame.filter(|_| !workspace.test_block_type_mark.load(Ordering::Acquire));
+            let result = if workspace.paged.is_some() {
+                workspace.type_marks.update_verified(
+                    &scope.source,
+                    &scope.browse_path,
+                    &before,
+                    &after,
+                    frame,
+                    scope.root,
+                )
             } else {
-                workspace
-                    .type_marks
-                    .update(
-                        &scope.source,
-                        &scope.browse_path,
-                        &before,
-                        &after,
-                        frame,
-                        scope.root,
-                    )
-                    .map_err(|error| error.to_string())
+                workspace.type_marks.update(
+                    &scope.source,
+                    &scope.browse_path,
+                    &before,
+                    &after,
+                    frame,
+                    scope.root,
+                )
             };
+            drop(view);
             if let Err(error) = result {
                 if let Some(panel) = map.types.as_mut() {
                     panel.restore_marked_keys(&before);
