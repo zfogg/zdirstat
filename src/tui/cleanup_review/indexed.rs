@@ -62,6 +62,11 @@ pub struct IndexedReviewRow {
 }
 
 impl IndexedReviewRow {
+    pub(super) fn with_allocation(mut self, allocation: Bytes) -> Self {
+        self.size = allocation;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn test_rendered_result(self) -> String {
         let mut review = IndexedCleanupReview::new(
@@ -1018,7 +1023,7 @@ impl IndexedCleanupReview {
             ));
         }
         summary.push(format!(
-            "Filesystem estimated reclaim {}  |  {} targets",
+            "Estimated reclaim (last known) {}  |  {} targets",
             crate::util::format::format_byte_measure(
                 self.estimate,
                 crate::util::format::ByteUnits::Iec
@@ -1412,7 +1417,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("Filesystem estimated reclaim 100 B partial"));
+        assert!(text.contains("Estimated reclaim (last known) 100 B partial"));
         assert!(text.contains("Standalone estimate: unavailable"));
     }
 

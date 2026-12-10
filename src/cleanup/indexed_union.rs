@@ -199,6 +199,84 @@ impl IndexedReviewUnion {
                 "cleanup review cancelled",
             ))
         } else {
+            // A union may share hard links across roots, so its total remains
+            // unknown. Populate each locally verified scope's display evidence
+            // independently when it has missing allocations.
+            for scope in &self.scopes {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "cleanup review cancelled",
+                    ));
+                }
+                if scope.is_locally_verified() && scope.evidence().has_missing_allocations()? {
+                    let _ = scope.reclaim_estimate_cancellable(cancelled);
+                }
+            }
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "cleanup review cancelled",
+                ));
+            }
+            Ok(crate::snapshot::Bytes::Unknown)
+        }
+    }
+
+    /// Populate independently verified root evidence concurrently while
+    /// retaining an unknown union estimate for cross-root hard links.
+    pub(crate) fn reclaim_estimate_parallel(
+        &mut self,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> io::Result<crate::snapshot::Bytes> {
+        if self.scopes.len() == 1 {
+            return self.scopes[0].preview_estimate_with_limit(cancelled, 15);
+        }
+        let width = self.scopes.len().clamp(1, 15);
+        let per_scope = (15 / width).max(1);
+        let mut all_prepared = true;
+        for batch in self.scopes.chunks_mut(width) {
+            let batch_prepared = std::thread::scope(|threads| -> io::Result<bool> {
+                let mut handles = Vec::with_capacity(batch.len());
+                for scope in batch {
+                    handles.push(threads.spawn(move || -> io::Result<bool> {
+                        if cancelled() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "cleanup review cancelled",
+                            ));
+                        }
+                        let prepared = scope
+                            .preview_estimate_with_limit(cancelled, per_scope)
+                            .is_ok();
+                        if cancelled() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "cleanup review cancelled",
+                            ));
+                        }
+                        Ok(prepared)
+                    }));
+                }
+                let mut verified = true;
+                for handle in handles {
+                    verified &= handle
+                        .join()
+                        .map_err(|_| io::Error::other("cleanup allocation worker panicked"))??;
+                }
+                Ok(verified)
+            })?;
+            all_prepared &= batch_prepared;
+        }
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cleanup review cancelled",
+            ));
+        }
+        if all_prepared {
+            super::indexed_evidence::aggregate_reclaim_evidence(&self.scopes, cancelled)
+        } else {
             Ok(crate::snapshot::Bytes::Unknown)
         }
     }
@@ -603,6 +681,99 @@ mod tests {
         }
         fn request(&self, _: &Path) -> RefreshReply {
             RefreshReply::Fresh
+        }
+    }
+
+    #[test]
+    fn missing_allocations_complete_for_each_verified_root() {
+        use crate::index::selection::SelectionStage;
+        use crate::snapshot::Bytes;
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let path = temp.path().join(name);
+                fs::create_dir(&path).unwrap();
+                fs::canonicalize(path).unwrap()
+            })
+            .collect();
+        fs::write(roots[0].join("file"), b"fixture").unwrap();
+        fs::hard_link(roots[0].join("file"), roots[1].join("file")).unwrap();
+        let expected = match crate::scan::observe_file(&roots[0].join("file"))
+            .unwrap()
+            .0
+            .bytes
+            .allocated
+        {
+            Bytes::Known(value) => value,
+            other => panic!("fixture allocation unavailable: {other:?}"),
+        };
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scans: Vec<_> = roots
+            .iter()
+            .map(|root| index.scan(root, |_| ControlFlow::Continue(())).unwrap())
+            .collect();
+        index.commit(&scans).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let mut scopes = Vec::new();
+        for root in &roots {
+            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+            let entry = read
+                .by_path(root, &root.join("file"))
+                .unwrap()
+                .unwrap()
+                .entry;
+            let mut stage =
+                SelectionStage::new(temp.path(), root.clone(), root_entry.object, revision)
+                    .unwrap();
+            stage
+                .append(
+                    0,
+                    &[SelectionMark {
+                        path: entry.path.clone(),
+                        object: entry.object,
+                        kind: entry.kind,
+                        created: entry.created_at,
+                    }],
+                )
+                .unwrap();
+            let summary = stage.resolve(&read).unwrap();
+            let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+            evidence
+                .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+                .unwrap();
+            evidence
+                .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+                .unwrap();
+            evidence.test_forget_allocations().unwrap();
+            scopes.push(
+                IndexedReview::new(
+                    evidence,
+                    revision,
+                    Some(&NativeCleanupRoot::capture(root).unwrap()),
+                )
+                .unwrap(),
+            );
+        }
+        let mut docker = IndexedDockerMarks::new(temp.path()).unwrap();
+        docker.freeze(0).unwrap();
+        let mut union = IndexedReviewUnion::new(scopes, docker).unwrap();
+        assert_eq!(
+            union.reclaim_estimate_parallel(&|| false).unwrap(),
+            Bytes::Known(expected)
+        );
+        for scope in union.scopes() {
+            let member = scope
+                .evidence()
+                .targets_page(None, 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(matches!(
+                scope.evidence().display_allocation(&member).unwrap(),
+                Bytes::Known(_)
+            ));
         }
     }
 

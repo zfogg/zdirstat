@@ -175,6 +175,14 @@ impl Member {
     }
 
     fn check(&self, mount: Mount, contents: bool) -> Result<Option<u64>, CleanupOutcome> {
+        self.check_observed(mount, contents).map(|now| now.links)
+    }
+
+    fn check_observed(
+        &self,
+        mount: Mount,
+        contents: bool,
+    ) -> Result<crate::scan::Observation, CleanupOutcome> {
         let changed =
             || CleanupOutcome::Changed(format!("identity or metadata changed at {:?}", self.path));
         if is_reparse(&self.path).map_err(|error| io_outcome(&self.path, error))? {
@@ -191,7 +199,7 @@ impl Member {
         {
             return Err(changed());
         }
-        Ok(now.links)
+        Ok(now)
     }
 }
 
@@ -217,6 +225,18 @@ pub(super) fn verify_review_member(
         .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
         .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
     member.check(mount, contents)
+}
+
+/// Return the same identity-checked observation used for indexed validation.
+pub(super) fn observe_review_member(
+    root: &Entry,
+    entry: &Entry,
+) -> Result<crate::scan::Observation, CleanupOutcome> {
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let member = Member::from_entry(entry)
+        .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
+        .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
+    member.check_observed(mount, true)
 }
 
 pub(super) fn remove_review_member(
