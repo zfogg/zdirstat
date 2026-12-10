@@ -77,7 +77,7 @@ pub(super) fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Run the indexer with the server"),
             path_arg("root").action(ArgAction::Append).help(
-                "Directory clients may refresh (repeatable, defaults to the working directory)",
+                "Directory clients may refresh (repeatable; defaults to the filesystem root when elevated, otherwise home)",
             ),
         ])
 }
@@ -156,11 +156,13 @@ pub(super) fn server(
             .map(PathBuf::as_path)
             .map(crate::local_input::resolve_directory)
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![crate::local_input::resolve_directory(Path::new("."))?],
+        None => vec![crate::local_input::resolve_directory(
+            &crate::index_cli::default_root()?,
+        )?],
     };
     let data_dir = match matches.get_one::<PathBuf>("data-dir") {
         Some(path) => crate::local_input::expand_home(path)?,
-        None => default_data_dir()?,
+        None => crate::index_cli::default_data_dir()?,
     };
     let listener = ListenerConfig {
         ipv4: matches.get_one("address").copied(),
@@ -332,7 +334,7 @@ fn default_data_dir() -> Result<PathBuf, FrameError> {
         .join("foreground"))
 }
 
-struct Interrupt {
+pub(super) struct Interrupt {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -341,7 +343,7 @@ struct Interrupt {
     interrupt: tokio::signal::windows::CtrlC,
 }
 
-fn interrupt_signal() -> io::Result<Interrupt> {
+pub(super) fn interrupt_signal() -> io::Result<Interrupt> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -357,7 +359,7 @@ fn interrupt_signal() -> io::Result<Interrupt> {
 }
 
 impl Interrupt {
-    async fn wait(&mut self) {
+    pub(super) async fn wait(&mut self) {
         #[cfg(unix)]
         tokio::select! {
             _ = self.interrupt.recv() => {}
@@ -368,7 +370,7 @@ impl Interrupt {
     }
 }
 
-fn runtime() -> io::Result<Runtime> {
+pub(super) fn runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 
@@ -675,7 +677,7 @@ pub(super) fn open_local_existing(
     let database = local_database(args)?;
     let read = Index::read_existing(&database)?;
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
-    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let snapshot = match read.snapshot(&root)? {
         Some(snapshot) => Some(snapshot),
         None if canonical != root => read.snapshot(&canonical)?,

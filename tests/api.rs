@@ -433,6 +433,95 @@ async fn server_without_index_reads_existing_database_and_follows_external_commi
 }
 
 #[tokio::test]
+async fn standalone_indexer_and_server_share_a_custom_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("initial"), b"one").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let stored_root = dunce::canonicalize(&root).unwrap();
+    let data = fixture.path().join("state");
+    let database = fixture.path().join("custom").join("index.sqlite3");
+    let _indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--index-file")
+            .arg(&database)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&stored_root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("standalone indexer did not commit");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let initial = client.snapshot(&root).await.unwrap();
+    assert!(initial.snapshot.is_some());
+    let page = client
+        .directory(&zdirstat::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 50,
+            watermark: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.children
+            .iter()
+            .any(|child| child.entry.path == stored_root.join("initial"))
+    );
+    let mut stream = client.subscribe(initial.watermark).await.unwrap();
+    fs::write(root.join("new"), b"two").unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let StreamEvent::Commit { commit } = stream.recv().await.unwrap()
+                && commit.roots.iter().any(|delta| delta.root == stored_root)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("server did not publish the standalone indexer's commit");
+    let snapshot = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == stored_root.join("new"))
+    );
+}
+
+#[tokio::test]
 async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");

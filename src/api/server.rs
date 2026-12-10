@@ -658,7 +658,10 @@ async fn snapshot(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let configured = api.inner.refresh.roots().contains(&root);
+    let roots = api.inner.refresh.roots();
+    let configured_root = matching_root(&roots, &root);
+    let configured = configured_root.is_some();
+    let root = configured_root.unwrap_or(root);
     api.read(move |read| {
         let snapshot = read.snapshot(&root)?;
         let snapshot = match snapshot {
@@ -1326,7 +1329,10 @@ async fn directory_page(
     State(api): State<Api>,
     request: Result<Json<super::DirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::DirectoryPage>, Failure> {
-    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
+    if let Some(root) = matching_root(&api.inner.refresh.roots(), &request.root) {
+        request.root = root;
+    }
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.after.is_some() && request.before.is_some())
     {
