@@ -17,12 +17,23 @@ Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
 Stop and uninstall preserve configuration and index data.
 
+The first full traversal of each root runs at up to 200 observations per
+second when launched by a service manager (or at the configured lower rate).
+Progress is saved in the index and resumes after a restart; the service also
+checks for changes made while it was stopped before marking the first scan
+complete. Unreadable directories remain pending and are retried. Once the
+initial traversal is complete, watcher-driven updates and reconciliation run
+without the initial pacing. Use `service install --fast-initial-scan` for a new
+installation, `service --fast-initial-scan` for a service invocation, or set
+`fast_initial_scan = true` in the installed `[daemon]` configuration to opt out.
+Foreground scans are not subject to the service-only initial limit.
+
 On Windows the system executable defaults to
 `%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `service install
 --system-install-dir PATH` chooses another protected directory. The installer
 checks its ownership and write permissions before copying the executable.
-System state is under the protected LocalSystem profile at
-`%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
+System configuration and state are under the administrator-protected
+`%ProgramData%\zdirstat\service\zdirstat` directory.
 User configuration is selected in order from `%APPDATA%\zdirstat`,
 `%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`.
 
@@ -40,6 +51,7 @@ roots = ["/absolute/path/to/scan"]
 index_file = "/absolute/path/to/index.sqlite3"
 reconcile_seconds = 900
 observations_per_second = 1000
+# fast_initial_scan = true
 # ntfs_mft = true
 
 [api]
@@ -68,6 +80,8 @@ also be overridden with `zdirstat daemon --scan-method walk|mft` or
 `zdirstat server --index --scan-method walk|mft`. The foreground indexer starts
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
+Managed Windows services use the native filesystem watcher so NTFS journal
+path resolution does not perform unpaced disk work during a fresh traversal.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
@@ -141,7 +155,7 @@ LaunchDaemon in the system domain, installed with explicit sudo. The `service`
 command runs system scope as root; the lower-level script also accepts
 `--run-as=USER`. The program, config and instance state
 live below the scope's `Library/Application Support/zdirstat` directory.
-Follow the printed `logs/service.<pid>.log` path for both stdout and stderr.
+Follow the printed `logs/<pid>.log` path for both stdout and stderr.
 The default system plist is `/Library/LaunchDaemons/gg.zfo.zdirstat.plist`.
 
 LaunchAgents start at login and enabled LaunchDaemons load at boot. Stop
@@ -153,12 +167,20 @@ inherit the account's filesystem access and macOS privacy restrictions.
 User scope registers a Task Scheduler background task with an at-logon
 trigger, interactive logon type and limited privileges. Manage it from the
 same account. State is under `%LOCALAPPDATA%\zdirstat\service\user` and logs
-are under `%TEMP%\zdirstat\service.<pid>.log`. Start enables the task and waits for its
+are under `%LOCALAPPDATA%\zdirstat\logs\<pid>.log`. Start enables the task and waits for its
 API. Stop disables the logon trigger and requests the process to stop through
 its private state directory, allowing the index writer to drain.
 
-System scope registers a real automatically started SCM service running as
-LocalSystem. It handles SCM start, stop and shutdown controls. The executable
+System scope registers an automatically started SCM service named `zdirstat` running as
+LocalSystem. Its logs are in `%ProgramData%\zdirstat\logs\<pid>.log` under an
+administrator- and SYSTEM-only directory. Service output and five-second CPU
+samples share this file. CPU percentage is relative to one logical CPU, so it
+can exceed 100%. Each log rotates at 4 MiB, keeping one previous copy; oldest
+log files are removed when the directory exceeds 128 files or 64 MiB. Writes
+are flushed after each sample, although a hard reset can still lose recent data.
+Logs held open by other running zdirstat processes are skipped during cleanup,
+so the limits can temporarily be exceeded if active logs alone exceed them.
+The service handles SCM start, stop and shutdown controls. The executable
 and state use the paths described above. Give the service identity access to
 the chosen roots and any TLS and API credential files. Use an
 already elevated PowerShell for system install and changes. For example,

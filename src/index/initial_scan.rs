@@ -1,0 +1,396 @@
+//! Durable progress for a root's first complete service traversal.
+//!
+//! A directory can be retired only after its observations have committed to
+//! the index. If the process exits between those two operations, it is visited
+//! again; the checkpoint never skips an uncommitted directory.
+use super::{
+    Error, Index,
+    storage::{self, NativePath},
+};
+use crate::snapshot::ObjectId;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS initial_scan_roots (
+  root BLOB PRIMARY KEY, object BLOB NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
+  verify_after_pending INTEGER NOT NULL DEFAULT 0, reconcile_active INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS initial_scan_directories (
+  root BLOB NOT NULL, path BLOB NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
+  deferred INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(root, path), FOREIGN KEY(root) REFERENCES initial_scan_roots(root) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS initial_scan_pending ON initial_scan_directories(root, finished, path);
+CREATE TABLE IF NOT EXISTS initial_scan_seen (
+  root BLOB NOT NULL, parent BLOB NOT NULL, path BLOB NOT NULL,
+  PRIMARY KEY(root, parent, path)
+);
+";
+
+/// A persistent queue for one root, stored beside its committed index.
+pub struct InitialScan {
+    database: PathBuf,
+    root: PathBuf,
+}
+
+impl Index {
+    /// Open or resume an initial scan. A changed or unavailable root identity
+    /// starts a new traversal instead of trusting a previous volume's queue.
+    pub fn initial_scan(
+        &self,
+        root: &Path,
+        object: Option<ObjectId>,
+    ) -> Result<InitialScan, Error> {
+        let root = storage::normalized(root)?;
+        let key = NativePath::new(&root);
+        let identity = bincode::serialize(&object)?;
+        let mut connection = storage::connect(&self.database, true, false)?;
+        connection.execute_batch(SCHEMA)?;
+        let tx = connection.transaction()?;
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT object FROM initial_scan_roots WHERE root=?1",
+                [&key.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if previous
+            .as_ref()
+            .is_some_and(|prior| *prior != identity || object.is_none())
+        {
+            tx.execute("DELETE FROM initial_scan_seen WHERE root=?1", [&key.0])?;
+            tx.execute(
+                "DELETE FROM initial_scan_directories WHERE root=?1",
+                [&key.0],
+            )?;
+            tx.execute("DELETE FROM initial_scan_roots WHERE root=?1", [&key.0])?;
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO initial_scan_roots(root,object,complete) VALUES(?1,?2,0)",
+            params![&key.0, identity],
+        )?;
+        if inserted != 0 {
+            tx.execute(
+                "INSERT INTO initial_scan_directories(root,path,finished) VALUES(?1,?1,0)",
+                [&key.0],
+            )?;
+        } else {
+            // Work completed before a restart can have changed while no watcher
+            // was active. Finish the saved queue first, then revisit it.
+            tx.execute("UPDATE initial_scan_roots SET verify_after_pending=1 WHERE root=?1 AND (complete=0 OR reconcile_active=1)", [&key.0])?;
+            tx.execute(
+                "UPDATE initial_scan_directories SET deferred=0 WHERE root=?1 AND finished=0",
+                [&key.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(InitialScan {
+            database: self.database.clone(),
+            root,
+        })
+    }
+}
+
+impl InitialScan {
+    fn connection(&self) -> Result<Connection, Error> {
+        let connection = storage::connect(&self.database, true, false)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        Ok(connection)
+    }
+
+    /// Whether a full, successful traversal has been recorded for this root.
+    pub fn is_complete(&self) -> Result<bool, Error> {
+        let key = NativePath::new(&self.root);
+        let complete: i64 = self.connection()?.query_row(
+            "SELECT complete FROM initial_scan_roots WHERE root=?1",
+            [&key.0],
+            |row| row.get(0),
+        )?;
+        Ok(complete == 1)
+    }
+
+    /// Start or resume an unthrottled reconciliation after the first complete scan.
+    pub fn begin_reconciliation(&self) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let active: Option<i64> = tx
+            .query_row(
+                "SELECT reconcile_active FROM initial_scan_roots WHERE root=?1 AND complete=1",
+                [&root.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match active {
+            Some(0) => {
+                tx.execute(
+                    "UPDATE initial_scan_directories SET finished=0,deferred=0 WHERE root=?1",
+                    [&root.0],
+                )?;
+                tx.execute(
+                    "UPDATE initial_scan_roots SET reconcile_active=1 WHERE root=?1",
+                    [&root.0],
+                )?;
+            }
+            Some(_) => {
+                tx.execute(
+                    "UPDATE initial_scan_directories SET deferred=0 WHERE root=?1 AND finished=0",
+                    [&root.0],
+                )?;
+            }
+            None => return Err(Error::Invalid("initial scan is not complete")),
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return a pending directory without marking it complete. An interrupted
+    /// directory remains pending and will be rechecked after restart.
+    pub fn next_directory(&self) -> Result<Option<PathBuf>, Error> {
+        let root = NativePath::new(&self.root);
+        let value: Option<Vec<u8>> = self.connection()?.query_row(
+            "SELECT path FROM initial_scan_directories WHERE root=?1 AND finished=0 AND deferred=0 ORDER BY path LIMIT 1",
+            [&root.0], |row| row.get(0),
+        ).optional()?;
+        value.map(|bytes| NativePath(bytes).decode()).transpose()
+    }
+
+    /// Defer an unreadable directory until the next retry so it cannot starve
+    /// other branches of a large initial traversal.
+    pub fn defer_directory(&self, directory: &Path) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let directory = NativePath::new(&storage::normalized(directory)?);
+        let changed = self.connection()?.execute(
+            "UPDATE initial_scan_directories SET deferred=1 WHERE root=?1 AND path=?2 AND finished=0",
+            params![&root.0, &directory.0],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid("initial scan directory is not pending"));
+        }
+        Ok(())
+    }
+
+    pub fn has_pending(&self) -> Result<bool, Error> {
+        let root = NativePath::new(&self.root);
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0)",
+            [&root.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Retire a successfully committed directory and enqueue its discovered
+    /// children atomically. Failed or interrupted directories must not call this.
+    pub fn finish_directory(&self, directory: &Path, children: &[PathBuf]) -> Result<(), Error> {
+        let directory = storage::normalized(directory)?;
+        if !directory.starts_with(&self.root)
+            || children
+                .iter()
+                .any(|path| path.parent() != Some(directory.as_path()))
+        {
+            return Err(Error::Invalid(
+                "initial scan directory is outside the root or has invalid children",
+            ));
+        }
+        let root = NativePath::new(&self.root);
+        let directory = NativePath::new(&directory);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let updated = tx.execute("UPDATE initial_scan_directories SET finished=1 WHERE root=?1 AND path=?2 AND finished=0", params![&root.0, &directory.0])?;
+        if updated != 1 {
+            return Err(Error::Invalid("initial scan directory is not pending"));
+        }
+        for child in children {
+            let child = NativePath::new(child);
+            tx.execute("INSERT OR IGNORE INTO initial_scan_directories(root,path,finished) VALUES(?1,?2,0)", params![&root.0, &child.0])?;
+        }
+        tx.execute(
+            "DELETE FROM initial_scan_seen WHERE root=?1 AND parent=?2",
+            params![&root.0, &directory.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_directory(&self, directory: &Path) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let parent = NativePath::new(&storage::normalized(directory)?);
+        self.connection()?.execute(
+            "DELETE FROM initial_scan_seen WHERE root=?1 AND parent=?2",
+            params![&root.0, &parent.0],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_seen(&self, directory: &Path, paths: &[PathBuf]) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let parent = NativePath::new(&storage::normalized(directory)?);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        for path in paths {
+            if path.parent() != Some(directory) {
+                return Err(Error::Invalid("initial scan child has invalid parent"));
+            }
+            let path = NativePath::new(path);
+            tx.execute(
+                "INSERT OR IGNORE INTO initial_scan_seen(root,parent,path) VALUES(?1,?2,?3)",
+                params![&root.0, &parent.0, &path.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Page indexed children not present in the current successful listing.
+    pub fn missing_children(
+        &self,
+        directory: &Path,
+        parent: super::EntryId,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(u64, PathBuf)>, Error> {
+        let root = NativePath::new(&self.root);
+        let directory = NativePath::new(&storage::normalized(directory)?);
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT e.id,e.path FROM entries e WHERE e.root=?1 AND e.parent=?2 AND e.id>?3 AND NOT EXISTS (SELECT 1 FROM initial_scan_seen s WHERE s.root=?1 AND s.parent=?4 AND s.path=e.path) ORDER BY e.id LIMIT ?5")?;
+        let rows = statement.query_map(
+            params![&root.0, parent.0 as i64, after as i64, &directory.0, limit],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (id, path) = row?;
+            result.push((id as u64, NativePath(path).decode()?));
+        }
+        Ok(result)
+    }
+
+    /// Enqueue already-committed child directories while the parent remains
+    /// pending, bounding memory for directories with very many children.
+    pub fn enqueue_children(&self, directory: &Path, children: &[PathBuf]) -> Result<(), Error> {
+        let directory = storage::normalized(directory)?;
+        if !directory.starts_with(&self.root)
+            || children
+                .iter()
+                .any(|path| path.parent() != Some(directory.as_path()))
+        {
+            return Err(Error::Invalid(
+                "initial scan directory is outside the root or has invalid children",
+            ));
+        }
+        let root = NativePath::new(&self.root);
+        let directory = NativePath::new(&directory);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM initial_scan_directories WHERE root=?1 AND path=?2 AND finished=0)", params![&root.0, &directory.0], |row| row.get(0))?;
+        if !pending {
+            return Err(Error::Invalid("initial scan directory is not pending"));
+        }
+        for child in children {
+            let child = NativePath::new(child);
+            tx.execute("INSERT OR IGNORE INTO initial_scan_directories(root,path,finished) VALUES(?1,?2,0)", params![&root.0, &child.0])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After resuming an interrupted traversal, schedule one catch-up pass
+    /// over the already visited directories before declaring completion.
+    pub fn begin_catch_up(&self) -> Result<bool, Error> {
+        let root = NativePath::new(&self.root);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let needs_pass: bool = tx.query_row(
+            "SELECT verify_after_pending=1 AND NOT EXISTS (SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0) FROM initial_scan_roots WHERE root=?1",
+            [&root.0], |row| row.get(0),
+        )?;
+        if needs_pass {
+            tx.execute(
+                "UPDATE initial_scan_directories SET finished=0 WHERE root=?1",
+                [&root.0],
+            )?;
+            tx.execute(
+                "UPDATE initial_scan_roots SET verify_after_pending=0 WHERE root=?1",
+                [&root.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(needs_pass)
+    }
+
+    /// Mark the first traversal complete only after its pending queue is empty.
+    pub fn finish_root(&self) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE initial_scan_roots SET complete=1,reconcile_active=0 WHERE root=?1 AND verify_after_pending=0 AND NOT EXISTS (SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0)",
+            [&root.0],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid("initial scan still has pending directories"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(file: u128) -> Option<ObjectId> {
+        Some(ObjectId { volume: 7, file })
+    }
+
+    #[test]
+    fn committed_directory_queue_survives_reopen_and_requires_full_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let scan = index.initial_scan(&root, object(1)).unwrap();
+        assert_eq!(scan.next_directory().unwrap(), Some(root.clone()));
+        assert!(scan.finish_root().is_err());
+        let child = root.join("child");
+        scan.finish_directory(&root, std::slice::from_ref(&child))
+            .unwrap();
+        drop(scan);
+        drop(index);
+
+        let index = Index::open(&database).unwrap();
+        let resumed = index.initial_scan(&root, object(1)).unwrap();
+        assert!(!resumed.is_complete().unwrap());
+        assert_eq!(resumed.next_directory().unwrap(), Some(child.clone()));
+        assert!(resumed.finish_root().is_err());
+        resumed.finish_directory(&child, &[]).unwrap();
+        assert!(resumed.begin_catch_up().unwrap());
+        assert_eq!(resumed.next_directory().unwrap(), Some(root.clone()));
+        resumed.finish_directory(&root, &[]).unwrap();
+        assert_eq!(resumed.next_directory().unwrap(), Some(child.clone()));
+        resumed.finish_directory(&child, &[]).unwrap();
+        assert!(!resumed.begin_catch_up().unwrap());
+        resumed.finish_root().unwrap();
+        drop(resumed);
+        let reopened = index.initial_scan(&root, object(1)).unwrap();
+        assert!(reopened.is_complete().unwrap());
+        assert!(reopened.next_directory().unwrap().is_none());
+    }
+
+    #[test]
+    fn replacing_root_identity_discards_old_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let scan = index.initial_scan(&root, object(1)).unwrap();
+        scan.finish_directory(&root, &[]).unwrap();
+        scan.finish_root().unwrap();
+        let replaced = index.initial_scan(&root, object(2)).unwrap();
+        assert!(!replaced.is_complete().unwrap());
+        assert_eq!(replaced.next_directory().unwrap(), Some(root));
+    }
+}

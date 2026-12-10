@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use clap_builder::{Arg, ArgMatches, Command, builder::PathBufValueParser};
+use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
 use serde::Deserialize;
 use zdirstat::{
     api::{
@@ -33,6 +33,12 @@ pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
         .arg(crate::ntfs_flag(false))
+        .arg(
+            Arg::new("fast-initial-scan")
+                .long("fast-initial-scan")
+                .action(ArgAction::SetTrue)
+                .help("Do not limit disk activity during the first complete service scan"),
+        )
         .arg(path_arg("config", "Managed TOML file"))
         .arg(path_arg("log-dir", "Directory for per-process service logs").hide(true))
         .arg(Arg::new("config-sha256").long("config-sha256").hide(true))
@@ -87,6 +93,7 @@ struct RefreshConfig {
     roots: Vec<PathBuf>,
     index_file: Option<PathBuf>,
     ntfs_mft: Option<bool>,
+    fast_initial_scan: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
 }
@@ -185,6 +192,8 @@ impl FileConfig {
             observations_per_second: rate
                 .or(self.daemon.observations_per_second)
                 .unwrap_or(defaults.observations_per_second),
+            managed_service: false,
+            fast_initial_scan: self.daemon.fast_initial_scan.unwrap_or(false),
         })
     }
 }
@@ -293,6 +302,13 @@ fn home() -> Result<PathBuf, RunError> {
 
 pub(super) fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
     if cfg!(windows) {
+        if system {
+            let base = PathBuf::from(
+                env::var_os("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".into()),
+            )
+            .join("zdirstat/service/zdirstat");
+            return Ok(base.join(if config { "config" } else { "state" }));
+        }
         if config {
             let appdata = PathBuf::from(env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
                 .join("zdirstat");
@@ -308,17 +324,9 @@ pub(super) fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> 
                 .unwrap_or(&candidates[0])
                 .clone());
         }
-        let directory = if system {
-            PathBuf::from(env::var_os("WINDIR").ok_or("WINDIR is unavailable")?)
-                .join("System32/config/systemprofile/AppData/Local")
-        } else {
-            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
-        };
-        return Ok(if system {
-            directory.join("zdirstat")
-        } else {
-            directory.join("zdirstat/service/user/zdirstat/state")
-        });
+        let directory =
+            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?);
+        return Ok(directory.join("zdirstat/service/user/zdirstat/state"));
     }
     if cfg!(target_os = "macos") {
         let directory = if system {
@@ -352,16 +360,35 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn shared_application_root(data_dir: &Path, log_dir: &Path) -> Option<PathBuf> {
+    let root = log_dir
+        .parent()
+        .filter(|root| root.file_name().is_some_and(|name| name == "zdirstat"))?;
+    let root = dunce::canonicalize(root).ok()?;
+    let state = dunce::canonicalize(data_dir).ok()?;
+    state.starts_with(&root).then_some(root)
+}
+
 async fn serve(
     shutdown: Shutdown,
     config_path: &Path,
     data_dir: &Path,
+    log_dir: &Path,
     label: &str,
     config_hash: Option<&str>,
-    ntfs_mft: Option<bool>,
+    scan_mode: (Option<bool>, bool, bool),
 ) -> RunResult {
+    let (ntfs_mft, managed_service, fast_initial_scan) = scan_mode;
     let config = FileConfig::read_checked(config_path, config_hash)?;
     let mut settings = config.refresh_settings(config_path, data_dir)?;
+    settings.managed_service = managed_service;
+    settings.fast_initial_scan |= fast_initial_scan;
+    // Do not schedule a scan every time our own CPU sampler writes a log.
+    // Only broaden the excluded state directory to a dedicated zdirstat root,
+    // and only when both state and logs are actually inside that root.
+    if let Some(root) = shared_application_root(data_dir, log_dir) {
+        settings.state_directory = Some(root);
+    }
     if let Some(ntfs_mft) = ntfs_mft {
         settings.ntfs_mft = ntfs_mft;
     }
@@ -504,28 +531,58 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     let config = path("config", true)?;
     let data = path("data-dir", false)?;
-    let log_dir = matches
-        .get_one::<PathBuf>("log-dir")
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
+    let log_dir = if cfg!(windows) && system {
+        PathBuf::from(env::var_os("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".into()))
+            .join("zdirstat")
+            .join("logs")
+    } else {
+        matches
+            .get_one::<PathBuf>("log-dir")
+            .cloned()
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default())
+                        .join("zdirstat/logs")
+                } else {
+                    data.join("logs")
+                }
+            })
+    };
+    let log_dir = absolute(log_dir, "log-dir")?;
     let config_hash = matches.get_one::<String>("config-sha256").cloned();
     let name = matches.get_one::<String>("service-name").unwrap();
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
     let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
+    let fast_initial_scan = matches.get_flag("fast-initial-scan");
+    let explicit_manager = matches.value_source("service-manager")
+        == Some(clap_builder::parser::ValueSource::CommandLine);
+    let manager = manager.to_owned();
+    let scope = scope.to_owned();
+    let name = name.clone();
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
-        fs::create_dir_all(&data)?;
+        let managed = shutdown.is_managed(&manager, &name, &scope, explicit_manager);
         let _log = service::redirect_logs(&log_dir)?;
+        #[cfg(windows)]
+        if system {
+            service::validate_privileged_directory(&data)?;
+            let config_dir = config
+                .parent()
+                .ok_or("system configuration has no directory")?;
+            service::validate_privileged_directory(config_dir)?;
+        }
+        fs::create_dir_all(&data)?;
         env::set_current_dir(&data)?;
         let result = asynchronous()?.block_on(serve(
             shutdown,
             &config,
             &data,
+            &log_dir,
             &label,
             config_hash.as_deref(),
-            ntfs_mft,
+            (ntfs_mft, managed, fast_initial_scan),
         ));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");
@@ -538,6 +595,24 @@ pub fn run(matches: &ArgMatches) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn log_and_state_share_only_the_dedicated_application_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("zdirstat");
+        let data = app.join("service/zdirstat/state");
+        let logs = app.join("logs");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        assert_eq!(
+            super::shared_application_root(&data, &logs),
+            Some(dunce::canonicalize(&app).unwrap())
+        );
+        assert_eq!(super::shared_application_root(temp.path(), &logs), None);
+        let outside = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(super::shared_application_root(&data, &outside), None);
+    }
 
     #[test]
     fn system_config_hash_is_checked_against_the_bytes_parsed() {

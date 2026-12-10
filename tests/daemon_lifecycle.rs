@@ -156,6 +156,38 @@ fn status(client: &Client) -> Option<Status> {
         })
 }
 
+#[test]
+fn service_writes_persistent_cpu_samples_and_output() {
+    #[cfg(windows)]
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let logs = fixture.directory.join("logs");
+    let mut process = Process(
+        fixture
+            .daemon(&fixture.data)
+            .arg("--log-dir")
+            .arg(&logs)
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let log_path = logs.join(format!("{}.log", process.0.id()));
+    until("CPU sample and ready message in the persistent log", || {
+        fs::read_to_string(&log_path)
+            .is_ok_and(|text| text.contains("cpu_percent_one_core=") && text.contains("ready at"))
+    });
+    expect_success(fixture.control("request-stop"));
+    until("the daemon to stop", || {
+        process.0.try_wait().unwrap().is_some()
+    });
+    let text = fs::read_to_string(log_path).unwrap();
+    assert!(text.contains("cpu_percent_one_core="));
+}
+
 #[track_caller]
 fn wait_for_pid(client: &Client, pid: u32) {
     until(&format!("status from daemon PID {pid}"), || {

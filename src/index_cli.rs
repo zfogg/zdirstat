@@ -54,10 +54,10 @@ pub fn default_data_dir() -> Result<PathBuf, FrameError> {
     let elevated = crate::local_input::is_elevated()?;
     #[cfg(windows)]
     if elevated {
-        return Ok(
-            PathBuf::from(env::var_os("WINDIR").ok_or("WINDIR is unavailable")?)
-                .join(r"System32\config\systemprofile\AppData\Local\zdirstat"),
-        );
+        return Ok(PathBuf::from(
+            env::var_os("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".into()),
+        )
+        .join("zdirstat/service/zdirstat/state"));
     }
     #[cfg(target_os = "macos")]
     if elevated {
@@ -98,6 +98,14 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .map(|path| crate::local_input::expand_home(path))
         .transpose()?
         .map_or_else(default_data_dir, Ok)?;
+    #[cfg(windows)]
+    if crate::local_input::is_elevated()? && !matches.contains_id("data-dir") {
+        let root = data
+            .ancestors()
+            .nth(3)
+            .ok_or("system state path has no application root")?;
+        zdirstat::daemon::service::validate_privileged_directory(root)?;
+    }
     fs::create_dir_all(&data)?;
     let data = dunce::canonicalize(data)?;
     let requested_database = matches

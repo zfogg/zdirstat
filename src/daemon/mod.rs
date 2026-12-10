@@ -33,6 +33,7 @@ use crate::{
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
+mod initial;
 #[cfg(windows)]
 mod ntfs_journal;
 pub mod service;
@@ -64,6 +65,10 @@ pub struct Settings {
     pub ntfs_mft: bool,
     pub reconcile_interval: Duration,
     pub observations_per_second: NonZeroU32,
+    /// Apply initial traversal pacing and durable progress only to managed services.
+    pub managed_service: bool,
+    /// Opt out of initial traversal pacing, while retaining its checkpoint.
+    pub fast_initial_scan: bool,
     /// The daemon's own state (journal, logs, and control files) should not
     /// schedule further refreshes when it is under a watched root.
     pub state_directory: Option<PathBuf>,
@@ -78,6 +83,8 @@ impl Default for Settings {
             ntfs_mft: cfg!(windows),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
+            managed_service: false,
+            fast_initial_scan: false,
             state_directory: None,
             index_file: None,
         }
@@ -772,7 +779,21 @@ impl Pacer {
         }
     }
 
+    fn unlimited() -> Self {
+        Self {
+            interval: Duration::ZERO,
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
     fn wait(&self, shared: &Shared) -> ControlFlow<()> {
+        if self.interval.is_zero() {
+            return if shared.stopping() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            };
+        }
         let deadline = {
             let mut next = self.next.lock().unwrap();
             *next = (*next).max(Instant::now()) + self.interval;
@@ -813,14 +834,36 @@ fn work(
         })
         .collect();
     let (sender, events) = mpsc::sync_channel(256);
+    let (initial_sender, initial_commits) = mpsc::sync_channel::<initial::CommitRequest>(2);
     let mut writer = IndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
-    let pacer = Pacer::new(settings.observations_per_second);
+    let pacer = if settings.managed_service {
+        Pacer::unlimited()
+    } else {
+        Pacer::new(settings.observations_per_second)
+    };
+    let initial_pacer = if settings.fast_initial_scan {
+        Pacer::unlimited()
+    } else {
+        Pacer::new(NonZeroU32::new(settings.observations_per_second.get().min(200)).unwrap())
+    };
     let mut watch_at = Instant::now();
     thread::scope(|scope| {
         type Task<'scope> = (Progress, Operation, ScopedJoinHandle<'scope, ScanOutcome>);
         let mut active: [Option<Task<'_>>; 2] = [None, None];
         let mut last_roots = [None, None];
         loop {
+            while let Ok(request) = initial_commits.try_recv() {
+                let result = index
+                    .read()
+                    .and_then(|read| read.root_revision(&request.root))
+                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map_err(|error| error.to_string())
+                    .and_then(|update| {
+                        submit(&mut writer, update, shared, &publish)
+                            .map_err(|error| error.to_string())
+                    });
+                let _ = request.reply.send(result);
+            }
             for slot in &mut active {
                 if slot.as_ref().is_some_and(|(_, _, task)| task.is_finished()) {
                     let (started, operation, task) = slot.take().unwrap();
@@ -852,7 +895,7 @@ fn work(
                         shared,
                         settings.state_directory.as_deref(),
                         settings.index_file.as_deref(),
-                        settings.ntfs_mft,
+                        settings.ntfs_mft && !settings.managed_service,
                     );
                 }
                 sample_state(shared, now);
@@ -885,6 +928,8 @@ fn work(
                 progress(started.clone());
                 let mut status = started.clone();
                 let pacer = &pacer;
+                let initial_pacer = &initial_pacer;
+                let initial_sender = &initial_sender;
                 let progress = &progress;
                 let preview = &preview;
                 let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
@@ -893,16 +938,45 @@ fn work(
                     let _active = ACTIVE.enter();
                     let _attached = context.attach();
                     let mut retries = BTreeSet::new();
-                    let update = refresh(
-                        index,
-                        pacer,
-                        shared,
-                        &mut status,
-                        &mut retries,
-                        progress,
-                        preview,
-                        (inspect_root, settings.ntfs_mft, preview_enabled, generation),
-                    );
+                    let initial_result = if settings.managed_service && status.path == status.root {
+                        eprintln!("service initial scan: inspecting root {:?}", status.root);
+                        inspect_root(&status.root)
+                            .map_err(Error::from)
+                            .and_then(|object| {
+                                eprintln!(
+                                    "service initial scan: opening checkpoint for {:?}",
+                                    status.root
+                                );
+                                let root = status.root.clone();
+                                initial::run(
+                                    (index, &root, object),
+                                    (shared, initial_pacer, pacer, initial_sender, settings),
+                                    &mut status,
+                                    progress,
+                                )
+                            })
+                    } else {
+                        Ok(false)
+                    };
+                    let update = match initial_result {
+                        Ok(true) => index
+                            .read()
+                            .and_then(|read| read.root_revision(&status.root))
+                            .map(|revision| {
+                                Update::changes(status.root.clone(), revision, Vec::new())
+                            }),
+                        Ok(false) => refresh(
+                            index,
+                            pacer,
+                            shared,
+                            &mut status,
+                            &mut retries,
+                            progress,
+                            preview,
+                            (inspect_root, settings.ntfs_mft, preview_enabled, generation),
+                        ),
+                        Err(error) => Err(error),
+                    };
                     shared.wake();
                     ScanOutcome {
                         status,

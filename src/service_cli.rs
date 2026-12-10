@@ -29,6 +29,8 @@ pub fn command() -> Command {
     };
     let install = scope(Command::new("install").about("Install the managed index and API"))
         .arg(crate::ntfs_flag(false))
+        .arg(Arg::new("fast-initial-scan").long("fast-initial-scan").action(ArgAction::SetTrue)
+            .help("Do not limit disk activity during the first complete service scan"))
         .arg(boolean("start").default_value("true").help("Start after installation"))
         .arg(Arg::new("root").long("root").value_parser(PathBufValueParser::new())
             .help("Directory to index (defaults to the filesystem root for system scope, or home for user scope)"));
@@ -128,6 +130,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         document["daemon"]["roots"] = toml_edit::value(roots);
         if let Some(method) = options.get_one::<String>("scan-method") {
             document["daemon"]["ntfs_mft"] = toml_edit::value(method == "mft");
+        }
+        if options.get_flag("fast-initial-scan") {
+            document["daemon"]["fast_initial_scan"] = toml_edit::value(true);
         }
         document["api"]["port"] = toml_edit::value(8118);
         write!(file, "{document}")?;

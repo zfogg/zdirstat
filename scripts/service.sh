@@ -80,7 +80,7 @@ case "$(uname -s)" in
             definition=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
         fi
         journal_scope=; [ "$scope" = system ] || journal_scope="--user "
-        logs="$data/logs/service.<pid>.log (or journalctl ${journal_scope}-u $unit)"
+        logs="$data/logs/<pid>.log (or journalctl ${journal_scope}-u $unit)"
         ;;
     Darwin)
         backend=launchctl
@@ -102,7 +102,7 @@ case "$(uname -s)" in
             definition="$HOME/Library/LaunchAgents/$label.plist"
             domain=gui/$uid
         fi
-        logs="$data/logs/service.<pid>.log"
+        logs="$data/logs/<pid>.log"
         ;;
     *) die "Supported service managers are systemd and launchctl. Use service.ps1 on Windows." ;;
 esac
@@ -117,7 +117,7 @@ if [ -n "$stage" ]; then
     config_dir="$stage/config"
     data="$stage/state"
     definition="$stage/$(basename -- "$definition")"
-    logs="$data/logs/service.<pid>.log"
+    logs="$data/logs/<pid>.log"
 fi
 config=$config_dir/config.toml
 executable=$program/zdirstat

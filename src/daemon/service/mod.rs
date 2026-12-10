@@ -13,8 +13,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod logging;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_security;
+pub use logging::{Log, LogGuard};
+#[cfg(windows)]
+pub use windows_security::validate_privileged_directory;
 
 pub type RunError = Box<dyn std::error::Error + Send + Sync>;
 pub type RunResult = Result<(), RunError>;
@@ -27,6 +33,50 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    /// Detect the manager that actually launched this process. A foreground
+    /// `zdirstat service` invocation alone is not evidence of a service.
+    pub fn is_managed(
+        &self,
+        manager: &str,
+        name: &str,
+        scope: &str,
+        explicit_manager: bool,
+    ) -> bool {
+        #[cfg(windows)]
+        {
+            let _ = name;
+            // The SCM control handler is registered only for a real service.
+            return self.status.is_some()
+                || (manager == "windows" && scope == "user" && explicit_manager);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (self, scope, explicit_manager);
+            return manager == "systemd"
+                && sd_notify::booted().unwrap_or(false)
+                && std::env::var_os("INVOCATION_ID").is_some()
+                && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| {
+                    let expected = format!("{name}.service");
+                    groups
+                        .lines()
+                        .any(|line| line.split('/').any(|component| component == expected))
+                });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (self, name, scope);
+            return manager == "launchctl"
+                && explicit_manager
+                && (std::env::var_os("XPC_SERVICE_NAME").is_some()
+                    || unsafe { libc::getppid() } == 1);
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (self, manager, name, scope, explicit_manager);
+            false
+        }
+    }
+
     pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
     }
@@ -60,27 +110,8 @@ impl Shutdown {
 }
 
 /// Route service output to a process-specific log for the lifetime of the service.
-pub fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        windows::redirect_logs(directory)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        fs::create_dir_all(directory)?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join(format!("service.{}.log", std::process::id())))?;
-        // SAFETY: the file descriptor remains open while dup2 duplicates it.
-        if unsafe { libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) } < 0
-            || unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(file)
-    }
+pub fn redirect_logs(directory: &Path) -> io::Result<LogGuard> {
+    logging::start(directory)
 }
 
 pub fn supervise(

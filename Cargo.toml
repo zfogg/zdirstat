@@ -27,6 +27,7 @@ clap_builder = { version = "4.6", default-features = false, features = [
   "std",
   "usage",
 ] }
+cpu-time = "1"
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 dotenvy = "0.15.7"
@@ -50,12 +51,14 @@ mime_guess2 = { version = "=2.3.1", default-features = false }
 notify = "8.2"
 ntfs-mft = "0.1.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+os_pipe = "1"
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 png = "0.18.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 ratatui-core = "0.1"
 rawzip = "0.5.3"
+rolling-file = "0.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",
@@ -118,12 +121,14 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 ntfs-reader = "0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+sd-notify = "0.5"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_IO"] }

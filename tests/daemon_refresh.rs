@@ -46,6 +46,133 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
 }
 
 #[test]
+fn managed_initial_scan_commits_and_reconciles_after_restart() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("nested").join("first"), b"123").unwrap();
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        managed_service: true,
+        fast_initial_scan: true,
+        ..Settings::default()
+    };
+    let run = |settings: Settings| {
+        let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+        let (send, receive) = mpsc::channel();
+        let runtime = Runtime::start(
+            index.clone(),
+            settings,
+            handle,
+            |_| Ok(()),
+            move |status| {
+                let _ = send.send(status);
+            },
+        )
+        .unwrap();
+        until(&receive, complete);
+        drop(runtime);
+    };
+    run(settings.clone());
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(3)));
+    fs::remove_file(root.join("nested").join("first")).unwrap();
+    fs::write(root.join("nested").join("second"), b"12345").unwrap();
+    run(settings);
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(5)));
+}
+
+#[test]
+fn managed_scan_excludes_its_own_state() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let state = root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(root.join("visible"), b"ok").unwrap();
+    fs::write(state.join("ignored"), b"not indexed").unwrap();
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        state_directory: Some(state.clone()),
+        managed_service: true,
+        fast_initial_scan: true,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |p| {
+            let _ = send.send(p);
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    assert!(
+        index
+            .read()
+            .unwrap()
+            .by_path(&root, &state)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(2)));
+    drop(runtime);
+}
+
+#[test]
+fn interrupted_managed_initial_scan_resumes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    for branch in ["a", "b", "c"] {
+        fs::create_dir_all(root.join(branch)).unwrap();
+        for number in 0..16 {
+            fs::write(root.join(branch).join(number.to_string()), b"x").unwrap();
+        }
+    }
+    let index = Index::open(temporary.path().join("index.sqlite3")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        managed_service: true,
+        observations_per_second: NonZeroU32::new(25).unwrap(),
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle,
+        |_| Ok(()),
+        move |p| {
+            let _ = send.send(p);
+        },
+    )
+    .unwrap();
+    until(&receive, |p| p.active && p.observed >= 20);
+    drop(runtime);
+    fs::write(root.join("a").join("offline"), b"12").unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle,
+        |_| Ok(()),
+        move |p| {
+            let _ = send.send(p);
+        },
+    )
+    .unwrap();
+    until(&receive, complete);
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(50)));
+    drop(runtime);
+}
+
+#[test]
 fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("scan me");

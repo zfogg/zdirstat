@@ -64,13 +64,15 @@ fn standalone_server_and_indexer_expose_root_and_database_options() {
 
 #[cfg(windows)]
 #[test]
-fn cli_and_tui_create_pid_named_logs_in_user_temp() {
+fn cli_and_tui_create_pid_named_logs_in_local_app_data() {
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
-    for (args, mode) in [(&["--help"][..], "cli"), (&["--tui"][..], "tui")] {
+    for args in [&["--help"][..], &["--tui"][..]] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
             .args(args)
-            .env("TMP", temp.path())
-            .env("TEMP", temp.path())
+            .env("LOCALAPPDATA", temp.path())
             .env("OTEL_SDK_DISABLED", "true")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -81,7 +83,8 @@ fn cli_and_tui_create_pid_named_logs_in_user_temp() {
         assert!(
             temp.path()
                 .join("zdirstat")
-                .join(format!("{mode}.{pid}.log"))
+                .join("logs")
+                .join(format!("{pid}.log"))
                 .is_file()
         );
     }

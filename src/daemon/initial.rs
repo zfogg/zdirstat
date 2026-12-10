@@ -1,0 +1,313 @@
+//! Incremental, restartable first traversal for a managed service.
+use super::{Pacer, Progress, Settings, Shared, is_internal_path};
+use crate::{
+    index::{Change, Error, Index},
+    scan::observe_file,
+    snapshot::{Coverage, EntryKind, ObjectId},
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+const BATCH: usize = 64;
+
+pub(super) struct CommitRequest {
+    pub root: PathBuf,
+    pub changes: Vec<Change>,
+    pub reply: SyncSender<Result<(), String>>,
+}
+
+fn commit(
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    changes: &mut Vec<Change>,
+    shared: &Shared,
+) -> Result<(), Error> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let (reply, receiver) = mpsc::sync_channel(1);
+    let mut request = CommitRequest {
+        root: root.to_owned(),
+        changes: std::mem::take(changes),
+        reply,
+    };
+    loop {
+        if shared.stopping() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+            );
+        }
+        match sender.try_send(request) {
+            Ok(()) => break,
+            Err(TrySendError::Full(value)) => {
+                request = value;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::other("initial scan writer stopped").into());
+            }
+        }
+    }
+    shared.wake();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => return Err(io::Error::other(error).into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("initial scan writer stopped").into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if shared.stopping() => {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Returns false when the root already has a completed initial traversal.
+pub(super) fn run(
+    scan: (&Index, &Path, Option<ObjectId>),
+    runtime: (
+        &Arc<Shared>,
+        &Pacer,
+        &Pacer,
+        &SyncSender<CommitRequest>,
+        &Settings,
+    ),
+    status: &mut Progress,
+    report: &impl Fn(Progress),
+) -> Result<bool, Error> {
+    let (index, root, root_object) = scan;
+    let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
+    let checkpoint = index.initial_scan(root, root_object)?;
+    eprintln!("service initial scan: checkpoint ready for {root:?}");
+    let completed = checkpoint.is_complete()?;
+    if completed {
+        checkpoint.begin_reconciliation()?;
+    }
+    let pacer = if completed {
+        regular_pacer
+    } else {
+        initial_pacer
+    };
+    let mut last_report = Instant::now();
+    loop {
+        let Some(directory) = checkpoint.next_directory()? else {
+            if checkpoint.has_pending()? {
+                return Err(io::Error::other(
+                    "some initial scan directories remain unreadable; they will be retried",
+                )
+                .into());
+            }
+            if checkpoint.begin_catch_up()? {
+                continue;
+            }
+            break;
+        };
+        if pacer.wait(shared).is_break() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+            );
+        }
+        let (observation, errors) = match observe_file(&directory) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
+                let mut changes = vec![Change::Remove {
+                    path: directory.clone(),
+                    at: SystemTime::now(),
+                }];
+                commit(sender, root, &mut changes, shared)?;
+                checkpoint.finish_directory(&directory, &[])?;
+                continue;
+            }
+            Err(error) => {
+                status.issues += 1;
+                eprintln!("initial scan cannot inspect {directory:?}: {error}");
+                checkpoint.defer_directory(&directory)?;
+                continue;
+            }
+        };
+        if observation.kind != EntryKind::Directory || !errors.is_empty() {
+            status.issues += 1;
+            checkpoint.defer_directory(&directory)?;
+            continue;
+        }
+        if directory == root && root_object.is_some() && observation.object != root_object {
+            return Err(io::Error::other("initial scan root identity changed").into());
+        }
+        let mut changes = vec![Change::Put {
+            observation: observation.clone(),
+            coverage: Coverage::Unobserved,
+        }];
+        if directory == root {
+            eprintln!("service initial scan: committing root {root:?}");
+        }
+        commit(sender, root, &mut changes, shared)?;
+        if directory == root {
+            eprintln!("service initial scan: root committed {root:?}");
+        }
+        let mut children = Vec::new();
+        let mut seen = Vec::new();
+        let mut failed = false;
+        let mut read = index.read()?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                status.issues += 1;
+                eprintln!("initial scan cannot read {directory:?}: {error}");
+                checkpoint.defer_directory(&directory)?;
+                continue;
+            }
+        };
+        checkpoint.begin_directory(&directory)?;
+        for entry in entries {
+            if pacer.wait(shared).is_break() {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+                );
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    failed = true;
+                    status.issues += 1;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if is_internal_path(
+                &path,
+                settings.state_directory.as_deref(),
+                settings.index_file.as_deref(),
+            ) {
+                continue;
+            }
+            let (child, issues) = match observe_file(&path) {
+                Ok(child) => child,
+                Err(_) => {
+                    failed = true;
+                    status.issues += 1;
+                    continue;
+                }
+            };
+            status.observed += 1;
+            if !issues.is_empty() {
+                failed = true;
+                status.issues += issues.len() as u64;
+            }
+            seen.push(child.path.clone());
+            let directory_child = child.kind == EntryKind::Directory;
+            let same_volume = root_object
+                .zip(child.object)
+                .is_none_or(|(root, child)| root.volume == child.volume);
+            if directory_child && same_volume {
+                children.push(path);
+            }
+            let unchanged = !directory_child
+                && issues.is_empty()
+                && read.by_path(root, &child.path)?.is_some_and(|prior| {
+                    prior.entry.kind == child.kind
+                        && !prior.entry.stale
+                        && prior.entry.object == child.object
+                        && prior.entry.modified_at.is_some()
+                        && prior.entry.modified_at == child.modified_at
+                        && prior.entry.created_at == child.created_at
+                        && prior.entry.observed_bytes == child.bytes
+                        && prior.links == child.links
+                });
+            if !unchanged {
+                changes.push(Change::Put {
+                    observation: child,
+                    coverage: if directory_child || !issues.is_empty() {
+                        Coverage::Unobserved
+                    } else {
+                        Coverage::Complete
+                    },
+                });
+            }
+            if changes.len() >= BATCH || children.len() >= BATCH || seen.len() >= BATCH {
+                drop(read);
+                let (current, errors) = observe_file(&directory)?;
+                if !errors.is_empty()
+                    || current.kind != EntryKind::Directory
+                    || current.object != observation.object
+                {
+                    return Err(io::Error::other(format!(
+                        "directory {directory:?} changed during initial scan"
+                    ))
+                    .into());
+                }
+                commit(sender, root, &mut changes, shared)?;
+                checkpoint.enqueue_children(&directory, &children)?;
+                checkpoint.record_seen(&directory, &seen)?;
+                children.clear();
+                seen.clear();
+                read = index.read()?;
+            }
+            if last_report.elapsed() >= Duration::from_millis(500) {
+                report(status.clone());
+                last_report = Instant::now();
+            }
+        }
+        drop(read);
+        commit(sender, root, &mut changes, shared)?;
+        checkpoint.enqueue_children(&directory, &children)?;
+        checkpoint.record_seen(&directory, &seen)?;
+        children.clear();
+        if failed {
+            checkpoint.defer_directory(&directory)?;
+            continue;
+        }
+        let (after, errors) = observe_file(&directory)?;
+        if !errors.is_empty()
+            || after.object != observation.object
+            || after.modified_at != observation.modified_at
+        {
+            status.issues += 1;
+            checkpoint.defer_directory(&directory)?;
+            continue;
+        }
+        let parent = index
+            .read()?
+            .by_path(root, &directory)?
+            .ok_or(Error::Invalid("initial scan parent disappeared"))?
+            .entry
+            .id;
+        let mut cursor = 0;
+        loop {
+            let missing = checkpoint.missing_children(&directory, parent, cursor, BATCH as u32)?;
+            if missing.is_empty() {
+                break;
+            }
+            cursor = missing.last().unwrap().0;
+            for (_, path) in missing {
+                changes.push(Change::Remove {
+                    path,
+                    at: SystemTime::now(),
+                });
+            }
+            commit(sender, root, &mut changes, shared)?;
+        }
+        changes.push(Change::Put {
+            observation: after,
+            coverage: Coverage::Complete,
+        });
+        commit(sender, root, &mut changes, shared)?;
+        checkpoint.finish_directory(&directory, &[])?;
+    }
+    let (current, errors) = observe_file(root)?;
+    if !errors.is_empty() || current.object != root_object {
+        return Err(io::Error::other("initial scan root changed before completion").into());
+    }
+    checkpoint.finish_root()?;
+    Ok(true)
+}

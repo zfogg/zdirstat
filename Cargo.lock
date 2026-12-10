@@ -600,8 +600,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -736,6 +738,16 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpu-time"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
+dependencies = [
+ "libc",
+ "winapi",
+]
 
 [[package]]
 name = "cpubits"
@@ -3660,6 +3672,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rolling-file"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8395b4f860856b740f20a296ea2cd4d823e81a2658cf05ef61be22916026a906"
+dependencies = [
+ "chrono",
+]
+
+[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3993,6 +4014,15 @@ dependencies = [
  "pbkdf2",
  "salsa20",
  "sha2",
+]
+
+[[package]]
+name = "sd-notify"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e4ef7359e694bfaf1dd27a30f9d760b54c00dfae9f19bd0c05a39bc9128fe76"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -5682,6 +5712,7 @@ dependencies = [
  "chrono",
  "clap_builder",
  "clipboard-win",
+ "cpu-time",
  "crossterm",
  "ctrlc",
  "dotenvy",
@@ -5701,6 +5732,7 @@ dependencies = [
  "ntfs-reader",
  "opentelemetry",
  "opentelemetry-proto",
+ "os_pipe",
  "percent-encoding",
  "pkcs8",
  "plist",
@@ -5712,12 +5744,14 @@ dependencies = [
  "rawzip",
  "rcgen",
  "reqwest",
+ "rolling-file",
  "rusqlite",
  "russh",
  "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "sd-notify",
  "serde",
  "serde_json",
  "sha2",

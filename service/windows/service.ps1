@@ -178,7 +178,7 @@ function Start-Instance {
     }
     Wait-State "the API on the configured port (check [api].port for a scope collision)" {
         Run-Control 'probe'
-    } 30
+    } 120
 }
 
 function Stop-Instance {
@@ -249,7 +249,7 @@ try {
     $sid = $windowsIdentity.User.Value
     if ($scope -eq 'system') {
         $backend = 'Windows Service Control Manager'
-        $backendName = "$name-system"
+        $backendName = $name
         $identity = 'LocalSystem'
         $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat'
         $legacyBase = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat-service'
@@ -273,7 +273,10 @@ try {
     $configDirectory = if ($stage) { Join-Path (Absolute-Path $stage) 'config' } else { '' }
     $data = if ($stage) { Join-Path (Absolute-Path $stage) 'state' } else { '' }
     $profileData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'zdirstat'
-    $logDirectory = Join-Path ([IO.Path]::GetTempPath()) 'zdirstat'
+    $applicationData = if ($scope -eq 'system') {
+        Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat'
+    } else { $profileData }
+    $logDirectory = Join-Path $applicationData 'logs'
     if (!$stage) {
         $appConfig = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'zdirstat'
         $profile = [Environment]::GetFolderPath('UserProfile')
@@ -284,9 +287,8 @@ try {
         }
         $configDirectory = Join-Path (Join-Path (Join-Path $configRoot 'service') $scope) $name
         if ($scope -eq 'system') {
-            $systemProfile = Join-Path $env:WINDIR 'System32\config\systemprofile\AppData\Local'
-            $data = Join-Path $systemProfile 'zdirstat'
-            if ($name -ne 'zdirstat') { $data = Join-Path $data $name }
+            $configDirectory = Join-Path (Join-Path $applicationData 'service') "$name\config"
+            $data = Join-Path (Join-Path $applicationData 'service') "$name\state"
         } else {
             $data = Join-Path (Join-Path (Join-Path $profileData 'service') $scope) "$name\state"
         }
@@ -311,7 +313,7 @@ try {
         $logDirectory = Absolute-Path $values['--log-dir']
         if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256'] }
     }
-    $log = Join-Path $logDirectory 'service.<pid>.log'
+    $log = Join-Path $logDirectory '<pid>.log'
     function Set-CommandLine {
         $arguments = @('service', '--service-manager', 'windows', '--service-scope', $scope,
             '--service-name', $backendName, '--config', $config, '--data-dir', $data, '--log-dir', $logDirectory)
@@ -334,6 +336,29 @@ try {
             $source = Absolute-Path $options['Binary']
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Executable unavailable at '$source'." }
             if ($registration -or $task) { throw 'Uninstall the existing registration before reinstalling.' }
+            if ($scope -eq 'system' -and !$stage -and $name -eq 'zdirstat' -and
+                (Get-CimInstance -ClassName Win32_Service -Filter "Name='zdirstat-system'")) {
+                throw 'The legacy zdirstat-system service is still registered. Stop and remove it before installing zdirstat; preserve its configuration and index.'
+            }
+            if ($scope -eq 'system' -and !$stage) {
+                # Create the root with its final DACL atomically. Never repair or
+                # follow an existing untrusted directory as LocalSystem.
+                if (!(Test-Path -LiteralPath $applicationData)) {
+                    $security = [Security.AccessControl.DirectorySecurity]::new()
+                    $security.SetAccessRuleProtection($true, $false)
+                    $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+                    foreach ($trusted in @('S-1-5-18', 'S-1-5-32-544')) {
+                        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                            [Security.Principal.SecurityIdentifier]::new($trusted), 'FullControl',
+                            'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                        $security.AddAccessRule($rule)
+                    }
+                    [void] [IO.Directory]::CreateDirectory($applicationData, $security)
+                }
+                Assert-AdminOnlyInstallPath $applicationData
+                Ensure-Directory $logDirectory
+                Assert-AdminOnlyInstallPath $logDirectory
+            }
             Assert-WritableDirectory $program
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $program
@@ -426,7 +451,7 @@ try {
             if ($scope -eq 'system') {
                 if (!(Find-Service)) {
                     $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
-                        Name = $backendName; DisplayName = "zdirstat ($name)"; PathName = $commandLine
+                        Name = $backendName; DisplayName = $(if ($name -eq 'zdirstat') { 'zdirstat' } else { "zdirstat ($name)" }); PathName = $commandLine
                         ServiceType = [byte] 16; ErrorControl = [byte] 1; StartMode = 'Automatic'
                         StartName = $identity; StartPassword = ''; DesktopInteract = $false
                     }

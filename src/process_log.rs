@@ -1,33 +1,56 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::Write,
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
-use zdirstat::telemetry::Mode;
+use zdirstat::{daemon::service::Log, telemetry::Mode};
 
-static LOG: OnceLock<Mutex<File>> = OnceLock::new();
+static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
 
 pub fn initialize(mode: Mode) {
-    let label = match mode {
-        Mode::Cli => "cli",
-        Mode::Tui => "tui",
-        Mode::ForegroundServer => "cli",
-        Mode::Daemon => return,
-    };
+    if matches!(mode, Mode::Daemon) {
+        return;
+    }
     #[cfg(windows)]
-    let directory = std::env::temp_dir().join("zdirstat");
+    let directory = {
+        let variable = if zdirstat::util::elevation::is_elevated().unwrap_or(true) {
+            "PROGRAMDATA"
+        } else {
+            "LOCALAPPDATA"
+        };
+        let Some(base) = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        else {
+            return;
+        };
+        base.join("zdirstat/logs")
+    };
     #[cfg(not(windows))]
-    let directory = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("zdirstat/logs");
-    if fs::create_dir_all(&directory).is_ok() {
-        let path: PathBuf = directory.join(format!("{label}.{}.log", std::process::id()));
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = LOG.set(Mutex::new(file));
+    let directory = if zdirstat::util::elevation::is_elevated().unwrap_or(true) {
+        #[cfg(target_os = "macos")]
+        {
+            PathBuf::from("/Library/Logs/zdirstat")
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            PathBuf::from("/var/log/zdirstat")
+        }
+    } else {
+        let Some(base) = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::home_dir()
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".local/state"))
+            })
+        else {
+            return;
+        };
+        base.join("zdirstat/logs")
+    };
+    if let Ok(file) = Log::open(&directory) {
+        let _ = LOG.set(Mutex::new(file));
     }
 }
 
@@ -35,6 +58,6 @@ pub fn record(message: &str) {
     if let Some(log) = LOG.get()
         && let Ok(mut file) = log.lock()
     {
-        let _ = writeln!(file, "{message}");
+        let _ = file.write(format!("{message}\n").as_bytes());
     }
 }

@@ -1,8 +1,5 @@
 use std::{
     ffi::OsString,
-    fs, io,
-    os::windows::io::AsRawHandle,
-    path::Path,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -15,10 +12,6 @@ use windows_service::{
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
-};
-use windows_sys::Win32::System::{
-    Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
-    Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass},
 };
 
 use super::{RunResult, Shutdown};
@@ -91,29 +84,10 @@ fn status(
         exit_code: ServiceExitCode::Win32(code),
         checkpoint: u32::from(pending),
         wait_hint: if pending {
-            Duration::from_secs(30)
+            Duration::from_secs(120)
         } else {
             Duration::ZERO
         },
         process_id: None,
     })
-}
-
-pub(super) fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
-    fs::create_dir_all(directory)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join(format!("service.{}.log", std::process::id())))?;
-    // The returned file owns the handle for the duration of the managed run.
-    // GetCurrentProcess returns a pseudo-handle that must not be closed.
-    unsafe {
-        if SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) == 0
-            || SetStdHandle(STD_OUTPUT_HANDLE, file.as_raw_handle()) == 0
-            || SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(file)
 }
