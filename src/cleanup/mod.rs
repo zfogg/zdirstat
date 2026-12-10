@@ -133,6 +133,8 @@ impl CleanupSelection {
                 target: CleanupTarget::Docker(Box::new(object.object_ref.clone())),
                 reasons: vec![format!("{:?}", object.disposition)],
                 members: Vec::new(),
+                member_sizes: Vec::new(),
+                source_root: None,
                 coverage: None,
                 estimate: Bytes::Unknown,
                 allocated: Bytes::Unknown,
@@ -159,6 +161,10 @@ pub struct CleanupRow {
     pub reasons: Vec<String>,
     /// Exact reviewed descendants for a whole-directory operation.
     pub members: Vec<PathBuf>,
+    /// Allocated sizes for the corresponding reviewed descendants.
+    pub member_sizes: Vec<Bytes>,
+    /// Source root captured when this filesystem path was selected.
+    pub source_root: Option<PathBuf>,
     pub coverage: Option<Coverage>,
     /// Allocated filesystem bytes or a standalone Docker estimate.
     pub estimate: Bytes,

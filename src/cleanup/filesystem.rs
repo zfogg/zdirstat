@@ -602,6 +602,8 @@ pub(super) fn review(
             target: CleanupTarget::Filesystem(mark.path.clone()),
             reasons: mark.reasons.clone(),
             members: Vec::new(),
+            member_sizes: Vec::new(),
+            source_root: Some(mark.root.clone()),
             coverage: entry.map(|entry| entry.coverage),
             estimate: Bytes::Unknown,
             allocated: Bytes::Unknown,
@@ -624,6 +626,22 @@ pub(super) fn review(
                     .iter()
                     .skip(1)
                     .map(|member| member.path.clone())
+                    .collect();
+                row.member_sizes = checked
+                    .members
+                    .iter()
+                    .skip(1)
+                    .map(|member| {
+                        paths
+                            .get(member.path.as_path())
+                            .map_or(Bytes::Unknown, |entry| {
+                                if entry.kind == EntryKind::Directory {
+                                    entry.subtree_bytes.allocated
+                                } else {
+                                    entry.observed_bytes.allocated
+                                }
+                            })
+                    })
                     .collect();
                 if let Some(parent) = mark
                     .path()
