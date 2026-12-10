@@ -46,6 +46,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
     }
 
     for scope in ["system", "user"] {
+        fs::write(&binary, b"initial executable").unwrap();
         let stage = temporary.path().join(format!("{scope} test & fixture"));
         let mut command = script();
         if cfg!(windows) {
@@ -76,8 +77,15 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
             assert!(String::from_utf8_lossy(&result.stdout).contains("State staged"));
             if run == 0 {
                 fs::write(&configuration, "# preserve me\n").unwrap();
+                fs::write(&binary, b"updated executable").unwrap();
             }
         }
+        let installed_binary = stage.join("bin").join(if cfg!(windows) {
+            "zdirstat.exe"
+        } else {
+            "zdirstat"
+        });
+        assert_eq!(fs::read(installed_binary).unwrap(), b"updated executable");
         assert_eq!(
             fs::read_to_string(configuration).unwrap(),
             "# preserve me\n"
@@ -85,7 +93,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         let definition = if cfg!(windows) {
             "service.json"
         } else if cfg!(target_os = "macos") {
-            "com.zfogg.zdirstat.zdirstat.plist"
+            "gg.zfo.zdirstat.plist"
         } else {
             "zdirstat.service"
         };
@@ -95,7 +103,7 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
         assert!(definition.contains(&format!("{scope} test")));
         if cfg!(windows) {
             assert!(definition.contains(if scope == "system" {
-                "LocalService"
+                "LocalSystem"
             } else {
                 "Limited"
             }));

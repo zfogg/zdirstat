@@ -3,7 +3,7 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 pub(super) const RELAUNCH: &str =
     "Choose a readable path, or rerun with sudo if you have permission.";
 
-pub(super) fn is_elevated() -> io::Result<bool> {
+pub(crate) fn is_elevated() -> io::Result<bool> {
     // SAFETY: geteuid takes no parameters and reads the process credentials.
     Ok(unsafe { libc::geteuid() } == 0)
 }

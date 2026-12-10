@@ -20,7 +20,7 @@ use zdirstat::{
 
 use crate::config_cli;
 
-pub fn args() -> [Arg; 7] {
+pub fn args() -> [Arg; 8] {
     [
         Arg::new("view")
             .long("view")
@@ -40,6 +40,25 @@ pub fn args() -> [Arg; 7] {
             .value_parser(PathBufValueParser::new())
             .requires("view")
             .help("Read an existing local index database"),
+        Arg::new("direct-index")
+            .long("index")
+            .value_name("DB")
+            .value_parser(PathBufValueParser::new())
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value("")
+            .conflicts_with_all([
+                "indexed",
+                "index-file",
+                "endpoint",
+                "api-token-file",
+                "api-ca-file",
+                "api-config",
+                "volumes",
+            ])
+            .help(
+                "Read the local index directly [default: the current privilege scope's database]",
+            ),
         Arg::new("query")
             .long("query")
             .value_name("TEXT")
@@ -113,7 +132,10 @@ pub fn run(
     };
     let limit = args.get_one::<u32>("limit").copied().unwrap_or(50);
     let interactive = args.get_flag("tui");
-    let database = args.get_one::<PathBuf>("index-file");
+    let direct_database = crate::direct_index::selected_path(args)?;
+    let database = args
+        .get_one::<PathBuf>("index-file")
+        .or(direct_database.as_ref());
     let config = (interactive || database.is_none())
         .then(|| config_cli::startup(args))
         .transpose()?;

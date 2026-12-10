@@ -22,6 +22,13 @@ pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
     open_input(requested, open_supported_archive, |_| {})
 }
 
+pub(super) fn open_with_progress(
+    requested: &Path,
+    observe: impl FnMut(&Observation),
+) -> Result<Snapshot, FrameError> {
+    open_input(requested, open_supported_archive, observe)
+}
+
 pub(super) fn open_observed(
     requested: &Path,
     observe: impl FnMut(&Observation),
@@ -85,6 +92,12 @@ pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
         return Ok(home.join(components.as_path()));
     }
     Ok(path.to_owned())
+}
+
+pub(crate) use platform::is_elevated;
+
+pub(crate) fn is_filesystem_root(path: &Path) -> io::Result<bool> {
+    platform::is_volume_root(path, &fs::metadata(path)?)
 }
 
 pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError> {

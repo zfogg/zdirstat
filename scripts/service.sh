@@ -61,7 +61,6 @@ else
     case "$identity" in ''|*[!a-zA-Z0-9_.-]*|-*) die "Invalid service identity: $identity" ;; esac
     if [ "$action" = install ] && [ -z "$stage" ]; then
         group=$(id -gn "$identity") || die "Create the service account or choose an existing account with --run-as."
-        [ "$(id -u "$identity")" -ne 0 ] || die "Choose a non-root service identity."
     fi
 fi
 
@@ -81,11 +80,15 @@ case "$(uname -s)" in
             definition=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
         fi
         journal_scope=; [ "$scope" = system ] || journal_scope="--user "
-        logs="journalctl ${journal_scope}-u $unit"
+        logs="$data/logs/service.<pid>.log (or journalctl ${journal_scope}-u $unit)"
         ;;
     Darwin)
         backend=launchctl
-        label=com.zfogg.zdirstat.$name
+        if [ "$name" = zdirstat ]; then
+            label=gg.zfo.zdirstat
+        else
+            label=gg.zfo.zdirstat.$name
+        fi
         if [ "$scope" = system ]; then
             program="/Library/Application Support/zdirstat/system/$name/bin"
             config_dir="/Library/Application Support/zdirstat/system/$name/config"
@@ -99,7 +102,7 @@ case "$(uname -s)" in
             definition="$HOME/Library/LaunchAgents/$label.plist"
             domain=gui/$uid
         fi
-        logs="$data/daemon.log"
+        logs="$data/logs/service.<pid>.log"
         ;;
     *) die "Supported service managers are systemd and launchctl. Use service.ps1 on Windows." ;;
 esac
@@ -114,14 +117,16 @@ if [ -n "$stage" ]; then
     config_dir="$stage/config"
     data="$stage/state"
     definition="$stage/$(basename -- "$definition")"
-    if [ "$backend" = launchctl ]; then logs="$data/daemon.log"; fi
+    if [ "$backend" = launchctl ]; then logs="$data/logs/service.<pid>.log"; fi
 fi
 config=$config_dir/config.toml
 executable=$program/zdirstat
 for path in "$program" "$config_dir" "$data" "$definition"; do absolute "$path"; done
 
-printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
-    "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
+if [ "$action" = install ] || [ "$action" = status ]; then
+    printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
+        "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
+fi
 
 systemctl_for_scope() {
     if [ "$scope" = user ]; then
@@ -137,8 +142,8 @@ xml() { printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 xml_string() { printf '<string>%s</string>\n' "$(xml "$1")"; }
 
 write_definition() {
-    set -- "$executable" daemon --service-manager "$backend" --service-scope "$scope" \
-        --service-name "$name" --config "$config" --data-dir "$data"
+    set -- "$executable" service --service-manager "$backend" --service-scope "$scope" \
+        --service-name "$name" --config "$config" --data-dir "$data" --log-dir "$data/logs"
     if [ "$backend" = systemd ]; then
         printf '[Unit]\nDescription=zdirstat index service (%s)\nAfter=local-fs.target\n\n' "$name"
         printf '[Service]\nType=exec\n'
@@ -167,8 +172,6 @@ write_definition() {
 EOF
         if [ "$scope" = system ]; then printf '<key>UserName</key>'; xml_string "$identity"; fi
         printf '<key>WorkingDirectory</key>'; xml_string "$data"
-        printf '<key>StandardOutPath</key>'; xml_string "$logs"
-        printf '<key>StandardErrorPath</key>'; xml_string "$logs"
         printf '<key>ProgramArguments</key><array>\n'
         for argument in "$@"; do xml_string "$argument"; done
         printf '</array></dict></plist>\n'
@@ -191,6 +194,9 @@ install_files() {
     if [ "$scope" = system ] && [ -z "$stage" ]; then
         chown "$identity:$group" "$data"
         chmod 700 "$data"
+    fi
+    if [ -e "$config" ] && [ -n "$source_config" ] && ! cmp -s "$source_config" "$config"; then
+        die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT

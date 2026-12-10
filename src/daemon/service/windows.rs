@@ -100,10 +100,11 @@ fn status(
 }
 
 pub(super) fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(directory)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(directory.join("daemon.log"))?;
+        .open(directory.join(format!("service.{}.log", std::process::id())))?;
     // The returned file owns the handle for the duration of the managed run.
     // GetCurrentProcess returns a pseudo-handle that must not be closed.
     unsafe {

@@ -964,3 +964,26 @@ fn conventional_scope_and_locate_resolve_verbatim_index_paths() {
         1
     );
 }
+
+#[test]
+fn direct_index_map_opens_a_nested_directory_without_server() {
+    let fixture = Fixture::new();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    let output = cmd
+        .arg(format!("--index={}", fixture.db.display()))
+        .arg("--color=never")
+        .arg(fixture.first.join("logs"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Café.log") || text.contains("other.log"),
+        "{text}"
+    );
+    assert!(!text.contains("private.log"), "{text}");
+}

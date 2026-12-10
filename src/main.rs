@@ -34,8 +34,12 @@ mod candidate_cli;
 mod cleanup_cli;
 mod config_cli;
 mod daemon_cli;
+mod direct_index;
+mod index_cli;
 mod local_input;
+mod process_log;
 mod query_cli;
+mod service_cli;
 
 fn command() -> Command {
     let choices = |id, values: [&'static str; 2], default, help| {
@@ -51,6 +55,8 @@ fn command() -> Command {
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
+        .subcommand(service_cli::command())
+        .subcommand(index_cli::command())
         .subcommand(cleanup_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
@@ -74,7 +80,7 @@ fn command() -> Command {
                 .value_name("FPS")
                 .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
                 .requires("tui")
-                .help("Maximum TUI frames per second [default: 60]"),
+                .help("Maximum TUI frames per second [default: 20; capped at 20]"),
             Arg::new("refresh-index")
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
@@ -321,6 +327,7 @@ fn escape_controls(message: &str) -> String {
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    process_log::record(&format!("error: {message}"));
     let safe_message = escape_controls(message);
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
@@ -534,8 +541,11 @@ fn main() -> ExitCode {
 fn route(matches: &ArgMatches) -> (Mode, &'static str) {
     match matches.subcommand() {
         Some(("server", _)) => (Mode::ForegroundServer, "server"),
-        Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
-        Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
+        Some(("daemon" | "service", daemon)) if daemon.subcommand().is_none() => {
+            (Mode::Daemon, "daemon")
+        }
+        Some(("daemon" | "service", _)) => (Mode::Cli, "daemon_control"),
+        Some(("index", _)) => (Mode::Cli, "index"),
         Some(("config", _)) => (Mode::Cli, "config"),
         Some(("cleanup", cleanup)) => (
             Mode::Cli,
@@ -574,6 +584,8 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
+    process_log::initialize(mode);
+    process_log::record(&format!("started: {route}"));
     let runtime = telemetry::initialize(mode, &Environment::capture());
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
@@ -605,6 +617,11 @@ fn launch(
     );
     operation.finish(outcome);
     telemetry::shutdown(runtime);
+    process_log::record(if exit == ExitCode::SUCCESS {
+        "completed: success"
+    } else {
+        "completed: failure"
+    });
     exit
 }
 
@@ -622,6 +639,12 @@ fn dispatch(
     }
     if let Some(("server", server)) = matches.subcommand() {
         return finish(api_cli::server(server, tls_password), appearance);
+    }
+    if let Some(("index", index)) = matches.subcommand() {
+        return finish(index_cli::run(index), appearance);
+    }
+    if let Some(("service", service)) = matches.subcommand() {
+        return finish(service_cli::run(service), appearance);
     }
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);
@@ -666,7 +689,7 @@ fn dispatch(
     let fps = options
         .get_one::<std::num::NonZeroU16>("fps")
         .copied()
-        .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
+        .unwrap_or(std::num::NonZeroU16::new(20).unwrap());
     if let Some(roots) = options.get_many::<PathBuf>("root") {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -767,6 +790,56 @@ fn dispatch(
         })();
         return finish(result, appearance);
     }
+    if options.get_flag("tui")
+        && !options.get_flag("indexed")
+        && !options.contains_id("direct-index")
+        && local_input::expand_home(root)
+            .ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|metadata| metadata.is_dir())
+    {
+        let result = (|| {
+            let root = local_input::resolve_directory(root)?;
+            let config = config_cli::startup(options)?;
+            let reconcile = options
+                .get_flag("refresh-index")
+                .then(|| api_cli::client(&config, options))
+                .transpose()?;
+            tui::run_local_scanning(
+                root,
+                None,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                reconcile,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
+    if options.get_flag("tui") && options.contains_id("direct-index") {
+        let result = (|| {
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let database = direct_index::selected_path(options)?.expect("selected index");
+            let config = config_cli::startup(options)?;
+            tui::run_local_scanning(
+                root,
+                Some(database),
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                None,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
     let output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
@@ -790,11 +863,36 @@ fn dispatch(
     } else {
         None
     };
+    let loading_kind = if options.get_flag("indexed") {
+        zdirstat::loading::LoadingKind::RemoteIndex
+    } else if options.contains_id("direct-index") {
+        zdirstat::loading::LoadingKind::LocalIndex
+    } else {
+        zdirstat::loading::LoadingKind::Files
+    };
+    let progress = std::sync::Arc::new(zdirstat::loading::LoadingTracker::new(loading_kind));
+    let animation = zdirstat::loading::TerminalLoading::start(
+        progress.clone(),
+        !options.get_flag("tui"),
+        glyphs == Glyphs::Utf8,
+    );
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
+    } else if options.contains_id("direct-index") {
+        direct_index::selected_path(options).and_then(|database| {
+            direct_index::open(&database.expect("selected index"), root)
+                .map(|snapshot| (snapshot, None))
+        })
     } else {
-        local_input::open(root).map(|snapshot| (snapshot, None))
+        local_input::open_with_progress(root, |observation| {
+            if observation.kind == zdirstat::snapshot::EntryKind::File {
+                progress.advance(1);
+            }
+        })
+        .map(|snapshot| (snapshot, None))
     };
+    progress.finish();
+    drop(animation);
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {
             if let Some(archive) = snapshot.archive()

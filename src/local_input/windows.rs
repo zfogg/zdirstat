@@ -20,7 +20,7 @@ use windows_sys::Win32::{
 pub(super) const RELAUNCH: &str =
     "Choose a readable path, or rerun from an Administrator terminal if you have permission.";
 
-pub(super) fn is_elevated() -> io::Result<bool> {
+pub(crate) fn is_elevated() -> io::Result<bool> {
     let mut token = ptr::null_mut();
     // SAFETY: The pseudo-handle is valid for the current thread. token is
     // writable for the handle returned by OpenThreadToken.

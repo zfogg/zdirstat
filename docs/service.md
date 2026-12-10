@@ -9,12 +9,39 @@ revision while a scan runs.
 
 ## Install and configure
 
-Build with `make build DEBUG=0`. The service scripts copy a built executable
-into the chosen scope's installation directory and make it the persistent
-entry point. Use an absolute `--binary=PATH` or `-Binary PATH` if the built
-executable is outside PATH. Supply a seed TOML file with `--config=PATH` or
-`-Config PATH`, or edit the config path printed at installation. Subsequent
-installs preserve that config. The default configuration has no scan roots.
+The managed process combines the indexer and the API. Build with `make build DEBUG=0`, then run `zdirstat service install`. It copies the running executable to the installation directory, registers the OS job and starts it. `--start=false` installs without starting. `--root PATH` selects the scan root. System scope is the default and requires an elevated terminal: its default root is `C:\` on Windows and `/` on Unix. User scope uses the current user's home by default and runs with that user's ordinary privileges. Use `--user` to choose it; `--system` explicitly selects the default. The flags are mutually exclusive and may also be spelled `--user=true` or `--system=true`.
+
+```sh
+# Linux or macOS: user scope
+zdirstat service install --user --root "$HOME"
+zdirstat service restart --user
+zdirstat service stop --user
+zdirstat service start --user
+zdirstat service uninstall --user
+
+# System scope: use sudo for every lifecycle operation.
+sudo zdirstat service install --root /
+sudo zdirstat service restart
+sudo zdirstat service stop
+sudo zdirstat service start
+sudo zdirstat service uninstall
+```
+
+```powershell
+# From an Administrator terminal:
+zdirstat service install --root 'C:\'
+zdirstat service restart
+zdirstat service stop
+zdirstat service start
+zdirstat service uninstall
+
+# From the ordinary intended user account:
+zdirstat service install --user
+```
+
+On Windows, press Windows+X then A and approve the prompt to open an Administrator terminal. If [Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/) is enabled, `sudo.exe --new-window C:\absolute\path\zdirstat.exe service install` can launch the elevated command. New-window mode displays output in the elevated window. On Unix, run system operations with sudo; use the ordinary account for user scope. The installer checks that the selected directory exists and can be opened and rejects a filesystem root for user scope. Filesystem permissions can change, and subdirectories can still be inaccessible: inspect scan coverage and progress after installation.
+
+Configuration and index data remain after uninstall. An existing configuration is preserved; if it differs from the requested initial root, installation fails rather than silently changing it. The installer prints the effective paths. Edit the installed TOML to adjust roots, API port and other settings. For example:
 
 ```toml
 [daemon]
@@ -24,125 +51,17 @@ observations_per_second = 1000
 
 [api]
 port = 8118
-# endpoint = "http://127.0.0.1:8118"
-# address = "127.0.0.1"
-# address6 = "::1"
-# token_file = "/path/to/api-token"
-# ca_file = "/path/to/ca.pem"
-# tls_cert = "/path/to/cert.pem"
-# tls_key = "/path/to/key.pem"
-# tls_key_password_file = "/path/to/password-file"
 ```
 
-Use absolute scan roots and grant the service identity directory listing,
-traversal, and metadata access. On Windows TOML single quotes work for roots
-such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
-accounting and revision. An unavailable root with an existing snapshot retains
-its last-known entries. Configuration, index state, and service identity are
-specific to the selected scope and instance.
+The optional `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND` process environment value takes precedence over the sibling `.env` and TOML settings. See [API configuration and access](api.md) for endpoint, TLS and credential settings. The default listener binds loopback on port 8118 without a token, so other local processes can query the privileged service index. Configure an API token when that access is not appropriate. User and system services need different configured ports to run simultaneously. `zdirstat --indexed PATH` and `zdirstat --tui --indexed PATH` consume their committed snapshot. During the first scan, the API status shows progress before a snapshot is committed.
 
-The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
-ports for simultaneously running user and system scopes. The helper reports
-the selected service, configuration and logs, and checks that the API responds
-with the expected process ID. An occupied port appears in the service logs and
-startup fails. Set `api.endpoint` when the probe needs a specific IPv6 address
-or certificate hostname. API certificate, key, CA, credential paths and TLS
-password file paths can be absolute or relative to the installed config.
-Store the key, token and TLS password in files readable by the intended
-identity. Use the shared API endpoint, trust and token settings on clients.
-See [API configuration and access](api.md).
+## Platform managers and logs
 
-The worker uses the installed TOML and optional sibling `.env`. The optional
-`ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND` setting takes the process environment
-value first, then the sibling dotenv value and then the TOML value. A scanned
-directory does not supply launch configuration.
+Linux uses systemd user units or system units. User units require an active user manager; `loginctl enable-linger USER` can keep that manager running after logout. System units installed through `zdirstat service` run as root so the default root can be traversed. macOS uses a LaunchAgent in `gui/<uid>` or a root LaunchDaemon. macOS privacy controls and filesystem permissions can still limit visibility, even for root. Reference definitions are in `service/systemd` and `service/launchctl`; the installer generates the actual definitions with scope-specific paths.
 
-```sh
-./scripts/service.sh --install=user --binary="/absolute/path/to/zdirstat"
-./scripts/service.sh --start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
-zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
-./scripts/service.sh --status
-./scripts/service.sh --restart
-./scripts/service.sh --stop
-./scripts/service.sh --remove
-```
+Windows user scope is a limited at-logon scheduled task, not an SCM service. System scope is an automatically started SCM service running as LocalSystem. It handles SCM start, stop and shutdown controls and can access protected local paths subject to their ACLs. The default system executable is `%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `service install --system-install-dir PATH` chooses another executable directory. The system index is under the protected LocalSystem profile at `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat\index.sqlite3`; user-scope state is separate under `%LOCALAPPDATA%\zdirstat\service`. Service configuration is under the selected user config directory in `service\system\zdirstat` or `service\user\zdirstat`. On Windows the application selects the first existing `config.toml` in `%APPDATA%\zdirstat`, `%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`, in that order; if none exists it uses `%APPDATA%\zdirstat`. Existing files are preserved. The system service verifies its config against an installation-time hash held in the SCM service registration, so editing the service config requires reinstalling it from an elevated terminal. The service log is `%TEMP%\zdirstat\service.PID.log` using the installer's temp directory. CLI and TUI logs are `%TEMP%\zdirstat\cli.PID.log` and `tui.PID.log`. On Unix, service logs are under the installed state directory's `logs`, and CLI/TUI logs are under the user's state directory. Each process has its own log file.
 
-```powershell
-.\scripts\service.ps1 -Install user -Binary 'C:\path with spaces\zdirstat.exe'
-.\scripts\service.ps1 -Start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 'C:\Scan Fixture'
-.\scripts\service.ps1 -Status
-.\scripts\service.ps1 -Restart
-.\scripts\service.ps1 -Stop
-.\scripts\service.ps1 -Remove
-```
-
-Use `--name=NAME` or `-Name NAME` on every operation for a named instance.
-`--stage=DIR` or `-Stage DIR` renders an inspectable install in an absolute
-directory without registering a system job or requesting elevation. Stop keeps
-the installation and data. Restart waits for shutdown and the index lease to
-be released before starting the process and probing the API again. Remove
-unregisters the job and retains the config, binary and data for later reuse.
-
-## Linux systemd
-
-Run user operations as the intended user with an active systemd user manager.
-The script uses `systemctl --user` and enables the service in the user's
-`default.target`. User data defaults to
-`${XDG_STATE_HOME:-$HOME/.local/state}/zdirstat/<name>`. On headless Raspberry
-Pi and BeaglePlay systems, `loginctl enable-linger USER` lets the user manager
-start at boot and stay active after logout. Follow the system's privilege
-policy for enabling linger. Read logs with `journalctl --user -u NAME.service`.
-
-For a system unit, use
-`sudo ./scripts/service.sh --install=system --run-as=USER --binary=/absolute/path/to/zdirstat`.
-The system executable and configuration are under `/usr/local/lib/zdirstat`
-and `/etc/zdirstat`. The state directory under `/var/lib/zdirstat` belongs to
-the selected non-root identity. Without `--run-as` it uses `nobody`, which
-can only scan paths that account can access. Use an account dedicated to this
-service for private roots. Pass `--scope=system` to lifecycle commands and
-read logs with `journalctl -u NAME.service`. The script leaves authentication
-and any console or askpass prompt to your explicitly invoked sudo.
-
-## macOS launchd
-
-User installs use a LaunchAgent in the user's `gui/<uid>` domain.
-Install and start from that user's signed-in session. System scope uses a
-LaunchDaemon in the system domain, installed with explicit sudo and the same
-non-root `--run-as=USER` option. The program, config and instance state
-live below the scope's `Library/Application Support/zdirstat` directory.
-Follow the printed `daemon.log` path for both stdout and stderr.
-
-LaunchAgents start at login and enabled LaunchDaemons load at boot. Stop
-disables and unloads a job. Start enables and loads it again. User Agents
-inherit the account's filesystem access and macOS privacy restrictions.
-
-## Windows
-
-User scope registers a Task Scheduler background task with an at-logon
-trigger, interactive logon type and limited privileges. Manage it from the
-same account. State and logs are in the instance directory under
-`%LOCALAPPDATA%\zdirstat-service`. Start enables the task and waits for its
-API. Stop disables the logon trigger and requests the process to stop through
-its private state directory, allowing the index writer to drain.
-
-System scope registers a real automatically started SCM service running as
-LocalService. It handles SCM start, stop and shutdown controls. The program
-and configuration are installed under `%ProgramFiles%\zdirstat-service`.
-LocalService can write to the instance's state directory. Give it read
-access to the chosen roots and any TLS and API credential files. Use an
-already elevated PowerShell for system install and changes. For example,
-`.\scripts\service.ps1 -Install system` and
-`.\scripts\service.ps1 -Restart -Scope system`.
-
-Windows 11 24H2 and newer include optional Microsoft Sudo for Windows.
-If it is already enabled, one launcher example is
-`sudo.exe --new-window pwsh -NoProfile -File C:\path\to\zdirstat\scripts\service.ps1 -Install system`.
-Use an absolute script and binary path. Force New Window displays output and
-errors in the elevated window. Inline mode depends on Windows settings and
-policy. The script leaves sudo settings to the user.
-[Microsoft Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/)
+The lower-level `scripts/service.sh` and `scripts/service.ps1` interfaces remain available for staged definitions, named instances, status and custom service identities. See their help before using them. A system identity must be able to read its config and scan roots and write its state directory.
 
 ## Resource and freshness behavior
 

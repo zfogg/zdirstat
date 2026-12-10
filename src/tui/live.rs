@@ -26,7 +26,7 @@ use super::FrameError;
 mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
-const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
+const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
 pub(super) struct LiveView {

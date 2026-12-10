@@ -39,6 +39,7 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, ShortcutHelp},
     live::{LiveFeed, LiveView},
+    local_scan::{LocalScanFeed, LocalScanView},
     native_open,
     paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
@@ -51,6 +52,7 @@ use crate::{
     api::Client,
     cleanup::{CleanupMode, CleanupSelection, FilesystemMark},
     config::{Config, Scope},
+    flow::{InputFlowThrottle, TimedGate},
     index::Revision,
     operation_metrics::measured,
     palette::TerminalPalette,
@@ -59,7 +61,7 @@ use crate::{
     telemetry::{self, KeyValue},
 };
 
-const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
+const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(20).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 
 #[cfg(test)]
@@ -99,6 +101,7 @@ struct TestUiPause {
 struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
+    local_scan: Option<LocalScanFeed>,
     paged: Option<PagedFeed>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
@@ -1683,6 +1686,65 @@ pub fn run_local_appearance(
         fps,
         appearance.eligible(),
         Some(LocalCleanup { index }),
+    )
+}
+
+/// Show an empty local map immediately, then publish bounded provisional scans.
+#[expect(clippy::too_many_arguments, reason = "Local map launch options")]
+pub fn run_local_scanning(
+    root: PathBuf,
+    database: Option<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    index: Option<Client>,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the disk map",
+        "map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(database.is_none(), false);
+            // Draw before starting traversal, so the first visible frame never waits on a scan.
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let local = database.is_none();
+            let feed = match database {
+                Some(database) => LocalScanFeed::start_index(root, database)?,
+                None => LocalScanFeed::start(root)?,
+            };
+            let workspace = Workspace {
+                local,
+                local_scan: Some(feed),
+                reconcile: index,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
     )
 }
 
@@ -3924,6 +3986,12 @@ where
         None => (None, None, None),
     };
     let mut live_state = LiveView::default();
+    let mut local_scan_state: Option<LocalScanView> = workspace
+        .as_ref()
+        .and_then(|workspace| workspace.local_scan.as_ref())
+        .map(|feed| feed.view.borrow().clone());
+    let mut next_scan_animation = Instant::now();
+    let mut scan_frame = 0usize;
     let mut waiting_input = Input::new(vim);
     waiting_input.set_config_available(configuration.is_some());
     let mut waiting_help = ShortcutHelp::default();
@@ -3933,7 +4001,7 @@ where
     let mut aspect = cell_aspect(area.width, area.height);
     let mut dirty = true;
     let mut requested = true;
-    let mut next_draw = Instant::now();
+    let mut redraw_gate = TimedGate::new(interval, Instant::now());
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     let mut previous_pane = None;
@@ -3959,6 +4027,21 @@ where
         }
         requested |= dirty;
         let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if let Some(feed) = workspace
+            .as_mut()
+            .and_then(|workspace| workspace.local_scan.as_mut())
+            && feed.view.has_changed().map_err(io::Error::other)?
+        {
+            local_scan_state = Some(feed.view.borrow_and_update().clone());
+            dirty = true;
+        }
+        if local_scan_state.as_ref().is_some_and(|state| state.active)
+            && Instant::now() >= next_scan_animation
+        {
+            dirty = true;
+            scan_frame = scan_frame.wrapping_add(1);
+            next_scan_animation = Instant::now() + Duration::from_millis(100);
+        }
         if let Some(map) = &mut app {
             dirty |= map.poll_tree_cleanup();
         }
@@ -5261,7 +5344,18 @@ where
                 })
         });
         let now = Instant::now();
-        if dirty && now >= next_draw {
+        if dirty {
+            redraw_gate.changed();
+        }
+        if dirty && redraw_gate.take_ready(now) {
+            if let (Some(snapshot), Some(app)) = (
+                local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.snapshot.clone()),
+                app.as_mut(),
+            ) {
+                app.replace_snapshot(snapshot);
+            }
             if let Some(snapshot) = live_state.snapshot.clone() {
                 if let Some(app) = &mut app {
                     app.replace_snapshot(snapshot);
@@ -5473,7 +5567,22 @@ where
                         Ok(())
                     } else if let Some(app) = &mut app {
                         app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        if let Some(scan) = local_scan_state.as_ref().filter(|scan| scan.active || scan.problem.is_some())
+                            && body.height > 0
+                        {
+                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
+                            frame.render_widget(ratatui::widgets::Clear, row);
+                            let text = if let Some(problem) = &scan.problem {
+                                format!("Scan: {problem}")
+                            } else {
+                                let icons = if options.glyphs == crate::map::Glyphs::Utf8 { ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"] } else { [">...", "> ..", ". >.", ".. >"] };
+                                let total = scan.progress.total.map_or_else(|| "?".to_owned(), |n| n.to_string());
+                                format!("{} {}/{}  {}", scan.progress.kind.label(), scan.progress.completed, total, icons[scan_frame % icons.len()])
+                            };
+                            frame.render_widget(Paragraph::new(text), row);
+                        }
                         if let Some(message) = workspace.as_ref().and_then(|workspace| workspace.file_message.as_ref())
+                            && !local_scan_state.as_ref().is_some_and(|scan| scan.active || scan.problem.is_some())
                             && body.height > 2
                         {
                             let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
@@ -5498,13 +5607,15 @@ where
                 metrics::displayed(app.as_ref().and_then(|map| map.revision));
             }
             dirty = false;
-            next_draw = now + interval;
             if std::mem::take(&mut requested) {
                 reader.as_mut().expect("reader active").request()?;
             }
         }
-        let delay = dirty.then(|| next_draw.saturating_duration_since(Instant::now()));
+        let delay = dirty.then(|| redraw_gate.delay(Instant::now()).unwrap_or_default());
         let delay = if endpoint.is_some()
+            || local_scan_state
+                .as_ref()
+                .is_some_and(|state| state.active || state.following)
             || app.as_ref().is_some_and(|map| map.tree.cleanup_pending())
             || workspace.as_ref().is_some_and(|workspace| {
                 workspace.search_open
@@ -6212,7 +6323,7 @@ fn live_layout(area: Rect, cached_disconnect: bool) -> Rect {
 }
 
 fn frame_interval(fps: NonZeroU16) -> Duration {
-    Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps.get())))
+    Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps.get().min(20))))
 }
 
 pub(super) fn cell_aspect(columns: u16, rows: u16) -> f64 {

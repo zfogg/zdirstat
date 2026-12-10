@@ -1,5 +1,4 @@
 use std::{
-    env,
     ffi::OsString,
     fs, io,
     net::{Ipv4Addr, Ipv6Addr},
@@ -17,7 +16,7 @@ use zeroize::Zeroizing;
 
 use zdirstat::{
     api::{
-        self, Api, Client, ClientOverrides, Foreground, ListenerConfig, RefreshPhase, RefreshReply,
+        self, Api, Client, ClientOverrides, ListenerConfig, RefreshPhase, RefreshReply,
         StreamEvent, TlsFiles, TlsPassword, WriterLease,
     },
     config::Config,
@@ -67,6 +66,10 @@ pub(super) fn command() -> Command {
                 .help("File containing the encrypted private key's password"),
             path_arg("token-file").help("Require the bearer token from this file"),
             path_arg("data-dir").help("Directory containing index.sqlite3 and the writer lock"),
+            Arg::new("index")
+                .long("index")
+                .action(ArgAction::SetTrue)
+                .help("Run the indexer with the server"),
             path_arg("root").action(ArgAction::Append).help(
                 "Directory clients may refresh (repeatable, defaults to the working directory)",
             ),
@@ -142,11 +145,13 @@ pub(super) fn server(
             .map(PathBuf::as_path)
             .map(crate::local_input::resolve_directory)
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![crate::local_input::resolve_directory(Path::new("."))?],
+        None => vec![crate::local_input::resolve_directory(
+            &crate::index_cli::default_root()?,
+        )?],
     };
     let data_dir = match matches.get_one::<PathBuf>("data-dir") {
         Some(path) => crate::local_input::expand_home(path)?,
-        None => default_data_dir()?,
+        None => crate::index_cli::default_data_dir()?,
     };
     let listener = ListenerConfig {
         ipv4: matches.get_one("address").copied(),
@@ -171,51 +176,118 @@ pub(super) fn server(
         token_file: matches.get_one::<PathBuf>("token-file").cloned(),
     };
 
-    let _lease = WriterLease::acquire(&data_dir)
-        .map_err(|error| format!("open writer data directory {data_dir:?}: {error}"))?;
-    let index = Index::open(data_dir.join("index.sqlite3"))?;
-    let (foreground, worker) = Foreground::new(roots);
-    let api = Api::new(index.clone(), foreground.clone())?;
+    let runs_indexer = matches.get_flag("index");
+    if runs_indexer {
+        fs::create_dir_all(&data_dir)?;
+    }
+    let _lease = if runs_indexer {
+        Some(WriterLease::acquire(&data_dir)?)
+    } else {
+        None
+    };
+    let database = data_dir.join("index.sqlite3");
+    let index = if runs_indexer {
+        Index::open(&database)?
+    } else {
+        Index::open_existing(&database).map_err(|error| format!("cannot open existing index {database:?}: {error}. Start zdirstat index or pass --index."))?
+    };
+    let start_revision = index.read()?.watermark();
+    let handle = if runs_indexer {
+        Some(zdirstat::daemon::RefreshHandle::new(roots.clone())?)
+    } else {
+        None
+    };
+    let refresh: std::sync::Arc<dyn api::Refresh> = match &handle {
+        Some(handle) => std::sync::Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
+        None => std::sync::Arc::new(ReadOnlyRefresh),
+    };
+    let api = Api::new(index.clone(), refresh)?;
+    let worker = if let Some(handle) = handle {
+        let settings = zdirstat::daemon::Settings {
+            roots,
+            state_directory: Some(dunce::canonicalize(&data_dir)?),
+            ..Default::default()
+        };
+        let publisher = api.clone();
+        let progress_api = api.clone();
+        Some(zdirstat::daemon::Runtime::start(
+            index.clone(),
+            settings,
+            handle,
+            move |commits| Ok(publisher.publish(commits)?),
+            move |progress| {
+                progress_api.progress(api::Progress {
+                    root: progress.root,
+                    phase: if progress.committing {
+                        RefreshPhase::Committing
+                    } else if progress.active {
+                        RefreshPhase::Scanning
+                    } else if progress.error.is_some() {
+                        RefreshPhase::Failed
+                    } else {
+                        RefreshPhase::Complete
+                    },
+                    observed: progress.observed,
+                    issues: progress.issues,
+                    message: progress.error,
+                })
+            },
+        )?)
+    } else {
+        None
+    };
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
-        let worker = thread::Builder::new()
-            .name("zdirstat-refresh".into())
-            .spawn(move || worker.run(index, api))?;
+        let publisher = if runs_indexer {
+            None
+        } else {
+            let api = api.clone();
+            Some(tokio::spawn(async move {
+                let mut cursor = start_revision;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let commits = match index.read().and_then(|read| read.commits_after(cursor, 64))
+                    {
+                        Ok(commits) => commits,
+                        Err(error) => {
+                            eprintln!("zdirstat index follow: {error}");
+                            continue;
+                        }
+                    };
+                    if !commits.is_empty() {
+                        if let Err(error) = api.publish(&commits) {
+                            eprintln!("zdirstat index follow: {error}");
+                            break;
+                        }
+                        cursor = commits.last().expect("nonempty commits").revision;
+                    }
+                }
+            }))
+        };
         for address in bound.addresses() {
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
-        foreground.stop();
-        worker
-            .join()
-            .map_err(|_| "foreground refresh worker panicked")?;
+        if let Some(publisher) = publisher {
+            publisher.abort();
+        }
+        drop(worker);
         Ok(result?)
     })
 }
 
-fn default_data_dir() -> Result<PathBuf, FrameError> {
-    let home = env::home_dir();
-    let absolute_env = |name| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let state = if cfg!(windows) {
-        absolute_env("LOCALAPPDATA").or_else(|| home.map(|home| home.join("AppData").join("Local")))
-    } else if cfg!(target_os = "macos") {
-        home.map(|home| home.join("Library").join("Application Support"))
-    } else {
-        absolute_env("XDG_STATE_HOME")
-            .or_else(|| home.map(|home| home.join(".local").join("state")))
-    };
-    Ok(state
-        .ok_or("cannot resolve a foreground data directory; specify --data-dir")?
-        .join("zdirstat")
-        .join("foreground"))
+struct ReadOnlyRefresh;
+impl api::Refresh for ReadOnlyRefresh {
+    fn roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn request(&self, _root: &Path) -> RefreshReply {
+        RefreshReply::Busy
+    }
 }
 
-struct Interrupt {
+pub(super) struct Interrupt {
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -224,7 +296,7 @@ struct Interrupt {
     interrupt: tokio::signal::windows::CtrlC,
 }
 
-fn interrupt_signal() -> io::Result<Interrupt> {
+pub(super) fn interrupt_signal() -> io::Result<Interrupt> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -240,7 +312,7 @@ fn interrupt_signal() -> io::Result<Interrupt> {
 }
 
 impl Interrupt {
-    async fn wait(&mut self) {
+    pub(super) async fn wait(&mut self) {
         #[cfg(unix)]
         tokio::select! {
             _ = self.interrupt.recv() => {}
@@ -251,7 +323,7 @@ impl Interrupt {
     }
 }
 
-fn runtime() -> io::Result<Runtime> {
+pub(super) fn runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 

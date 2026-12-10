@@ -28,7 +28,7 @@ Use `zdirstat --tui --vim-bindings [PATH]` to add **h/j/k/l** for direction, **g
 
 The TUI map shows one level at a time. Enter on an aggregate opens its members as a new map, and **e** lists those members including entries without measurable area. Backspace returns from a group to the previous map. Page history restores selection and viewport. Terminals that send Ctrl+[ as Escape also go back from the map when there is history. Escape still closes overlays first. Visible selections have a `>` marker in every theme.
 
-Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand at up to 60 FPS by default. Use `--fps FPS` to change the draw ceiling.
+Viewport scales are 1×, 1.5×, 2×, 3×, 4×, 6×, and 8×. At 1× the current directory fits the pane. Zoom preserves the anchor wherever the map bounds allow it. The terminal draws on demand at up to 20 FPS by default. Use `--fps FPS` to lower the draw ceiling; values above 20 remain capped at 20.
 
 ## Indexed sessions
 

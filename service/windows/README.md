@@ -1,0 +1,1 @@
+Windows system installations use SCM and run the combined service as LocalSystem. User installations use a limited at-logon scheduled task. The generated registration and lifecycle implementation are in `scripts/service.ps1`; the `zdirstat service` command embeds and invokes it.

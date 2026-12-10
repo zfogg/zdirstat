@@ -33,6 +33,8 @@ pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
         .arg(path_arg("config", "Managed TOML file"))
+        .arg(path_arg("log-dir", "Directory for per-process service logs").hide(true))
+        .arg(Arg::new("config-sha256").long("config-sha256").hide(true))
         .arg(path_arg(
             "data-dir",
             "Private directory for this instance's index and control records",
@@ -102,9 +104,20 @@ struct ApiConfig {
 
 impl FileConfig {
     fn read(path: &Path) -> Result<Self, RunError> {
+        Self::read_checked(path, None)
+    }
+
+    fn read_checked(path: &Path, expected_hash: Option<&str>) -> Result<Self, RunError> {
         let contents = fs::read_to_string(path).map_err(|error| {
             format!("could not read managed config {path:?}: {error}. Install the selected service scope or provide --config")
         })?;
+        if let Some(expected) = expected_hash {
+            use sha2::Digest;
+            let actual = hex::encode(sha2::Sha256::digest(contents.as_bytes()));
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!("managed config {path:?} changed after system service installation; reinstall from an elevated terminal to approve it").into());
+            }
+        }
         let mut config: Self = toml_edit::de::from_str(&contents).map_err(|error| {
             let line = error.span().map_or(1, |span| contents[..span.start].bytes().filter(|byte| *byte == b'\n').count() + 1);
             // TOML parse and value errors may quote the original setting.
@@ -217,7 +230,7 @@ impl ApiConfig {
     }
 }
 
-struct ManagedRefresh(RefreshHandle);
+pub(crate) struct ManagedRefresh(pub(crate) RefreshHandle);
 
 impl Refresh for ManagedRefresh {
     fn roots(&self) -> Vec<PathBuf> {
@@ -314,8 +327,14 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn serve(shutdown: Shutdown, config_path: &Path, data_dir: &Path, label: &str) -> RunResult {
-    let config = FileConfig::read(config_path)?;
+async fn serve(
+    shutdown: Shutdown,
+    config_path: &Path,
+    data_dir: &Path,
+    label: &str,
+    config_hash: Option<&str>,
+) -> RunResult {
+    let config = FileConfig::read_checked(config_path, config_hash)?;
     let settings = config.refresh_settings(config_path, data_dir)?;
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
@@ -448,6 +467,11 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     let config = path("config", true)?;
     let data = path("data-dir", false)?;
+    let log_dir = matches
+        .get_one::<PathBuf>("log-dir")
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
+    let config_hash = matches.get_one::<String>("config-sha256").cloned();
     let name = matches.get_one::<String>("service-name").unwrap();
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
@@ -455,13 +479,37 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
-        #[cfg(windows)]
-        let _log = service::redirect_logs(&data)?;
+        let _log = service::redirect_logs(&log_dir)?;
         env::set_current_dir(&data)?;
-        let result = asynchronous()?.block_on(serve(shutdown, &config, &data, &label));
+        let result = asynchronous()?.block_on(serve(
+            shutdown,
+            &config,
+            &data,
+            &label,
+            config_hash.as_deref(),
+        ));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileConfig;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn system_config_hash_is_checked_against_the_bytes_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[daemon]\nroots = []\n";
+        std::fs::write(&path, original).unwrap();
+        let expected = hex::encode(Sha256::digest(original.as_bytes()));
+        assert!(FileConfig::read_checked(&path, Some(&expected)).is_ok());
+        std::fs::write(&path, "[daemon]\nroots = ['/']\n").unwrap();
+        assert!(FileConfig::read_checked(&path, Some(&expected)).is_err());
+        assert!(FileConfig::read_checked(&path, None).is_ok());
+    }
 }

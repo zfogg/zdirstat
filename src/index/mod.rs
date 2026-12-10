@@ -2,6 +2,8 @@
 
 pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
+pub mod source;
+
 mod generated;
 mod queries;
 mod replay;
@@ -341,6 +343,13 @@ pub struct Index {
 impl Index {
     pub fn open(database: impl AsRef<Path>) -> Result<Self, Error> {
         storage::open(database.as_ref())
+    }
+
+    /// Open an existing index without acquiring a writer or changing its schema.
+    pub fn open_existing(database: impl AsRef<Path>) -> Result<Self, Error> {
+        let database = database.as_ref().to_path_buf();
+        drop(storage::read(&database)?);
+        Ok(Self { database })
     }
 
     /// Open a committed reader without creating, migrating or writing the index.
