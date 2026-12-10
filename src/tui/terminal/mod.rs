@@ -3628,6 +3628,11 @@ fn page_input_blocked<R: FrameSource>(
     app: Option<&MapApp<'_, R>>,
     event: &Event,
 ) -> bool {
+    if app.is_some_and(|map| map.context() == Context::Map)
+        && matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Char('c') && key.modifiers == crossterm::event::KeyModifiers::CONTROL)
+    {
+        return false;
+    }
     if workspace.is_some_and(|workspace| workspace.gap_barrier.is_some())
         && let Some(map) = app
     {
@@ -6222,20 +6227,27 @@ where
                 continue;
             }
             let group_action = plain_map && app.as_ref().is_some_and(|map| {
-                matches!(event, Event::Key(key) if key.modifiers.is_empty() &&
-                    ((key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
-                    || (key.code == KeyCode::Backspace && map.state.group().is_some())))
+                matches!(event, Event::Key(key) if
+                    (key.modifiers.is_empty() && key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
+                    || (map.state.group().is_some() && matches!(map.input.map_history_action(key), Some(Action::Parent | Action::HistoryBack))))
             });
             if plain_map
                 && !group_action
-                && matches!(event, Event::Key(key) if matches!(key.code, KeyCode::Enter | KeyCode::Backspace) && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map), Event::Key(key)) =
                     (&mut workspace, &app, &event)
+                && ((key.code == KeyCode::Enter && key.modifiers.is_empty())
+                    || matches!(
+                        map.input.map_history_action(*key),
+                        Some(Action::Parent | Action::HistoryBack)
+                    ))
                 && workspace.gap_barrier.is_none()
                 && !workspace.page_loading
                 && let Some(revision) = map.revision
             {
-                let directory = if key.code == KeyCode::Backspace {
+                let directory = if matches!(
+                    map.input.map_history_action(*key),
+                    Some(Action::Parent | Action::HistoryBack)
+                ) {
                     map.snapshot
                         .entry(map.state.root())
                         .and_then(|entry| entry.parent)
@@ -6312,6 +6324,8 @@ where
                     event,
                     Event::Resize(..) | Event::FocusGained | Event::FocusLost
                 )
+                || (plain_map
+                    && matches!(event, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers == crossterm::event::KeyModifiers::CONTROL))
                 || matches!(event, Event::Key(key) if key.modifiers.is_empty()
                     && ((key.code == KeyCode::Esc && closable)
                         || (key.code == KeyCode::Char('?') && !config_open && !workspace_modal

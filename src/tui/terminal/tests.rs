@@ -1246,9 +1246,12 @@ mod paged_host_races {
             wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
             assert_eq!(fs::read(&marked).unwrap(), b"old");
         }
-        events
-            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
-            .unwrap();
+        let quit = if prior_focus == Some(KeyCode::F(2)) {
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        } else {
+            key(KeyCode::Char('q'), KeyModifiers::NONE)
+        };
+        events.send(quit).unwrap();
         done.recv_timeout(Duration::from_secs(10))
             .expect("event loop exit")
             .unwrap();
@@ -2213,7 +2216,7 @@ mod paged_host_races {
                 && state.quarantined == 1
         });
         events
-            .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+            .send(key(KeyCode::Char('['), KeyModifiers::CONTROL))
             .unwrap();
         wait(&|state| {
             state.degraded
@@ -7909,6 +7912,11 @@ mod paged_host_races {
             Some(&workspace),
             Some(&map),
             &key(KeyCode::Char('q'), KeyModifiers::NONE)
+        ));
+        assert!(!page_input_blocked(
+            Some(&workspace),
+            Some(&map),
+            &key(KeyCode::Char('c'), KeyModifiers::CONTROL)
         ));
         assert!(page_input_blocked(
             Some(&workspace),
