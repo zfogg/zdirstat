@@ -1523,6 +1523,59 @@ fn submit(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn failed_refresh_clears_preview_and_does_not_commit() {
+        use super::*;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("child"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let before = index.read().unwrap().watermark();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+        };
+        let mut retries = BTreeSet::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            if matches!(event, Preview::Snapshot { .. }) {
+                handle.0.stop.store(true, Ordering::Release);
+            }
+            events.lock().unwrap().push(event);
+        };
+        let result = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            &preview,
+            (inspect_root, false, true, Some(42)),
+        );
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Snapshot { generation: 42, .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Preview::Clear { generation: 42 })
+        ));
+        assert_eq!(index.read().unwrap().watermark(), before);
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+    }
+    #[test]
     fn unfenced_ntfs_issue_does_not_schedule_repeated_scans() {
         let mut issue = crate::snapshot::ScanIssue {
             path: std::path::PathBuf::from("root"),
