@@ -808,7 +808,7 @@ fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()>
         }
     }
     // Assign IDs by native path without reordering the parent-first traversal nodes.
-    new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
+    order_new_entries(nodes, &mut new_entries);
     for index in new_entries {
         next_id = next_id
             .checked_add(1)
@@ -819,6 +819,67 @@ fn assign_ids(nodes: &mut [Node], previous: Option<&Snapshot>) -> io::Result<()>
         nodes[index].entry.parent = nodes[index].parent.map(|parent| nodes[parent].entry.id);
     }
     Ok(())
+}
+
+/// A preorder traversal with siblings sorted by native filename has the same
+/// order as sorting complete paths. Compare short sibling names instead of
+/// repeatedly parsing their shared path prefixes. If a producer supplies an
+/// unexpected tree shape, preserve the original full-path ordering.
+fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
+    if new_entries.len() < 2 {
+        return;
+    }
+    // A refresh with few new entries is cheaper to sort directly than to
+    // build an index of the entire existing tree.
+    if new_entries.len() <= 64 || new_entries.len().saturating_mul(8) < nodes.len() {
+        new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
+        return;
+    }
+    let mut children = HashMap::<usize, Vec<(usize, &std::ffi::OsStr)>>::new();
+    let mut valid_tree = true;
+    for (index, node) in nodes.iter().enumerate() {
+        if index == 0 && node.parent.is_none() {
+            continue;
+        }
+        let Some(parent) = node.parent.filter(|&parent| parent < index) else {
+            valid_tree = false;
+            break;
+        };
+        let Some(name) = node.entry.path.file_name() else {
+            valid_tree = false;
+            break;
+        };
+        if nodes[parent].entry.kind != EntryKind::Directory
+            || node.entry.path.parent() != Some(nodes[parent].entry.path.as_path())
+        {
+            valid_tree = false;
+            break;
+        }
+        children.entry(parent).or_default().push((index, name));
+    }
+    if !valid_tree {
+        new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
+        return;
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    }
+    let mut is_new = vec![false; nodes.len()];
+    for &index in new_entries.iter() {
+        is_new[index] = true;
+    }
+    new_entries.clear();
+    let mut stack = vec![0];
+    while let Some(index) = stack.pop() {
+        if is_new[index] {
+            new_entries.push(index);
+        }
+        if nodes[index].entry.kind == EntryKind::Directory
+            && let Some(siblings) = children.get(&index)
+        {
+            stack.extend(siblings.iter().rev().map(|&(child, _)| child));
+        }
+    }
 }
 
 fn account(nodes: &mut [Node]) {
@@ -959,6 +1020,136 @@ mod tests {
         assert!(new_dir.id > max_previous);
         assert_eq!(new_dir.parent, Some(refreshed.root().id));
         assert_eq!(new_dir.descendants.files, 1);
+        let new_file = refreshed
+            .entries()
+            .find(|entry| entry.path == new_dir.path.join("file"))
+            .unwrap();
+        assert_eq!(new_file.id.0, new_dir.id.0 + 1);
+    }
+
+    #[test]
+    fn tree_order_matches_native_full_path_sort_and_falls_back_for_invalid_parents() {
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        let root = PathBuf::from("test-root");
+        scan.add(
+            None,
+            observation(root.clone(), EntryKind::Directory, None),
+            vec![],
+        );
+        for directory in ["z", "a", "a-", "a.", "Ω", "é", "aa"] {
+            let parent = scan.nodes.len();
+            let path = root.join(directory);
+            scan.add(
+                Some(0),
+                observation(path.clone(), EntryKind::Directory, None),
+                vec![],
+            );
+            for number in (0..64).rev() {
+                scan.add(
+                    Some(parent),
+                    observation(
+                        path.join(format!("item-{number:03}")),
+                        EntryKind::File,
+                        None,
+                    ),
+                    vec![],
+                );
+            }
+        }
+        // A file whose name extends a directory name sorts after that
+        // directory's descendants under Path's component-wise ordering.
+        scan.add(
+            Some(0),
+            observation(root.join("a.txt"), EntryKind::File, None),
+            vec![],
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let name = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
+            scan.add(
+                Some(0),
+                observation(root.join(name), EntryKind::File, None),
+                vec![],
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let name = std::ffi::OsString::from_wide(&[b'x' as u16, 0xd800]);
+            scan.add(
+                Some(0),
+                observation(root.join(name), EntryKind::File, None),
+                vec![],
+            );
+        }
+        let check_order = |nodes: &[Node]| {
+            let mut expected: Vec<_> = (0..nodes.len()).collect();
+            expected.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
+            let mut actual: Vec<_> = (0..nodes.len()).collect();
+            order_new_entries(nodes, &mut actual);
+            assert_eq!(actual, expected);
+        };
+        check_order(&scan.nodes);
+        assign_ids(&mut scan.nodes, None).unwrap();
+        let mut paths: Vec<_> = scan.nodes.iter().map(|node| &node.entry.path).collect();
+        paths.sort_unstable();
+        for node in &scan.nodes {
+            let position = paths.binary_search(&&node.entry.path).unwrap();
+            assert_eq!(node.entry.id, EntryId(position as u64 + 1));
+        }
+        drop(paths);
+        // An inconsistent parent must use the full-path sort, preserving the
+        // old behavior before snapshot validation reports the invalid tree.
+        scan.nodes[2].parent = Some(0);
+        check_order(&scan.nodes);
+    }
+
+    #[test]
+    fn tree_order_matches_full_path_sort_for_generated_trees_and_subsets() {
+        for seed in 1_u64..=20 {
+            let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+            let mut scan = Scan::new(&mut on_event);
+            scan.add(
+                None,
+                observation(PathBuf::from("generated-root"), EntryKind::Directory, None),
+                vec![],
+            );
+            let mut directories = vec![0];
+            let mut random = seed;
+            for number in 0..300 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let parent = directories[random as usize % directories.len()];
+                let name = format!("{}-{number:04}", ["a", "a.", "Ω", "🦀"][number % 4]);
+                let path = scan.nodes[parent].entry.path.join(name);
+                let kind = if number % 4 == 0 {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                };
+                let index = scan.nodes.len();
+                scan.add(Some(parent), observation(path, kind, None), vec![]);
+                if kind == EntryKind::Directory {
+                    directories.push(index);
+                }
+            }
+            for stride in [1, 3, 40] {
+                let mut expected: Vec<_> = (0..scan.nodes.len())
+                    .filter(|index| index % stride == 0)
+                    .collect();
+                expected.sort_unstable_by(|&a, &b| {
+                    scan.nodes[a].entry.path.cmp(&scan.nodes[b].entry.path)
+                });
+                let mut actual: Vec<_> = (0..scan.nodes.len())
+                    .filter(|index| index % stride == 0)
+                    .collect();
+                order_new_entries(&scan.nodes, &mut actual);
+                assert_eq!(actual, expected, "seed {seed}, stride {stride}");
+            }
+        }
     }
 
     #[test]
