@@ -5110,6 +5110,16 @@ mod paged_host_races {
                     Some(map),
                     &key(KeyCode::F(3), KeyModifiers::NONE)
                 ));
+                assert!(page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::Tab, KeyModifiers::NONE)
+                ));
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::BackTab, KeyModifiers::SHIFT)
+                ));
                 map.panels.toggle(crate::tui::panels::Pane::Types);
                 map.panels.set_focus(crate::tui::panels::Pane::Types);
                 for code in ['U', 'u'] {
