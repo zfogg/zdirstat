@@ -40,6 +40,7 @@ pub(super) struct VerifiedMarkScope {
     pub root: Entry,
     pub revision: Revision,
     pub marks: Vec<IndexedMarkWithReasons>,
+    pub orders: Vec<Option<usize>>,
 }
 
 pub(super) struct SavedSource {
@@ -239,6 +240,7 @@ impl SavedSource {
             root: root.clone(),
             revision: target,
             marks: result,
+            orders: marks.iter().map(FilesystemMark::selection_order).collect(),
         })
     }
 

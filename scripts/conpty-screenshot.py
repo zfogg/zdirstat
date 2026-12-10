@@ -105,9 +105,13 @@ def screenshot(screen, output, font_path, font_size, include_history=False):
                     (left, top, left + cell_width - 1, top + cell_height - 1), fill=bg
                 )
             if cell.data and cell.data != " ":
-                draw.text(
-                    (left, top + 1), cell.data, font=font, fill=fg, stroke_width=0
+                # Some terminal glyphs extend outside their line box. Clip each
+                # glyph vertically so the following row cannot cover its neighbors.
+                glyph = Image.new("RGBA", (cell_width * 2, cell_height))
+                ImageDraw.Draw(glyph).text(
+                    (0, 1), cell.data, font=font, fill=fg, stroke_width=0
                 )
+                image.paste(glyph, (left, top), glyph)
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output)
 

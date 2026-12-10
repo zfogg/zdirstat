@@ -153,7 +153,7 @@ fn production_adapters_agree_on_the_seed_snapshot() {
         );
         for glyphs in [Glyphs::Ascii, Glyphs::Utf8] {
             let stdout = TerminalText { glyphs }.render(&snapshot, &terminal, &frame, clip, metric);
-            assert!(stdout.starts_with(&format!("{}\n", image.text["Root"])));
+            assert!(stdout.starts_with(&format!("Root: {}\n", image.text["Root"])));
             assert!(stdout.contains(&format!("{name}: {total}+ B")));
             assert!(stdout.contains(&image.text["Coverage"]));
             assert!(stdout.contains(&format!("Snapshot time: {}", image.text["Snapshot time"])));
