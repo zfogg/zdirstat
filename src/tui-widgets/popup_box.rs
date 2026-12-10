@@ -3,6 +3,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
@@ -29,12 +30,31 @@ impl PopupBox {
             Color::Red
         };
         let style = Style::default().fg(color);
-        Paragraph::new(self.message)
+        let lines = self
+            .message
+            .lines()
+            .map(|line| {
+                let mut spans = Vec::new();
+                let mut remaining = line;
+                while let Some((pos, key)) = ["Enter: ", "Esc: "]
+                    .iter()
+                    .filter_map(|key| remaining.find(key).map(|pos| (pos, *key)))
+                    .min_by_key(|(pos, _)| *pos)
+                {
+                    spans.push(Span::styled(&remaining[..pos], style));
+                    spans.push(Span::styled(key, Style::default().fg(Color::Reset)));
+                    remaining = &remaining[pos + key.len()..];
+                }
+                spans.push(Span::styled(remaining, style));
+                Line::from(spans)
+            })
+            .collect::<Vec<_>>();
+        Paragraph::new(Text::from(lines))
             .style(style)
             .wrap(Wrap { trim: true })
             .block(
                 Block::default()
-                    .title(self.title)
+                    .title(Line::styled(self.title, Style::default().fg(Color::Reset)))
                     .borders(Borders::ALL)
                     .border_style(style.add_modifier(Modifier::BOLD)),
             )

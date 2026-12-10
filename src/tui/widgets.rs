@@ -929,7 +929,24 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
-            text(buf, row(area, area.height - 1), footer, colors.base);
+            let accent = match self.options.theme {
+                Theme::Dark => Color::Yellow,
+                Theme::Light => Color::Rgb(132, 80, 28),
+                Theme::Monochrome => Color::Reset,
+            };
+            let mut spans = Vec::new();
+            for (index, item) in footer.split(" | ").enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(" | ", colors.base));
+                }
+                if let Some((key, action)) = item.rsplit_once(' ') {
+                    spans.push(Span::styled(format!("{key}: "), colors.base));
+                    spans.push(Span::styled(action.to_owned(), colors.base.fg(accent)));
+                } else {
+                    spans.push(Span::styled(item.to_owned(), colors.base));
+                }
+            }
+            buf.set_line(area.x, area.bottom() - 1, &Line::from(spans), area.width);
         }
         let metric = self.area_metric();
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
