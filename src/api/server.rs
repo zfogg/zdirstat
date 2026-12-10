@@ -659,10 +659,14 @@ async fn snapshot(
 ) -> Result<Response, Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
     let roots = api.inner.refresh.roots();
-    let configured_root = matching_root(&roots, &root);
+    let configured_root = matching_root(&roots, &root)?;
     let configured = configured_root.is_some();
-    let root = configured_root.unwrap_or(root);
     api.read(move |read| {
+        let root = match indexed_root(&read, &root) {
+            Ok(root) => root,
+            Err(Failure::MissingRoot) if configured => configured_root.unwrap(),
+            Err(error) => return Err(error),
+        };
         let snapshot = read.snapshot(&root)?;
         let snapshot = match snapshot {
             Some(snapshot) => Some(SnapshotData::from_snapshot(
@@ -1330,9 +1334,6 @@ async fn directory_page(
     request: Result<Json<super::DirectoryRequest>, JsonRejection>,
 ) -> Result<Json<super::DirectoryPage>, Failure> {
     let Json(mut request) = request.map_err(|_| Failure::BadRequest)?;
-    if let Some(root) = matching_root(&api.inner.refresh.roots(), &request.root) {
-        request.root = root;
-    }
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.after.is_some() && request.before.is_some())
     {
@@ -1347,6 +1348,7 @@ async fn directory_page(
             {
                 return Err(Failure::Changed);
             }
+            request.root = indexed_root(&read, &request.root)?;
             let reference_at = read
                 .root_reference(&request.root)?
                 .ok_or(Failure::MissingRoot)?;
@@ -1753,7 +1755,7 @@ async fn refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let root = matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
+    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
     let reply = request_refresh(&api, root);
     let code = match reply {
         RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
@@ -1768,7 +1770,7 @@ async fn force_refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ForceRefreshTicket>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let root = matching_root(&api.inner.refresh.roots(), &root).ok_or(Failure::RefreshScope)?;
+    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
     let (completion, completed) = tokio::sync::oneshot::channel();
     let generation = {
         let mut requests = api.inner.forced.lock().unwrap();
@@ -1898,11 +1900,21 @@ fn indexed_root(read: &Read, requested: &std::path::Path) -> Result<PathBuf, Fai
     Ok(root.clone())
 }
 
-fn matching_root(roots: &[PathBuf], requested: &std::path::Path) -> Option<PathBuf> {
-    roots
+fn matching_root(
+    roots: &[PathBuf],
+    requested: &std::path::Path,
+) -> Result<Option<PathBuf>, Failure> {
+    if let Some(exact) = roots.iter().find(|root| root.as_path() == requested) {
+        return Ok(Some(exact.clone()));
+    }
+    let mut matches = roots
         .iter()
-        .find(|root| *root == requested || dunce::simplified(root) == dunce::simplified(requested))
-        .cloned()
+        .filter(|root| dunce::simplified(root) == dunce::simplified(requested));
+    let first = matches.next().cloned();
+    if matches.next().is_some() {
+        return Err(Failure::BadRequest);
+    }
+    Ok(first)
 }
 
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
