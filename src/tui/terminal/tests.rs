@@ -4882,6 +4882,9 @@ mod paged_host_races {
                     .as_deref()
                     .is_some_and(|counts| counts.contains("2 files"))
         });
+        if injection < 6 {
+            wait(&|state| !state.summary_active && !state.summary_source_admission_busy);
+        }
         if injection >= 6 {
             wait(&|state| state.types_ready && state.type_mark_feed_ready);
         }
