@@ -34,8 +34,11 @@ mod candidate_cli;
 mod cleanup_cli;
 mod config_cli;
 mod daemon_cli;
+mod index_cli;
 mod local_input;
+mod process_log;
 mod query_cli;
+mod service_cli;
 
 fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
@@ -65,6 +68,8 @@ fn command() -> Command {
         .subcommand(api_cli::command())
         .subcommand(config_cli::command())
         .subcommand(daemon_cli::command())
+        .subcommand(service_cli::command())
+        .subcommand(index_cli::command())
         .subcommand(cleanup_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
@@ -341,6 +346,7 @@ fn escape_controls(message: &str) -> String {
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
+    process_log::record(&format!("error: {message}"));
     let safe_message = escape_controls(message);
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
@@ -554,8 +560,11 @@ fn main() -> ExitCode {
 fn route(matches: &ArgMatches) -> (Mode, &'static str) {
     match matches.subcommand() {
         Some(("server", _)) => (Mode::ForegroundServer, "server"),
-        Some(("daemon", daemon)) if daemon.subcommand().is_none() => (Mode::Daemon, "daemon"),
-        Some(("daemon", _)) => (Mode::Cli, "daemon_control"),
+        Some(("daemon" | "service", daemon)) if daemon.subcommand().is_none() => {
+            (Mode::Daemon, "daemon")
+        }
+        Some(("daemon" | "service", _)) => (Mode::Cli, "daemon_control"),
+        Some(("index", _)) => (Mode::Cli, "index"),
         Some(("config", _)) => (Mode::Cli, "config"),
         Some(("cleanup", cleanup)) => (
             Mode::Cli,
@@ -594,6 +603,8 @@ fn launch(
     started: Instant,
     dispatch: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
+    process_log::initialize(mode);
+    process_log::record(&format!("started: {route}"));
     let runtime = telemetry::initialize(mode, &Environment::capture());
     let attributes = [KeyValue::new("command.name", route)];
     let operation = telemetry::operation_with_attributes("cli.command", &attributes);
@@ -625,6 +636,11 @@ fn launch(
     );
     operation.finish(outcome);
     telemetry::shutdown(runtime);
+    process_log::record(if exit == ExitCode::SUCCESS {
+        "completed: success"
+    } else {
+        "completed: failure"
+    });
     exit
 }
 
@@ -682,6 +698,12 @@ fn dispatch(
     }
     if let Some(("server", server)) = matches.subcommand() {
         return finish(api_cli::server(server, tls_password), appearance);
+    }
+    if let Some(("index", index)) = matches.subcommand() {
+        return finish(index_cli::run(index), appearance);
+    }
+    if let Some(("service", service)) = matches.subcommand() {
+        return finish(service_cli::run(service), appearance);
     }
     if let Some(("daemon", daemon)) = matches.subcommand() {
         return finish(daemon_cli::run(daemon), appearance);

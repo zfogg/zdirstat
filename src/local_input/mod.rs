@@ -244,6 +244,14 @@ pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+pub(super) fn is_elevated() -> io::Result<bool> {
+    zdirstat::util::elevation::is_elevated()
+}
+
+pub(super) fn is_filesystem_root(path: &Path) -> io::Result<bool> {
+    platform::is_volume_root(path, &fs::metadata(path)?)
+}
+
 pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError> {
     let expanded = expand_home(requested)?;
     let path =
