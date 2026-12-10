@@ -2436,9 +2436,7 @@ mod paged_host_races {
         let (result_entered, result_wait) = mpsc::sync_channel(1);
         let (result_release, result_continue) = mpsc::sync_channel(1);
         let result_continue = Arc::new(std::sync::Mutex::new(result_continue));
-        let result_rejected = Arc::new(AtomicBool::new(false));
         let result_probe_used = Arc::new(AtomicBool::new(false));
-        let ui_result_rejected = Arc::clone(&result_rejected);
         let ui_pause_requested = Arc::new(AtomicBool::new(false));
         let execution_continue = Arc::new(std::sync::Mutex::new(execution_continue));
         let invalidator_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2467,6 +2465,18 @@ mod paged_host_races {
         }
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ui_running = running.clone();
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_ranked_running = ranked_running.clone();
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
         let ui_invalidator = Arc::clone(&invalidator_fired);
         let ui_docker_calls = Arc::clone(&docker_calls);
         let ui_pause_for_probe = Arc::clone(&ui_pause_requested);
@@ -2479,23 +2489,28 @@ mod paged_host_races {
                 selection,
                 trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked_running,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
                 summary_result_probe: (injection == 12).then(|| {
-                    Arc::new(move || {
+                    Arc::new(move |job_rejected| {
                         if result_probe_used.swap(true, Ordering::AcqRel) {
                             return;
                         }
-                        result_entered.send(()).unwrap();
+                        result_entered.send(job_rejected).unwrap();
                         result_continue
                             .lock()
                             .unwrap()
                             .recv_timeout(Duration::from_secs(15))
                             .unwrap();
-                    }) as Arc<dyn Fn() + Send + Sync>
+                    }) as Arc<dyn Fn(Arc<AtomicBool>) + Send + Sync>
                 }),
                 summary_stage_probe: (injection == 12 || injection == 13).then(|| {
-                    Arc::new(move |open| {
+                    Arc::new(move |open, job_rejected| {
                         if injection == 13 && open && !stage_used.swap(true, Ordering::AcqRel) {
-                            stage_entered.send(()).unwrap();
+                            stage_entered.send(job_rejected).unwrap();
                             stage_continue
                                 .lock()
                                 .unwrap()
@@ -2507,9 +2522,8 @@ mod paged_host_races {
                                 let _ = stage_closed.try_send(());
                             }
                         }
-                    }) as crate::tui::selection_union::TestStageProbe
+                    }) as TestHostStageProbe
                 }),
-                summary_result_rejected: ui_result_rejected,
                 test_hold_summary_start: ui_hold_summary_start,
                 multi_execution_probe: (injection >= 7).then(|| {
                     Arc::new(move |scope: Option<usize>| {
@@ -2723,7 +2737,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2764,7 +2783,7 @@ mod paged_host_races {
                 }
         });
         if injection == 13 {
-            stage_wait
+            let job_rejected = stage_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
@@ -2777,7 +2796,7 @@ mod paged_host_races {
                 .recv_timeout(Duration::from_secs(15))
                 .expect("cancelled summary did not close its stage");
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !result_rejected.load(Ordering::Acquire) {
+            while !job_rejected.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < deadline,
                     "cancelled summary did not reject its result"
@@ -2790,7 +2809,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2808,7 +2832,7 @@ mod paged_host_races {
             return;
         }
         if injection == 12 {
-            result_wait
+            let job_rejected = result_wait
                 .recv_timeout(Duration::from_secs(25))
                 .expect("summary worker did not reach result barrier");
             assert!(
@@ -2823,7 +2847,7 @@ mod paged_host_races {
             hold_summary_start.store(true, Ordering::Release);
             result_release.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
-            while !result_rejected.load(Ordering::Acquire) {
+            while !job_rejected.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < deadline,
                     "old summary did not observe cancellation"
@@ -2841,7 +2865,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2899,7 +2928,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2974,7 +3008,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -3062,7 +3101,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -3186,7 +3230,12 @@ mod paged_host_races {
             done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             ui.join().unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while running.load(Ordering::Acquire) != 0 {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -3273,7 +3322,12 @@ mod paged_host_races {
         done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         ui.join().unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while running.load(Ordering::Acquire) != 0 {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

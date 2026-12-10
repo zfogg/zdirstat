@@ -73,6 +73,8 @@ mod type_marks;
 mod type_replay;
 
 #[cfg(test)]
+type TestHostStageProbe = Arc<dyn Fn(bool, Arc<AtomicBool>) + Send + Sync>;
+#[cfg(test)]
 type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
 #[cfg(test)]
 type TestDockerRemove =
@@ -127,11 +129,11 @@ struct Workspace {
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    summary_result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    summary_stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
+    summary_result_probe: Option<Arc<dyn Fn(Arc<AtomicBool>) + Send + Sync>>,
     #[cfg(test)]
-    summary_result_rejected: Arc<AtomicBool>,
+    summary_stage_probe: Option<TestHostStageProbe>,
     #[cfg(test)]
     test_hold_summary_start: Arc<AtomicBool>,
     #[cfg(test)]
@@ -467,6 +469,20 @@ fn has_prior_type_marks<R: FrameSource>(map: &MapApp<'_, R>) -> bool {
             .is_some_and(super::types::TypePanel::has_noncurrent_mark)
 }
 
+fn start_ranked_worker(
+    client: Client,
+    #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
+) -> io::Result<crate::file_type::RankedTypeWorker> {
+    #[cfg(test)]
+    {
+        crate::file_type::RankedTypeWorker::start_tracked(client, running)
+    }
+    #[cfg(not(test))]
+    {
+        crate::file_type::RankedTypeWorker::start(client)
+    }
+}
+
 fn start_selection_proof<R: FrameSource>(
     workspace: &mut Workspace,
     map: &MapApp<'_, R>,
@@ -562,8 +578,6 @@ fn start_selection_proof<R: FrameSource>(
         } else {
             None
         },
-        #[cfg(test)]
-        workspace.summary_result_rejected.clone(),
     )
 }
 
@@ -1116,7 +1130,11 @@ impl Workspace {
         }
         let worker = match &mut self.type_worker {
             Some(worker) => worker,
-            slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+            slot @ None => slot.insert(start_ranked_worker(
+                client,
+                #[cfg(test)]
+                self.ranked_jobs_running.clone(),
+            )?),
         };
         let generation = worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
             directory: std::env::temp_dir(),
@@ -1337,7 +1355,11 @@ impl Workspace {
         let types_generation = if let Some(types) = types {
             let type_worker = match &mut self.type_worker {
                 Some(worker) => worker,
-                slot @ None => slot.insert(crate::file_type::RankedTypeWorker::start(client)?),
+                slot @ None => slot.insert(start_ranked_worker(
+                    client,
+                    #[cfg(test)]
+                    self.ranked_jobs_running.clone(),
+                )?),
             };
             Some(
                 type_worker.request_indexed_capture(crate::file_type::IndexedCaptureRequest {
@@ -4492,9 +4514,11 @@ where
                         };
                         let worker = match &mut workspace.type_worker {
                             Some(worker) => worker,
-                            slot @ None => {
-                                slot.insert(crate::file_type::RankedTypeWorker::start(client)?)
-                            }
+                            slot @ None => slot.insert(start_ranked_worker(
+                                client,
+                                #[cfg(test)]
+                                workspace.ranked_jobs_running.clone(),
+                            )?),
                         };
                         let generation = if !current && same_scope {
                             if let Some(preferred) = navigation.preferred.clone() {

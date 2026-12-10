@@ -40,11 +40,9 @@ pub(super) struct SummaryProof {
     #[cfg(test)]
     running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    result_probe: Option<Arc<dyn Fn(Arc<std::sync::atomic::AtomicBool>) + Send + Sync>>,
     #[cfg(test)]
-    stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
-    #[cfg(test)]
-    rejected: Arc<std::sync::atomic::AtomicBool>,
+    stage_probe: Option<super::TestHostStageProbe>,
 }
 
 impl SummaryProof {
@@ -60,9 +58,10 @@ impl SummaryProof {
         interval: Duration,
         timeout: Duration,
         #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
-        #[cfg(test)] result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
-        #[cfg(test)] stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
-        #[cfg(test)] rejected: Arc<std::sync::atomic::AtomicBool>,
+        #[cfg(test)] result_probe: Option<
+            Arc<dyn Fn(Arc<std::sync::atomic::AtomicBool>) + Send + Sync>,
+        >,
+        #[cfg(test)] stage_probe: Option<super::TestHostStageProbe>,
     ) -> io::Result<Self> {
         let source = inputs
             .map(|inputs| {
@@ -113,8 +112,6 @@ impl SummaryProof {
             result_probe,
             #[cfg(test)]
             stage_probe,
-            #[cfg(test)]
-            rejected,
         })
     }
 
@@ -261,14 +258,20 @@ impl SummaryProof {
         #[cfg(test)]
         let probe = self.result_probe.take();
         #[cfg(test)]
-        let rejected = self.rejected.clone();
+        let job_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(test)]
         let stage_probe = self.stage_probe.clone();
         self.job = Some(Job::start(move || {
             #[cfg(test)]
             let _running = running;
             #[cfg(test)]
-            crate::tui::selection_union::set_test_stage_probe(stage_probe);
+            {
+                let token = job_rejected.clone();
+                crate::tui::selection_union::set_test_stage_probe(stage_probe.map(|probe| {
+                    Arc::new(move |open| probe(open, token.clone()))
+                        as crate::tui::selection_union::TestStageProbe
+                }));
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -282,12 +285,12 @@ impl SummaryProof {
             if result.is_ok()
                 && let Some(probe) = probe
             {
-                probe();
+                probe(job_rejected.clone());
             }
             let cancelled = receiver_cancelled(&cancel);
             #[cfg(test)]
             if cancelled {
-                rejected.store(true, std::sync::atomic::Ordering::Release);
+                job_rejected.store(true, std::sync::atomic::Ordering::Release);
             }
             if cancelled
                 || source.as_ref().is_some_and(|proof| !proof.valid())
