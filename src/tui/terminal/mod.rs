@@ -2689,10 +2689,14 @@ fn run_indexed_inner(
         .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
         .collect::<io::Result<Vec<_>>>()?;
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    let name = format!(
-        "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
-        client.endpoint()
-    );
+    let name = if initial_directory.is_some() {
+        "local indexed view".to_owned()
+    } else {
+        format!(
+            "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
+            client.endpoint()
+        )
+    };
     with_terminal_appearance(
         &name,
         "indexed_map",
