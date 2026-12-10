@@ -4,7 +4,8 @@ use std::{io, path::PathBuf};
 
 use crate::{
     index::{Revision, selection::InventoryEntry},
-    snapshot::EntryId,
+    snapshot::{ByteMetric, EntryId},
+    util::sort::SortOrder,
 };
 
 use super::{
@@ -51,6 +52,74 @@ pub struct IndexedReviewUnion {
 }
 
 impl IndexedReviewUnion {
+    pub(crate) fn review_inventory_count(&self) -> io::Result<u64> {
+        self.scopes.iter().try_fold(0u64, |total, scope| {
+            total
+                .checked_add(scope.evidence().review_inventory_count()?)
+                .ok_or_else(|| io::Error::other("too many review names"))
+        })
+    }
+
+    pub(crate) fn review_inventory_page(
+        &self,
+        marks: &[super::IndexedMarks],
+        order: SortOrder,
+        anchor: Option<EntryId>,
+        reverse: bool,
+        limit: u32,
+    ) -> io::Result<(Vec<super::indexed_evidence::IndexedReviewEntry>, u64)> {
+        check_limit(limit)?;
+        let store_for = |scope: &IndexedReview| {
+            marks
+                .iter()
+                .find(|store| Some(store.root()) == scope.source_root())
+        };
+        let anchor = if let Some(id) = anchor {
+            let mut found = None;
+            for scope in &self.scopes {
+                if let Some(entry) = scope
+                    .evidence()
+                    .review_inventory_entry(id, store_for(scope))?
+                    && found.replace(entry).is_some()
+                {
+                    return Err(io::Error::other("duplicate indexed review identity"));
+                }
+            }
+            Some(found.ok_or_else(|| io::Error::other("invalid indexed review cursor"))?)
+        } else {
+            None
+        };
+        let compare = |a: &super::indexed_evidence::IndexedReviewEntry,
+                       b: &super::indexed_evidence::IndexedReviewEntry| {
+            crate::util::sort::compare(a, b, order, ByteMetric::Apparent)
+                .then_with(|| a.item.indexed.entry.id.cmp(&b.item.indexed.entry.id))
+        };
+        let mut merged = Vec::new();
+        let mut total = 0u64;
+        for scope in &self.scopes {
+            let (page, count) = scope.evidence().review_inventory_page(
+                order,
+                store_for(scope),
+                anchor.as_ref(),
+                reverse,
+                limit,
+            )?;
+            total = total
+                .checked_add(count)
+                .ok_or_else(|| io::Error::other("too many review names"))?;
+            merged.extend(page);
+            merged.sort_by(&compare);
+            if merged.len() > limit as usize {
+                if reverse {
+                    merged.drain(..merged.len() - limit as usize);
+                } else {
+                    merged.truncate(limit as usize);
+                }
+            }
+        }
+        Ok((merged, total))
+    }
+
     pub fn new(scopes: Vec<IndexedReview>, docker: IndexedDockerMarks) -> io::Result<Self> {
         let revision = scopes
             .first()

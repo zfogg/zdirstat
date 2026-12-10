@@ -8,7 +8,7 @@ use crate::snapshot::{ByteMetric, Entry, EntryId, EntryKind, ObjectId};
 use crate::tui::paged_projection::{IdentityChange, MAX_TRACKED};
 use crate::tui::panels::{MarkTarget, PaneIntent};
 
-use super::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort, measured};
+use super::{Expansion, TreeAction, TreeMotion, TreeQuery, TreeSort};
 
 /// One request is bound to both a revision and a local generation. Responses
 /// from an earlier query, source or revision cannot mutate the current tree.
@@ -358,7 +358,9 @@ impl RemoteTree {
     pub fn set_metric(&mut self, metric: ByteMetric) {
         if self.metric != metric {
             self.metric = metric;
-            if self.sort == TreeSort::Size && self.query.text.is_empty() {
+            if matches!(self.sort, TreeSort::Size | TreeSort::SizeAscending)
+                && self.query.text.is_empty()
+            {
                 let root = self.entries[&self.root].clone();
                 let _ = self.reset_revision(root, self.revision);
             }
@@ -1211,13 +1213,12 @@ impl RemoteTree {
             })
             .collect();
         children.sort_unstable_by(|left, right| {
-            let order = match self.sort {
-                TreeSort::Name => std::cmp::Ordering::Equal,
-                TreeSort::Size => measured(right.subtree_bytes.get(self.metric))
-                    .cmp(&measured(left.subtree_bytes.get(self.metric))),
-                TreeSort::Modified => right.modified_at.cmp(&left.modified_at),
-                TreeSort::Created => right.created_at.cmp(&left.created_at),
-            };
+            let order = self
+                .sort
+                .order()
+                .map_or(std::cmp::Ordering::Equal, |order| {
+                    crate::util::sort::compare(*left, *right, order, self.metric)
+                });
             order
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.id.cmp(&right.id))

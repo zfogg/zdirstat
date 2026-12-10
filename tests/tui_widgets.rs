@@ -107,6 +107,7 @@ fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> 
         layout,
         cells: TerminalFrame::new(cells),
         symbols,
+        size_colors: vec![],
         age_legend: "Mtime <1d | 1-30d | >30d | unknown".into(),
     })
 }
@@ -610,6 +611,7 @@ fn empty_snapshot_identifies_root_and_measured_zero() {
                 layout,
                 cells: TerminalFrame::new(vec![]),
                 symbols: vec![],
+                size_colors: vec![],
                 age_legend: String::new(),
             })
         },
@@ -1048,7 +1050,7 @@ fn successive_mouse_selections_fill_only_the_current_tile_without_underlines() {
         .iter()
         .filter(|tile| {
             tile.rect.width() >= 4
-                && tile.rect.height() >= 5
+                && tile.rect.height() >= 6
                 && map.cells.hit_test(tile.rect.left + 1, tile.rect.top + 3) == Some(tile.id)
         })
         .take(2)

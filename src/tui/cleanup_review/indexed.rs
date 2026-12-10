@@ -12,7 +12,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::Style,
-    text::Line,
+    text::{Line, Span},
     widgets::{Clear, Widget},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -20,16 +20,19 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     cleanup::{
         CleanupMode, FrozenDockerMark, IndexedCleanupItem, IndexedCleanupName, IndexedNameState,
-        IndexedReview, IndexedReviewUnion, MixedDockerResult, MixedIndexedReview,
+        IndexedReview, IndexedReviewEntry, IndexedReviewUnion, MixedDockerResult,
+        MixedIndexedReview,
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
-    snapshot::{Bytes, EntryId},
+    query::bytes,
+    snapshot::{ByteMetric, Bytes, EntryId},
+    util::sort::SortOrder,
 };
 
 use super::super::{
     Direction,
-    input::{Action, Context, Input, LineEditor},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, LineEditor},
 };
 
 /// A page requested from the worker that owns the frozen plan or results.
@@ -49,6 +52,7 @@ pub enum IndexedPageDirection {
     Last,
     Before(EntryId),
     After(EntryId),
+    Sort(SortOrder),
 }
 
 /// One already-loaded display row. The worker supplies outcome and reason text.
@@ -59,6 +63,7 @@ pub struct IndexedReviewRow {
     detail: Option<String>,
     /// Required on target and result rows; includes the target name itself.
     member_count: Option<u64>,
+    sort_entry: Option<IndexedReviewEntry>,
 }
 
 impl IndexedReviewRow {
@@ -67,6 +72,52 @@ impl IndexedReviewRow {
         self
     }
 
+    /// A flattened path and its frozen selection position.
+    pub fn reviewed_member(item: InventoryEntry, selected: usize) -> Self {
+        let allocated = item.indexed.entry.observed_bytes.allocated;
+        Self::review(
+            IndexedReviewEntry {
+                item,
+                selected,
+                allocated,
+            },
+            None,
+        )
+    }
+
+    pub(super) fn review(entry: IndexedReviewEntry, detail: Option<String>) -> Self {
+        Self {
+            id: entry.item.indexed.entry.id,
+            label: entry.item.indexed.entry.path.clone().into_os_string(),
+            size: entry.item.indexed.entry.observed_bytes.allocated,
+            detail,
+            member_count: Some(1),
+            sort_entry: Some(entry),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn label_for_test(&self) -> &std::ffi::OsStr {
+        &self.label
+    }
+    pub(super) fn make_relative(
+        &mut self,
+        root: &std::path::Path,
+        root_number: Option<usize>,
+    ) -> bool {
+        let path = std::path::Path::new(&self.label);
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let mut label = OsString::new();
+        if let Some(number) = root_number {
+            label.push(format!("[{number}:"));
+            label.push(root.file_name().unwrap_or(root.as_os_str()));
+            label.push("] ");
+        }
+        label.push(relative.as_os_str());
+        self.label = label;
+        true
+    }
     #[cfg(test)]
     pub(crate) fn test_rendered_result(self) -> String {
         let mut review = IndexedCleanupReview::new(
@@ -125,6 +176,7 @@ impl IndexedReviewRow {
             size: mark.estimate,
             detail: Some(detail),
             member_count: None,
+            sort_entry: None,
         }
     }
 
@@ -166,6 +218,7 @@ impl IndexedReviewRow {
             label: entry.path.into_os_string(),
             detail: Some(reason),
             member_count: Some(count),
+            sort_entry: None,
         })
     }
 
@@ -182,6 +235,7 @@ impl IndexedReviewRow {
             label: entry.path.into_os_string(),
             detail: reason,
             member_count: None,
+            sort_entry: None,
         }
     }
 
@@ -265,6 +319,8 @@ pub struct IndexedCleanupReview {
     page: Option<IndexedPage>,
     expected: IndexedPageKind,
     target_count: u64,
+    review_count: u64,
+    sort: SortOrder,
     roots: Vec<PathBuf>,
     expected_total: u64,
     selected: usize,
@@ -301,6 +357,7 @@ impl IndexedCleanupReview {
                 size: Bytes::Unknown,
                 detail: Some("fixture".into()),
                 member_count: Some(1),
+                sort_entry: None,
             }],
             has_previous: false,
             has_next: false,
@@ -317,6 +374,8 @@ impl IndexedCleanupReview {
             docker_marks,
             plan.evidence().target_count()?,
         )?;
+        review.review_count = plan.evidence().review_inventory_count()?;
+        review.expected_total = review.review_count;
         review.roots.extend(plan.source_root().map(PathBuf::from));
         Ok(review)
     }
@@ -333,6 +392,8 @@ impl IndexedCleanupReview {
             filesystem.evidence().target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
+        review.review_count = filesystem.evidence().review_inventory_count()?;
+        review.expected_total = review.review_count;
         review
             .roots
             .extend(filesystem.source_root().map(PathBuf::from));
@@ -354,6 +415,8 @@ impl IndexedCleanupReview {
             plan.target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
+        review.review_count = plan.review_inventory_count()?;
+        review.expected_total = review.review_count;
         review.roots.extend(
             plan.scopes()
                 .iter()
@@ -398,6 +461,8 @@ impl IndexedCleanupReview {
             page: None,
             expected: IndexedPageKind::Targets,
             target_count,
+            review_count: target_count,
+            sort: SortOrder::SelectedFirst,
             roots: Vec::new(),
             expected_total: target_count,
             selected: 0,
@@ -560,7 +625,15 @@ impl IndexedCleanupReview {
             || page
                 .rows
                 .windows(2)
-                .any(|rows| rows[0].id.0 >= rows[1].id.0)
+                .any(|rows| match (&rows[0].sort_entry, &rows[1].sort_entry) {
+                    (Some(left), Some(right)) if page.kind == IndexedPageKind::Targets => {
+                        crate::util::sort::compare(left, right, self.sort, ByteMetric::Apparent)
+                            .then_with(|| rows[0].id.cmp(&rows[1].id))
+                            .is_ge()
+                    }
+                    (None, None) => rows[0].id.0 >= rows[1].id.0,
+                    _ => true,
+                })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -779,6 +852,18 @@ impl IndexedCleanupReview {
                 Some(Action::ChooseYes) => *yes = true,
                 Some(Action::ChooseNo) => *yes = false,
                 Some(Action::ToggleConfirmation) => *yes = !*yes,
+                Some(Action::SortPane)
+                    if self
+                        .page
+                        .as_ref()
+                        .is_some_and(|page| page.kind == IndexedPageKind::Targets) =>
+                {
+                    self.sort = self.sort.next_review();
+                    return self.request(
+                        IndexedPageKind::Targets,
+                        IndexedPageDirection::Sort(self.sort),
+                    );
+                }
                 Some(Action::Move(Direction::Up)) => {
                     self.selected = self.selected.saturating_sub(1)
                 }
@@ -868,6 +953,8 @@ impl IndexedCleanupReview {
                     IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
                 ) {
                     self.docker_marks
+                } else if kind == IndexedPageKind::Targets {
+                    self.review_count
                 } else {
                     self.target_count
                 };
@@ -882,7 +969,11 @@ impl IndexedCleanupReview {
                 };
                 input.clear();
                 if parent.is_some() {
-                    self.expected_total = self.target_count;
+                    self.expected_total = if parent == Some(IndexedPageKind::Targets) {
+                        self.review_count
+                    } else {
+                        self.target_count
+                    };
                 }
                 return parent.map_or(IndexedReviewEvent::Close, |kind| {
                     self.request(kind, IndexedPageDirection::First)
@@ -921,8 +1012,18 @@ impl IndexedCleanupReview {
             }
             Some(Action::First) => return self.request(page.kind, IndexedPageDirection::First),
             Some(Action::Last) => return self.request(page.kind, IndexedPageDirection::Last),
+            Some(Action::SortPane) if page.kind == IndexedPageKind::Targets => {
+                self.sort = self.sort.next_review();
+                return self.request(
+                    IndexedPageKind::Targets,
+                    IndexedPageDirection::Sort(self.sort),
+                );
+            }
             Some(Action::Details) => {
                 if let Some(id) = selected {
+                    if page.rows[self.selected].sort_entry.is_some() {
+                        return IndexedReviewEvent::Wait;
+                    }
                     let member_count = page.rows[self.selected].member_count;
                     let kind = match page.kind {
                         IndexedPageKind::Targets => Some(IndexedPageKind::Members(id)),
@@ -998,6 +1099,7 @@ impl IndexedCleanupReview {
 
     /// Uses the shared cleanup review title and styling; no worker I/O occurs here.
     pub fn draw(&self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
+        let input = &Input::new(false);
         if area.is_empty() {
             return;
         }
@@ -1077,12 +1179,25 @@ impl IndexedCleanupReview {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
-            if line == &super::table_header(true) && y.saturating_add(2) < footer_top {
-                y += 1;
+            let summary_line = if line.contains("Tab switches source") {
+                line.colorize_shortcuts(input, Context::IndexedCleanupReview, accent)
+                    .style(style)
+            } else {
+                Line::raw(line.as_str()).style(accent)
+            };
+            summary_line.render(Rect::new(inner.x, y, inner.width, 1), buf);
+            if line.starts_with("Filesystem estimated reclaim ")
+                && let Some(color) = crate::util::format::size_color(self.estimate)
+                && let Some(ink) = super::size_style(style, color)
+            {
+                super::super::paint_size_number(
+                    buf,
+                    Rect::new(inner.x, y, inner.width, 1),
+                    line,
+                    &bytes(self.estimate),
+                    ink,
+                );
             }
-            Line::raw(line.as_str())
-                .style(accent)
-                .render(Rect::new(inner.x, y, inner.width, 1), buf);
             y += 1;
         }
         if y.saturating_add(1) < footer_top
@@ -1118,21 +1233,91 @@ impl IndexedCleanupReview {
                     let marker = if offset == self.selected { "> " } else { "  " };
                     let mut text = row_label(page.kind, row, &self.roots, glyphs);
                     if let Some(detail) = &row.detail {
-                        text.push_str(&format!("  {}", escape_label(detail.as_ref(), glyphs)));
+                        let detail = format!("  {}", escape_label(detail.as_ref(), glyphs));
+                        if !matches!(
+                            page.kind,
+                            IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                        ) || unicode_width::UnicodeWidthStr::width(text.as_str())
+                            + unicode_width::UnicodeWidthStr::width(detail.as_str())
+                            <= usize::from(body.width.saturating_sub(2))
+                        {
+                            text.push_str(&detail);
+                        }
                     }
                     let horizontal = if offset == self.selected {
                         self.horizontal
                     } else {
                         0
                     };
-                    let label = text.graphemes(true).skip(horizontal).collect::<String>();
-                    if body.width < 24 {
-                        let size = super::short_size(row.size);
-                        let marker = if offset == self.selected { ">" } else { " " };
-                        Line::raw(format!("{marker}{size:>3} {label}"))
+                    let size = if matches!(
+                        page.kind,
+                        IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                    ) {
+                        Some(row.size)
                     } else {
-                        Line::raw(format!("{marker}{}", super::size_path(row.size, &label)))
+                        None
+                    };
+                    let (mut number, mut suffix, mut color) = match size {
+                        Some(Bytes::Known(value) | Bytes::Partial(value)) => {
+                            let (number, suffix, color) = crate::util::format::format_colored_bytes(
+                                value.into(),
+                                crate::util::format::ByteUnits::Iec,
+                            );
+                            (
+                                number,
+                                format!(
+                                    "{suffix}{}  ",
+                                    if matches!(size, Some(Bytes::Partial(_))) {
+                                        " partial"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                super::size_style(style, color),
+                            )
+                        }
+                        Some(Bytes::Unknown) if body.width < 24 => {
+                            ("?".to_owned(), "  ".to_owned(), None)
+                        }
+                        Some(Bytes::Unknown) => ("unavailable".to_owned(), "  ".to_owned(), None),
+                        None => (String::new(), String::new(), None),
+                    };
+                    if unicode_width::UnicodeWidthStr::width(number.as_str())
+                        + unicode_width::UnicodeWidthStr::width(suffix.as_str())
+                        >= usize::from(body.width.saturating_sub(3))
+                    {
+                        number.clear();
+                        suffix.clear();
+                        color = None;
                     }
+                    let prefix_width = unicode_width::UnicodeWidthStr::width(number.as_str())
+                        + unicode_width::UnicodeWidthStr::width(suffix.as_str());
+                    let text = if horizontal == 0 {
+                        let (prefix, path) = text
+                            .strip_prefix('[')
+                            .and_then(|_| text.find("] "))
+                            .map_or(("", text.as_str()), |end| {
+                                (&text[..end + 2], &text[end + 2..])
+                            });
+                        format!(
+                            "{prefix}{}",
+                            crate::util::format::truncate_path_start(
+                                path,
+                                usize::from(body.width.saturating_sub(2))
+                                    .saturating_sub(prefix_width)
+                                    .saturating_sub(unicode_width::UnicodeWidthStr::width(prefix)),
+                                glyphs
+                            )
+                        )
+                    } else {
+                        text.graphemes(true).skip(horizontal).collect::<String>()
+                    };
+                    Line::from(vec![
+                        Span::raw(marker),
+                        Span::styled(number, color.unwrap_or_default()),
+                        Span::raw(suffix),
+                        Span::raw(text),
+                    ])
                 })
                 .collect::<Vec<_>>();
             let scrolling = page.has_previous || page.has_next || page.rows.len() > space;
@@ -1163,6 +1348,8 @@ impl IndexedCleanupReview {
                 }
             } else if self.editor.is_some() {
                 "Enter Confirm   Esc Back"
+            } else if self.expected == IndexedPageKind::Targets {
+                "Enter Confirm  s Sort  Esc"
             } else {
                 "Enter Confirm  i Inspect  Esc"
             }
@@ -1174,20 +1361,26 @@ impl IndexedCleanupReview {
             }
         } else if self.editor.is_some() {
             "Enter  Confirm    Esc  Back"
+        } else if self.expected == IndexedPageKind::Targets {
+            "Enter  Confirm    s  Sort    Esc  Close"
         } else {
             "Enter  Confirm    i  Inspect    Esc  Close"
         };
         let control_line = if let Some(yes) = self.choice {
-            super::choice_line(yes, inner.width, style, accent)
+            super::choice_line(yes, inner.width, accent, input).style(style)
         } else {
-            super::shortcut_line(controls, style, accent)
+            controls
+                .colorize_shortcuts(input, self.context(), accent)
+                .style(style)
         };
         control_line.render(Rect::new(inner.x, footer_top, inner.width, 1), buf);
         if footer_rows > 1 {
             let text = if let Some(page) = &self.page {
                 let end = page.offset.saturating_add(page.rows.len() as u64);
                 let start = if end == 0 { 0 } else { page.offset + 1 };
-                if inner.width >= 55 {
+                if inner.width >= 55 && page.kind == IndexedPageKind::Targets {
+                    format!("s: {}   {start}–{end} of {}", self.sort.label(), page.total)
+                } else if inner.width >= 55 {
                     format!(
                         "Up/Down Scroll   PgUp/PgDn Page   {start}–{end} of {}",
                         page.total
@@ -1198,7 +1391,8 @@ impl IndexedCleanupReview {
             } else {
                 "Review the selected paths before confirming".into()
             };
-            super::shortcut_line(&text, style, accent)
+            text.colorize_shortcuts(input, self.context(), accent)
+                .style(style)
                 .render(Rect::new(inner.x, footer_top + 1, inner.width, 1), buf);
         }
     }
@@ -1237,6 +1431,24 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    #[test]
+    fn indexed_review_paths_keep_their_source_identity_without_the_root_prefix() {
+        let root = std::path::Path::new("/one/project");
+        let mut row = IndexedReviewRow {
+            id: EntryId(1),
+            label: root.join("src/example.rs").into_os_string(),
+            size: Bytes::Unknown,
+            detail: None,
+            member_count: Some(1),
+            sort_entry: None,
+        };
+        assert!(row.make_relative(root, Some(2)));
+        let rendered = row_label(IndexedPageKind::Targets, &row, &[], Glyphs::Utf8);
+        assert!(rendered.starts_with("[2:project] "));
+        assert!(rendered.ends_with("example.rs"));
+        assert!(!rendered.contains("/one/project"));
+    }
+
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -1264,6 +1476,7 @@ mod tests {
                     size: Bytes::Unknown,
                     detail: Some("reviewed".into()),
                     member_count: Some(2),
+                    sort_entry: None,
                 })
                 .collect(),
             has_previous: previous,
@@ -1286,6 +1499,7 @@ mod tests {
             size: Bytes::Known(4096),
             detail: None,
             member_count: Some(1),
+            sort_entry: None,
         };
         let first = row_label(
             IndexedPageKind::Targets,
@@ -2014,6 +2228,7 @@ fn indexed_filesystem_paths_use_native_display_format() {
         size: Bytes::Unknown,
         detail: None,
         member_count: None,
+        sort_entry: None,
     };
     assert_eq!(
         row_label(IndexedPageKind::Targets, &row, &[], Glyphs::Utf8),

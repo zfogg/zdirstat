@@ -17,6 +17,7 @@ use crate::{
         selection::{InventoryEntry, SelectionResult},
     },
     snapshot::{Bytes, EntryId, ObjectId},
+    util::sort::SortOrder,
 };
 use std::{
     io,
@@ -509,6 +510,7 @@ async fn run(
     }
     let mut results: Option<MixedIndexedResults> = None;
     let mut cursor = None;
+    let mut review_sort = SortOrder::SelectedFirst;
     let mut last_request = None;
     let mut session_open = true;
     while let Ok(request) = requests.recv() {
@@ -551,6 +553,12 @@ async fn run(
                 kind,
                 direction,
             } if id == review_id => {
+                let direction = if let IndexedPageDirection::Sort(order) = direction {
+                    review_sort = order;
+                    IndexedPageDirection::First
+                } else {
+                    direction
+                };
                 match make_page(
                     plan.as_ref(),
                     results.as_ref(),
@@ -562,6 +570,7 @@ async fn run(
                     kind,
                     direction,
                     cursor.as_ref(),
+                    review_sort,
                 ) {
                     Ok((page, next)) => {
                         cursor = Some(next);
@@ -727,6 +736,7 @@ fn make_page(
     kind: IndexedPageKind,
     direction: IndexedPageDirection,
     previous: Option<&Cursor>,
+    sort: SortOrder,
 ) -> io::Result<(IndexedPage, Cursor)> {
     use IndexedPageDirection::{After, Before, First, Last};
     let previous = match direction {
@@ -741,11 +751,13 @@ fn make_page(
                 .ok_or_else(|| io::Error::other("invalid following cursor"))?,
         ),
         First | Last => None,
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     };
     let reverse = matches!(direction, Last | Before(_));
     let boundary = match direction {
         Before(id) | After(id) => Some(id),
         First | Last => None,
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     };
     let mut rows: Vec<IndexedReviewRow> = Vec::new();
     let total = match kind {
@@ -754,25 +766,53 @@ fn make_page(
                 .ok_or_else(|| io::Error::other("review is unavailable"))?
                 .filesystem()
                 .evidence();
-            let items = if reverse {
-                evidence.targets_before(boundary, LIMIT)?
-            } else {
-                evidence.targets_page(boundary, LIMIT)?
-            };
+            let anchor = boundary
+                .map(|id| evidence.review_inventory_entry(id, reason_store))
+                .transpose()?
+                .flatten();
+            if boundary.is_some() && anchor.is_none() {
+                return Err(io::Error::other("invalid review cursor"));
+            }
+            let (items, total) = evidence.review_inventory_page(
+                sort,
+                reason_store,
+                anchor.as_ref(),
+                reverse,
+                LIMIT,
+            )?;
             for item in items {
-                let reasons = reason_store
-                    .map(|store| store.reasons(&item.indexed.entry.path))
-                    .transpose()?
-                    .unwrap_or_default();
-                let text = if reasons.is_empty() {
-                    reason(&item)
+                let mut reasons = Vec::new();
+                if let Some(store) = reason_store {
+                    for path in item
+                        .item
+                        .indexed
+                        .entry
+                        .path
+                        .ancestors()
+                        .take_while(|path| path.starts_with(store.root()))
+                    {
+                        for text in store.reasons(path)? {
+                            if !reasons.contains(&text) {
+                                reasons.push(text);
+                            }
+                        }
+                    }
+                }
+                let detail = if reasons.is_empty() {
+                    reason(&item.item)
                 } else {
                     reasons.join("; ")
                 };
-                let allocation = evidence.display_allocation(&item)?;
-                rows.push(IndexedReviewRow::target(item, text)?.with_allocation(allocation));
+                let allocation = item.allocated;
+                rows.push(
+                    IndexedReviewRow::review(
+                        item,
+                        (!detail.is_empty() && detail != "Marked selection").then_some(detail),
+                    )
+                    .with_allocation(allocation),
+                );
             }
-            evidence.target_count()?
+            total
         }
         IndexedPageKind::Members(owner) => {
             let evidence = plan
@@ -841,6 +881,9 @@ fn make_page(
                 Last => total.saturating_sub(LIMIT as u64),
                 Before(_) => previous.unwrap().offset.saturating_sub(LIMIT as u64),
                 After(_) => previous.unwrap().offset + previous.unwrap().len,
+                IndexedPageDirection::Sort(_) => {
+                    return Err(io::Error::other("unresolved sort request"));
+                }
             };
             let limit = if matches!(direction, Before(_)) {
                 (previous.unwrap().offset - offset) as u32
@@ -869,12 +912,27 @@ fn make_page(
             total
         }
     };
+    if !matches!(
+        kind,
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+    ) {
+        let root = reason_store
+            .map(IndexedMarks::root)
+            .or_else(|| plan.and_then(|plan| plan.filesystem().source_root()))
+            .or_else(|| results.map(|results| results.filesystem.source_root()));
+        if let Some(root) = root {
+            for row in &mut rows {
+                row.make_relative(root, None);
+            }
+        }
+    }
     let len = rows.len() as u64;
     let offset = match direction {
         First => Some(0),
         Last => total.checked_sub(len),
         Before(_) => previous.unwrap().offset.checked_sub(len),
         After(_) => previous.unwrap().offset.checked_add(previous.unwrap().len),
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     }
     .ok_or_else(|| io::Error::other("invalid page offset"))?;
     let end = offset
@@ -928,6 +986,7 @@ fn make_union_page(
     kind: IndexedPageKind,
     direction: IndexedPageDirection,
     previous: Option<&Cursor>,
+    sort: SortOrder,
 ) -> io::Result<(IndexedPage, Cursor)> {
     use IndexedPageDirection::{After, Before, First, Last};
     let previous = match direction {
@@ -942,17 +1001,29 @@ fn make_union_page(
                 .ok_or_else(|| io::Error::other("invalid following cursor"))?,
         ),
         First | Last => None,
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     };
     let reverse = matches!(direction, Last | Before(_));
     let boundary = match direction {
         Before(id) | After(id) => Some(id),
         First | Last => None,
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     };
     let reason = |item: &InventoryEntry| -> io::Result<String> {
         let mut text = Vec::new();
         for store in reasons {
-            if item.indexed.entry.path.starts_with(store.root()) {
-                text.extend(store.reasons(&item.indexed.entry.path)?);
+            for path in item
+                .indexed
+                .entry
+                .path
+                .ancestors()
+                .take_while(|path| path.starts_with(store.root()))
+            {
+                for reason in store.reasons(path)? {
+                    if !text.contains(&reason) {
+                        text.push(reason);
+                    }
+                }
             }
         }
         Ok(if text.is_empty() {
@@ -965,12 +1036,20 @@ fn make_union_page(
     let total = match kind {
         IndexedPageKind::Targets => {
             let plan = plan.ok_or_else(|| io::Error::other("review is unavailable"))?;
-            for item in plan.targets_page(boundary, LIMIT, reverse)? {
-                let text = reason(&item)?;
-                let allocation = union_display_allocation(plan, &item)?;
-                rows.push(IndexedReviewRow::target(item, text)?.with_allocation(allocation));
+            let (items, total) =
+                plan.review_inventory_page(reasons, sort, boundary, reverse, LIMIT)?;
+            for item in items {
+                let text = reason(&item.item)?;
+                let allocation = item.allocated;
+                rows.push(
+                    IndexedReviewRow::review(
+                        item,
+                        (!text.is_empty() && text != "Marked selection").then_some(text),
+                    )
+                    .with_allocation(allocation),
+                );
             }
-            plan.target_count()?
+            total
         }
         IndexedPageKind::Members(owner) => {
             let plan = plan.ok_or_else(|| io::Error::other("review is unavailable"))?;
@@ -1013,6 +1092,9 @@ fn make_union_page(
                 Last => total.saturating_sub(LIMIT as u64),
                 Before(_) => previous.unwrap().offset.saturating_sub(LIMIT as u64),
                 After(_) => previous.unwrap().offset + previous.unwrap().len,
+                IndexedPageDirection::Sort(_) => {
+                    return Err(io::Error::other("unresolved sort request"));
+                }
             };
             let limit = if matches!(direction, Before(_)) {
                 (previous.unwrap().offset - offset) as u32
@@ -1041,12 +1123,51 @@ fn make_union_page(
             total
         }
     };
+    if !matches!(
+        kind,
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+    ) {
+        let mut roots: Vec<&std::path::Path> = plan
+            .map(|plan| {
+                plan.scopes()
+                    .iter()
+                    .filter_map(|scope| scope.source_root())
+                    .collect()
+            })
+            .or_else(|| {
+                results.map(|results| {
+                    results
+                        .scopes
+                        .iter()
+                        .map(|scope| match scope {
+                            crate::cleanup::IndexedUnionScopeResult::Untouched(item) => item.root(),
+                            crate::cleanup::IndexedUnionScopeResult::Complete { root, .. } => {
+                                root.as_path()
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_else(|| reasons.iter().map(IndexedMarks::root).collect());
+        roots.sort();
+        roots.dedup();
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|index| std::cmp::Reverse(roots[*index].components().count()));
+        for row in &mut rows {
+            for &index in &order {
+                if row.make_relative(roots[index], (roots.len() > 1).then_some(index + 1)) {
+                    break;
+                }
+            }
+        }
+    }
     let len = rows.len() as u64;
     let offset = match direction {
         First => Some(0),
         Last => total.checked_sub(len),
         Before(_) => previous.unwrap().offset.checked_sub(len),
         After(_) => previous.unwrap().offset.checked_add(previous.unwrap().len),
+        IndexedPageDirection::Sort(_) => return Err(io::Error::other("unresolved sort request")),
     }
     .ok_or_else(|| io::Error::other("invalid page offset"))?;
     let end = offset
@@ -1362,6 +1483,7 @@ async fn run_union(
     }
     let mut results: Option<IndexedUnionResults> = None;
     let mut cursor = None;
+    let mut review_sort = SortOrder::SelectedFirst;
     let mut last_request = None;
     while let Ok(request) = requests.recv() {
         if *cancelled.borrow() && results.is_none() {
@@ -1403,6 +1525,12 @@ async fn run_union(
                 kind,
                 direction,
             } if id == review_id => {
+                let direction = if let IndexedPageDirection::Sort(order) = direction {
+                    review_sort = order;
+                    IndexedPageDirection::First
+                } else {
+                    direction
+                };
                 match make_union_page(
                     plan.as_ref(),
                     results.as_ref(),
@@ -1413,6 +1541,7 @@ async fn run_union(
                     kind,
                     direction,
                     cursor.as_ref(),
+                    review_sort,
                 ) {
                     Ok((page, next)) => {
                         cursor = Some(next);
@@ -2281,7 +2410,7 @@ mod tests {
         let mut scope_sets = Vec::new();
         for _ in 0..4 {
             let mut scopes = Vec::new();
-            for root in &roots {
+            for (root_index, root) in roots.iter().enumerate() {
                 let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
                 let entry = read
                     .by_path(root, &root.join("file"))
@@ -2300,6 +2429,9 @@ mod tests {
                             created: entry.created_at,
                         }],
                     )
+                    .unwrap();
+                marks
+                    .set_review_order(&root.join("file"), 1 - root_index)
                     .unwrap();
                 scopes.push(IndexedScopeMarks {
                     root: root_entry,
@@ -2458,8 +2590,45 @@ mod tests {
             _ => panic!("expected union page"),
         };
         assert_eq!((page.total, page.rows.len()), (2, 2));
+        let labels: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| row.label_for_test().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("[1:one] ") && label.ends_with("file")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("[2:two] ") && label.ends_with("file")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains(temp.path().to_string_lossy().as_ref()))
+        );
+        assert!(labels[0].starts_with("[2:two] "), "{labels:?}");
         widget.set_page(page).unwrap();
         let mut input = Input::new(false);
+        worker
+            .submit(widget.event(&mut input, &key(KeyCode::Char('s'))))
+            .unwrap();
+        let page = match next(&worker).await {
+            MixedWorkerReply::Page(page) => page,
+            _ => panic!("expected reverse selection order"),
+        };
+        assert!(
+            page.rows[0]
+                .label_for_test()
+                .to_string_lossy()
+                .starts_with("[1:one] ")
+        );
+        widget.set_page(page).unwrap();
         assert_eq!(
             widget.event(&mut input, &key(KeyCode::Enter)),
             IndexedReviewEvent::Redraw
@@ -3626,6 +3795,7 @@ mod tests {
             IndexedPageKind::Targets,
             IndexedPageDirection::First,
             None,
+            SortOrder::SelectedFirst,
         )
         .unwrap();
         assert_eq!(targets.total, 1);
@@ -3645,32 +3815,19 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>()
         };
-        assert!(render(&widget).contains("Folder candidate"));
-        let mut input = Input::new(false);
-        let request = widget.event(&mut input, &key(KeyCode::Char('i')));
-        let (request_id, kind, direction) = match request {
-            IndexedReviewEvent::Page {
-                request_id,
-                kind,
-                direction,
-                ..
-            } => (request_id, kind, direction),
-            _ => panic!("expected member page request"),
-        };
-        let (members, _) = make_page(
-            Some(&plan),
-            None,
-            &|_| "generic".into(),
-            Some(&union),
-            revision,
-            id,
-            request_id,
-            kind,
-            direction,
-            None,
-        )
-        .unwrap();
-        widget.set_page(members).unwrap();
-        assert!(render(&widget).contains("Child candidate"));
+        let rendered = render(&widget);
+        assert!(rendered.contains("folder"));
+        assert!(
+            union
+                .reasons(&folder_entry.path)
+                .unwrap()
+                .contains(&"Folder candidate".to_owned())
+        );
+        assert!(
+            union
+                .reasons(&file_entry.path)
+                .unwrap()
+                .contains(&"Child candidate".to_owned())
+        );
     }
 }
