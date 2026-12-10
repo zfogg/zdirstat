@@ -254,6 +254,13 @@ inventory and do not construct a review. A terminal `complete` page certifies th
 traversed, not that filesystem execution is safe: retain evidence in bounded disk-backed storage and
 perform the cleanup workflow's independent review and live filesystem revalidation.
 
+`/v1/selection/measured-inventory` accepts the same request and returns the frozen `page` plus
+supplemental allocation and link measurements for entries whose indexed evidence is missing. The
+service measures only a configured root, verifies the native root and each measured identity, and
+uses at most 15 filesystem workers. Unreadable or changed entries have no supplemental measurement.
+The measurements are current preview evidence; they do not alter the pinned inventory or grant
+authority to delete. The most recent inventory page can be requested with the same cursor and limit.
+
 ## Ranked file-type sessions
 
 `/v1/type-session/start` takes `root`, `browse_id` and `watermark` and returns a session and the pinned

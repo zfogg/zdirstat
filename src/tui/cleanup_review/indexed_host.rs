@@ -91,6 +91,7 @@ pub struct IndexedReviewHost {
     closed: bool,
     scope_invalid: bool,
     initial_mode: Option<CleanupMode>,
+    scanning: bool,
 }
 
 impl IndexedReviewHost {
@@ -144,6 +145,7 @@ impl IndexedReviewHost {
             closed: false,
             scope_invalid: false,
             initial_mode: None,
+            scanning: false,
         }
     }
 
@@ -270,8 +272,12 @@ impl IndexedReviewHost {
                 continue;
             }
             match reply {
+                MixedWorkerReply::Scanning => {
+                    self.scanning = true;
+                }
                 MixedWorkerReply::Ready(review) if self.review.is_none() && !self.closing => {
                     let request = review.initial_request();
+                    self.scanning = false;
                     self.review = Some(*review);
                     self.submit(request);
                 }
@@ -445,13 +451,22 @@ impl IndexedReviewHost {
             review.draw(area, buf, style, glyphs);
         } else {
             Clear.render(area, buf);
-            Paragraph::new(self.error.as_deref().unwrap_or(if self.closing {
-                "Closing review…"
+            let text = if let Some(error) = &self.error {
+                error.clone()
+            } else if self.closing {
+                format!("Closing review{}", crate::util::format::ellipsis(glyphs))
+            } else if self.scanning {
+                format!("Scanning{}", crate::util::format::ellipsis(glyphs))
             } else {
-                "Preparing cleanup review…"
-            }))
-            .style(style)
-            .render(area, buf);
+                format!(
+                    "Preparing cleanup review{}",
+                    crate::util::format::ellipsis(glyphs)
+                )
+            };
+            buf.set_style(area, style);
+            let accent = super::review_accent(style);
+            let inner = super::review_frame(area, buf, style, accent, "Cleanup review", glyphs);
+            Paragraph::new(text).style(style).render(inner, buf);
         }
     }
 }
@@ -495,6 +510,31 @@ mod tests {
             IndexedReviewHost::with_worker(Box::new(Fake(state.clone()))),
             state,
         )
+    }
+
+    #[test]
+    fn missing_allocation_scan_is_visible_while_worker_runs() {
+        let (mut host, state) = setup();
+        state
+            .borrow_mut()
+            .replies
+            .push_back(MixedWorkerReply::Scanning);
+        assert_eq!(host.poll(), IndexedReviewHostEvent::Redraw);
+        for glyphs in [Glyphs::Utf8, Glyphs::Ascii] {
+            let mut terminal = Terminal::new(TestBackend::new(60, 4)).unwrap();
+            terminal
+                .draw(|frame| host.draw(frame.area(), frame.buffer_mut(), Style::default(), glyphs))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            let expected = format!("Scanning{}", crate::util::format::ellipsis(glyphs));
+            assert!(text.contains(&expected), "{text}");
+        }
     }
 
     #[test]
