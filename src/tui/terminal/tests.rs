@@ -827,11 +827,13 @@ mod paged_host_races {
             depth: ColorDepth::TrueColor,
         };
         let (finished, done) = std::sync::mpsc::channel();
+        let launch_authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
                 paged: Some(feed),
                 observer: Some(observations),
+                trusted_cleanup_roots: vec![launch_authority],
                 selection_jobs_running: ui_running,
                 ranked_jobs_running: ui_ranked,
                 proof_admission: source_admission,
@@ -879,7 +881,7 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.marks == 1 && state.tracked == 1);
+        wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
         if let Some(keycode) = prior_focus {
             if keycode == KeyCode::F(2) {
                 wait(&|state| state.remote_tree_ready);
@@ -925,6 +927,7 @@ mod paged_host_races {
                 && state.revision == Some(Revision(2))
                 && state.marks == 1
                 && state.quarantined == 1
+                && state.trusted_roots_count == 0
         });
         let inputs = std::cell::Cell::new(0);
         wait(&|state| {
