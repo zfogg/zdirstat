@@ -4168,12 +4168,9 @@ mod paged_host_races {
                 workspace.quarantined_marks.clear();
                 workspace.start_multi_capture(map, false).unwrap();
                 assert!(workspace.multi_capture.is_none());
-                assert!(
-                    workspace
-                        .file_message
-                        .as_deref()
-                        .is_some_and(|message| message.contains("Unresolved file-type marks"))
-                );
+                assert!(workspace.file_message.as_deref().is_some_and(|message| {
+                    message.contains("File-type marks have unresolved history")
+                }));
             }
         }
     }
