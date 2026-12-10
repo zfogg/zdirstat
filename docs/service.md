@@ -46,12 +46,16 @@ Configuration and index data remain after uninstall. An existing configuration i
 ```toml
 [daemon]
 roots = ["/absolute/path/to/scan"]
+# Optional; relative paths are resolved against this config file's directory.
+index_file = "/absolute/path/to/index.sqlite3"
 reconcile_seconds = 900
 observations_per_second = 1000
 
 [api]
 port = 8118
 ```
+
+The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
 
 The optional `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND` process environment value takes precedence over the sibling `.env` and TOML settings. See [API configuration and access](api.md) for endpoint, TLS and credential settings. The default listener binds loopback on port 8118 without a token, so other local processes can query the privileged service index. Configure an API token when that access is not appropriate. User and system services need different configured ports to run simultaneously. `zdirstat --indexed PATH` and `zdirstat --tui --indexed PATH` consume their committed snapshot. During the first scan, the API status shows progress before a snapshot is committed.
 
