@@ -48,15 +48,19 @@ impl TerminalMapSource {
         let painter = TerminalText {
             glyphs: request.glyphs,
         };
-        let symbols = painter
-            .paint_tile_cells(
-                snapshot,
-                &layout,
-                &cells,
-                request.pane,
-                self.palette.depth == ColorDepth::Monochrome,
-                true,
-            )
+        let painted = painter.paint_tile_cells(
+            snapshot,
+            &layout,
+            &cells,
+            request.pane,
+            self.palette.depth == ColorDepth::Monochrome,
+            true,
+        );
+        let size_colors = painted
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.size_color).collect())
+            .collect();
+        let symbols = painted
             .into_iter()
             .map(|row| row.into_iter().map(|cell| cell.symbol).collect())
             .collect();
@@ -65,6 +69,7 @@ impl TerminalMapSource {
             layout,
             cells,
             symbols,
+            size_colors,
             age_legend,
         })
     }
@@ -98,5 +103,9 @@ impl FrameSource for TerminalMapSource {
 
     fn style(&self, role: StyleRole) -> Option<Style> {
         Some(self.palette.ratatui(role))
+    }
+
+    fn size_style(&self, color: super::colors::SizeColor) -> Option<Style> {
+        Some(self.palette.size_ratatui(color))
     }
 }

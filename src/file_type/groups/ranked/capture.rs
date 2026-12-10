@@ -258,6 +258,13 @@ pub(super) async fn capture(
         marks
             .append_with_reasons(&scope.source.path, scope.watermark, &evidence)
             .map_err(RemoteTypeError::ReviewStorage)?;
+        for mark in batch {
+            if let Some(order) = mark.selection_order() {
+                marks
+                    .set_review_order(mark.path(), order)
+                    .map_err(RemoteTypeError::ReviewStorage)?;
+            }
+        }
         tokio::task::yield_now().await;
     }
     if let Some((types, session)) = types {

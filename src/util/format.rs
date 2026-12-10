@@ -67,11 +67,47 @@ pub fn display_home() -> Option<PathBuf> {
         })
 }
 
+/// Ellipsis suitable for the selected terminal glyph set.
+pub fn ellipsis(glyphs: crate::map::Glyphs) -> &'static str {
+    match glyphs {
+        crate::map::Glyphs::Utf8 => "…",
+        crate::map::Glyphs::Ascii => "...",
+    }
+}
+
 /// Select decimal (SI) or binary (IEC) byte units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteUnits {
     Si,
     Iec,
+}
+
+pub use crate::tui::colors::SizeColor;
+
+pub fn size_color(value: Bytes) -> Option<SizeColor> {
+    match value {
+        Bytes::Known(value) | Bytes::Partial(value) => Some(size_band(value.into())),
+        Bytes::Unknown => None,
+    }
+}
+
+/// Return the formatted number and its uncolored suffix separately, along with its size band.
+pub fn format_colored_bytes(value: u128, units: ByteUnits) -> (String, String, SizeColor) {
+    let formatted = format_pretty_bytes(value, units);
+    let (number, suffix) = formatted.split_once(' ').expect("byte format has a unit");
+    (number.to_owned(), format!(" {suffix}"), size_band(value))
+}
+
+fn size_band(value: u128) -> SizeColor {
+    if value <= 4 * 1024 * 1024 {
+        SizeColor::Blue
+    } else if value <= 256 * 1024 * 1024 {
+        SizeColor::Green
+    } else if value <= 2 * 1024 * 1024 * 1024 {
+        SizeColor::Yellow
+    } else {
+        SizeColor::Red
+    }
 }
 
 /// Format a byte count to one decimal place once it reaches the chosen unit threshold.
@@ -236,6 +272,39 @@ pub fn display_path(path: &std::path::Path, glyphs: crate::map::Glyphs) -> Strin
     output
 }
 
+/// Keep the end of a path visible without splitting graphemes or exceeding cells.
+pub fn truncate_path_start(text: &str, columns: usize, glyphs: crate::map::Glyphs) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if text.width() <= columns {
+        return text.to_owned();
+    }
+    let marker = match glyphs {
+        crate::map::Glyphs::Utf8 => "…",
+        crate::map::Glyphs::Ascii => "...",
+    };
+    if columns < marker.width() {
+        return marker.chars().take(columns).collect();
+    }
+    let mut used = 0;
+    let mut start = text.len();
+    for (offset, grapheme) in text.grapheme_indices(true).rev() {
+        let width = grapheme.width();
+        if used + width > columns - marker.width() {
+            break;
+        }
+        used += width;
+        start = offset;
+    }
+    let suffix = &text[start..];
+    let suffix = suffix
+        .find(['/', '\\'])
+        .map(|i| &suffix[i..])
+        .filter(|part| part.len() > 1)
+        .unwrap_or(suffix);
+    format!("{marker}{suffix}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -326,5 +395,50 @@ mod tests {
             assert_eq!(formatted.to_string(), format!("{expected} ({age})"));
         }
         assert!(format_local_timestamp(None, reference).is_none());
+    }
+}
+
+#[cfg(test)]
+mod path_truncation_tests {
+    use super::*;
+    use crate::map::Glyphs;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn preserves_path_suffix_and_grapheme_boundaries() {
+        for glyphs in [Glyphs::Utf8, Glyphs::Ascii] {
+            let path = "root/very-long-directory/界界/file.rs";
+            let clipped = truncate_path_start(path, 16, glyphs);
+            assert!(clipped.ends_with("/file.rs"));
+            assert!(clipped.width() <= 16);
+            assert!(clipped.starts_with(if glyphs == Glyphs::Utf8 { "…" } else { "..." }));
+        }
+        assert_eq!(truncate_path_start("a/b", 3, Glyphs::Utf8), "a/b");
+    }
+}
+
+#[cfg(test)]
+mod size_color_tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_use_bytes_and_leave_units_separate() {
+        for (value, expected) in [
+            (0, SizeColor::Blue),
+            (4 << 20, SizeColor::Blue),
+            ((4 << 20) + 1, SizeColor::Green),
+            (256 << 20, SizeColor::Green),
+            ((256 << 20) + 1, SizeColor::Yellow),
+            (2 << 30, SizeColor::Yellow),
+            ((2 << 30) + 1, SizeColor::Red),
+        ] {
+            let (number, suffix, color) = format_colored_bytes(value, ByteUnits::Iec);
+            assert_eq!(color, expected);
+            assert_eq!(
+                format!("{number}{suffix}"),
+                format_pretty_bytes(value, ByteUnits::Iec)
+            );
+            assert!(suffix.starts_with(' '));
+        }
     }
 }

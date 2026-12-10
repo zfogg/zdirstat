@@ -433,9 +433,17 @@ fn render_inner(
         Ok(Some(content.len() as u64))
     } else {
         let palette = appearance.palette(&stdout);
-        let content = text.render_styled(snapshot, &layout, &frame, clip, metric, |role| {
-            palette.anstyle(role)
-        });
+        let content = text.render_styled(
+            snapshot,
+            &layout,
+            &frame,
+            clip,
+            metric,
+            (
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            ),
+        );
         let mut stream = palette.stream(stdout.lock(), appearance.color);
         match stream
             .write_all(content.as_bytes())
@@ -659,6 +667,15 @@ fn dispatch(
     };
     let glyphs = match options.get_one::<String>("glyphs").map(String::as_str) {
         Some("ascii") => Glyphs::Ascii,
+        _ if (options.get_flag("tui")
+            || (options.get_one::<PathBuf>("output-file").is_none()
+                && io::stdout().is_terminal()))
+            && options.value_source("glyphs")
+                == Some(clap_builder::parser::ValueSource::DefaultValue)
+            && !zdirstat::util::terminal::supports_utf8() =>
+        {
+            Glyphs::Ascii
+        }
         _ => Glyphs::Utf8,
     };
     let map_options = tui::Options {

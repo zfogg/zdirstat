@@ -35,7 +35,7 @@ use crate::{
 use super::{
     Direction, Outcome,
     cleanup_job::CleanupJob as Job,
-    input::{Action, Context, Input, ShortcutHelp},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     widgets::path_header,
 };
 
@@ -318,6 +318,7 @@ impl RemoteCandidates {
                         })
                 })
             });
+        self.help.set_key_style(palette.shortcut_ratatui());
         self.help.draw(
             area,
             frame.buffer_mut(),
@@ -706,9 +707,15 @@ impl Candidates {
             key(Action::ReviewCleanup)
         );
         frame.render_widget(
-            Paragraph::new(footer).style(panel),
+            Paragraph::new(footer.colorize_shortcuts(
+                &self.input,
+                Context::Cleanup,
+                palette.shortcut_ratatui(),
+            ))
+            .style(panel),
             line(area, area.height - 1),
         );
+        self.help.set_key_style(palette.shortcut_ratatui());
         self.help.draw(
             area,
             frame.buffer_mut(),
@@ -931,7 +938,12 @@ impl Review {
                 self.state = ReviewState::Ready;
                 Ok((true, snapshot))
             }
-            ReviewState::Ready => Ok((false, None)),
+            ReviewState::Ready => Ok((
+                self.view
+                    .as_mut()
+                    .is_some_and(|view| view.poll_allocations()),
+                None,
+            )),
         }
     }
 
@@ -1100,7 +1112,14 @@ impl Review {
                 view.draw(review_area, frame.buffer_mut(), panel, glyphs)
             }
             (ReviewState::Planning(_), _) => frame.render_widget(
-                Paragraph::new("Checking selected targets…  Esc Cancel  ? Help").style(panel),
+                Paragraph::new(
+                    "Checking selected targets…  Esc Cancel  ? Help".colorize_shortcuts(
+                        &self.input,
+                        context,
+                        palette.shortcut_ratatui(),
+                    ),
+                )
+                .style(panel),
                 review_area,
             ),
             (ReviewState::Executing(_), _) => frame.render_widget(
@@ -1109,6 +1128,7 @@ impl Review {
             ),
             _ => {}
         }
+        self.help.set_key_style(palette.shortcut_ratatui());
         self.help
             .draw(review_area, frame.buffer_mut(), panel, &self.input, context);
     }
