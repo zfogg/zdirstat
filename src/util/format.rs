@@ -229,10 +229,6 @@ pub fn format_local_timestamp(
 
 /// Format a native path for display, keeping separators and escaping unsafe names.
 pub fn display_path(path: &std::path::Path, glyphs: crate::map::Glyphs) -> String {
-    let path = abbreviate_home_path(
-        simplify_windows_verbatim_path(path).as_ref(),
-        display_home().as_deref(),
-    );
     let mut output = String::new();
     let mut after_name = false;
     for component in path.components() {
