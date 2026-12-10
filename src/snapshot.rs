@@ -230,13 +230,12 @@ impl Snapshot {
         attribution: ByteAttribution,
         issues: Vec<ScanIssue>,
     ) -> Result<Self, InvalidSnapshot> {
-        let mut by_id = BTreeMap::new();
-        for entry in entries {
-            let id = entry.id;
-            if by_id.insert(id, entry).is_some() {
-                return Err(InvalidSnapshot::DuplicateId(id));
-            }
+        let mut ordered: Vec<_> = entries.into_iter().collect();
+        ordered.sort_unstable_by_key(|entry| entry.id);
+        if let Some(duplicate) = ordered.windows(2).find(|pair| pair[0].id == pair[1].id) {
+            return Err(InvalidSnapshot::DuplicateId(duplicate[0].id));
         }
+        let by_id: BTreeMap<_, _> = ordered.into_iter().map(|entry| (entry.id, entry)).collect();
 
         if !by_id.contains_key(&root) {
             return Err(InvalidSnapshot::MissingRoot(root));

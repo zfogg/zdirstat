@@ -1012,3 +1012,81 @@ fn interactive_fixture() {
         run(&seed, options, TerminalMapSource::new(palette)).unwrap();
     }
 }
+
+#[test]
+fn successive_mouse_selections_fill_only_the_current_tile_without_underlines() {
+    let snapshot = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 120, 40);
+    let pane = CellRect {
+        left: 0,
+        top: 3,
+        right: 79,
+        bottom: 38,
+    };
+    let palette = TerminalPalette {
+        theme: PaletteTheme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut source = TerminalMapSource::new(palette);
+    let mut app = MapApp::new(
+        &snapshot,
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    let map = source
+        .frame(
+            &snapshot,
+            FrameRequest {
+                root: snapshot.root().id,
+                metric: ByteMetric::Allocated,
+                age_source: Default::default(),
+                pane,
+                cell_aspect: 2.0,
+                viewport: app.state().viewport(),
+                glyphs: Glyphs::Utf8,
+            },
+        )
+        .unwrap();
+    let tiles: Vec<_> = map
+        .cells
+        .tiles()
+        .iter()
+        .filter(|tile| {
+            tile.rect.width() >= 4
+                && tile.rect.height() >= 5
+                && map.cells.hit_test(tile.rect.left + 1, tile.rect.top + 2) == Some(tile.id)
+        })
+        .take(2)
+        .collect();
+    assert_eq!(tiles.len(), 2);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    draw(&mut app, &mut terminal);
+    for index in [0, 1, 0, 1] {
+        let tile = tiles[index];
+        let x = tile.rect.left + 1;
+        let y = tile.rect.top + 2;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.event(mouse(kind, x, y), area, 2.0).unwrap();
+        }
+        draw(&mut app, &mut terminal);
+        assert_eq!(
+            app.state().selection(),
+            Some(tile.id),
+            "tile {:?} at {x},{y}, actual hit {:?}, tiles {:?}",
+            tile,
+            map.cells.hit_test(x, y),
+            map.cells.tiles()
+        );
+        let buffer = terminal.backend().buffer();
+        let selected = &buffer[(x, y)];
+        assert!(selected.modifier.contains(Modifier::REVERSED));
+        assert!(!selected.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(selected.symbol(), " ");
+        let other = tiles[1 - index];
+        let unselected = &buffer[(other.rect.left + 1, other.rect.top + 2)];
+        assert!(!unselected.modifier.contains(Modifier::REVERSED));
+    }
+}

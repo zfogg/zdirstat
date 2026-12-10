@@ -219,8 +219,8 @@ fn ascii_plain_has_boundaries_between_same_age_neighbors() {
             .all(|byte| byte == b'\n' || (b' '..=b'~').contains(&byte))
     );
     for expected in [
-        "Allocated: 36864+ B",
-        "Apparent: 8392785+ B",
+        "Allocated: 36.0+ KiB",
+        "Apparent: 8.0+ MiB",
         "Area: allocated bytes",
         "Coverage: partial",
         "Snapshot time: 2027-01-15T08:00:00Z",

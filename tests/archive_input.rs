@@ -501,7 +501,7 @@ fn archive_metric_and_fallback_match_across_stdout_tui_and_png() {
     .render(&snapshot, &layout, &frame, clip, ByteMetric::Allocated);
     for expected in [
         "shared.zip",
-        "Apparent: 8192 B",
+        "Apparent: 8.0 KiB",
         "Allocated: unknown",
         "Archive uncompressed bytes (allocated unavailable)",
         "Container file length:",
@@ -592,7 +592,7 @@ fn positional_cli_reads_supported_archives_and_preserves_inputs_on_export_errors
         assert!(result.status.success(), "{result:?}");
         assert!(result.stderr.is_empty(), "{result:?}");
         let text = String::from_utf8(result.stdout).unwrap();
-        assert!(text.contains("Apparent: 1030 B"), "{text}");
+        assert!(text.contains("Apparent: 1.0 KiB"), "{text}");
         assert!(
             text.contains("Archive uncompressed bytes (allocated unavailable)"),
             "{text}"

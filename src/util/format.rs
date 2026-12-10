@@ -115,6 +115,19 @@ pub fn format_byte_measure(value: Bytes, units: ByteUnits) -> String {
     }
 }
 
+/// Format map labels while retaining their compact partial and unknown markers.
+pub fn format_compact_byte_measure(value: Bytes, units: ByteUnits) -> String {
+    match value {
+        Bytes::Known(value) => format_pretty_bytes(value.into(), units),
+        Bytes::Partial(value) => {
+            let formatted = format_pretty_bytes(value.into(), units);
+            let (number, unit) = formatted.rsplit_once(' ').unwrap();
+            format!("{number}+ {unit}")
+        }
+        Bytes::Unknown => "unknown".into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTimestamp {
     pub date_time: String,
@@ -176,6 +189,51 @@ pub fn format_local_timestamp(
         date_time,
         relative_age,
     })
+}
+
+/// Format a native path for display, keeping separators and escaping unsafe names.
+pub fn display_path(path: &std::path::Path, glyphs: crate::map::Glyphs) -> String {
+    let path = abbreviate_home_path(
+        simplify_windows_verbatim_path(path).as_ref(),
+        display_home().as_deref(),
+    );
+    let mut output = String::new();
+    let mut after_name = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    let safe = |part| crate::map::escape_label(part, glyphs);
+                    output = match prefix.kind() {
+                        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                            format!("{}:", char::from(drive))
+                        }
+                        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                            format!(r"\\{}\{}", safe(server), safe(share))
+                        }
+                        Prefix::DeviceNS(device) => format!(r"\\.\{}", safe(device)),
+                        Prefix::Verbatim(device) => format!(r"\\?\{}", safe(device)),
+                    };
+                }
+                #[cfg(not(windows))]
+                let _ = prefix;
+            }
+            std::path::Component::RootDir => {
+                output.push(std::path::MAIN_SEPARATOR);
+                after_name = false;
+            }
+            name => {
+                if after_name {
+                    output.push(std::path::MAIN_SEPARATOR);
+                }
+                output.push_str(&crate::map::escape_label(name.as_os_str(), glyphs));
+                after_name = true;
+            }
+        }
+    }
+    output
 }
 
 #[cfg(test)]

@@ -65,7 +65,6 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 #[cfg(test)]
 mod tests;
 
-#[allow(dead_code, reason = "Ancestor recovery integration in progress")]
 mod paged_recovery;
 mod saved_sources;
 mod selection_proof;
@@ -97,9 +96,13 @@ struct TestUiPause {
 
 #[derive(Default)]
 struct Workspace {
+    popup: Option<super::popup_box::PopupBox>,
+    pending_review: Option<Option<CleanupMode>>,
+    pending_config_delete: bool,
     client: Option<Client>,
     feed: Option<LiveFeed>,
     paged: Option<PagedFeed>,
+    retired_paged: Option<RetiredPaged>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -130,10 +133,17 @@ struct Workspace {
     // Only entry identities captured at the displayed watermark can be fed
     // to ordered replay. Other marks stay visible but cannot enter review.
     mark_evidence: HashMap<PathBuf, (Revision, crate::snapshot::Entry)>,
-    quarantined_marks: HashSet<PathBuf>,
+    quarantined_marks: QuarantinedMarks,
     quarantine_all_marks: bool,
+    selection_display_stamp: Option<SelectionDisplayStamp>,
     #[cfg(test)]
     review_attempts: usize,
+    #[cfg(test)]
+    native_action_attempts: usize,
+    #[cfg(test)]
+    native_authorized_attempts: usize,
+    #[cfg(test)]
+    native_dry_run: bool,
     #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -155,6 +165,9 @@ struct Workspace {
     #[cfg(test)]
     multi_ui_pause: Option<TestUiPause>,
     interest_blocked: bool,
+    degraded_source: Option<PathBuf>,
+    degraded_generation: Option<u64>,
+    unresolved_types: Option<UnresolvedTypes>,
     flags_changed: bool,
     file_message: Option<String>,
     edit_refresh: Option<Job<EditRefresh>>,
@@ -224,6 +237,326 @@ struct Workspace {
     multi_union_starts: usize,
 }
 
+/// A previous feed stops off the input thread. Retain its join handle until
+/// it finishes, including at workspace shutdown, so its index requests cannot
+/// outlive resources owned by the session.
+struct RetiredPaged(Option<std::thread::JoinHandle<()>>);
+
+struct UnresolvedTypes {
+    rows: Vec<super::types::UnresolvedTypeMark>,
+    selected: usize,
+    horizontal: u16,
+    message: Option<String>,
+    input: Input,
+    help: ShortcutHelp,
+    displayed: Option<UnresolvedTarget>,
+}
+
+#[derive(Clone)]
+enum UnresolvedTarget {
+    Filesystem(PathBuf),
+    Type(super::types::UnresolvedTypeMark),
+}
+
+// Changes to the quarantined set invalidate the displayed mark summary. The
+// generation avoids walking the snapshot again on every otherwise idle redraw.
+#[derive(Default)]
+struct QuarantinedMarks {
+    paths: HashSet<PathBuf>,
+    generation: u64,
+}
+
+impl std::ops::Deref for QuarantinedMarks {
+    type Target = HashSet<PathBuf>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
+}
+
+impl QuarantinedMarks {
+    fn changed(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    fn insert(&mut self, path: PathBuf) -> bool {
+        let changed = self.paths.insert(path);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    fn remove<Q>(&mut self, path: &Q) -> bool
+    where
+        PathBuf: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
+        let changed = self.paths.remove(path);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PathBuf) -> bool) {
+        let before = self.paths.len();
+        self.paths.retain(keep);
+        if self.paths.len() != before {
+            self.changed();
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.paths.is_empty() {
+            self.paths.clear();
+            self.changed();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionDisplayStamp {
+    quarantine_generation: u64,
+    quarantine_all: bool,
+    type_generation: u64,
+    unresolved_types: usize,
+}
+
+fn unresolved_selection_count<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R>) -> usize {
+    if workspace.degraded_source.is_some()
+        || workspace.gap_barrier.is_some()
+        || workspace.quarantine_all_marks
+    {
+        workspace
+            .selection
+            .filesystem()
+            .len()
+            .saturating_add(workspace.type_marks.len())
+    } else {
+        workspace
+            .selection
+            .filesystem()
+            .iter()
+            .filter(|mark| workspace.quarantined_marks.contains(mark.path()))
+            .count()
+            .saturating_add(map.type_recovery.unresolved_count())
+    }
+}
+
+fn refresh_selection_display<R: FrameSource>(
+    workspace: &mut Workspace,
+    map: &mut MapApp<'_, R>,
+) -> bool {
+    let stamp = SelectionDisplayStamp {
+        quarantine_generation: workspace.quarantined_marks.generation,
+        quarantine_all: workspace.quarantine_all_marks
+            || workspace.degraded_source.is_some()
+            || workspace.gap_barrier.is_some(),
+        type_generation: workspace.type_marks.generation(),
+        unresolved_types: map.type_recovery.unresolved_count(),
+    };
+    if !workspace.flags_changed
+        && !map.flags_dirty
+        && stamp.quarantine_generation != u64::MAX
+        && workspace.selection_display_stamp == Some(stamp)
+    {
+        return false;
+    }
+    workspace.selection_display_stamp = Some(stamp);
+    let unresolved = unresolved_selection_count(workspace, map);
+    if unresolved > 0 {
+        map.untrusted_selection(
+            &workspace.selection,
+            workspace.type_marks.len(),
+            unresolved,
+            &workspace.quarantined_marks,
+            stamp.quarantine_all,
+        );
+        workspace.summary_job = None;
+    } else if map.remote_tree.is_some() {
+        map.pending_remote_selection(&workspace.selection, workspace.type_marks.len());
+        workspace.summary_job = None;
+    } else {
+        map.sync_selection(&workspace.selection);
+    }
+    true
+}
+
+fn unmark_unresolved<R: FrameSource>(
+    workspace: &mut Workspace,
+    map: &mut MapApp<'_, R>,
+    view: &mut UnresolvedTypes,
+) {
+    let removed = match view.displayed.clone() {
+        Some(UnresolvedTarget::Filesystem(path)) => {
+            if !workspace
+                .selection
+                .filesystem()
+                .iter()
+                .any(|mark| mark.path() == path)
+            {
+                return;
+            }
+            workspace
+                .selection
+                .unflag(&crate::cleanup::CleanupTarget::Filesystem(path.clone()));
+            workspace.mark_evidence.remove(&path);
+            workspace.quarantined_marks.remove(&path);
+            if workspace.selection.filesystem().is_empty() {
+                workspace.quarantine_all_marks = false;
+            }
+            true
+        }
+        Some(UnresolvedTarget::Type(row)) => {
+            if !map.type_recovery.contains_unresolved(&row) {
+                return;
+            }
+            let duplicates = map
+                .type_recovery
+                .marked_scopes()
+                .filter(|(source, browse, key)| {
+                    *source == row.source() && *browse == row.browse() && *key == &row.key
+                })
+                .count();
+            let result = if duplicates <= 1 {
+                workspace
+                    .type_marks
+                    .forget(row.source(), row.browse(), &row.key)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                view.message = Some(format!("Could not remove mark: {error}"));
+                return;
+            }
+            if !map.type_recovery.remove_unresolved(&row) {
+                return;
+            }
+            if let Some(index) = view.rows.iter().position(|candidate| candidate == &row) {
+                view.rows.remove(index);
+            }
+            true
+        }
+        None => false,
+    };
+    if removed {
+        workspace.flags_changed = true;
+        workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+        workspace.summary_job = None;
+        view.message = None;
+        view.displayed = None;
+    }
+}
+
+fn draw_unresolved_types(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    view: &mut UnresolvedTypes,
+    selection: &CleanupSelection,
+    glyphs: super::Glyphs,
+) {
+    let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
+    view.displayed = None;
+    frame.render_widget(
+        Paragraph::new("Path marks and unavailable type marks"),
+        header,
+    );
+    if area.height < 2 {
+        return;
+    }
+    let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    let footer_text = if area.height < 3 || area.width < 4 {
+        "Resize to manage marks  Esc Back".to_owned()
+    } else {
+        format!(
+            "{} Unmark  {} Select  Left/Right Scroll  {} Back  ? Help",
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::ToggleMark),
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::Move(super::Direction::Up)),
+            view.input
+                .key_label(Context::UnresolvedTypes, Action::Escape)
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(view.message.as_deref().unwrap_or(&footer_text)),
+        footer,
+    );
+    let height = area.height.saturating_sub(2);
+    if height == 0 {
+        return;
+    }
+    let list = Rect::new(area.x, area.y + 1, area.width, height);
+    let total = selection.filesystem().len().saturating_add(view.rows.len());
+    view.selected = view.selected.min(total.saturating_sub(1));
+    let start = view
+        .selected
+        .saturating_sub(usize::from(height).saturating_sub(1));
+    if total == 0 {
+        frame.render_widget(Paragraph::new("No marks to manage"), list);
+        return;
+    }
+    for (line, index) in (start..total).take(usize::from(height)).enumerate() {
+        let y = list.y + line as u16;
+        let marker = Rect::new(list.x, y, list.width.min(2), 1);
+        frame.render_widget(
+            Paragraph::new(if index == view.selected { "> " } else { "  " }),
+            marker,
+        );
+        if list.width <= 2 {
+            continue;
+        }
+        let text_area = Rect::new(list.x + 2, y, list.width - 2, 1);
+        let (text, target) = if let Some(mark) = selection.filesystem().get(index) {
+            (
+                format!(
+                    "Path  {}  [{}]",
+                    crate::map::escape_label(mark.path().as_os_str(), glyphs),
+                    crate::map::escape_label(mark.source_root().as_os_str(), glyphs)
+                ),
+                UnresolvedTarget::Filesystem(mark.path().to_path_buf()),
+            )
+        } else {
+            let row = &view.rows[index - selection.filesystem().len()];
+            let kind = match &row.key {
+                crate::file_type::TypeKey::NoExtension => "(no extension)".to_owned(),
+                crate::file_type::TypeKey::Extension(value) => {
+                    format!(".{}", crate::map::escape_label(value, glyphs))
+                }
+            };
+            let (source_id, browse_id) = row.identities();
+            let identity = |id: Option<crate::snapshot::ObjectId>| {
+                id.map_or_else(
+                    || "?".to_owned(),
+                    |id| format!("{:x}:{:x}", id.volume, id.file),
+                )
+            };
+            let text = format!(
+                "Type {}  {}  [{}]  scope {} / {}",
+                kind,
+                crate::map::escape_label(row.browse().as_os_str(), glyphs),
+                crate::map::escape_label(row.source().as_os_str(), glyphs),
+                identity(source_id),
+                identity(browse_id)
+            );
+            (text, UnresolvedTarget::Type(row.clone()))
+        };
+        if index == view.selected {
+            view.displayed = Some(target);
+        }
+        frame.render_widget(Paragraph::new(text).scroll((0, view.horizontal)), text_area);
+    }
+}
+
+impl Drop for RetiredPaged {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 type TestSummaryInstall = (
     std::sync::mpsc::SyncSender<(
@@ -246,10 +579,21 @@ type TestMultiHandoff = (
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
     processed_inputs: u64,
+    source_root_count: usize,
+    retired_paged_busy: bool,
+    unresolved_types_open: bool,
+    unresolved_types_help_open: bool,
+    unresolved_types_selected: Option<usize>,
+    unresolved_types_displayed: bool,
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
+    selected_tile: String,
+    selected_tile_id: Option<crate::map::TileId>,
+    group_open: bool,
+    visible_tiles: String,
+    snapshot_children: String,
     marks: usize,
     tracked: usize,
     quarantined: usize,
@@ -260,7 +604,20 @@ struct LoopObservation {
     summary_source_admission_busy: bool,
     review_open: bool,
     review_attempts: usize,
+    native_action_attempts: usize,
+    native_authorized_attempts: usize,
+    trusted_roots_count: usize,
     page_loading: bool,
+    degraded: bool,
+    help_open: bool,
+    remote_tree_ready: bool,
+    paged_phase: Option<&'static str>,
+    paged_connected: bool,
+    paged_refreshing: bool,
+    paged_problem: Option<String>,
+    paged_gap: String,
+    paged_pending: String,
+    paged_frame: String,
     viewport_scale_bits: Option<u64>,
     search_open: bool,
     review_targets: Option<u64>,
@@ -716,6 +1073,12 @@ enum PageTransition {
         revision: Revision,
         promote: bool,
     },
+    ReadOnlyBrowse {
+        directory: crate::snapshot::EntryId,
+        source: PathBuf,
+        from: crate::snapshot::EntryId,
+        revision: Revision,
+    },
     Recover {
         target: crate::snapshot::Entry,
         chain: Vec<crate::snapshot::Entry>,
@@ -978,6 +1341,50 @@ impl Workspace {
         Ok(())
     }
     fn open_review<R: FrameSource>(
+        &mut self,
+        app: Option<&mut MapApp<'_, R>>,
+        vim: bool,
+        mode: Option<CleanupMode>,
+        read_only: bool,
+    ) -> Result<(), FrameError> {
+        if read_only {
+            self.popup = Some(super::popup_box::PopupBox {
+                title: "Deletion disabled",
+                message: "Cannot delete files or directories while --read-only is enabled.\n\nPress Esc or Enter to close.",
+                warning: false,
+            });
+            return Ok(());
+        }
+        let protected_mark = self
+            .selection
+            .filesystem()
+            .iter()
+            .any(|mark| super::protected_paths::protected(mark.path()));
+        let protected_focus = app
+            .as_ref()
+            .and_then(|map| map.active_entry())
+            .is_some_and(|entry| super::protected_paths::protected(&entry.path));
+        // A type selection can span the entire source, including entries not loaded in a page.
+        let protected_type_scope = self.type_marks.has_protected_scope()
+            || app.as_ref().is_some_and(|map| {
+                map.types
+                    .as_ref()
+                    .is_some_and(|types| types.marked_keys().next().is_some())
+                    && super::protected_paths::protected(&map.snapshot.root().path)
+            });
+        if protected_mark || (mode.is_some() && protected_focus) || protected_type_scope {
+            self.popup = Some(super::popup_box::PopupBox {
+                title: "System or package files",
+                message: "This selection may contain operating system or package-managed files. Deleting them can damage your system.\n\nEnter: open confirmation (no deletion yet)    Esc: cancel",
+                warning: true,
+            });
+            self.pending_review = Some(mode);
+            return Ok(());
+        }
+        self.open_review_inner(app, vim, mode)
+    }
+
+    fn open_review_inner<R: FrameSource>(
         &mut self,
         app: Option<&mut MapApp<'_, R>>,
         vim: bool,
@@ -2256,6 +2663,9 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
         workspace.page_history = super::PagedHistory::default();
+        if workspace.degraded_source.is_some() {
+            workspace.saved_sources = saved_sources::SavedSources::default();
+        }
         workspace.history_changes.clear();
         workspace.maps.clear();
         workspace.page_transition = None;
@@ -2327,12 +2737,61 @@ fn begin_untrusted_reset<R: FrameSource>(
         }
         live_state.snapshot = None;
         live_state.revision = None;
-        workspace.pending_page = workspace.paged.as_ref().map(PagedFeed::reset_to_root);
-        workspace.page_loading = workspace.pending_page.is_some();
-        workspace.file_message = Some("Index history unavailable; reloading the root".into());
+        workspace.degraded_generation = None;
+        workspace.pending_page = if workspace.degraded_source.is_some() {
+            workspace.paged.as_ref().and_then(|feed| {
+                let (request, generation) = feed.fresh_root_after_quarantine()?;
+                workspace.degraded_generation = Some(generation);
+                Some(request)
+            })
+        } else {
+            workspace.paged.as_ref().map(PagedFeed::reset_to_root)
+        };
+        workspace.page_loading = workspace.paged.is_some();
+        workspace.file_message = Some(
+            if workspace.degraded_source.is_some() && workspace.degraded_generation.is_none() {
+                "Cannot start a fresh read-only root; restart the indexed view".into()
+            } else {
+                "Index history unavailable; reloading the root".into()
+            },
+        );
         workspace.gap_barrier = Some(token);
         *dirty = true;
     }
+}
+
+/// Fence an unprovable ancestry before processing any further input.
+fn update_degraded_epoch<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &mut Option<MapApp<'_, R>>,
+    live: &mut LiveView,
+    dirty: &mut bool,
+) -> Result<bool, FrameError> {
+    let Some(map) = app.as_ref() else {
+        return Ok(false);
+    };
+    let Some(revision) = map.revision else {
+        return Ok(false);
+    };
+    if workspace.paged.is_none() || workspace.gap_barrier.is_some() {
+        return Ok(false);
+    }
+    let source = map.snapshot.root().path.clone();
+    let verified = paged_recovery::ancestry(&map.snapshot, map.state.root()).is_some();
+    if !verified && workspace.degraded_source.as_ref() != Some(&source) {
+        workspace.type_marks.quarantine_all()?;
+        workspace.saved_sources = Default::default();
+        if let Some(map) = app.as_mut() {
+            map.panels.set_focus(super::panels::Pane::Map);
+            map.reset_input();
+        }
+        workspace.degraded_source = Some(source);
+        begin_untrusted_reset(workspace, app, live, (revision, u64::MAX - 1), dirty);
+        return Ok(true);
+    }
+    // Stay read-only for the rest of this session. A later matching identity
+    // cannot restore authorization lost during this epoch.
+    Ok(false)
 }
 
 /// Capture only identities that were actually visible when marked, or whose
@@ -2349,6 +2808,26 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     }
     let root = map.snapshot.root();
     let marks = workspace.selection.filesystem();
+    if workspace.degraded_source.as_ref() == Some(&root.path) {
+        // No previous path identity can authorize an action in this epoch.
+        // Empty interests let the worker advance the read-only stream while
+        // the terminal keeps all old marks quarantined.
+        workspace.interest_blocked = true;
+        workspace.file_message =
+            Some("Directory identity unavailable; read-only view · F3 unavailable marks".into());
+        let _ = feed.update_interest(
+            root.path.clone(),
+            revision,
+            frame.request.clone(),
+            Vec::new(),
+            marks
+                .len()
+                .saturating_add(workspace.type_marks.len())
+                .saturating_add(1),
+            true,
+        );
+        return;
+    }
     if marks.is_empty() {
         workspace.mark_evidence.clear();
         workspace.quarantined_marks.clear();
@@ -2544,6 +3023,43 @@ fn accept_paged_view<R: FrameSource>(
     pane: &'static str,
     dirty: &mut bool,
 ) -> Result<bool, FrameError> {
+    if workspace.degraded_source.is_some()
+        && workspace.gap_barrier.is_none()
+        && matches!(
+            workspace.page_transition,
+            Some(PageTransition::ReadOnlyBrowse { .. })
+        )
+        && next.problem.is_some()
+    {
+        let revision = next
+            .observed
+            .or_else(|| app.as_ref().and_then(|map| map.revision))
+            .unwrap_or(Revision(0));
+        begin_untrusted_reset(
+            workspace,
+            app,
+            live_state,
+            (revision, next.transition_epoch),
+            dirty,
+        );
+        workspace.paged_view = next;
+        return Ok(true);
+    }
+    if workspace.degraded_source.is_some()
+        && workspace.gap_barrier.is_none()
+        && let (Some(before), Some(after)) =
+            (app.as_ref().and_then(|map| map.revision), next.observed)
+        && after > before
+    {
+        workspace.type_marks.quarantine_all()?;
+        let token = (after, next.transition_epoch);
+        begin_untrusted_reset(workspace, app, live_state, token, dirty);
+        if let (Some(feed), Some(revision)) = (&workspace.paged, next.transition_revision) {
+            feed.acknowledge_identities(revision, next.transition_epoch);
+        }
+        workspace.paged_view = next;
+        return Ok(true);
+    }
     if next.identity_changes.iter().any(|change| change.unresolved)
         && let Some(revision) = next.transition_revision
     {
@@ -2769,11 +3285,33 @@ fn accept_paged_view<R: FrameSource>(
     {
         feed.acknowledge_identities(revision, next.transition_epoch);
     }
-    let changed_frame = match (&workspace.paged_view.frame, &next.frame) {
-        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-        (None, None) => false,
-        _ => true,
-    };
+    let degraded_baseline =
+        if workspace.degraded_source.is_some() && workspace.gap_barrier.is_some() {
+            workspace.degraded_generation.is_some()
+                && next.fresh_root_generation == workspace.degraded_generation
+                && next.identity_changes.is_empty()
+                && next.transition_revision.is_none()
+                && next.frame.as_ref().is_some_and(|frame| {
+                    workspace.pending_page.as_ref() == Some(&frame.request)
+                        && next.observed == Some(frame.page.watermark)
+                        && workspace
+                            .gap_barrier
+                            .is_some_and(|(minimum, _)| frame.page.watermark >= minimum)
+                })
+        } else {
+            false
+        };
+    if workspace.degraded_source.is_some() && workspace.gap_barrier.is_some() && !degraded_baseline
+    {
+        workspace.paged_view = next;
+        return Ok(true);
+    }
+    let changed_frame = degraded_baseline
+        || match (&workspace.paged_view.frame, &next.frame) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
     if changed_frame
         && let Some(frame) = &next.frame
         && workspace.page_seek.is_none()
@@ -2932,6 +3470,31 @@ fn accept_paged_view<R: FrameSource>(
                         revision,
                         frame.page.watermark,
                     ),
+                    PageTransition::ReadOnlyBrowse {
+                        directory,
+                        ref source,
+                        from,
+                        revision,
+                    } => {
+                        let valid = workspace.degraded_source.as_ref() == Some(source)
+                            && map.state.root() == from
+                            && map.revision == Some(revision)
+                            && frame.page.watermark == revision
+                            && next.observed == Some(revision)
+                            && next.identity_changes.is_empty()
+                            && next.transition_revision.is_none()
+                            && workspace.pending_page.as_ref() == Some(&frame.request)
+                            && frame.snapshot.root().path == *source
+                            && frame.page.directory.entry.id == directory;
+                        if valid
+                            && (directory == from
+                                || map.state.install_untrusted_page(&snapshot, directory))
+                        {
+                            Ok(())
+                        } else {
+                            Err(super::HistoryError::InvalidFallback)
+                        }
+                    }
                     PageTransition::Recover {
                         ref target,
                         ref chain,
@@ -3074,6 +3637,7 @@ fn accept_paged_view<R: FrameSource>(
                     }
                 }
                 workspace.gap_barrier = None;
+                workspace.degraded_generation = None;
                 workspace.page_loading = false;
                 workspace.pending_page = None;
                 if workspace.file_message.as_deref() == Some("Loading indexed directory…") {
@@ -3108,7 +3672,12 @@ fn accept_paged_view<R: FrameSource>(
                 });
                 workspace.file_message = Some("Locating saved selection…".into());
             }
-            Err(error) if matches!(&transition, Some(PageTransition::Recover { .. })) => {
+            Err(error)
+                if matches!(
+                    &transition,
+                    Some(PageTransition::Recover { .. } | PageTransition::ReadOnlyBrowse { .. })
+                ) =>
+            {
                 let revision = next.observed.unwrap_or(frame.page.watermark);
                 begin_untrusted_reset(
                     workspace,
@@ -3321,6 +3890,11 @@ fn page_input_blocked<R: FrameSource>(
     app: Option<&MapApp<'_, R>>,
     event: &Event,
 ) -> bool {
+    if app.is_some_and(|map| map.context() == Context::Map)
+        && matches!(event, Event::Key(key) if key.code == crossterm::event::KeyCode::Char('c') && key.modifiers == crossterm::event::KeyModifiers::CONTROL)
+    {
+        return false;
+    }
     if workspace.is_some_and(|workspace| workspace.gap_barrier.is_some())
         && let Some(map) = app
     {
@@ -3591,6 +4165,34 @@ fn poll_source_jump<R: FrameSource>(
         };
         match result {
             Ok(frame) => {
+                if workspace.degraded_source.is_some() {
+                    let root = frame.snapshot.root().path.clone();
+                    let client = workspace
+                        .client
+                        .clone()
+                        .ok_or("indexed source is unavailable")?;
+                    let feed = PagedFeed::start_with_canonical(
+                        client,
+                        frame.request.clone(),
+                        None,
+                        interval,
+                    )?;
+                    if let Some(old) = workspace.paged.replace(feed) {
+                        workspace.retired_paged =
+                            Some(RetiredPaged(Some(std::thread::spawn(move || drop(old)))));
+                    }
+                    workspace.degraded_source = Some(root);
+                    workspace.paged_view = PagedView::default();
+                    workspace.gap_barrier = None;
+                    begin_untrusted_reset(
+                        workspace,
+                        app,
+                        live,
+                        (frame.page.watermark, u64::MAX - 2),
+                        dirty,
+                    );
+                    return Ok(());
+                }
                 let frame = Arc::new(frame);
                 let mut state = super::MapState::new(&frame.snapshot);
                 if let Some(entry) = entry {
@@ -4016,6 +4618,11 @@ where
             poll_source_jump(workspace, &mut app, &mut live_state, interval, &mut dirty)?;
             poll_source_roots(workspace, &mut app, &mut dirty)?;
         }
+        if let Some(workspace) = &mut workspace
+            && update_degraded_epoch(workspace, &mut app, &mut live_state, &mut dirty)?
+        {
+            continue;
+        }
         // Input in the preceding turn may have changed a cursor or mark.
         // Fence that displayed identity before considering a newer frame.
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
@@ -4036,6 +4643,11 @@ where
                 continue;
             }
         }
+        if let Some(workspace) = &mut workspace
+            && update_degraded_epoch(workspace, &mut app, &mut live_state, &mut dirty)?
+        {
+            continue;
+        }
         if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
             sync_paged_interests(workspace, map);
             if let Some(feed) = &mut workspace.paged {
@@ -4048,6 +4660,14 @@ where
         {
             let observation = LoopObservation {
                 processed_inputs,
+                source_root_count: workspace.source_roots.len(),
+                retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {
+                    worker.0.as_ref().is_some_and(|thread| !thread.is_finished())
+                }),
+                unresolved_types_open: workspace.unresolved_types.is_some(),
+                unresolved_types_help_open: workspace.unresolved_types.as_ref().is_some_and(|view| view.help.is_open()),
+                unresolved_types_selected: workspace.unresolved_types.as_ref().map(|view| view.selected),
+                unresolved_types_displayed: workspace.unresolved_types.as_ref().is_some_and(|view| view.displayed.is_some()),
                 revision: app.as_ref().and_then(|map| map.revision),
                 observed: workspace.paged_view.observed,
                 directory: app
@@ -4058,6 +4678,12 @@ where
                     .as_ref()
                     .and_then(MapApp::active_entry)
                     .map(|entry| entry.path.clone()),
+                selected_tile: format!("{:?}", app.as_ref().and_then(|map| map.state.selection())),
+                selected_tile_id: app.as_ref().and_then(|map| map.state.selection()),
+                group_open: app.as_ref().is_some_and(|map| map.state.group().is_some()),
+                visible_tiles: app.as_ref().map_or_else(String::new, |map| map.visible_tiles_diagnostic()),
+                snapshot_children: format!("{:?}", app.as_ref().map(|map| map.snapshot.children(map.state.root())
+                    .map(|entry| (entry.id, entry.path.clone(), entry.kind, entry.subtree_bytes)).collect::<Vec<_>>())),
                 marks: workspace.selection.filesystem().len(),
                 tracked: workspace.mark_evidence.len(),
                 quarantined: if workspace.quarantine_all_marks {
@@ -4084,7 +4710,20 @@ where
 
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
+                native_action_attempts: workspace.native_action_attempts,
+                native_authorized_attempts: workspace.native_authorized_attempts,
+                trusted_roots_count: workspace.trusted_cleanup_roots.len(),
                 page_loading: workspace.page_loading,
+                degraded: workspace.degraded_source.is_some(),
+                help_open: app.as_ref().is_some_and(|map| map.help.is_open()),
+                remote_tree_ready: app.as_ref().is_some_and(|map| map.remote_tree.is_some()),
+                paged_phase: workspace.paged.as_ref().map(|feed| feed.proof_gate.test_phase()),
+                paged_connected: workspace.paged_view.connected,
+                paged_refreshing: workspace.paged_view.refreshing,
+                paged_problem: workspace.paged_view.problem.clone(),
+                paged_gap: format!("{:?}", workspace.gap_barrier),
+                paged_pending: format!("{:?}", workspace.pending_page),
+                paged_frame: format!("{:?}", workspace.paged_view.frame.as_ref().map(|frame| (&frame.request, frame.page.watermark))),
                 viewport_scale_bits: app.as_ref().map(|map| map.state.viewport().scale().to_bits()),
                 search_open: workspace.search_open,
                 review_targets: workspace
@@ -5351,18 +5990,8 @@ where
                 {
                     candidates.update_flags(&workspace.selection);
                 }
-                if let Some(map) = &mut app
-                    && (workspace.flags_changed || map.flags_dirty)
-                {
-                    if map.remote_tree.is_some() {
-                        map.pending_remote_selection(
-                            &workspace.selection,
-                            workspace.type_marks.len(),
-                        );
-                        workspace.summary_job = None;
-                    } else {
-                        map.sync_selection(&workspace.selection);
-                    }
+                if let Some(map) = &mut app {
+                    refresh_selection_display(workspace, map);
                 }
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
@@ -5425,7 +6054,7 @@ where
                     area = current;
                     aspect = cell_aspect(area.width, area.height);
                 }
-                if let Some(view) = config_view.as_mut().filter(|_| config_open) {
+                let result = if let Some(view) = config_view.as_mut().filter(|_| config_open) {
                     view.draw(frame);
                     Ok(())
                 } else {
@@ -5445,7 +6074,13 @@ where
                             frame.render_widget(Paragraph::new(hint), Rect::new(area.x, area.y + 1, area.width, 1));
                         }
                     }
-                    if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
+                    if let Some(workspace) = workspace.as_mut().filter(|workspace| workspace.unresolved_types.is_some()) {
+                        let view = workspace.unresolved_types.as_mut().expect("unavailable marks view");
+                        draw_unresolved_types(frame, body, view, &workspace.selection, options.glyphs);
+                        let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
+                        view.help.draw(body, frame.buffer_mut(), style, &view.input, Context::UnresolvedTypes);
+                        Ok(())
+                    } else if let Some(modal) = workspace.as_mut().and_then(|workspace| workspace.indexed_review.as_mut()) {
                         let style = palette.expect("workspace palette").ratatui(crate::map::StyleRole::Panel);
                         modal.host.draw(body, frame.buffer_mut(), style, options.glyphs);
                         modal.help.draw(body, frame.buffer_mut(), style, &modal.input, modal.host.context());
@@ -5508,7 +6143,11 @@ where
                     } else {
                         Ok(())
                     }
+                };
+                if let Some(popup) = workspace.as_ref().and_then(|workspace| workspace.popup.as_ref()) {
+                    popup.draw(area, frame.buffer_mut());
                 }
+                result
             })
             })?;
             if let Some(map) = &app {
@@ -5581,6 +6220,429 @@ where
             reader.as_mut().expect("reader active").request()?;
         }
         let kind = metrics::event_kind(&event);
+        if let Some(workspace) = &mut workspace
+            && let Some(mut view) = workspace.unresolved_types.take()
+        {
+            use super::Direction;
+            use crossterm::event::{MouseButton, MouseEventKind};
+            if view
+                .help
+                .event(&mut view.input, &event, Context::UnresolvedTypes)
+                .is_some()
+            {
+                workspace.unresolved_types = Some(view);
+                dirty = true;
+                continue;
+            }
+            let mut close = false;
+            let total = workspace
+                .selection
+                .filesystem()
+                .len()
+                .saturating_add(view.rows.len());
+            let previous_selected = view.selected;
+            let action = match &event {
+                Event::Key(key) => view.input.resolve(*key, Context::UnresolvedTypes),
+                Event::Mouse(mouse)
+                    if options.mouse
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && body.height >= 2
+                        && mouse.row == body.bottom() - 1
+                        && mouse.column >= body.x
+                        && mouse.column < body.right()
+                        && usize::from(mouse.column - body.x)
+                            < unicode_width::UnicodeWidthStr::width(
+                                format!(
+                                    "{} Unmark",
+                                    view.input
+                                        .key_label(Context::UnresolvedTypes, Action::ToggleMark)
+                                )
+                                .as_str(),
+                            ) =>
+                {
+                    Some(Action::ToggleMark)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                match action {
+                    Action::Escape | Action::ToggleTypes => close = true,
+                    Action::Move(Direction::Up) => view.selected = view.selected.saturating_sub(1),
+                    Action::Move(Direction::Down) => {
+                        view.selected = (view.selected + 1).min(total.saturating_sub(1))
+                    }
+                    Action::PageUp => {
+                        view.selected = view
+                            .selected
+                            .saturating_sub(usize::from(body.height.saturating_sub(2)).max(1))
+                    }
+                    Action::PageDown => {
+                        view.selected = view
+                            .selected
+                            .saturating_add(usize::from(body.height.saturating_sub(2)).max(1))
+                            .min(total.saturating_sub(1))
+                    }
+                    Action::Move(Direction::Left) => {
+                        view.horizontal = view.horizontal.saturating_sub(4)
+                    }
+                    Action::Move(Direction::Right) => {
+                        view.horizontal = view.horizontal.saturating_add(4)
+                    }
+                    Action::First => view.selected = 0,
+                    Action::Last => view.selected = total.saturating_sub(1),
+                    Action::ToggleMark => {
+                        if body.height < 3 || body.width < 4 {
+                            view.message = Some("Resize to manage marks".into());
+                            workspace.unresolved_types = Some(view);
+                            dirty = true;
+                            continue;
+                        }
+                        if let Some(map) = &mut app {
+                            unmark_unresolved(workspace, map, &mut view);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Event::Mouse(mouse) = event
+                && options.mouse
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && mouse.column >= body.x
+                && mouse.column < body.right()
+                && mouse.row > body.y
+                && mouse.row < body.bottom().saturating_sub(1)
+            {
+                let height = usize::from(body.height.saturating_sub(2));
+                let start = view.selected.saturating_sub(height.saturating_sub(1));
+                let index = start.saturating_add(usize::from(mouse.row - body.y - 1));
+                if index < total {
+                    view.selected = index;
+                }
+            }
+            if view.selected != previous_selected || matches!(event, Event::Resize(..)) {
+                view.displayed = None;
+            }
+            if close {
+                if let Some(map) = &mut app {
+                    map.reset_input();
+                }
+            } else {
+                workspace.unresolved_types = Some(view);
+            }
+            dirty = true;
+            continue;
+        }
+        // The recovery view is also reachable after an ordinary replay gap:
+        // a quarantined path may have disappeared from every current page.
+        if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &mut app, &event)
+            && !config_open
+            && !workspace.search_open
+            && !workspace.candidates_open
+            && !workspace.volume_open
+            && workspace.indexed_review.is_none()
+            && workspace.review.is_none()
+            && workspace.indexed_capture.is_none()
+            && workspace.multi_capture.is_none()
+            && !map.help.is_open()
+            && map.overlay.is_none()
+            && map.list.is_none()
+            && map.tree.editor.is_none()
+            && map.tree.review.is_none()
+            && map.context() == Context::Map
+            && map.panels.focus() == super::panels::Pane::Map
+            && map.input.unavailable_marks_action(*key) == Some(Action::ManageUnavailableMarks)
+        {
+            let mut input = Input::new(vim);
+            input.set_types_available(true);
+            let rows = map.type_recovery.unresolved_rows();
+            map.reset_input();
+            workspace.unresolved_types = Some(UnresolvedTypes {
+                rows,
+                selected: 0,
+                horizontal: 0,
+                message: None,
+                input,
+                help: ShortcutHelp::default(),
+                displayed: None,
+            });
+            dirty = true;
+            continue;
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.degraded_source.is_some())
+        {
+            use crossterm::event::KeyCode;
+            let workspace_modal = workspace.as_ref().is_some_and(|workspace| {
+                workspace.search_open
+                    || workspace.candidates_open
+                    || workspace.volume_open
+                    || workspace.indexed_review.is_some()
+                    || workspace.review.is_some()
+                    || workspace.indexed_capture.is_some()
+                    || workspace.multi_capture.is_some()
+            });
+            let map_modal = app.as_ref().is_some_and(|map| {
+                map.help.is_open()
+                    || map.overlay.is_some()
+                    || map.list.is_some()
+                    || map.tree.editor.is_some()
+                    || map.tree.review.is_some()
+            });
+            let plain_map = !config_open
+                && !workspace_modal
+                && !map_modal
+                && app.as_ref().is_some_and(|map| {
+                    map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
+                });
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::F(3) && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
+            {
+                let mut input = Input::new(vim);
+                input.set_types_available(true);
+                let rows = map.type_recovery.unresolved_rows();
+                map.reset_input();
+                workspace.unresolved_types = Some(UnresolvedTypes {
+                    rows,
+                    selected: 0,
+                    horizontal: 0,
+                    message: None,
+                    input,
+                    help: ShortcutHelp::default(),
+                    displayed: None,
+                });
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let Event::Mouse(mouse) = event
+                && let Some(map) = &mut app
+            {
+                if workspace.as_ref().is_some_and(|workspace| {
+                    !workspace.page_loading && workspace.gap_barrier.is_none()
+                }) && matches!(map.read_only_mouse(mouse, body), Outcome::Redraw)
+                {
+                    dirty = true;
+                }
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Event::Key(key)) = (&mut workspace, &event)
+                && key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && workspace.source_jump.is_some()
+            {
+                cancel_source_jump(workspace);
+                workspace.page_loading = false;
+                workspace.file_message = Some("Source switch cancelled".into());
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && !workspace.page_loading
+                && workspace.gap_barrier.is_none()
+                && workspace.source_jump.is_none()
+                && let Some(action) = map.input.root_action(Context::Map, *key)
+                && workspace.source_roots.len() > 1
+                && let Some(index) = workspace
+                    .source_roots
+                    .iter()
+                    .position(|root| *root == map.snapshot.root().path)
+            {
+                if workspace.retired_paged.as_ref().is_some_and(|worker| {
+                    worker
+                        .0
+                        .as_ref()
+                        .is_some_and(|thread| !thread.is_finished())
+                }) {
+                    workspace.file_message =
+                        Some("Previous source is still stopping; try again".into());
+                } else {
+                    drop(workspace.retired_paged.take());
+                    let count = workspace.source_roots.len();
+                    let next = if action == Action::NextRoot {
+                        (index + 1) % count
+                    } else {
+                        (index + count - 1) % count
+                    };
+                    let root = workspace.source_roots[next].clone();
+                    start_fresh_source(workspace, root, None)?;
+                }
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && let (Some(frame), Some(feed), Some(revision)) =
+                    (&workspace.displayed_page, &workspace.paged, map.revision)
+            {
+                let (after, before) = match map.input.map_page_action(*key) {
+                    Some(Action::PageDown) => (frame.page.next, None),
+                    Some(Action::PageUp) => (None, frame.page.previous),
+                    _ => (None, None),
+                };
+                if after.is_some() || before.is_some() {
+                    let directory = frame.page.directory.entry.id;
+                    let request = crate::api::DirectoryRequest {
+                        root: frame.snapshot.root().path.clone(),
+                        directory: Some(directory),
+                        after,
+                        before,
+                        limit: 256,
+                        watermark: None,
+                    };
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                        directory,
+                        source: map.snapshot.root().path.clone(),
+                        from: map.state.root(),
+                        revision,
+                    });
+                    workspace.page_loading = true;
+                    workspace.file_message = Some("Loading read-only page...".into());
+                    dirty = true;
+                    continue;
+                }
+            }
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &app)
+                && matches!(
+                    workspace.page_transition,
+                    Some(PageTransition::ReadOnlyBrowse { .. })
+                )
+                && let (Some(feed), Some(frame), Some(revision)) =
+                    (&workspace.paged, &workspace.displayed_page, map.revision)
+            {
+                let request = frame.request.clone();
+                feed.navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                    directory: map.state.root(),
+                    source: map.snapshot.root().path.clone(),
+                    from: map.state.root(),
+                    revision,
+                });
+                workspace.file_message = Some("Cancelling read-only navigation...".into());
+                dirty = true;
+                continue;
+            }
+            let group_action = plain_map && app.as_ref().is_some_and(|map| {
+                matches!(event, Event::Key(key) if
+                    (key.modifiers.is_empty() && key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
+                    || (map.state.group().is_some() && matches!(map.input.map_history_action(key), Some(Action::Parent | Action::HistoryBack))))
+            });
+            if plain_map
+                && !group_action
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && ((key.code == KeyCode::Enter && key.modifiers.is_empty())
+                    || matches!(
+                        map.input.map_history_action(*key),
+                        Some(Action::Parent | Action::HistoryBack)
+                    ))
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && let Some(revision) = map.revision
+            {
+                let directory = if matches!(
+                    map.input.map_history_action(*key),
+                    Some(Action::Parent | Action::HistoryBack)
+                ) {
+                    map.snapshot
+                        .entry(map.state.root())
+                        .and_then(|entry| entry.parent)
+                } else {
+                    map.active_entry()
+                        .filter(|entry| entry.kind == crate::snapshot::EntryKind::Directory)
+                        .map(|entry| entry.id)
+                };
+                if let (Some(directory), Some(feed)) = (directory, &workspace.paged) {
+                    let request = crate::api::DirectoryRequest {
+                        root: map.snapshot.root().path.clone(),
+                        directory: Some(directory),
+                        after: None,
+                        before: None,
+                        limit: 256,
+                        watermark: None,
+                    };
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                        directory,
+                        source: map.snapshot.root().path.clone(),
+                        from: map.state.root(),
+                        revision,
+                    });
+                    workspace.page_loading = true;
+                    workspace.file_message = Some("Loading read-only directory...".into());
+                    dirty = true;
+                }
+                continue;
+            }
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &app)
+            {
+                let selected = map.active_entry().map(|entry| entry.path.clone());
+                if let Some(path) = selected.filter(|path| {
+                    workspace.selection.filesystem().iter().any(|mark| {
+                        mark.path() == path && mark.source_root() == map.snapshot.root().path
+                    })
+                }) {
+                    workspace
+                        .selection
+                        .unflag(&crate::cleanup::CleanupTarget::Filesystem(path.clone()));
+                    workspace.mark_evidence.remove(&path);
+                    workspace.quarantined_marks.remove(&path);
+                    if workspace.selection.filesystem().is_empty() {
+                        workspace.quarantine_all_marks = false;
+                    }
+                    workspace.flags_changed = true;
+                    workspace.file_message = Some("Removed the selected mark".into());
+                } else {
+                    workspace.file_message =
+                        Some("Only existing visible marks can be removed in this view".into());
+                }
+                dirty = true;
+                continue;
+            }
+            let closable = config_open || workspace_modal || map_modal;
+            let viewport_event = plain_map
+                && matches!(event, Event::Key(key)
+                if (!key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char('+' | '-' | '=')))
+                    || (key.modifiers == crossterm::event::KeyModifiers::SHIFT
+                        && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)));
+            let vim_move = plain_map
+                && app.as_ref().is_some_and(|map| map.input.vim())
+                && matches!(event, Event::Key(key) if key.modifiers.is_empty()
+                    && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l')));
+            let safe = group_action
+                || viewport_event
+                || vim_move
+                || matches!(
+                    event,
+                    Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                )
+                || (plain_map
+                    && matches!(event, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers == crossterm::event::KeyModifiers::CONTROL))
+                || matches!(event, Event::Key(key) if key.modifiers.is_empty()
+                    && ((key.code == KeyCode::Esc && closable)
+                        || (key.code == KeyCode::Char('?') && !config_open && !workspace_modal
+                            && app.as_ref().is_some_and(|map| map.help.is_open()))
+                        || (plain_map && matches!(key.code, KeyCode::Char('?' | 'q')
+                            | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down))));
+            if !safe {
+                continue;
+            }
+        }
         if let Event::Resize(width, height) = event {
             metrics::viewport(width, height);
             area = Rect::new(0, 0, width, height);
@@ -5590,6 +6652,31 @@ where
             } else {
                 area
             };
+        }
+        if let Some(workspace) = &mut workspace
+            && workspace.popup.is_some()
+        {
+            if let Event::Key(key) = event {
+                use crossterm::event::{KeyCode, KeyEventKind};
+                if key.kind != KeyEventKind::Release
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                {
+                    workspace.popup = None;
+                    let pending = workspace.pending_review.take();
+                    if key.code == KeyCode::Enter {
+                        if let Some(mode) = pending {
+                            workspace.open_review_inner(app.as_mut(), vim, mode)?;
+                        } else if workspace.pending_config_delete
+                            && let Some(view) = &mut config_view
+                        {
+                            view.begin_file_delete();
+                        }
+                    }
+                    workspace.pending_config_delete = false;
+                    dirty = true;
+                }
+            }
+            continue;
         }
         if let Some(view) = config_view.as_mut().filter(|_| config_open) {
             match metrics::input(pane, kind, || view.event(event)) {
@@ -5601,6 +6688,30 @@ where
                     dirty = true;
                 }
                 Outcome::Redraw => metrics::invalidate(&mut dirty, pane),
+                Outcome::ConfigDeleteFile => {
+                    if let Some(workspace) = &mut workspace {
+                        if options.read_only {
+                            workspace.popup = Some(super::popup_box::PopupBox {
+                                title: "Deletion disabled",
+                                message: "Cannot delete files or directories while --read-only is enabled.\n\nPress Esc or Enter to close.",
+                                warning: false,
+                            });
+                        } else if view
+                            .delete_target()
+                            .is_some_and(super::protected_paths::protected)
+                        {
+                            workspace.popup = Some(super::popup_box::PopupBox {
+                                title: "System or package files",
+                                message: "This selection may contain operating system or package-managed files. Deleting them can damage your system.\n\nEnter: open confirmation (no deletion yet)    Esc: cancel",
+                                warning: true,
+                            });
+                            workspace.pending_config_delete = true;
+                        } else {
+                            view.begin_file_delete();
+                        }
+                        dirty = true;
+                    }
+                }
                 _ => {}
             }
             vim = view.vim();
@@ -5738,7 +6849,9 @@ where
                         map.reset_input();
                     }
                 }
-                Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                Outcome::Review => {
+                    workspace.open_review(app.as_mut(), vim, None, options.read_only)?
+                }
                 Outcome::Volumes => workspace.open_volumes(options.glyphs)?,
                 _ => {}
             }
@@ -5760,7 +6873,9 @@ where
                         }
                     }
                     Outcome::Flag => search.flag_selected(),
-                    Outcome::Review => workspace.open_review(app.as_mut(), vim, None)?,
+                    Outcome::Review => {
+                        workspace.open_review(app.as_mut(), vim, None, options.read_only)?
+                    }
                     _ => {}
                 }
             }
@@ -6011,7 +7126,10 @@ where
             Outcome::Config => {
                 if let Some((settings, scope, palette)) = &configuration {
                     config_view.get_or_insert_with(|| {
-                        ConfigView::new(settings.clone(), scope.clone(), vim, *palette)
+                        let mut view =
+                            ConfigView::new(settings.clone(), scope.clone(), vim, *palette);
+                        view.intercept_file_delete();
+                        view
                     });
                     config_open = true;
                     if let Some(app) = &mut app {
@@ -6132,12 +7250,30 @@ where
             }
             Outcome::OpenNative => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+                    #[cfg(test)]
+                    {
+                        workspace.native_action_attempts += 1;
+                        if workspace.native_dry_run {
+                            workspace.native_authorized_attempts +=
+                                usize::from(workspace.verified_native_root(&map.snapshot));
+                            continue;
+                        }
+                    }
                     workspace.open_native(map)?;
                     dirty = true;
                 }
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    #[cfg(test)]
+                    {
+                        workspace.native_action_attempts += 1;
+                        if workspace.native_dry_run {
+                            workspace.native_authorized_attempts +=
+                                usize::from(workspace.verified_native_root(&map.snapshot));
+                            continue;
+                        }
+                    }
                     if !workspace.verified_native_root(&map.snapshot)
                         || workspace.file_target(map).is_none()
                     {
@@ -6163,7 +7299,7 @@ where
                     } else {
                         CleanupMode::Trash
                     };
-                    workspace.open_review(app.as_mut(), vim, Some(mode))?;
+                    workspace.open_review(app.as_mut(), vim, Some(mode), options.read_only)?;
                     dirty = true;
                 }
             }

@@ -44,6 +44,17 @@ impl SelectionSummary {
         })
     }
 
+    pub(super) fn untrusted(
+        selection: &CleanupSelection,
+        type_groups: usize,
+        unresolved: usize,
+    ) -> Option<Self> {
+        Self::pending(selection, type_groups).map(|mut summary| {
+            summary.unresolved = unresolved;
+            summary
+        })
+    }
+
     pub(super) fn indexed(result: &crate::index::selection::SelectionResult) -> Self {
         Self {
             files: result.files,
@@ -130,7 +141,12 @@ impl SelectionSummary {
             String::new()
         };
         let groups = if self.type_groups > 0 {
-            format!(" | {} file types", self.type_groups)
+            let label = if self.type_groups == 1 {
+                "file type"
+            } else {
+                "file types"
+            };
+            format!(" | {} {label}", self.type_groups)
         } else {
             String::new()
         };
@@ -225,6 +241,22 @@ mod tests {
                 .contains("unavailable")
         );
         assert!(SelectionSummary::pending(&CleanupSelection::default(), 0).is_none());
+        let untrusted = SelectionSummary::untrusted(&CleanupSelection::default(), 2, 2).unwrap();
+        assert_eq!(untrusted.unresolved().as_deref(), Some("2 unresolved"));
+        assert_eq!(
+            untrusted.size(ByteMetric::Allocated, false),
+            "Allocated unavailable"
+        );
+        let partly_unresolved =
+            SelectionSummary::untrusted(&CleanupSelection::default(), 2, 1).unwrap();
+        assert_eq!(
+            partly_unresolved.unresolved().as_deref(),
+            Some("1 unresolved")
+        );
+        assert_eq!(
+            partly_unresolved.size(ByteMetric::Apparent, false),
+            "Apparent unavailable"
+        );
     }
 
     fn render(app: &mut MapApp<'_, TerminalMapSource>, width: u16, height: u16) -> String {

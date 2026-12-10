@@ -21,5 +21,4 @@ pub mod utils;
 pub mod volumes;
 
 mod accounting;
-mod display;
 mod operation_metrics;
