@@ -214,6 +214,12 @@ impl MftInspector {
         reference: u64,
     ) -> io::Result<RawMftEntry> {
         let number = reference & 0x0000_ffff_ffff_ffff;
+        if number >= mft.record_count() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT reference is outside the captured record range",
+            ));
+        }
         match mft.bitmap_usage(number) {
             Some(true) => {}
             Some(false) => {

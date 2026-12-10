@@ -71,12 +71,33 @@ pub(super) enum ScanOutput {
 /// checked again against the selected record before any result is published.
 #[cfg(any(windows, test))]
 pub(super) fn run_scoped_batched<R: Read + Seek>(
+    index: DirectoryIndex<R>,
+    root: &Path,
+    root_reference: u64,
+    volume: &Volume,
+    volume_id: u64,
+    publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
+) -> io::Result<()> {
+    run_scoped_batched_with(
+        index,
+        root,
+        root_reference,
+        volume,
+        volume_id,
+        publish,
+        || Ok(()),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn run_scoped_batched_with<R: Read + Seek>(
     mut index: DirectoryIndex<R>,
     root: &Path,
     root_reference: u64,
     volume: &Volume,
     volume_id: u64,
     mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
+    before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use std::collections::BTreeMap;
     let mft = volume.raw_mft().map_err(io::Error::other)?;
@@ -102,6 +123,7 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
         },
         &mut |_| Ok(()),
     )?;
+    before_records()?;
     let mut observations: Vec<Option<ScanOutput>> =
         std::iter::repeat_with(|| None).take(jobs.len()).collect();
     let mut by_slot: BTreeMap<u64, (u64, Vec<usize>)> = BTreeMap::new();
@@ -129,6 +151,7 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
     }
     let references: Vec<_> = by_slot.values().map(|group| group.0).collect();
     let mut processed = 0usize;
+    let mut extended_index = None;
     super::ntfs_bulk::visit_selected(volume, &mft, volume_id, &references, |reference, record| {
         processed += 1;
         if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
@@ -169,9 +192,21 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
             }) || (entry.namespace != FileNameNamespace::Dos
                 && entry.parent_reference.get() == job.parent_reference
                 && entry.file_name.as_utf16() == job.child.name);
-            if entry.is_directory != job.child.directory
-                || (!matched && !index.verify_extended_name(job.parent_reference, &job.child)?)
-            {
+            let extended_match = if matched {
+                true
+            } else {
+                if extended_index.is_none() {
+                    let candidate = DirectoryIndex::new(super::ntfs_volume::open(volume)?)?;
+                    #[cfg(windows)]
+                    candidate.verify_volume_serial(volume_id)?;
+                    extended_index = Some(candidate);
+                }
+                extended_index
+                    .as_mut()
+                    .unwrap()
+                    .verify_extended_name(job.parent_reference, &job.child)?
+            };
+            if entry.is_directory != job.child.directory || !extended_match {
                 let error = io::Error::other("NTFS index and MFT names changed or disagree");
                 if job.child.directory || entry.is_directory {
                     return Err(error);
@@ -531,6 +566,88 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].path, missing);
         assert!(jobs[0].vanished);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scan_reports_file_vanishing_after_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let missing = root.path().join("vanishing-file");
+        std::fs::write(&missing, b"data").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut vanished = Vec::new();
+        run_scoped_batched_with(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            |event| {
+                match event {
+                    Event::Processed(ScanOutput::Vanished(path, error)) => {
+                        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                        vanished.push(path);
+                    }
+                    Event::Processed(ScanOutput::Observation(_)) => {
+                        panic!("vanished file was published")
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            || std::fs::remove_file(&missing),
+        )
+        .unwrap();
+        assert_eq!(vanished, [missing]);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scan_rejects_renamed_file_after_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let original = root.path().join("original");
+        let renamed = root.path().join("renamed");
+        std::fs::write(&original, b"data").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut changed = Vec::new();
+        run_scoped_batched_with(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            |event| {
+                match event {
+                    Event::Processed(ScanOutput::Vanished(path, _)) => changed.push(path),
+                    Event::Processed(ScanOutput::Observation(_)) => {
+                        panic!("stale name was published")
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            || std::fs::rename(&original, &renamed),
+        )
+        .unwrap();
+        assert_eq!(changed, [original]);
     }
 
     #[test]

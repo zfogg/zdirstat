@@ -85,6 +85,16 @@ pub(super) fn visit_selected(
     let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
     for &reference in references {
         let number = reference & RECORD_MASK;
+        if number >= mft.record_count() {
+            visit(
+                reference,
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "MFT reference is outside the captured record range",
+                )),
+            )?;
+            continue;
+        }
         match mft.bitmap_usage(number) {
             Some(true) => {}
             Some(false) => {
@@ -361,6 +371,11 @@ mod tests {
         .unwrap();
         assert_eq!(selected, [reference]);
         visit_selected(&volume, &mft, 0, &[reference ^ (1 << 48)], |_, result| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+            Ok(())
+        })
+        .unwrap();
+        visit_selected(&volume, &mft, 0, &[mft.record_count() + 1], |_, result| {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
             Ok(())
         })
