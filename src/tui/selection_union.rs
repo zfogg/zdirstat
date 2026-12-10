@@ -105,6 +105,7 @@ async fn close_session(
 async fn resolve_scope(
     client: &Client,
     directory: &Path,
+    union: &Connection,
     scope: IndexedScopeMarks,
     revision: crate::index::Revision,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
@@ -185,6 +186,15 @@ async fn resolve_scope(
             for member in page.members {
                 if member.indexed.is_some() {
                     valid.append(&scope.root.path, revision, &[member.mark])?;
+                } else {
+                    let path = crate::index::NativePath::new(&member.mark.path).0;
+                    if union
+                        .execute("UPDATE marks SET unresolved=1 WHERE path=?1", [&path])
+                        .map_err(other)?
+                        != 1
+                    {
+                        return Err(other("unresolved mark missing from union"));
+                    }
                 }
             }
             match page.next {
@@ -235,7 +245,15 @@ pub(super) async fn summarize(
     {
         return Err(other("invalid or excessive selection scopes"));
     }
+    let file = tempfile::Builder::new()
+        .prefix("zdirstat-summary-")
+        .suffix(".sqlite")
+        .tempfile_in(directory)?
+        .into_temp_path();
+    let db = Connection::open(&file).map_err(other)?;
+    db.execute_batch("CREATE TABLE objects (id BLOB PRIMARY KEY, sizes BLOB NOT NULL); CREATE TABLE marks (path BLOB PRIMARY KEY, data BLOB NOT NULL, unresolved INTEGER NOT NULL DEFAULT 0)").map_err(other)?;
     let mut counts = [0u64; 3];
+    let mut incoming = 0u64;
     for scope in &scopes {
         let mut offset = 0;
         loop {
@@ -247,6 +265,31 @@ pub(super) async fn summarize(
                 break;
             }
             for mark in &page {
+                incoming = incoming
+                    .checked_add(1)
+                    .ok_or_else(|| other("too many marks"))?;
+                if incoming > crate::tui::paged_projection::MAX_TRACKED as u64 {
+                    return Err(other("too many marks"));
+                }
+                let path = crate::index::NativePath::new(&mark.path).0;
+                let data = bincode::serialize(mark).map_err(other)?;
+                let previous: Option<Vec<u8>> = db
+                    .query_row("SELECT data FROM marks WHERE path=?1", [&path], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .map_err(other)?;
+                if let Some(previous) = previous {
+                    if previous != data {
+                        return Err(other("conflicting identities for selected path"));
+                    }
+                    continue;
+                }
+                db.execute(
+                    "INSERT INTO marks(path,data) VALUES(?1,?2)",
+                    params![path, data],
+                )
+                .map_err(other)?;
                 let index = match mark.kind {
                     EntryKind::File => 0,
                     EntryKind::Directory => 1,
@@ -267,16 +310,18 @@ pub(super) async fn summarize(
         return Err(other("too many marks"));
     }
     let mut resolved = Vec::new();
-    let mut unresolved = 0u64;
     for scope in scopes {
-        let (scope, missing) = resolve_scope(client, directory, scope, revision, cancel).await?;
-        unresolved = unresolved
-            .checked_add(missing)
-            .ok_or_else(|| other("too many unresolved marks"))?;
+        let (scope, _) = resolve_scope(client, directory, &db, scope, revision, cancel).await?;
         if let Some(scope) = scope {
             resolved.push(scope);
         }
     }
+    let unresolved: i64 = db
+        .query_row("SELECT COUNT(*) FROM marks WHERE unresolved=1", [], |row| {
+            row.get(0)
+        })
+        .map_err(other)?;
+    let unresolved = u64::try_from(unresolved).map_err(other)?;
     if resolved.is_empty() {
         return Ok(SelectionResult {
             watermark: revision,
@@ -294,14 +339,6 @@ pub(super) async fn summarize(
     }
     let scopes = normalize_indexed_scopes_for_summary(directory, client, resolved, cancel)
         .await
-        .map_err(other)?;
-    let file = tempfile::Builder::new()
-        .prefix("zdirstat-summary-")
-        .suffix(".sqlite")
-        .tempfile_in(directory)?
-        .into_temp_path();
-    let db = Connection::open(&file).map_err(other)?;
-    db.execute_batch("CREATE TABLE objects (id BLOB PRIMARY KEY, sizes BLOB NOT NULL)")
         .map_err(other)?;
     let mut partial_apparent = false;
     let mut partial_allocated = false;
@@ -865,6 +902,7 @@ mod tests {
         let mut scopes = Vec::new();
         for (root, path) in [
             (&a, nested.clone()),
+            (&a, nested.join("file")),
             (&nested, nested.join("file")),
             (&b, b.join("alias")),
         ] {
@@ -949,6 +987,34 @@ mod tests {
             root: root_entry.clone(),
             marks: missing_marks,
         };
+        let mut duplicate_missing = IndexedMarks::new(temp.path(), &a, revision).unwrap();
+        duplicate_missing
+            .append(&a, revision, &missing_scope.marks.page(0, 1).unwrap())
+            .unwrap();
+        let duplicate_missing_scope = IndexedScopeMarks {
+            root: root_entry.clone(),
+            marks: duplicate_missing,
+        };
+        let mut conflicts = Vec::new();
+        for kind in [EntryKind::File, EntryKind::Directory] {
+            let mut marks = IndexedMarks::new(temp.path(), &a, revision).unwrap();
+            marks
+                .append(
+                    &a,
+                    revision,
+                    &[SelectionMark {
+                        path: a.join("conflict"),
+                        object: root_entry.object,
+                        kind,
+                        created: None,
+                    }],
+                )
+                .unwrap();
+            conflicts.push(IndexedScopeMarks {
+                root: root_entry.clone(),
+                marks,
+            });
+        }
         drop(read);
         let api = Api::new(
             index.clone(),
@@ -985,11 +1051,20 @@ mod tests {
         assert_eq!((mixed.marks, mixed.unresolved), (2, 1));
         assert!(!mixed.identities_resolved);
         assert_eq!(mixed.sizes.apparent, Bytes::Partial(0));
-        let missing = summarize(&client, temp.path(), vec![missing_scope], &mut cancel)
-            .await
-            .unwrap();
+        let missing = summarize(
+            &client,
+            temp.path(),
+            vec![missing_scope, duplicate_missing_scope],
+            &mut cancel,
+        )
+        .await
+        .unwrap();
         assert_eq!((missing.marks, missing.unresolved), (1, 1));
         assert_eq!(missing.sizes.apparent, Bytes::Unknown);
+        let conflict = summarize(&client, temp.path(), conflicts, &mut cancel)
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("conflicting identities"));
         // Summary traversal cannot be switched into cleanup inventory on the
         // same server-side session, even for the same cursor.
         let session = client
