@@ -361,7 +361,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         if pause_after_flag {
             flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
         } else {
@@ -579,7 +581,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
         let (fetch_entered, fetch_seen) = std::sync::mpsc::channel();
         let (fetch_release, fetch_released) = tokio::sync::oneshot::channel();
@@ -841,7 +845,9 @@ mod paged_host_races {
             }
         };
         wait(&|state| state.active.is_none() && state.revision == Some(Revision(1)));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         events
             .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
             .unwrap();
@@ -904,7 +910,9 @@ mod paged_host_races {
         assert!(state.active.is_none());
         assert_eq!(state.marks, 0);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         let state = wait(&|state| state.processed_inputs >= 9 && state.marks == 1);
         assert_eq!(state.active.as_ref(), Some(&file));
         events
@@ -978,7 +986,9 @@ mod paged_host_races {
             );
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
         let mut pending = view(newer.clone());
         pending.observed = Some(Revision(2));
@@ -2956,7 +2966,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
         if injection >= 6 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -3020,7 +3032,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| {
             state.marks == 2
                 && state.tracked == 2
@@ -5506,7 +5520,7 @@ mod paged_host_races {
         for event in [
             key(KeyCode::Down, KeyModifiers::NONE),
             key(KeyCode::Enter, KeyModifiers::NONE),
-            key(KeyCode::Tab, KeyModifiers::NONE),
+            key(KeyCode::Char(' '), KeyModifiers::NONE),
         ] {
             let _ = map.event(event, area, 2.0).unwrap();
             assert!(map.active_entry().is_none());
