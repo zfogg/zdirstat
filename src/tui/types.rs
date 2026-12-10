@@ -102,6 +102,7 @@ impl UnresolvedTypeMark {
 #[derive(Default)]
 pub(super) struct TypeRecovery {
     unresolved: HashMap<MarkScope, BTreeSet<TypeKey>>,
+    unresolved_count: usize,
     drafts: HashMap<MarkScope, TypeDraft>,
 }
 
@@ -112,6 +113,13 @@ struct TypeDraft {
 }
 
 impl TypeRecovery {
+    #[cfg(test)]
+    fn insert_unresolved(&mut self, scope: MarkScope, key: TypeKey) {
+        if self.unresolved.entry(scope).or_default().insert(key) {
+            self.unresolved_count += 1;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn insert_unresolved_for_test(
         &mut self,
@@ -125,7 +133,7 @@ impl TypeRecovery {
             browse_path,
             browse_object: None,
         };
-        self.unresolved.entry(scope).or_default().insert(key);
+        self.insert_unresolved(scope, key);
     }
     pub(super) fn unresolved_rows(&self) -> Vec<UnresolvedTypeMark> {
         let mut scopes: Vec<_> = self.unresolved.iter().collect();
@@ -162,6 +170,7 @@ impl TypeRecovery {
         if !keys.remove(&row.key) {
             return false;
         }
+        self.unresolved_count -= 1;
         if keys.is_empty() {
             self.unresolved.remove(row.scope.as_ref());
         }
@@ -185,7 +194,10 @@ impl TypeRecovery {
         } = panel;
         for (scope, keys) in marks {
             if !keys.is_empty() {
-                self.unresolved.entry(scope).or_default().extend(keys);
+                let current = self.unresolved.entry(scope).or_default();
+                let before = current.len();
+                current.extend(keys);
+                self.unresolved_count += current.len() - before;
             }
         }
         self.drafts.insert(
@@ -232,7 +244,7 @@ impl TypeRecovery {
     }
 
     pub(super) fn unresolved_count(&self) -> usize {
-        self.unresolved.values().map(BTreeSet::len).sum()
+        self.unresolved_count
     }
 }
 
@@ -826,10 +838,11 @@ mod unresolved_tests {
         };
         let key = TypeKey::Extension("txt".into());
         let mut recovery = TypeRecovery::default();
-        recovery
-            .unresolved
-            .insert(scope(1), BTreeSet::from([key.clone()]));
-        recovery.unresolved.insert(scope(2), BTreeSet::from([key]));
+        recovery.insert_unresolved(scope(1), key.clone());
+        recovery.insert_unresolved(scope(1), key.clone());
+        assert_eq!(recovery.unresolved_count(), 1);
+        recovery.insert_unresolved(scope(2), key);
+        assert_eq!(recovery.unresolved_count(), 2);
         let rows = recovery.unresolved_rows();
         assert_eq!(rows.len(), 2);
         assert!(recovery.remove_unresolved(&rows[0]));

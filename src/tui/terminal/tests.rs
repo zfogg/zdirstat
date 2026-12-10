@@ -7922,6 +7922,42 @@ mod paged_host_races {
     }
 
     #[test]
+    fn idle_quarantine_redraw_does_not_rebuild_selection() {
+        let snapshot = snapshot(true);
+        let mut map = app(snapshot.clone());
+        let mut workspace = Workspace::default();
+        for id in [EntryId(2), EntryId(3)] {
+            workspace
+                .selection
+                .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, id, vec![]).unwrap());
+        }
+        let first = workspace.selection.filesystem()[0].path().to_path_buf();
+        let second = workspace.selection.filesystem()[1].path().to_path_buf();
+        workspace.quarantined_marks.insert(first.clone());
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        for _ in 0..100 {
+            assert!(!refresh_selection_display(&mut workspace, &mut map));
+        }
+        assert!(!workspace.quarantined_marks.insert(first.clone()));
+        assert!(!workspace.quarantined_marks.remove(&second));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        // The count is unchanged, but a different path lost its proof.
+        workspace.quarantined_marks.remove(&first);
+        workspace.quarantined_marks.insert(second);
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        workspace.quarantined_marks.retain(|_| false);
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+        map.replace_snapshot(Arc::new((*snapshot).clone()));
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        workspace.quarantine_all_marks = true;
+        assert!(refresh_selection_display(&mut workspace, &mut map));
+        assert!(map.flags.is_empty());
+        assert!(!refresh_selection_display(&mut workspace, &mut map));
+    }
+
+    #[test]
     fn unavailable_mark_view_never_removes_a_shifted_row() {
         let snapshot = snapshot(true);
         let mut map = app(snapshot.clone());

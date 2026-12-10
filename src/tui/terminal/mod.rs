@@ -133,8 +133,9 @@ struct Workspace {
     // Only entry identities captured at the displayed watermark can be fed
     // to ordered replay. Other marks stay visible but cannot enter review.
     mark_evidence: HashMap<PathBuf, (Revision, crate::snapshot::Entry)>,
-    quarantined_marks: HashSet<PathBuf>,
+    quarantined_marks: QuarantinedMarks,
     quarantine_all_marks: bool,
+    selection_display_stamp: Option<SelectionDisplayStamp>,
     #[cfg(test)]
     review_attempts: usize,
     #[cfg(test)]
@@ -257,6 +258,71 @@ enum UnresolvedTarget {
     Type(super::types::UnresolvedTypeMark),
 }
 
+// Changes to the quarantined set invalidate the displayed mark summary. The
+// generation avoids walking the snapshot again on every otherwise idle redraw.
+#[derive(Default)]
+struct QuarantinedMarks {
+    paths: HashSet<PathBuf>,
+    generation: u64,
+}
+
+impl std::ops::Deref for QuarantinedMarks {
+    type Target = HashSet<PathBuf>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
+}
+
+impl QuarantinedMarks {
+    fn changed(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    fn insert(&mut self, path: PathBuf) -> bool {
+        let changed = self.paths.insert(path);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    fn remove<Q>(&mut self, path: &Q) -> bool
+    where
+        PathBuf: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
+        let changed = self.paths.remove(path);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PathBuf) -> bool) {
+        let before = self.paths.len();
+        self.paths.retain(keep);
+        if self.paths.len() != before {
+            self.changed();
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.paths.is_empty() {
+            self.paths.clear();
+            self.changed();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionDisplayStamp {
+    quarantine_generation: u64,
+    quarantine_all: bool,
+    type_generation: u64,
+    unresolved_types: usize,
+}
+
 fn unresolved_selection_count<R: FrameSource>(workspace: &Workspace, map: &MapApp<'_, R>) -> usize {
     if workspace.degraded_source.is_some()
         || workspace.gap_barrier.is_some()
@@ -276,6 +342,45 @@ fn unresolved_selection_count<R: FrameSource>(workspace: &Workspace, map: &MapAp
             .count()
             .saturating_add(map.type_recovery.unresolved_count())
     }
+}
+
+fn refresh_selection_display<R: FrameSource>(
+    workspace: &mut Workspace,
+    map: &mut MapApp<'_, R>,
+) -> bool {
+    let stamp = SelectionDisplayStamp {
+        quarantine_generation: workspace.quarantined_marks.generation,
+        quarantine_all: workspace.quarantine_all_marks
+            || workspace.degraded_source.is_some()
+            || workspace.gap_barrier.is_some(),
+        type_generation: workspace.type_marks.generation(),
+        unresolved_types: map.type_recovery.unresolved_count(),
+    };
+    if !workspace.flags_changed
+        && !map.flags_dirty
+        && stamp.quarantine_generation != u64::MAX
+        && workspace.selection_display_stamp == Some(stamp)
+    {
+        return false;
+    }
+    workspace.selection_display_stamp = Some(stamp);
+    let unresolved = unresolved_selection_count(workspace, map);
+    if unresolved > 0 {
+        map.untrusted_selection(
+            &workspace.selection,
+            workspace.type_marks.len(),
+            unresolved,
+            &workspace.quarantined_marks,
+            stamp.quarantine_all,
+        );
+        workspace.summary_job = None;
+    } else if map.remote_tree.is_some() {
+        map.pending_remote_selection(&workspace.selection, workspace.type_marks.len());
+        workspace.summary_job = None;
+    } else {
+        map.sync_selection(&workspace.selection);
+    }
+    true
 }
 
 fn unmark_unresolved<R: FrameSource>(
@@ -5868,34 +5973,8 @@ where
                 {
                     candidates.update_flags(&workspace.selection);
                 }
-                if let Some(map) = &mut app
-                    && (workspace.flags_changed
-                        || map.flags_dirty
-                        || workspace.quarantine_all_marks
-                        || !workspace.quarantined_marks.is_empty()
-                        || map.type_recovery.unresolved_count() > 0)
-                {
-                    let unresolved = unresolved_selection_count(workspace, map);
-                    if unresolved > 0 {
-                        map.untrusted_selection(
-                            &workspace.selection,
-                            workspace.type_marks.len(),
-                            unresolved,
-                            &workspace.quarantined_marks,
-                            workspace.quarantine_all_marks
-                                || workspace.degraded_source.is_some()
-                                || workspace.gap_barrier.is_some(),
-                        );
-                        workspace.summary_job = None;
-                    } else if map.remote_tree.is_some() {
-                        map.pending_remote_selection(
-                            &workspace.selection,
-                            workspace.type_marks.len(),
-                        );
-                        workspace.summary_job = None;
-                    } else {
-                        map.sync_selection(&workspace.selection);
-                    }
+                if let Some(map) = &mut app {
+                    refresh_selection_display(workspace, map);
                 }
                 if let Some(search) = &mut workspace.search
                     && workspace.flags_changed
