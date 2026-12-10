@@ -186,7 +186,10 @@ pub fn encode_png(
     );
     let displayed_total = format!(
         "{metric}{fallback} / {}",
-        crate::display::bytes(root.subtree_bytes.get(layout.metric))
+        crate::util::format::format_byte_measure(
+            root.subtree_bytes.get(layout.metric),
+            crate::util::format::ByteUnits::Iec
+        )
     );
     let coverage = format!("Coverage: {}", root.coverage.as_str());
     let snapshot_time = snapshot.times().format_reference_utc();
@@ -331,7 +334,10 @@ pub fn encode_png(
                 canvas.text(label.left, label.top, scale, label.width(), ink, &name);
             }
         }
-        let bytes = crate::display::bytes(tile.weight);
+        let bytes = crate::util::format::format_byte_measure(
+            tile.weight,
+            crate::util::format::ByteUnits::Iec,
+        );
         if label.height() >= 20 * scale + band_height && text_width(&bytes, scale) <= label.width()
         {
             canvas.text(

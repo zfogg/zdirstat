@@ -84,6 +84,11 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
             ntfs_flag(true),
+            Arg::new("read-only")
+                .long("read-only")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .help("Prevent deletion of files and directories in the interactive view"),
             Arg::new("fps")
                 .long("fps")
                 .value_name("FPS")
@@ -93,9 +98,9 @@ fn command() -> Command {
             Arg::new("refresh-index")
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
-                .requires("tui")
-                .conflicts_with_all(["indexed", "view", "volumes"])
-                .help("Reconcile the index after confirmed cleanup from a local scan"),
+                .requires("indexed")
+                .conflicts_with_all(["view", "volumes"])
+                .help("Force a full refresh before using indexed data"),
             Arg::new("local-file-actions")
                 .long("local-file-actions")
                 .action(ArgAction::SetTrue)
@@ -571,7 +576,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
                 }
             } else if matches.get_flag("volumes") {
                 "volumes"
-            } else if matches.get_flag("indexed") {
+            } else if matches.get_one::<bool>("indexed") == Some(&true) {
                 "indexed"
             } else if interactive {
                 "map"
@@ -621,6 +626,46 @@ fn launch(
     operation.finish(outcome);
     telemetry::shutdown(runtime);
     exit
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    LocalScan,
+    LocalExisting,
+    ServerExisting,
+    LocalRefresh,
+    ServerRefresh,
+    ServerLive,
+}
+
+fn select_scan_mode(
+    explicit: Option<bool>,
+    server: bool,
+    local_database: bool,
+    refresh: bool,
+    probe: impl FnOnce() -> bool,
+) -> Result<ScanMode, &'static str> {
+    if refresh {
+        return match (explicit, server) {
+            (Some(true), true) => Ok(ScanMode::ServerRefresh),
+            (Some(true), false) => Ok(ScanMode::LocalRefresh),
+            _ => Err("--refresh-index requires --indexed=true"),
+        };
+    }
+    match (explicit, server, local_database) {
+        (Some(false), true, _) => Err("--indexed=false conflicts with --server"),
+        (Some(false), false, true) => Ok(ScanMode::LocalRefresh),
+        (Some(false), false, false) => Ok(ScanMode::LocalScan),
+        (Some(true), true, _) => Ok(ScanMode::ServerExisting),
+        (Some(true), false, _) => Ok(ScanMode::LocalExisting),
+        (None, false, true) => Ok(ScanMode::LocalRefresh),
+        (None, true, _) => Ok(ScanMode::ServerLive),
+        (None, false, false) => Ok(if probe() {
+            ScanMode::ServerLive
+        } else {
+            ScanMode::LocalScan
+        }),
+    }
 }
 
 fn dispatch(
@@ -676,6 +721,7 @@ fn dispatch(
         age_source,
         glyphs,
         mouse: !options.get_flag("no-mouse"),
+        read_only: options.get_flag("read-only"),
         ..tui::Options::default()
     };
     let fps = options
@@ -749,7 +795,46 @@ fn dispatch(
         };
         return finish(result, appearance);
     }
-    if options.get_flag("tui") && options.get_flag("indexed") {
+    let explicit_indexed = options.get_one::<bool>("indexed").copied();
+    if explicit_indexed == Some(false)
+        && (options.get_flag("local-file-actions")
+            || options.get_flag("trust-local-cleanup-index")
+            || options.contains_id("trust-local-cleanup-root"))
+    {
+        return finish(
+            Err("indexed-only file and cleanup options require --indexed=true".into()),
+            appearance,
+        );
+    }
+    let explicit_server = options.get_one::<String>("server").is_some()
+        || options.get_one::<String>("endpoint").is_some();
+    let mode = match select_scan_mode(
+        explicit_indexed,
+        explicit_server,
+        options.get_one::<PathBuf>("index-file").is_some(),
+        options.get_flag("refresh-index"),
+        || {
+            if options.get_flag("refresh-index") || root.is_file() {
+                return false;
+            }
+            config_cli::startup(options)
+                .is_ok_and(|config| api_cli::service_is_live(&config, options, root))
+        },
+    ) {
+        Ok(mode) => mode,
+        Err(error) => return finish(Err(error.into()), appearance),
+    };
+    if options.get_flag("tui")
+        && mode == ScanMode::ServerExisting
+        && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
+    {
+        return finish(
+            Err("the disk map requires an interactive terminal".into()),
+            appearance,
+        );
+    }
+    let indexed = mode == ScanMode::ServerLive;
+    if options.get_flag("tui") && indexed {
         let result = (|| {
             let config = config_cli::startup(options)?;
             let client = api_cli::client(&config, options)?;
@@ -802,7 +887,10 @@ fn dispatch(
     } else {
         None
     };
-    let config = if options.get_flag("indexed") {
+    let config = if matches!(
+        mode,
+        ScanMode::ServerLive | ScanMode::ServerExisting | ScanMode::ServerRefresh
+    ) {
         match config_cli::startup(options) {
             Ok(config) => Some(config),
             Err(error) => return finish(Err(error), appearance),
@@ -810,16 +898,31 @@ fn dispatch(
     } else {
         None
     };
-    let snapshot = if options.get_flag("indexed") {
-        api_cli::open(config.as_ref().expect("indexed config"), options, root)
-    } else {
-        local_input::open_with_ntfs(
+    let snapshot = match mode {
+        ScanMode::ServerLive => {
+            api_cli::open(config.as_ref().expect("indexed config"), options, root)
+        }
+        ScanMode::ServerExisting => {
+            api_cli::open_existing(config.as_ref().expect("indexed config"), options, root)
+                .map(|snapshot| (snapshot, None))
+        }
+        ScanMode::LocalExisting => {
+            api_cli::open_local_existing(options, root).map(|snapshot| (snapshot, None))
+        }
+        ScanMode::LocalRefresh => {
+            api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
+        }
+        ScanMode::ServerRefresh => {
+            api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
+                .map(|snapshot| (snapshot, None))
+        }
+        ScanMode::LocalScan => local_input::open_with_ntfs(
             root,
             options
                 .get_one::<String>("scan-method")
                 .is_some_and(|v| v == "mft"),
         )
-        .map(|snapshot| (snapshot, None))
+        .map(|snapshot| (snapshot, None)),
     };
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {
@@ -843,10 +946,24 @@ fn dispatch(
                 render(&snapshot, output, metric, age_source, glyphs, appearance)
             } else {
                 let config = config.map_or_else(|| config_cli::startup(options), Ok)?;
-                let reconcile = options
-                    .get_flag("refresh-index")
-                    .then(|| api_cli::client(&config, options))
-                    .transpose()?;
+                if matches!(
+                    mode,
+                    ScanMode::LocalExisting
+                        | ScanMode::ServerExisting
+                        | ScanMode::LocalRefresh
+                        | ScanMode::ServerRefresh
+                ) {
+                    return tui::run_existing_appearance(
+                        std::slice::from_ref(&snapshot),
+                        map_options,
+                        TerminalMapSource::new(output_palette),
+                        config,
+                        config_cli::scope(options),
+                        output_palette,
+                        fps,
+                        appearance,
+                    );
+                }
                 tui::run_local_appearance(
                     std::slice::from_ref(&snapshot),
                     map_options,
@@ -855,7 +972,7 @@ fn dispatch(
                     config_cli::scope(options),
                     output_palette,
                     fps,
-                    reconcile,
+                    None,
                     appearance,
                 )
             }
@@ -880,5 +997,96 @@ fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
             diagnostic(appearance, StyleRole::Error, &error.to_string());
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod automatic_index_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn explicit_choices_do_not_probe() {
+        let probes = Cell::new(0);
+        for (flag, server, expected) in [
+            (Some(false), false, ScanMode::LocalScan),
+            (Some(true), false, ScanMode::LocalExisting),
+            (Some(true), true, ScanMode::ServerExisting),
+            (None, true, ScanMode::ServerLive),
+        ] {
+            assert_eq!(
+                select_scan_mode(flag, server, false, false, || {
+                    probes.set(probes.get() + 1);
+                    true
+                })
+                .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(probes.get(), 0);
+        assert_eq!(
+            select_scan_mode(None, false, true, false, || panic!(
+                "explicit file must not probe"
+            ))
+            .unwrap(),
+            ScanMode::LocalRefresh
+        );
+        assert_eq!(
+            select_scan_mode(None, false, false, false, || true).unwrap(),
+            ScanMode::ServerLive
+        );
+        assert_eq!(
+            select_scan_mode(None, false, false, false, || false).unwrap(),
+            ScanMode::LocalScan
+        );
+    }
+
+    #[test]
+    fn explicit_refresh_selects_correct_owner_without_probing() {
+        for (server, expected) in [
+            (false, ScanMode::LocalRefresh),
+            (true, ScanMode::ServerRefresh),
+        ] {
+            assert_eq!(
+                select_scan_mode(Some(true), server, false, true, || panic!(
+                    "explicit modes must not probe"
+                ))
+                .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            select_scan_mode(Some(false), false, false, true, || panic!("must not probe")).is_err()
+        );
+        assert!(
+            command()
+                .try_get_matches_from([
+                    "zdirstat",
+                    "--server",
+                    "localhost",
+                    "--index-file",
+                    "data.sqlite"
+                ])
+                .is_err()
+        );
+        assert!(
+            command()
+                .try_get_matches_from(["zdirstat", "--indexed", "--refresh-index"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn indexed_flag_accepts_an_explicit_boolean_or_no_value() {
+        for (arg, expected) in [
+            ("--indexed", true),
+            ("--indexed=true", true),
+            ("--indexed=false", false),
+        ] {
+            let parsed = command().try_get_matches_from(["zdirstat", arg]).unwrap();
+            assert_eq!(parsed.get_one::<bool>("indexed"), Some(&expected));
+        }
+        let parsed = command().try_get_matches_from(["zdirstat"]).unwrap();
+        assert_eq!(parsed.get_one::<bool>("indexed"), None);
     }
 }

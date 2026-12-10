@@ -604,6 +604,8 @@ pub(super) fn review(
             members: Vec::new(),
             coverage: entry.map(|entry| entry.coverage),
             estimate: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+            unselected_links: false,
             blocked: None,
             checked: None,
             docker_evidence: None,
@@ -664,6 +666,14 @@ pub(super) fn review(
                                 record.selected += 1;
                             }
                         }
+                        row.unselected_links = standalone.values().any(|object| {
+                            object.links.is_some_and(|links| links > object.selected)
+                        });
+                        row.allocated = estimate(standalone.values().map(|object| Reclaim {
+                            allocated: object.allocated,
+                            links: Some(object.selected),
+                            selected: object.selected,
+                        }));
                         row.estimate = estimate(standalone.into_values());
                         if checked.members[0].kind == EntryKind::Directory {
                             directories.insert(mark.path.clone(), rows.len());

@@ -710,6 +710,20 @@ impl IndexedCleanupReview {
             }
             return IndexedReviewEvent::Wait;
         }
+        if let Event::Mouse(mouse) = event
+            && self.editor.is_none()
+            && let Some(page) = &self.page
+        {
+            use crossterm::event::MouseEventKind;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.selected = self.selected.saturating_sub(1),
+                MouseEventKind::ScrollDown => {
+                    self.selected = (self.selected + 1).min(page.rows.len().saturating_sub(1))
+                }
+                _ => return IndexedReviewEvent::Wait,
+            }
+            return IndexedReviewEvent::Redraw;
+        }
         if let Some(yes) = &mut self.choice
             && let Event::Key(key) = event
         {
@@ -730,6 +744,27 @@ impl IndexedCleanupReview {
                 Some(Action::ChooseYes) => *yes = true,
                 Some(Action::ChooseNo) => *yes = false,
                 Some(Action::ToggleConfirmation) => *yes = !*yes,
+                Some(Action::Move(Direction::Up)) => {
+                    self.selected = self.selected.saturating_sub(1)
+                }
+                Some(Action::Move(Direction::Down)) => {
+                    if let Some(page) = &self.page {
+                        self.selected = (self.selected + 1).min(page.rows.len().saturating_sub(1));
+                    }
+                }
+                Some(Action::PageUp)
+                    if self.page.as_ref().is_some_and(|page| page.has_previous) =>
+                {
+                    let page = self.page.as_ref().unwrap();
+                    return self.request(page.kind, IndexedPageDirection::Before(page.rows[0].id));
+                }
+                Some(Action::PageDown) if self.page.as_ref().is_some_and(|page| page.has_next) => {
+                    let page = self.page.as_ref().unwrap();
+                    return self.request(
+                        page.kind,
+                        IndexedPageDirection::After(page.rows[page.rows.len() - 1].id),
+                    );
+                }
                 _ => return IndexedReviewEvent::Wait,
             }
             return IndexedReviewEvent::Redraw;
@@ -831,7 +866,7 @@ impl IndexedCleanupReview {
             }
             Some(Action::Move(Direction::Right)) => {
                 if let Some(row) = page.rows.get(self.selected) {
-                    let mut text = escape_label(&row.label, Glyphs::Utf8);
+                    let mut text = row_label(page.kind, row, Glyphs::Utf8);
                     if let Some(detail) = &row.detail {
                         text.push_str("  ");
                         text.push_str(&escape_label(detail.as_ref(), Glyphs::Utf8));
@@ -938,20 +973,23 @@ impl IndexedCleanupReview {
             CleanupMode::Trash => "Trash",
             CleanupMode::Permanent => "Permanent deletion",
         };
-        super::render_title(title, area, buf, style);
-        if area.height == 1 {
+        let accent = super::review_accent(style);
+        let inner = super::review_frame(area, buf, style, accent, title, glyphs);
+        if inner.is_empty() {
             return;
         }
-        let mut lines = vec![Line::raw(format!(
-            "Filesystem estimated reclaim {} B",
-            bytes(self.estimate)
-        ))];
-        lines.push(Line::raw(format!("{} targets", self.target_count)));
-        if self.mode == CleanupMode::Trash && area.height >= 7 {
-            lines.push(Line::raw("Space is freed after Trash is emptied"));
+        let footer_rows = if inner.height >= 4 { 2 } else { 1 };
+        let footer_top = inner.bottom() - footer_rows;
+        let mut summary = vec![format!(
+            "Filesystem estimated reclaim {} B  |  {} targets",
+            bytes(self.estimate),
+            self.target_count
+        )];
+        if self.mode == CleanupMode::Trash && inner.height >= 8 {
+            summary.push("Space is freed after Trash is emptied".into());
         }
         if self.docker_marks > 0 {
-            lines.push(Line::raw(format!(
+            summary.push(format!(
                 "{} Docker marks: {}",
                 self.docker_marks,
                 if self.mixed {
@@ -959,7 +997,7 @@ impl IndexedCleanupReview {
                 } else {
                     "mixed review unavailable"
                 }
-            )));
+            ));
         }
         if self.mixed {
             let source = if matches!(
@@ -970,76 +1008,134 @@ impl IndexedCleanupReview {
             } else {
                 "Filesystem"
             };
-            lines.push(Line::raw(format!("Source: {source}")));
+            summary.push(format!("Source: {source}"));
         }
         if let Some(blocked) = &self.blocked {
-            lines.push(Line::raw(format!(
+            summary.push(format!(
                 "Blocked: {}",
                 escape_label(blocked.as_ref(), glyphs)
-            )));
+            ));
         }
-        for message in &self.result_messages {
-            lines.push(Line::raw(escape_label(message.as_ref(), glyphs)));
-        }
+        summary.extend(
+            self.result_messages
+                .iter()
+                .map(|message| escape_label(message.as_ref(), glyphs)),
+        );
         if let Some(message) = &self.message {
-            lines.push(Line::raw(escape_label(message.as_ref(), glyphs)));
+            summary.push(escape_label(message.as_ref(), glyphs));
         }
-        if let Some(yes) = self.choice {
-            lines.push(Line::raw(if yes {
-                "[Yes]   No   Tab / y / n, Enter"
-            } else {
-                " Yes   [No]   Tab / y / n, Enter"
-            }));
-        } else if let Some(editor) = &self.editor {
-            lines.push(Line::raw(format!(
+        let mut y = inner.y;
+        for line in &summary {
+            if y >= footer_top.saturating_sub(1) {
+                break;
+            }
+            Line::raw(line.as_str())
+                .style(accent)
+                .render(Rect::new(inner.x, y, inner.width, 1), buf);
+            y += 1;
+        }
+        if y.saturating_add(1) < footer_top && !summary.is_empty() {
+            y += 1;
+        }
+        let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
+        if let Some(editor) = &self.editor {
+            let prompt = format!(
                 "Type {}: {}",
                 self.mode.confirmation(),
                 escape_label(editor.text().as_ref(), glyphs)
-            )));
+            );
+            Line::raw(prompt).style(style).render(body, buf);
         } else if self.busy {
-            lines.push(Line::raw("Loading reviewed evidence…"));
+            Line::raw("Loading reviewed evidence…")
+                .style(accent)
+                .render(body, buf);
         } else if let Some(page) = &self.page {
-            if area.height >= 6 {
-                let end = page.offset.saturating_add(page.rows.len() as u64);
-                lines.push(Line::raw(format!(
-                    "Showing {}–{} of {}",
-                    if end == 0 { 0 } else { page.offset + 1 },
-                    end,
-                    page.total
-                )));
-            }
-            if area.height >= 5 {
-                lines.push(Line::raw(
-                    "↑/↓ Select  ←/→ Scroll  i Inspect  PgUp/PgDn Pages  Enter Confirm  Esc Close",
-                ));
-            }
-            let space = usize::from(area.height.saturating_sub(lines.len() as u16 + 1));
+            let space = usize::from(body.height);
             let start = self.selected.saturating_sub(space.saturating_sub(1));
-            for (offset, row) in page.rows.iter().enumerate().skip(start).take(space) {
-                let marker = if offset == self.selected { "> " } else { "  " };
-                let mut text = escape_label(&row.label, glyphs);
-                if let Some(detail) = &row.detail {
-                    text.push_str(&format!("  {}", escape_label(detail.as_ref(), glyphs)));
-                }
-                let offset = if offset == self.selected {
-                    self.horizontal
-                } else {
-                    0
-                };
-                let line = format!(
-                    "{marker}{}",
-                    text.graphemes(true).skip(offset).collect::<String>()
-                );
-                lines.push(Line::raw(line));
-            }
+            let lines = page
+                .rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(space)
+                .map(|(offset, row)| {
+                    let marker = if offset == self.selected { "> " } else { "  " };
+                    let mut text = row_label(page.kind, row, glyphs);
+                    if let Some(detail) = &row.detail {
+                        text.push_str(&format!("  {}", escape_label(detail.as_ref(), glyphs)));
+                    }
+                    let horizontal = if offset == self.selected {
+                        self.horizontal
+                    } else {
+                        0
+                    };
+                    Line::raw(format!(
+                        "{marker}{}",
+                        text.graphemes(true).skip(horizontal).collect::<String>()
+                    ))
+                })
+                .collect::<Vec<_>>();
+            super::render_rows(lines, body, buf, style);
         }
-        let body = Rect::new(
-            area.x,
-            area.y + 1,
-            area.width,
-            area.height.saturating_sub(1),
-        );
-        super::render_rows(lines, body, buf, style);
+        let controls = if self.busy {
+            "Esc  Cancel"
+        } else if inner.width < 55 {
+            if let Some(yes) = self.choice {
+                if yes {
+                    "[Yes] No  Tab  Enter  Esc"
+                } else {
+                    "Yes [No]  Tab  Enter  Esc"
+                }
+            } else if self.editor.is_some() {
+                "Enter Confirm   Esc Back"
+            } else {
+                "Enter Confirm  i Inspect  Esc"
+            }
+        } else if let Some(yes) = self.choice {
+            if yes {
+                "[Yes]    No     Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+            } else {
+                " Yes    [No]    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+            }
+        } else if self.editor.is_some() {
+            "Enter  Confirm    Esc  Back"
+        } else {
+            "Enter  Confirm    i  Inspect    Esc  Close"
+        };
+        let control_line = if let Some(yes) = self.choice {
+            super::choice_line(yes, inner.width, accent)
+        } else {
+            Line::raw(controls).style(accent)
+        };
+        control_line.render(Rect::new(inner.x, footer_top, inner.width, 1), buf);
+        if footer_rows > 1 {
+            let text = if let Some(page) = &self.page {
+                let end = page.offset.saturating_add(page.rows.len() as u64);
+                let start = if end == 0 { 0 } else { page.offset + 1 };
+                if inner.width >= 55 {
+                    format!(
+                        "Up/Down Scroll   PgUp/PgDn Page   {start}–{end} of {}",
+                        page.total
+                    )
+                } else {
+                    format!("Up/Down  {start}–{end} of {}", page.total)
+                }
+            } else {
+                "Review the selected paths before confirming".into()
+            };
+            Line::raw(text)
+                .style(accent)
+                .render(Rect::new(inner.x, footer_top + 1, inner.width, 1), buf);
+        }
+    }
+}
+
+fn row_label(kind: IndexedPageKind, row: &IndexedReviewRow, glyphs: Glyphs) -> String {
+    match kind {
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults => {
+            escape_label(&row.label, glyphs)
+        }
+        _ => crate::util::format::display_path(std::path::Path::new(&row.label), glyphs),
     }
 }
 
@@ -1085,6 +1181,72 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn confirmation_keeps_indexed_list_scrollable_and_controls_pinned() {
+        let mut review = IndexedCleanupReview::new(
+            Revision(7),
+            CleanupMode::Permanent,
+            Bytes::Known(100),
+            None,
+            0,
+            20,
+        )
+        .unwrap();
+        let ids: Vec<u64> = (1..=20).collect();
+        review
+            .set_page(page(
+                review.review_id(),
+                0,
+                7,
+                IndexedPageKind::Targets,
+                &ids,
+                false,
+                false,
+            ))
+            .unwrap();
+        review.choice = Some(false);
+        let area = Rect::new(0, 0, 80, 12);
+        let style = Style::default()
+            .fg(ratatui::style::Color::White)
+            .bg(ratatui::style::Color::Black);
+        let mut first = Buffer::empty(area);
+        review.draw(area, &mut first, style, Glyphs::Utf8);
+        let row = |buffer: &Buffer, y| {
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let footer = row(&first, area.height - 3);
+        assert!(
+            footer.contains("[No]") && footer.contains("Enter") && footer.contains("Esc"),
+            "{footer}"
+        );
+        let mut input = Input::new(false);
+        let wheel = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 5,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(
+            review.event(&mut input, &wheel),
+            IndexedReviewEvent::Redraw
+        ));
+        for _ in 0..14 {
+            assert!(matches!(
+                review.event(&mut input, &key(KeyCode::Down)),
+                IndexedReviewEvent::Redraw
+            ));
+        }
+        let mut last = Buffer::empty(area);
+        review.draw(area, &mut last, style, Glyphs::Utf8);
+        assert_eq!(row(&last, area.height - 3), footer);
+        let selected_path =
+            crate::util::format::display_path(std::path::Path::new("/disposable/16"), Glyphs::Utf8);
+        assert!((0..area.height).any(|y| row(&last, y).contains(&selected_path)));
+        assert!(review.choice == Some(false));
     }
 
     #[test]
@@ -1712,4 +1874,18 @@ mod tests {
             }
         );
     }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn indexed_filesystem_paths_use_native_display_format() {
+    let row = IndexedReviewRow {
+        id: crate::snapshot::EntryId(1),
+        label: r"\\?\UNC\server\share\folder\file.txt".into(),
+        detail: None,
+        member_count: None,
+    };
+    assert_eq!(
+        row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8),
+        r"\\server\share\folder\file.txt"
+    );
 }

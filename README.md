@@ -45,6 +45,8 @@ Run `zdirstat cleanup --candidates PATH` for a read-only filesystem report. Use 
 
 Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
 
+Use `zdirstat --tui --read-only PATH` to prevent cleanup deletions in the interactive session. The TUI warns before reviewing paths that overlap operating system or package-managed directories, including Homebrew locations.
+
 Use `zdirstat cleanup --root PATH --path ENTRY` to preview a flagged filesystem path or repeat `--path` for a selection. Add `--execute` to review and confirm the same plan. The default sends eligible paths to OS Trash or the Windows Recycle Bin. `--permanent` requires a separate confirmation phrase. Use `zdirstat cleanup --docker-list` for exact Docker selectors and pass `--docker-object KIND:ID` to review one. [Cleanup review and execution](docs/cleanup.md)
 
 ## Open it while the disk is busy
@@ -54,7 +56,7 @@ for whole names or paths, or `--view list` for a filtered report. Add `--tui` to
 hit in the map, or use `--results json` or `--results paths0` for scripts. For a local
 database, pass `--index-file DB`. [Indexed search and filters](docs/indexed-search.md)
 
-Install the managed service or run `zdirstat server --root ~/src` in a terminal. Use `zdirstat --indexed PATH` or `zdirstat --tui --indexed PATH` to open the committed map and request a catch-up refresh. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
+Install the managed service or run `zdirstat server --root ~/src` in a terminal. A normal scan quickly checks the configured API and uses its index when the service is live; otherwise it scans in process. Use `--indexed` to read an existing local index without scanning or contacting a server, or `--indexed=false` to force an in-process scan. `--index-file PATH` selects the local database and scans it; combine it with `--indexed` to read existing data without a refresh. Use `--server HOST` to request a server scan, and `--server HOST --indexed` to use its existing index without refreshing. The first open waits for an initial scan. [Managed service setup](docs/service.md) · [Foreground server and API](docs/api.md)
 
 The daemon processes watcher changes in batches. The API streams committed revisions over WebSocket and supports replay after reconnect. Database writes and stream publication each have a ceiling of 60 batches per second. Live application of incoming revisions to the open TUI is tracked in [#14](https://github.com/zfogg/zdirstat/issues/14).
 

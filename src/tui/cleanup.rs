@@ -1067,9 +1067,20 @@ impl Review {
             return;
         }
         let area = if self.keyboard() && area.width > 42 && area.height > 12 {
-            let width = area.width.saturating_sub(8).min(88);
-            let height = area.height.saturating_sub(8);
-            Rect::new(area.x + (area.width - width) / 2, area.y + 4, width, height)
+            let horizontal_margin = if area.width >= 60 { 8 } else { 2 };
+            let vertical_margin = if area.height >= 20 { 8 } else { 2 };
+            let width = area.width.saturating_sub(horizontal_margin).min(88);
+            let maximum = area.height.saturating_sub(vertical_margin);
+            let height = self
+                .view
+                .as_ref()
+                .map_or(maximum, |view| view.preferred_height(maximum));
+            Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height - height) / 2,
+                width,
+                height,
+            )
         } else {
             area
         };

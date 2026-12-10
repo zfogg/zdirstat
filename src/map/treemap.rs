@@ -447,16 +447,24 @@ impl Siblings<'_> {
             .sum();
         if area_weight > 0 {
             parts.push(Part {
-                id: Some(TileId::Group(GroupId {
-                    parent: self.parent,
-                    anchor: rest[0].id,
-                })),
+                id: Some(if rest.len() == 1 {
+                    TileId::Entry(rest[0].id)
+                } else {
+                    TileId::Group(GroupId {
+                        parent: self.parent,
+                        anchor: rest[0].id,
+                    })
+                }),
                 weight: sum_bytes(
                     rest.iter()
                         .map(|entry| entry.subtree_bytes.get(self.metric)),
                 ),
                 area_weight,
-                members: rest.iter().map(|entry| entry.id).collect(),
+                members: if rest.len() == 1 {
+                    Vec::new()
+                } else {
+                    rest.iter().map(|entry| entry.id).collect()
+                },
             });
         }
         if self.overhead > 0 {
@@ -624,7 +632,11 @@ impl Treemap {
                     amount(tile.weight),
                 );
                 // An unbranched nested directory remains a single tile at this scale.
-                if id == root.id || parts.len() > 1 {
+                let remainder_dominates = parts.iter().any(|(part, _)| {
+                    matches!(part.id, Some(TileId::Group(_)))
+                        && part.area_weight * 2 > u128::from(amount(tile.weight))
+                });
+                if id == root.id || (parts.len() > 1 && !remainder_dominates) {
                     pending.extend(parts.into_iter().rev().filter_map(|(part, rect)| {
                         let part_id = part.id?;
                         let (age_id, style_id) = match part_id {

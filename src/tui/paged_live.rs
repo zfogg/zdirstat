@@ -286,8 +286,12 @@ pub(super) struct GlobalPagedSearchBackend {
 }
 
 impl GlobalPagedSearchBackend {
-    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
-        let managed = crate::query::Managed::new(client.clone())?;
+    pub fn new(client: Client, existing: bool) -> Result<Self, crate::query::Error> {
+        let managed = if existing {
+            crate::query::Managed::existing(client.clone())?
+        } else {
+            crate::query::Managed::new(client.clone())?
+        };
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1594,6 +1598,7 @@ pub(super) async fn follow(
             request.root = resolved.clone();
         }
         request.watermark = None;
+        let admission_root = canonical.as_ref().unwrap_or(&request.root).clone();
         view.refreshing = true;
         proof_gate.publish(&updates, view.clone());
         let saved = retained.take();
@@ -1633,6 +1638,19 @@ pub(super) async fn follow(
                 Some(Arc::new(frame))
             }
             Some(Err(error)) => {
+                // A configured root with no committed first page needs an
+                // initial scan before the normal follow loop can subscribe.
+                let first_scan = error.downcast_ref::<crate::api::Error>().is_some_and(|error| {
+                    matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
+                });
+                if first_scan
+                    && admitted_root.as_ref() != Some(&admission_root)
+                    && let Ok(
+                        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,
+                    ) = client.refresh(&admission_root).await
+                {
+                    admitted_root = Some(admission_root.clone());
+                }
                 mark_disconnected(&mut view);
                 view.problem = Some(error.to_string());
                 proof_gate.publish(&updates, view.clone());

@@ -23,6 +23,61 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[tokio::test]
+async fn paged_feed_requests_first_scan_when_no_index_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("first"), b"content").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let (refresh, worker) = crate::api::Foreground::new([root.clone()]);
+    let api = Api::new(index.clone(), refresh.clone()).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}", bound.addresses()[0]);
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let scan = std::thread::spawn(move || worker.run(index, api));
+    let client = crate::api::Client::new(&endpoint, None, None).unwrap();
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let mut feed =
+        crate::tui::paged_live::PagedFeed::start(client, request, Duration::from_millis(16))
+            .unwrap();
+    let page = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("first scan should produce a page");
+    assert!(
+        page.snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("first"))
+    );
+    drop(feed);
+    refresh.stop();
+    tokio::task::spawn_blocking(move || scan.join().unwrap())
+        .await
+        .unwrap();
+    server.abort();
+}
+
 #[test]
 fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     let root = PathBuf::from("root");

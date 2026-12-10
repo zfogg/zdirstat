@@ -4,6 +4,10 @@ mod disposable_tree;
 #[allow(dead_code)]
 #[path = "support/snapshot.rs"]
 mod snapshot;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
 
 use std::{
     fs,
@@ -58,14 +62,23 @@ fn check_text(
     from: SystemTime,
     glyphs: zdirstat::map::Glyphs,
 ) {
-    use zdirstat::map::{Glyphs, escape_label};
+    use zdirstat::map::Glyphs;
     assert_plain(text, glyphs == Glyphs::Ascii);
     assert_eq!(
         text.lines().next().unwrap(),
-        escape_label(root.as_os_str(), glyphs)
+        format!(
+            "Root: {}",
+            zdirstat::util::format::display_path(root, glyphs)
+        )
     );
     for expected in [
-        format!("Apparent: {total} B"),
+        format!(
+            "Apparent: {}",
+            zdirstat::util::format::format_pretty_bytes(
+                total.into(),
+                zdirstat::util::format::ByteUnits::Iec
+            )
+        ),
         "Area: apparent bytes".into(),
         "Coverage: complete".into(),
         match glyphs {
@@ -171,7 +184,7 @@ fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
 
 #[test]
 fn resolves_working_directory_home_and_native_positional_paths() {
-    use zdirstat::map::{Glyphs, escape_label};
+    use zdirstat::{map::Glyphs, util::format::display_path};
 
     let temp = tempfile::tempdir().unwrap();
     let child = temp.path().join("path with spaces");
@@ -207,7 +220,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let expected = fs::canonicalize(expected).unwrap();
         assert_eq!(
             output.lines().next(),
-            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str()),
+            Some(format!("Root: {}", display_path(&expected, Glyphs::Utf8)).as_str()),
             "{args:?}"
         );
     }
@@ -224,7 +237,7 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             stdout.lines().next(),
-            Some(escape_label(expected.as_os_str(), Glyphs::Utf8).as_str())
+            Some(format!("Root: {}", display_path(&expected, Glyphs::Utf8)).as_str())
         );
     }
 }
@@ -241,14 +254,6 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
-        &[
-            "--tui",
-            "--indexed",
-            "--trust-local-cleanup-root",
-            ".",
-            "--trust-local-cleanup-root",
-            "other",
-        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
@@ -272,7 +277,8 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     for args in [
         &["--tui", "--fps", "0"][..],
         &["--fps", "24"],
-        &["--indexed", "--tui", "--refresh-index"],
+        &["--tui", "--refresh-index"],
+        &["--server", "localhost", "--index-file", "other"],
         &["--trust-local-cleanup-index"],
         &["--tui", "--trust-local-cleanup-index"],
         &["--indexed", "--trust-local-cleanup-index"],
@@ -426,7 +432,7 @@ fn birth_age_renders_through_stdout_plain_text_and_png() {
     let birth = output("birth");
     for text in [&modification, &birth] {
         assert_plain(text, true);
-        assert!(text.contains("Apparent: 4096 B"));
+        assert!(text.contains("Apparent: 4.0 KiB"));
     }
     assert!(modification.contains("Newest indexed file modification"));
     assert!(birth.contains("Earliest known descendant creation"));
@@ -872,9 +878,7 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
 
     // An elevated administrator normally has this privilege disabled in the
     // process token; the scanner enables it only on a temporary thread token.
-    let privileges = Command::new("whoami").arg("/priv").output().unwrap();
-    let backup_available = privileges.status.success()
-        && String::from_utf8_lossy(&privileges.stdout).contains("SeBackupPrivilege");
+    let backup_available = windows_security::process_has_backup_privilege().unwrap();
 
     let temp = tempfile::tempdir().unwrap();
     let blocked = temp.path().join("blocked directory");
@@ -933,38 +937,110 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
 fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::UnwindSafe) {
     use std::io::Write;
 
-    let identity = Command::new("whoami")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .unwrap();
-    assert_success(&identity);
-    let identity = String::from_utf8_lossy(&identity.stdout);
-    let sid = identity
-        .split('"')
-        .find(|field| field.starts_with("S-1-"))
-        .unwrap();
-    let sid = format!("*{sid}");
-    let output = Command::new("icacls")
-        .arg(path)
-        .args(["/deny", &format!("{sid}:({right})")])
-        .output()
-        .unwrap();
-    if !output.status.success() {
-        writeln!(
-            std::io::stderr(),
-            "ACL capability: fixture could not set the {right} deny ACL: {output:?}"
-        )
-        .unwrap();
-        return;
-    }
+    use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+    let access = match right {
+        "RD" => FILE_LIST_DIRECTORY,
+        "RA" => FILE_READ_ATTRIBUTES,
+        _ => panic!("unsupported fixture right: {right}"),
+    };
+    let mut acl = match windows_security::DenyAcl::apply(path, access) {
+        Ok(acl) => acl,
+        Err(error) => {
+            writeln!(
+                std::io::stderr(),
+                "ACL capability: fixture could not set the {right} deny ACL: {error}"
+            )
+            .unwrap();
+            return;
+        }
+    };
     let result = std::panic::catch_unwind(check);
-    let output = Command::new("icacls")
-        .arg(path)
-        .args(["/remove:d", &sid])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    acl.restore().unwrap();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = temp.path().join("selected.sqlite3");
+    let index = Index::open(&db).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit(&[update]).unwrap();
+    fs::write(root.join("file"), b"new content").unwrap();
+    let run = |refresh| {
+        let mut command = zdirstat();
+        command
+            .args(["--indexed", "--index-file"])
+            .arg(&db)
+            .arg("--metric")
+            .arg("apparent")
+            .arg(&root);
+        if refresh {
+            command.arg("--refresh-index");
+        }
+        command.output().unwrap()
+    };
+    let old = run(false);
+    assert_success(&old);
+    assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let refreshed = run(true);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));
+}
+
+#[test]
+fn read_only_requires_interactive_mode() {
+    let output = zdirstat().arg("--read-only").output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--tui"), "{error}");
+}
+
+#[test]
+fn selected_index_file_without_indexed_creates_and_scans_locally() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"contents").unwrap();
+    let database = temp.path().join("chosen.sqlite3");
+    let output = zdirstat()
+        .args(["--index-file"])
+        .arg(&database)
+        .args(["--metric", "apparent"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(database.is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 8 B"));
+}
+
+#[test]
+fn relative_index_file_is_created_in_the_launch_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let output = zdirstat()
+        .current_dir(temp.path())
+        .args([
+            "--index-file",
+            "relative.sqlite3",
+            "--metric",
+            "apparent",
+            "root",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(temp.path().join("relative.sqlite3").is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 4 B"));
 }

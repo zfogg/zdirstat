@@ -2,15 +2,16 @@
 
 ```sh
 zdirstat server --root /path/to/tree --data-dir /path/to/state
-zdirstat --indexed /path/to/tree --metric apparent
-zdirstat --indexed --tui /path/to/tree
+zdirstat --server 127.0.0.1 /path/to/tree --metric apparent
+zdirstat --server 127.0.0.1 --tui /path/to/tree
+zdirstat --server 127.0.0.1 --indexed /path/to/tree
 ```
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
 and asks the server to catch up. An open without a cached snapshot waits for the first committed scan.
 The indexed TUI opens the same committed map. Live redraw is covered by [#14](https://github.com/zfogg/zdirstat/issues/14).
-Ordinary positional opens use the local scanner. Ctrl+C stops the foreground listener.
+Ordinary opens first check the configured service for the requested root and fall back to an in-process scan if it is unavailable. `--indexed` without `--server` reads an existing local database without refreshing; add `--index-file PATH` to choose that database. Without `--indexed`, `--index-file PATH` scans and updates the selected local database. With `--server`, `--indexed` reads the server's existing snapshot without refreshing. `--indexed --refresh-index` forces a full refresh before using the new committed data. Ctrl+C stops the foreground listener.
 
 The foreground state directory defaults to `$XDG_STATE_HOME/zdirstat/foreground` (or
 `~/.local/state/zdirstat/foreground`) on Linux, `~/Library/Application Support/zdirstat/foreground`

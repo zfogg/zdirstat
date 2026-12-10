@@ -19,6 +19,9 @@ pub mod paged_projection;
 mod paged_proof;
 pub mod paged_refresh;
 pub mod panels;
+#[path = "../tui-widgets/popup_box.rs"]
+mod popup_box;
+mod protected_paths;
 mod renderer;
 mod search;
 mod selection;
@@ -39,7 +42,18 @@ mod widgets;
 pub fn managed_paged_search(
     client: crate::api::Client,
 ) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
-    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(client)?))
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, false,
+    )?))
+}
+
+/// Search a managed index without requesting a refresh.
+pub fn managed_existing_paged_search(
+    client: crate::api::Client,
+) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, true,
+    )?))
 }
 
 pub use renderer::TerminalMapSource;
@@ -49,10 +63,10 @@ pub use state::{
     PagedHistory, Viewport, VisibleTiles,
 };
 pub use terminal::{
-    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at, run_indexed,
-    run_indexed_appearance, run_indexed_appearance_with_cleanup_roots,
-    run_indexed_appearance_with_local_cleanup, run_indexed_directory,
-    run_indexed_directory_appearance, run_indexed_with_local_files,
+    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at,
+    run_existing_appearance, run_indexed, run_indexed_appearance,
+    run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
+    run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
     run_local_configured_at, run_local_roots_configured, run_map_configured, run_map_configured_at,
     run_roots_configured, run_roots_configured_at, run_with_vim,
@@ -77,6 +91,7 @@ pub enum Outcome {
     Redraw,
     Quit,
     Config,
+    ConfigDeleteFile,
     Search,
     Candidates,
     Flag,
@@ -112,6 +127,8 @@ pub struct Options {
     /// Theme for frame sources that do not provide semantic styles.
     pub theme: Theme,
     pub mouse: bool,
+    /// Prevent filesystem cleanup from this interactive session.
+    pub read_only: bool,
 }
 
 impl Default for Options {
@@ -122,6 +139,7 @@ impl Default for Options {
             glyphs: Glyphs::Utf8,
             theme: Theme::default(),
             mouse: true,
+            read_only: false,
         }
     }
 }

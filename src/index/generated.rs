@@ -24,8 +24,17 @@ pub struct MigrationEntries {
 }
 impl TypedQuery for MigrationEntries {
     const NAME: &'static str = "MigrationEntries";
-    const SQL: &'static str =
-        r#"SELECT id,path,parent,data FROM entries WHERE id>:after ORDER BY id LIMIT 1024"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  id > :after
+ORDER BY
+  id
+LIMIT 1024"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":after", &self.after)];
@@ -72,7 +81,11 @@ pub struct SetEntryExtension<'a> {
 }
 impl TypedQuery for SetEntryExtension<'_> {
     const NAME: &'static str = "SetEntryExtension";
-    const SQL: &'static str = r#"UPDATE entries SET extension=:extension WHERE id=:id"#;
+    const SQL: &'static str = r#"UPDATE entries
+SET
+  extension = :extension
+WHERE
+  id = :id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -135,7 +148,10 @@ impl ReadWatermarkRow {
 pub struct ReadWatermark;
 impl TypedQuery for ReadWatermark {
     const NAME: &'static str = "ReadWatermark";
-    const SQL: &'static str = r#"SELECT revision FROM state LIMIT 2"#;
+    const SQL: &'static str = r#"SELECT
+  revision
+FROM state
+LIMIT 2"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
@@ -170,8 +186,15 @@ pub struct FindEntryByPath<'a> {
 }
 impl TypedQuery for FindEntryByPath<'_> {
     const NAME: &'static str = "FindEntryByPath";
-    const SQL: &'static str =
-        r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -245,8 +268,15 @@ pub struct FindEntryById<'a> {
 }
 impl TypedQuery for FindEntryById<'_> {
     const NAME: &'static str = "FindEntryById";
-    const SQL: &'static str =
-        r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND id=:id"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND id = :id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] = [(":root", &self.root), (":id", &self.id)];
@@ -320,7 +350,18 @@ pub struct ListChildren<'a> {
 }
 impl TypedQuery for ListChildren<'_> {
     const NAME: &'static str = "ListChildren";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND parent=:parent ORDER BY id LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :parent
+ORDER BY
+  id
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -405,8 +446,14 @@ pub struct VisitChildRollups<'a> {
 }
 impl TypedQuery for VisitChildRollups<'_> {
     const NAME: &'static str = "VisitChildRollups";
-    const SQL: &'static str =
-        r#"SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id"#;
+    const SQL: &'static str = r#"SELECT
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+ORDER BY
+  id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -485,8 +532,19 @@ pub struct PageChildren<'a> {
 }
 impl TypedQuery for PageChildren<'_> {
     const NAME: &'static str = "PageChildren";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
-WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -596,8 +654,19 @@ pub struct PagePreviousChildren<'a> {
 }
 impl TypedQuery for PagePreviousChildren<'_> {
     const NAME: &'static str = "PagePreviousChildren";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
-WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+  AND id < :before
+ORDER BY
+  id DESC
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -713,7 +782,16 @@ pub struct ListAliases<'a> {
 }
 impl TypedQuery for ListAliases<'_> {
     const NAME: &'static str = "ListAliases";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND object=:object LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND object = :object
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -808,13 +886,36 @@ pub struct ListSubtree<'a> {
 impl TypedQuery for ListSubtree<'_> {
     const NAME: &'static str = "ListSubtree";
     const SQL: &'static str = r#"WITH RECURSIVE tree(id) AS (
-SELECT entries.id FROM entries WHERE entries.root=:root AND entries.id=:id
-UNION
-SELECT e.id FROM tree t CROSS JOIN entries e WHERE e.root=:root AND e.parent=t.id
-LIMIT :limit
+  SELECT
+    entries.id
+  FROM entries
+  WHERE
+    entries.root = :root
+    AND entries.id = :id
+  UNION
+  SELECT
+    e.id
+  FROM tree t CROSS
+  JOIN entries e
+  WHERE
+    e.root = :root
+    AND e.parent = t.id
+  LIMIT :limit
 )
-SELECT id,path,parent,data FROM entries
-WHERE entries.id IN (SELECT tree.id FROM tree) ORDER BY id"#;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  entries.id IN (
+  SELECT
+    tree.id
+  FROM tree
+)
+ORDER BY
+  id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -900,8 +1001,17 @@ pub struct ListRootEntries<'a> {
 }
 impl TypedQuery for ListRootEntries<'_> {
     const NAME: &'static str = "ListRootEntries";
-    const SQL: &'static str =
-        r#"SELECT id,path,parent,data FROM entries WHERE root=:root ORDER BY id LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+ORDER BY
+  id
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -968,7 +1078,11 @@ pub struct ReadRootRevision<'a> {
 }
 impl TypedQuery for ReadRootRevision<'_> {
     const NAME: &'static str = "ReadRootRevision";
-    const SQL: &'static str = r#"SELECT revision FROM roots WHERE path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  revision
+FROM roots
+WHERE
+  path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
@@ -1022,8 +1136,14 @@ pub struct ListRoots {
 }
 impl TypedQuery for ListRoots {
     const NAME: &'static str = "ListRoots";
-    const SQL: &'static str =
-        r#"SELECT path FROM roots WHERE revision > 0 ORDER BY path LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  path
+FROM roots
+WHERE
+  revision > 0
+ORDER BY
+  path
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":limit", &self.limit)];
@@ -1078,7 +1198,11 @@ pub struct ReadRootReference<'a> {
 }
 impl TypedQuery for ReadRootReference<'_> {
     const NAME: &'static str = "ReadRootReference";
-    const SQL: &'static str = r#"SELECT reference FROM roots WHERE path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  reference
+FROM roots
+WHERE
+  path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
@@ -1142,7 +1266,18 @@ pub struct PageEntries<'a> {
 }
 impl TypedQuery for PageEntries<'_> {
     const NAME: &'static str = "PageEntries";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND id>:after ORDER BY id LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -1229,7 +1364,18 @@ pub struct VisitScopedEntries<'a> {
 }
 impl TypedQuery for VisitScopedEntries<'_> {
     const NAME: &'static str = "VisitScopedEntries";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND path>=:lower AND path<:upper ORDER BY path"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path >= :lower
+  AND path < :upper
+ORDER BY
+  path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -1316,7 +1462,17 @@ pub struct VisitRootEntries<'a> {
 }
 impl TypedQuery for VisitRootEntries<'_> {
     const NAME: &'static str = "VisitRootEntries";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries WHERE root=:root AND path>=:lower ORDER BY path"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path >= :lower
+ORDER BY
+  path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -1392,8 +1548,19 @@ pub struct PageExtensionEntries<'a> {
 }
 impl TypedQuery for PageExtensionEntries<'_> {
     const NAME: &'static str = "PageExtensionEntries";
-    const SQL: &'static str = r#"SELECT id,path,parent,data FROM entries
-WHERE root=:root AND extension=:extension AND id>:after ORDER BY id LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND extension = :extension
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -1686,9 +1853,18 @@ pub struct ReadRootScan<'a> {
 }
 impl TypedQuery for ReadRootScan<'_> {
     const NAME: &'static str = "ReadRootScan";
-    const SQL: &'static str = r#"SELECT CAST(coalesce(CASE WHEN length(scan) <= CAST(:max_bytes AS INTEGER) THEN scan END, x'') AS BLOB) AS scan,
-       CAST(coalesce(length(scan), -1) AS INTEGER) AS size
-FROM roots WHERE path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN scan
+      END, x'') AS BLOB) AS scan,
+  CAST (coalesce(length(scan), -1) AS INTEGER) AS size
+FROM roots
+WHERE
+  path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -1760,10 +1936,23 @@ pub struct ReadSubtreeScan<'a> {
 }
 impl TypedQuery for ReadSubtreeScan<'_> {
     const NAME: &'static str = "ReadSubtreeScan";
-    const SQL: &'static str = r#"SELECT s.path, CAST(coalesce(CASE WHEN length(s.scan) <= CAST(:max_bytes AS INTEGER) THEN s.scan END, x'') AS BLOB) AS scan,
-       CAST(length(s.scan) AS INTEGER) AS size
-FROM subtree_scans s JOIN entries e ON e.id=s.entry
-WHERE s.root=:root AND s.entry=:entry AND s.path=e.path"#;
+    const SQL: &'static str = r#"SELECT
+  s.path,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(s.scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN s.scan
+      END, x'') AS BLOB) AS scan,
+  CAST (length(s.scan) AS INTEGER) AS size
+FROM subtree_scans s
+JOIN entries e
+  ON e.id = s.entry
+WHERE
+  s.root = :root
+  AND s.entry = :entry
+  AND s.path = e.path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -1855,11 +2044,26 @@ pub struct ListSubtreeScans<'a> {
 }
 impl TypedQuery for ListSubtreeScans<'_> {
     const NAME: &'static str = "ListSubtreeScans";
-    const SQL: &'static str = r#"SELECT s.entry, s.path,
-       CAST(coalesce(CASE WHEN length(s.scan) <= CAST(:max_bytes AS INTEGER) THEN s.scan END, x'') AS BLOB) AS scan,
-       CAST(length(s.scan) AS INTEGER) AS size
-FROM subtree_scans s JOIN entries e ON e.id=s.entry
-WHERE s.root=:root AND s.path=e.path ORDER BY s.entry LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  s.entry,
+  s.path,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(s.scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN s.scan
+      END, x'') AS BLOB) AS scan,
+  CAST (length(s.scan) AS INTEGER) AS size
+FROM subtree_scans s
+JOIN entries e
+  ON e.id = s.entry
+WHERE
+  s.root = :root
+  AND s.path = e.path
+ORDER BY
+  s.entry
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -1952,9 +2156,24 @@ pub struct PageCommits {
 }
 impl TypedQuery for PageCommits {
     const NAME: &'static str = "PageCommits";
-    const SQL: &'static str = r#"SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data, format,
-       CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size
-FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  revision,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(data
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN data
+      END, x'') AS BLOB) AS data,
+  format,
+  CAST (coalesce(payload_size, length(data)) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision > :after
+  AND revision <= :through
+ORDER BY
+  revision
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -2058,9 +2277,24 @@ pub struct PageLegacyCommits {
 }
 impl TypedQuery for PageLegacyCommits {
     const NAME: &'static str = "PageLegacyCommits";
-    const SQL: &'static str = r#"SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data,
-       format, CAST(length(data) AS INTEGER) AS size
-FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  revision,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(data
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN data
+      END, x'') AS BLOB) AS data,
+  format,
+  CAST (length(data) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision > :after
+  AND revision <= :through
+ORDER BY
+  revision
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -2166,8 +2400,11 @@ pub struct ReadLegacyCommitSize {
 }
 impl TypedQuery for ReadLegacyCommitSize {
     const NAME: &'static str = "ReadLegacyCommitSize";
-    const SQL: &'static str =
-        r#"SELECT CAST(length(data) AS INTEGER) AS size FROM commits WHERE revision=:revision"#;
+    const SQL: &'static str = r#"SELECT
+  CAST (length(data) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision = :revision"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
@@ -2221,7 +2458,11 @@ pub struct ReadCommitSize {
 }
 impl TypedQuery for ReadCommitSize {
     const NAME: &'static str = "ReadCommitSize";
-    const SQL: &'static str = r#"SELECT CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size FROM commits WHERE revision=:revision"#;
+    const SQL: &'static str = r#"SELECT
+  CAST (coalesce(payload_size, length(data)) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision = :revision"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
@@ -2267,7 +2508,11 @@ pub struct DeleteUncommittedRoot<'a> {
 }
 impl TypedQuery for DeleteUncommittedRoot<'_> {
     const NAME: &'static str = "DeleteUncommittedRoot";
-    const SQL: &'static str = r#"DELETE FROM roots WHERE path=:path AND revision=0"#;
+    const SQL: &'static str = r#"DELETE
+FROM roots
+WHERE
+  path = :path
+  AND revision = 0"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
@@ -2309,7 +2554,11 @@ pub struct UpdateWatermark {
 }
 impl TypedQuery for UpdateWatermark {
     const NAME: &'static str = "UpdateWatermark";
-    const SQL: &'static str = r#"UPDATE state SET revision=:revision WHERE revision=:previous"#;
+    const SQL: &'static str = r#"UPDATE state
+SET
+  revision = :revision
+WHERE
+  revision = :previous"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -2363,8 +2612,12 @@ pub struct UpdateRootRevision<'a> {
 }
 impl TypedQuery for UpdateRootRevision<'_> {
     const NAME: &'static str = "UpdateRootRevision";
-    const SQL: &'static str =
-        r#"UPDATE roots SET revision=:revision,reference=:reference WHERE path=:path"#;
+    const SQL: &'static str = r#"UPDATE roots
+SET
+  revision = :revision,
+  reference = :reference
+WHERE
+  path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -2440,7 +2693,9 @@ pub struct InsertCommit {
 }
 impl TypedQuery for InsertCommit {
     const NAME: &'static str = "InsertCommit";
-    const SQL: &'static str = r#"INSERT INTO commits(revision,data,format,payload_size) VALUES (:revision,x'',3,:payload_size)"#;
+    const SQL: &'static str = r#"INSERT INTO commits(revision, data, format, payload_size)
+VALUES
+  (:revision, x'', 3, :payload_size)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] = [
@@ -2502,8 +2757,9 @@ pub struct InsertCommitChunk<'a> {
 }
 impl TypedQuery for InsertCommitChunk<'_> {
     const NAME: &'static str = "InsertCommitChunk";
-    const SQL: &'static str =
-        r#"INSERT INTO commit_chunks(revision,ordinal,data) VALUES (:revision,:ordinal,:data)"#;
+    const SQL: &'static str = r#"INSERT INTO commit_chunks(revision, ordinal, data)
+VALUES
+  (:revision, :ordinal, :data)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -2584,8 +2840,12 @@ pub struct ReadCommitChunk {
 }
 impl TypedQuery for ReadCommitChunk {
     const NAME: &'static str = "ReadCommitChunk";
-    const SQL: &'static str =
-        r#"SELECT data FROM commit_chunks WHERE revision=:revision AND ordinal=:ordinal"#;
+    const SQL: &'static str = r#"SELECT
+  data
+FROM commit_chunks
+WHERE
+  revision = :revision
+  AND ordinal = :ordinal"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -2652,8 +2912,12 @@ pub struct ReadChunkedCommitSize {
 }
 impl TypedQuery for ReadChunkedCommitSize {
     const NAME: &'static str = "ReadChunkedCommitSize";
-    const SQL: &'static str =
-        r#"SELECT payload_size FROM commits WHERE revision=:revision AND format=3"#;
+    const SQL: &'static str = r#"SELECT
+  payload_size
+FROM commits
+WHERE
+  revision = :revision
+  AND format = 3"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":revision", &self.revision)];
@@ -2699,7 +2963,10 @@ pub struct EnsureRoot<'a> {
 }
 impl TypedQuery for EnsureRoot<'_> {
     const NAME: &'static str = "EnsureRoot";
-    const SQL: &'static str = r#"INSERT OR IGNORE INTO roots(path,revision) VALUES (:path,0)"#;
+    const SQL: &'static str = r#"INSERT
+  OR IGNORE INTO roots(path, revision)
+VALUES
+  (:path, 0)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":path", &self.path)];
@@ -2749,7 +3016,12 @@ pub struct ReadClock<'a> {
 }
 impl TypedQuery for ReadClock<'_> {
     const NAME: &'static str = "ReadClock";
-    const SQL: &'static str = r#"SELECT stamp FROM clocks WHERE root=:root AND path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  stamp
+FROM clocks
+WHERE
+  root = :root
+  AND path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -2807,7 +3079,12 @@ pub struct UpsertClock<'a> {
 }
 impl TypedQuery for UpsertClock<'_> {
     const NAME: &'static str = "UpsertClock";
-    const SQL: &'static str = r#"INSERT INTO clocks(root,path,stamp) VALUES (:root,:path,:stamp) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp"#;
+    const SQL: &'static str = r#"INSERT INTO clocks(root, path, stamp)
+VALUES
+  (:root, :path, :stamp)
+  ON CONFLICT(root, path) DO UPDATE
+SET
+  stamp = excluded.stamp"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -2883,7 +3160,12 @@ pub struct ReadIncarnation<'a> {
 }
 impl TypedQuery for ReadIncarnation<'_> {
     const NAME: &'static str = "ReadIncarnation";
-    const SQL: &'static str = r#"SELECT incarnation FROM clocks WHERE root=:root AND path=:path"#;
+    const SQL: &'static str = r#"SELECT
+  incarnation
+FROM clocks
+WHERE
+  root = :root
+  AND path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -2942,8 +3224,12 @@ pub struct UpdateIncarnation<'a> {
 }
 impl TypedQuery for UpdateIncarnation<'_> {
     const NAME: &'static str = "UpdateIncarnation";
-    const SQL: &'static str =
-        r#"UPDATE clocks SET incarnation=:incarnation WHERE root=:root AND path=:path"#;
+    const SQL: &'static str = r#"UPDATE clocks
+SET
+  incarnation = :incarnation
+WHERE
+  root = :root
+  AND path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -3022,7 +3308,11 @@ pub struct DeleteSubtreeScan<'a> {
 }
 impl TypedQuery for DeleteSubtreeScan<'_> {
     const NAME: &'static str = "DeleteSubtreeScan";
-    const SQL: &'static str = r#"DELETE FROM subtree_scans WHERE root=:root AND entry=:entry"#;
+    const SQL: &'static str = r#"DELETE
+FROM subtree_scans
+WHERE
+  root = :root
+  AND entry = :entry"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -3077,8 +3367,13 @@ pub struct UpsertSubtreeScan<'a> {
 }
 impl TypedQuery for UpsertSubtreeScan<'_> {
     const NAME: &'static str = "UpsertSubtreeScan";
-    const SQL: &'static str = r#"INSERT INTO subtree_scans(root,entry,path,scan) VALUES (:root,:entry,:path,:scan)
-ON CONFLICT(root,entry) DO UPDATE SET path=excluded.path,scan=excluded.scan"#;
+    const SQL: &'static str = r#"INSERT INTO subtree_scans(root, entry, path, scan)
+VALUES
+  (:root, :entry, :path, :scan)
+  ON CONFLICT(root, entry) DO UPDATE
+SET
+  path = excluded.path,
+  scan = excluded.scan"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 4] = [
@@ -3168,7 +3463,10 @@ pub struct DeleteRootSubtreeScans<'a> {
 }
 impl TypedQuery for DeleteRootSubtreeScans<'_> {
     const NAME: &'static str = "DeleteRootSubtreeScans";
-    const SQL: &'static str = r#"DELETE FROM subtree_scans WHERE root=:root"#;
+    const SQL: &'static str = r#"DELETE
+FROM subtree_scans
+WHERE
+  root = :root"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
@@ -3210,7 +3508,11 @@ pub struct UpdateRootScan<'a> {
 }
 impl TypedQuery for UpdateRootScan<'_> {
     const NAME: &'static str = "UpdateRootScan";
-    const SQL: &'static str = r#"UPDATE roots SET scan=:scan WHERE path=:path"#;
+    const SQL: &'static str = r#"UPDATE roots
+SET
+  scan = :scan
+WHERE
+  path = :path"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -3270,7 +3572,9 @@ pub struct InsertEntry<'a> {
 }
 impl TypedQuery for InsertEntry<'_> {
     const NAME: &'static str = "InsertEntry";
-    const SQL: &'static str = r#"INSERT INTO entries(root,path,parent,object,data,extension) VALUES (:root,:path,:parent,:object,:data,:extension)"#;
+    const SQL: &'static str = r#"INSERT INTO entries(root, path, parent, object, data, extension)
+VALUES
+  (:root, :path, :parent, :object, :data, :extension)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 6] = [
@@ -3417,7 +3721,10 @@ pub struct DeleteEntry {
 }
 impl TypedQuery for DeleteEntry {
     const NAME: &'static str = "DeleteEntry";
-    const SQL: &'static str = r#"DELETE FROM entries WHERE id=:id"#;
+    const SQL: &'static str = r#"DELETE
+FROM entries
+WHERE
+  id = :id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":id", &self.id)];
@@ -3463,7 +3770,15 @@ pub struct UpdateEntry<'a> {
 }
 impl TypedQuery for UpdateEntry<'_> {
     const NAME: &'static str = "UpdateEntry";
-    const SQL: &'static str = r#"UPDATE entries SET path=:path,parent=:parent,object=:object,data=:data,extension=:extension WHERE id=:id"#;
+    const SQL: &'static str = r#"UPDATE entries
+SET
+  path = :path,
+  parent = :parent,
+  object = :object,
+  data = :data,
+  extension = :extension
+WHERE
+  id = :id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 6] = [
@@ -3622,7 +3937,15 @@ pub struct HasSubtreeScan<'a> {
 }
 impl TypedQuery for HasSubtreeScan<'_> {
     const NAME: &'static str = "HasSubtreeScan";
-    const SQL: &'static str = r#"SELECT CAST(EXISTS(SELECT 1 FROM subtree_scans WHERE root=:root AND entry=:entry AND path=:path) AS INTEGER) AS present"#;
+    const SQL: &'static str = r#"SELECT
+  CAST (EXISTS (
+    SELECT
+      1
+    FROM subtree_scans
+    WHERE
+      root = :root AND entry = :entry AND path = :path
+) AS INTEGER
+) AS present"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -3694,8 +4017,9 @@ pub struct AppendScanNode<'a> {
 }
 impl TypedQuery for AppendScanNode<'_> {
     const NAME: &'static str = "AppendScanNode";
-    const SQL: &'static str =
-        r#"INSERT INTO scan_nodes(position,pending,node) VALUES (:position,:pending,:node)"#;
+    const SQL: &'static str = r#"INSERT INTO scan_nodes(position, pending, node)
+VALUES
+  (:position, :pending, :node)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -3772,7 +4096,11 @@ pub struct ReadScanNode {
 }
 impl TypedQuery for ReadScanNode {
     const NAME: &'static str = "ReadScanNode";
-    const SQL: &'static str = r#"SELECT node FROM scan_nodes WHERE position=:position"#;
+    const SQL: &'static str = r#"SELECT
+  node
+FROM scan_nodes
+WHERE
+  position = :position"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":position", &self.position)];
@@ -3827,8 +4155,15 @@ impl NextScanDirectoryRow {
 pub struct NextScanDirectory;
 impl TypedQuery for NextScanDirectory {
     const NAME: &'static str = "NextScanDirectory";
-    const SQL: &'static str =
-        r#"SELECT position,node FROM scan_nodes WHERE pending=1 ORDER BY position LIMIT 1"#;
+    const SQL: &'static str = r#"SELECT
+  position,
+  node
+FROM scan_nodes
+WHERE
+  pending = 1
+ORDER BY
+  position
+LIMIT 1"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 0] = [];
@@ -3847,8 +4182,12 @@ pub struct StoreScannedDirectory<'a> {
 }
 impl TypedQuery for StoreScannedDirectory<'_> {
     const NAME: &'static str = "StoreScannedDirectory";
-    const SQL: &'static str =
-        r#"UPDATE scan_nodes SET pending=0,node=:node WHERE position=:position"#;
+    const SQL: &'static str = r#"UPDATE scan_nodes
+SET
+  pending = 0,
+  node = :node
+WHERE
+  position = :position"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -3900,7 +4239,10 @@ pub struct RewindScanNodes {
 }
 impl TypedQuery for RewindScanNodes {
     const NAME: &'static str = "RewindScanNodes";
-    const SQL: &'static str = r#"DELETE FROM scan_nodes WHERE position>=:first"#;
+    const SQL: &'static str = r#"DELETE
+FROM scan_nodes
+WHERE
+  position >= :first"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":first", &self.first)];
@@ -3954,7 +4296,15 @@ pub struct PageScanNodes {
 }
 impl TypedQuery for PageScanNodes {
     const NAME: &'static str = "PageScanNodes";
-    const SQL: &'static str = r#"SELECT position,node FROM scan_nodes WHERE position>:after ORDER BY position LIMIT :limit"#;
+    const SQL: &'static str = r#"SELECT
+  position,
+  node
+FROM scan_nodes
+WHERE
+  position > :after
+ORDER BY
+  position
+LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
