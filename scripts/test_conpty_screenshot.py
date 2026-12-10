@@ -4,6 +4,7 @@
 # ///
 """Windows end-to-end checks for the ConPTY screenshot driver."""
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 
 from PIL import Image
+import pyte
 
 DRIVER = Path(__file__).with_name("conpty-screenshot.py")
 
@@ -35,6 +37,24 @@ class ConptyScreenshots(unittest.TestCase):
             text=True,
             timeout=20,
         )
+
+    def test_next_row_glyphs_do_not_cover_previous_row(self):
+        spec = importlib.util.spec_from_file_location("capture_driver", DRIVER)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/consola.ttf"
+        with tempfile.TemporaryDirectory() as folder:
+            images = []
+            for suffix in (" ", "▓"):
+                screen = pyte.Screen(10, 2)
+                pyte.Stream(screen).feed("size 8 MiB\r\n" + suffix * 10)
+                path = Path(folder) / ("filled.png" if suffix == "▓" else "blank.png")
+                driver.screenshot(screen, path, font, 16)
+                with Image.open(path) as png:
+                    images.append(
+                        png.crop((0, 0, png.width, png.height // 2)).tobytes()
+                    )
+            self.assertEqual(*images)
 
     def test_cli_keeps_scrollback_and_reports_failure(self):
         with tempfile.TemporaryDirectory() as folder:

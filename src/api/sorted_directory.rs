@@ -4,7 +4,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cmp::Reverse,
     collections::BTreeMap,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -15,8 +14,11 @@ use std::{
 pub enum DirectorySort {
     Name,
     Size,
+    SizeAscending,
     Modified,
+    ModifiedAscending,
     Created,
+    CreatedAscending,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,7 +47,7 @@ pub struct SortedDirectoryPage {
     pub previous: Option<EntryId>,
 }
 
-type SortKey = (bool, Reverse<i128>, PathBuf, EntryId);
+type SortKey = (bool, i128, PathBuf, EntryId);
 
 fn timestamp(value: SystemTime) -> i128 {
     match value.duration_since(UNIX_EPOCH) {
@@ -57,16 +59,30 @@ fn timestamp(value: SystemTime) -> i128 {
 fn sort_key(row: &IndexedEntry, sort: DirectorySort, metric: ByteMetric) -> SortKey {
     let value = match sort {
         DirectorySort::Name => Some(0),
-        DirectorySort::Size => match row.entry.subtree_bytes.get(metric) {
-            Bytes::Known(bytes) | Bytes::Partial(bytes) => Some(i128::from(bytes)),
-            Bytes::Unknown => None,
-        },
-        DirectorySort::Modified => row.entry.modified_at.map(timestamp),
-        DirectorySort::Created => row.entry.created_at.map(timestamp),
+        DirectorySort::Size | DirectorySort::SizeAscending => {
+            match row.entry.subtree_bytes.get(metric) {
+                Bytes::Known(bytes) | Bytes::Partial(bytes) => Some(i128::from(bytes)),
+                Bytes::Unknown => None,
+            }
+        }
+        DirectorySort::Modified | DirectorySort::ModifiedAscending => {
+            row.entry.modified_at.map(timestamp)
+        }
+        DirectorySort::Created | DirectorySort::CreatedAscending => {
+            row.entry.created_at.map(timestamp)
+        }
     };
+    let descending = matches!(
+        sort,
+        DirectorySort::Size | DirectorySort::Modified | DirectorySort::Created
+    );
     (
         value.is_none(),
-        Reverse(value.unwrap_or_default()),
+        if descending {
+            -value.unwrap_or_default()
+        } else {
+            value.unwrap_or_default()
+        },
         row.entry.path.clone(),
         row.entry.id,
     )

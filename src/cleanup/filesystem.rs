@@ -7,10 +7,10 @@ use std::{
 
 use crate::{
     scan::observe_file,
-    snapshot::{Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot},
+    snapshot::{ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
-use super::{CleanupMode, CleanupOutcome, CleanupRow, CleanupTarget};
+use super::{CleanupMode, CleanupOutcome, CleanupRow, CleanupTarget, ReviewMetadata};
 
 #[cfg(unix)]
 #[path = "unlink_unix.rs"]
@@ -28,6 +28,7 @@ pub struct FilesystemMark {
     kind: EntryKind,
     created: Option<SystemTime>,
     reasons: Vec<String>,
+    selection_order: Option<usize>,
 }
 
 impl FilesystemMark {
@@ -56,7 +57,16 @@ impl FilesystemMark {
             kind: entry.kind,
             created: entry.created_at,
             reasons,
+            selection_order: None,
         })
+    }
+
+    pub(crate) fn selection_order(&self) -> Option<usize> {
+        self.selection_order
+    }
+
+    pub(super) fn set_selection_order(&mut self, order: usize) {
+        self.selection_order.get_or_insert(order);
     }
 
     pub fn from_snapshot(snapshot: &Snapshot, id: EntryId, reasons: Vec<String>) -> Option<Self> {
@@ -72,6 +82,7 @@ impl FilesystemMark {
             kind: entry.kind,
             created: entry.created_at,
             reasons,
+            selection_order: None,
         })
     }
 
@@ -175,6 +186,14 @@ impl Member {
     }
 
     fn check(&self, mount: Mount, contents: bool) -> Result<Option<u64>, CleanupOutcome> {
+        self.check_observed(mount, contents).map(|now| now.links)
+    }
+
+    fn check_observed(
+        &self,
+        mount: Mount,
+        contents: bool,
+    ) -> Result<crate::scan::Observation, CleanupOutcome> {
         let changed =
             || CleanupOutcome::Changed(format!("identity or metadata changed at {:?}", self.path));
         if is_reparse(&self.path).map_err(|error| io_outcome(&self.path, error))? {
@@ -191,7 +210,7 @@ impl Member {
         {
             return Err(changed());
         }
-        Ok(now.links)
+        Ok(now)
     }
 }
 
@@ -217,6 +236,18 @@ pub(super) fn verify_review_member(
         .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
         .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
     member.check(mount, contents)
+}
+
+/// Return the same identity-checked observation used for indexed validation.
+pub(super) fn observe_review_member(
+    root: &Entry,
+    entry: &Entry,
+) -> Result<crate::scan::Observation, CleanupOutcome> {
+    let mount = mount_id(&root.path).map_err(|error| io_outcome(&root.path, error))?;
+    let member = Member::from_entry(entry)
+        .filter(|member| Some(member.object.volume) == root.object.map(|object| object.volume))
+        .ok_or_else(|| CleanupOutcome::Changed("reviewed identity is unavailable".into()))?;
+    member.check_observed(mount, true)
 }
 
 pub(super) fn remove_review_member(
@@ -593,6 +624,17 @@ pub(super) fn review(
         .flat_map(Snapshot::entries)
         .map(|entry| (entry.path.as_path(), entry))
         .collect();
+    let selected: BTreeMap<_, _> = marks
+        .iter()
+        .enumerate()
+        .map(|(index, mark)| (mark.path(), index))
+        .collect();
+    let selected_order = |path: &Path| {
+        path.ancestors()
+            .filter_map(|path| selected.get(path).copied())
+            .min()
+            .unwrap_or(usize::MAX)
+    };
     let mut marks: Vec<_> = marks.iter().collect();
     marks.sort_by_key(|mark| mark.path());
     let mut rows = Vec::<CleanupRow>::new();
@@ -602,10 +644,23 @@ pub(super) fn review(
         let entry = paths.get(mark.path()).copied();
         let mut row = CleanupRow {
             target: CleanupTarget::Filesystem(mark.path.clone()),
+            source_root: Some(mark.root.clone()),
             reasons: mark.reasons.clone(),
             members: Vec::new(),
+            review_metadata: vec![ReviewMetadata {
+                kind: mark.kind,
+                sizes: entry.map_or(
+                    ByteSizes {
+                        apparent: Bytes::Unknown,
+                        allocated: Bytes::Unknown,
+                    },
+                    |entry| entry.observed_bytes,
+                ),
+                modified: entry.and_then(|entry| entry.modified_at),
+                created: mark.created,
+                selected: selected_order(mark.path()),
+            }],
             member_sizes: Vec::new(),
-            source_root: Some(mark.root.clone()),
             coverage: entry.map(|entry| entry.coverage),
             estimate: Bytes::Unknown,
             allocated: Bytes::Unknown,
@@ -623,6 +678,20 @@ pub(super) fn review(
         };
         match checked {
             Ok(mut checked) => {
+                row.review_metadata = checked
+                    .members
+                    .iter()
+                    .map(|member| ReviewMetadata {
+                        kind: member.kind,
+                        sizes: ByteSizes {
+                            apparent: member.apparent,
+                            allocated: member.allocated,
+                        },
+                        modified: member.modified,
+                        created: member.created,
+                        selected: selected_order(&member.path),
+                    })
+                    .collect();
                 row.members = checked
                     .members
                     .iter()
@@ -881,6 +950,9 @@ pub(super) fn apply_allocation_retries(
             selected: object.selected,
         }));
         row.estimate = estimate(standalone.into_values());
+        for (metadata, member) in row.review_metadata.iter_mut().zip(&checked.members) {
+            metadata.sizes.allocated = member.allocated;
+        }
         for (slot, member) in row
             .member_sizes
             .iter_mut()
@@ -948,6 +1020,7 @@ mod tests {
                 .skip(1)
                 .map(|member| member.path.clone())
                 .collect(),
+            review_metadata: Vec::new(),
             member_sizes: checked
                 .members
                 .iter()
@@ -1009,6 +1082,7 @@ mod tests {
             target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
             reasons: Vec::new(),
             members: Vec::new(),
+            review_metadata: Vec::new(),
             member_sizes: Vec::new(),
             source_root: None,
             coverage: Some(Coverage::Complete),
@@ -1069,6 +1143,7 @@ mod tests {
             target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
             reasons: Vec::new(),
             members: Vec::new(),
+            review_metadata: Vec::new(),
             member_sizes: Vec::new(),
             source_root: None,
             coverage: Some(Coverage::Complete),
@@ -1116,6 +1191,7 @@ mod tests {
             target: CleanupTarget::Filesystem(checked.members[0].path.clone()),
             reasons: Vec::new(),
             members: Vec::new(),
+            review_metadata: Vec::new(),
             member_sizes: Vec::new(),
             source_root: None,
             coverage: Some(Coverage::Complete),

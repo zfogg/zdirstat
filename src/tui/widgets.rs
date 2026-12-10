@@ -17,10 +17,11 @@ use ratatui::{
 
 use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
+    colors::Colors,
     input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
     selection::SelectionSummary,
-    tree::{TreeWidget, entry_detail_fields},
+    tree::{TreeSort, TreeWidget, entry_detail_fields},
     tree_host::TreeHost,
     types::{TypePaint, TypePanel},
 };
@@ -38,7 +39,8 @@ use crate::{
     },
     tui::{MapState, VisibleTiles},
     util::format::{
-        ByteUnits, display_path, format_byte_measure, format_local_timestamp, format_pretty_bytes,
+        ByteUnits, SizeColor, display_path, format_byte_measure, format_local_timestamp,
+        format_pretty_bytes, size_color,
     },
 };
 
@@ -47,6 +49,7 @@ type DetailFields = Vec<Vec<String>>;
 struct Details {
     summary: Vec<String>,
     fields: DetailFields,
+    sizes: HashMap<String, (String, SizeColor)>,
 }
 
 impl Details {
@@ -54,6 +57,7 @@ impl Details {
         let Self {
             mut summary,
             fields,
+            ..
         } = self;
         if !fields.is_empty() {
             summary.push(String::new());
@@ -155,6 +159,25 @@ pub(super) struct EntryList {
     pub title: &'static str,
     pub entries: Vec<EntryId>,
     pub focus: usize,
+    pub sort: TreeSort,
+}
+
+pub(super) fn sort_entry_ids(
+    snapshot: &Snapshot,
+    entries: &mut [EntryId],
+    sort: TreeSort,
+    metric: ByteMetric,
+) {
+    entries.sort_unstable_by(|left, right| {
+        let left = snapshot.entry(*left).unwrap();
+        let right = snapshot.entry(*right).unwrap();
+        sort.order()
+            .map_or_else(
+                || left.path.cmp(&right.path),
+                |order| crate::util::sort::compare(left, right, order, metric),
+            )
+            .then_with(|| left.id.cmp(&right.id))
+    });
 }
 
 pub(super) enum Overlay {
@@ -312,6 +335,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.types_dirty = true;
         self.flags_dirty = true;
         self.reconcile_pointer(old_root != self.state.root());
+        let metric = self.area_metric();
         if let Some(list) = &mut self.list {
             if list.title == "Entries" {
                 list.entries = self.state.group().map_or_else(
@@ -323,8 +347,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     },
                     |(_, members)| members.to_vec(),
                 );
-                list.entries
-                    .sort_unstable_by_key(|id| &self.snapshot.entry(*id).unwrap().path);
             } else {
                 let directory = &self.snapshot.entry(self.state.root()).unwrap().path;
                 list.entries.retain(|id| {
@@ -333,6 +355,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         .is_some_and(|entry| entry.path.starts_with(directory))
                 });
             }
+            sort_entry_ids(&self.snapshot, &mut list.entries, list.sort, metric);
             list.focus = list
                 .entries
                 .iter()
@@ -603,15 +626,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn show_entries(&mut self) {
-        let mut children: Vec<_> = match self.state.group() {
+        let children: Vec<_> = match self.state.group() {
             Some((_, entries)) => entries
                 .iter()
                 .filter_map(|id| self.snapshot.entry(*id))
                 .collect(),
             None => self.snapshot.children(self.state.root()).collect(),
         };
-        children.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
+        let mut entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
+        let sort = TreeSort::Name;
+        sort_entry_ids(&self.snapshot, &mut entries, sort, self.area_metric());
         let focus = entries
             .iter()
             .position(|id| Some(TileId::Entry(*id)) == self.state.selection())
@@ -620,6 +644,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             title: "Entries",
             entries,
             focus,
+            sort,
         });
         self.invalidate_pointer_targets();
     }
@@ -636,10 +661,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.cached_group = None;
             self.list = None;
         } else {
+            let sort = TreeSort::Name;
             self.list = Some(EntryList {
                 title: "Other items",
                 entries,
                 focus: 0,
+                sort,
             });
         }
     }
@@ -798,6 +825,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let mut colors = Colors::new(self.options.theme);
         colors.base = self.style(StyleRole::Canvas, colors.base);
         colors.panel = self.style(StyleRole::Panel, colors.panel);
+        if colors.panel.fg == Some(Color::Reset) && colors.panel.bg == Some(Color::Reset) {
+            colors.theme = Theme::Monochrome;
+        }
         colors.focus = self
             .style(StyleRole::Focus, colors.focus)
             .add_modifier(Modifier::BOLD | Modifier::REVERSED);
@@ -929,26 +959,18 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
-            let accent = match self.options.theme {
-                Theme::Dark => Color::Yellow,
-                Theme::Light => Color::Rgb(132, 80, 28),
-                Theme::Monochrome => Color::Reset,
-            };
-            let mut spans = Vec::new();
-            for (index, item) in footer.split(" | ").enumerate() {
-                if index > 0 {
-                    spans.push(Span::styled(" | ", colors.base));
-                }
-                if let Some((key, action)) = item.rsplit_once(' ') {
-                    spans.push(Span::styled(format!("{key}: "), colors.base));
-                    spans.push(Span::styled(action.to_owned(), colors.base.fg(accent)));
-                } else {
-                    spans.push(Span::styled(item.to_owned(), colors.base));
-                }
-            }
-            buf.set_line(area.x, area.bottom() - 1, &Line::from(spans), area.width);
+            footer
+                .footer_hints(colors.base, colors.theme, area.width)
+                .render(row(area, area.height - 1), buf);
         }
         let metric = self.area_metric();
+        let size_inks = [
+            SizeColor::Blue,
+            SizeColor::Green,
+            SizeColor::Yellow,
+            SizeColor::Red,
+        ]
+        .map(|color| self.size_style(color));
         if let Some(Overlay::Details { scroll, limit }) = &mut self.overlay {
             let current = self.snapshot.entry(self.state.root()).unwrap();
             let times = self.snapshot.times();
@@ -983,8 +1005,24 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     summary.size(metric, false),
                 ]);
             }
+            let sizes = info.sizes.clone();
             let details = info.lines();
-            let paragraph = Paragraph::new(details.join("\n"))
+            let mut previous_label = "";
+            let lines = details
+                .iter()
+                .map(|line| {
+                    let label = line
+                        .split_once(": ")
+                        .map(|(label, _)| label)
+                        .filter(|label| sizes.contains_key(*label))
+                        .unwrap_or(previous_label);
+                    let result =
+                        detail_size_line(line, sizes.get(label), |color| size_inks[color as usize]);
+                    previous_label = line.strip_suffix(':').unwrap_or("");
+                    result
+                })
+                .collect::<Vec<_>>();
+            let paragraph = Paragraph::new(lines)
                 .style(colors.panel)
                 .wrap(Wrap { trim: false });
             *limit = u16::try_from(
@@ -1115,6 +1153,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         summary,
                         self.area_metric(),
                         colors,
+                        |color| size_inks[color as usize],
                     )
                 } else {
                     body.height
@@ -1125,29 +1164,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     &info.summary,
                     &[],
                     &info.fields,
-                    colors.panel,
-                    colors.theme,
+                    (colors.panel, colors.theme),
+                    (&info.sizes, |color| self.size_style(color)),
                 );
             } else if let Some(summary) = summary
                 && area.height >= 5
             {
                 // Leave the map cells and pointer regions intact when narrow
                 // upper panels consume the space available for map details.
-                text(
+                let line = summary.compact(self.area_metric());
+                let target = row(area, 3);
+                text(buf, target, line.clone(), colors.panel);
+                paint_selection_size(
                     buf,
-                    row(area, 3),
-                    summary.compact(self.area_metric()),
-                    colors.panel,
+                    target,
+                    &line,
+                    summary.bytes(self.area_metric()),
+                    |color| size_inks[color as usize],
                 );
             }
         }
-        let accent = match self.options.theme {
-            Theme::Dark => Color::Rgb(89, 242, 223),
-            Theme::Light => Color::Rgb(0, 105, 93),
-            Theme::Monochrome => Color::Reset,
+        let key_style = if colors.theme == Theme::Monochrome {
+            Style::new()
+        } else {
+            Style::new().fg(super::colors::help_accent(self.options.theme))
         };
-        self.help
-            .set_key_style(self.style(StyleRole::Focus, Style::new().fg(accent)));
+        self.help.set_key_style(key_style);
         let help_area = Rect::new(
             area.x,
             regions.body.y,
@@ -1195,6 +1237,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         summary: SelectionSummary,
         metric: ByteMetric,
         colors: Colors,
+        size_ink: impl Fn(SizeColor) -> Style,
     ) -> u16 {
         if details.height == 0 {
             return 0;
@@ -1214,24 +1257,31 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 summary.counts(),
                 colors.panel,
             );
-            text(
-                buf,
-                row(details, offset + 2),
-                summary.size(metric, false),
-                colors.panel,
-            );
+            let target = row(details, offset + 2);
+            let line = summary.size(metric, false).replacen(' ', ": ", 1);
+            text(buf, target, line.clone(), colors.panel);
+            paint_selection_size(buf, target, &line, summary.bytes(metric), &size_ink);
+            if let Some((label, _)) = line.split_once(':') {
+                buf.set_style(
+                    Rect::new(
+                        target.x,
+                        target.y,
+                        (label.len() + 1).min(target.width as usize) as u16,
+                        1,
+                    ),
+                    accent_style(colors.panel, colors.theme),
+                );
+            }
             if let Some(unresolved) = unresolved {
                 text(buf, row(details, offset + 3), unresolved, colors.panel);
             }
             offset
         } else {
             let offset = details.height - 1;
-            text(
-                buf,
-                row(details, offset),
-                summary.compact(metric),
-                colors.panel,
-            );
+            let target = row(details, offset);
+            let line = summary.compact(metric);
+            text(buf, target, line.clone(), colors.panel);
+            paint_selection_size(buf, target, &line, summary.bytes(metric), &size_ink);
             offset
         }
     }
@@ -1361,6 +1411,22 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         });
                     let age = ["#", ":", ".", "?", "▓", "▒", "░", "·"].contains(&symbol.as_ref());
                     buf[(x, y)].set_symbol(if interior && age { " " } else { symbol });
+                    if let Some(color) = map
+                        .size_colors
+                        .get(usize::from(y - regions.map.top()))
+                        .and_then(|row| row.get(usize::from(x - regions.map.left())))
+                        .copied()
+                        .flatten()
+                    {
+                        let number_style = self.size_style(color);
+                        if number_style.fg != Some(Color::Reset) {
+                            let cell = &mut buf[(x, y)];
+                            if cell.modifier.contains(Modifier::REVERSED) {
+                                cell.set_style(Style::new().remove_modifier(Modifier::REVERSED));
+                            }
+                            cell.set_style(number_style);
+                        }
+                    }
                 }
             }
         }
@@ -1376,7 +1442,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             text(buf, row(regions.map, 0), message, colors.base);
         }
         if let Some(legend) = regions.legend {
-            text(buf, legend, map.age_legend.clone(), colors.base);
+            let (label, rest) = map
+                .age_legend
+                .split_once(':')
+                .unwrap_or((&map.age_legend, ""));
+            Line::from(vec![
+                Span::styled(format!("{label}:"), accent_style(colors.base, colors.theme)),
+                Span::raw(rest),
+            ])
+            .style(colors.base)
+            .render(legend, buf);
         }
         painted.cells = Some(map.cells.clone());
         painted.groups = map
@@ -1408,6 +1483,15 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         } else {
             style
         }
+    }
+
+    fn size_style(&self, color: SizeColor) -> Style {
+        if self.options.theme == Theme::Monochrome {
+            return Style::new().fg(Color::Reset).bg(Color::Reset);
+        }
+        self.renderer.size_style(color).unwrap_or_else(|| {
+            super::colors::fallback_palette(self.options.theme).size_ratatui(color)
+        })
     }
 
     fn footer(&self, context: Context, width: u16) -> String {
@@ -1547,7 +1631,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .and_then(|list| list.entries.get(list.focus).copied())
     }
 
-    fn area_metric(&self) -> ByteMetric {
+    pub(super) fn area_metric(&self) -> ByteMetric {
         self.cached
             .as_ref()
             .filter(|(request, _, _)| request.root == self.state.root())
@@ -1638,13 +1722,33 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         {
             let entry = tree.focused_entry();
             let (summary, fields) = entry_detail_fields(entry, reference);
-            return (self.selection_path(entry), Details { summary, fields });
+            let mut sizes = HashMap::new();
+            record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
+            record_size(&mut sizes, "Apparent", entry.subtree_bytes.apparent);
+            return (
+                self.selection_path(entry),
+                Details {
+                    summary,
+                    fields,
+                    sizes,
+                },
+            );
         }
         if let Some(id) = self.tree_cursor().filter(|_| self.list.is_none())
             && let Some(entry) = self.snapshot.entry(id)
         {
             let (summary, fields) = entry_detail_fields(entry, reference);
-            return (self.selection_path(entry), Details { summary, fields });
+            let mut sizes = HashMap::new();
+            record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
+            record_size(&mut sizes, "Apparent", entry.subtree_bytes.apparent);
+            return (
+                self.selection_path(entry),
+                Details {
+                    summary,
+                    fields,
+                    sizes,
+                },
+            );
         }
         let listed = self.listed_entry();
         let selection = listed
@@ -1673,7 +1777,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     ),
                 ],
                 fields: Vec::new(),
+                sizes: HashMap::new(),
             };
+            record_size(&mut info.sizes, "Alloc", group.attributed.allocated);
+            record_size(&mut info.sizes, "App", group.attributed.apparent);
             append_age(
                 &mut info.fields,
                 group.age,
@@ -1682,6 +1789,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 reference,
             );
             self.append_largest_child(&mut info.fields, group);
+            if let Some(child) = group.largest_child.and_then(|id| self.snapshot.entry(id)) {
+                record_size(
+                    &mut info.sizes,
+                    "Largest child",
+                    child.subtree_bytes.get(self.area_metric()),
+                );
+            }
             return (path, info);
         }
         let entry = match selection {
@@ -1715,6 +1829,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         summary.push(format!("Coverage: {}", entry.coverage.as_str()));
         let mut fields = Vec::new();
+        let mut sizes = HashMap::new();
+        record_size(&mut sizes, "Alloc", entry.subtree_bytes.allocated);
+        record_size(&mut sizes, "App", entry.subtree_bytes.apparent);
         if selection.is_some()
             && listed.is_none()
             && !self.cached.as_ref().is_some_and(|(request, _, visible)| {
@@ -1740,6 +1857,9 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.append_largest_child(&mut fields, details);
         }
         if !is_file && entry.observed_bytes != entry.subtree_bytes {
+            record_size(&mut sizes, "Direct app", entry.observed_bytes.apparent);
+            record_size(&mut sizes, "Direct alloc", entry.observed_bytes.allocated);
+
             field(
                 &mut fields,
                 "Direct app",
@@ -1753,12 +1873,18 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if let Some(archive) = self.snapshot.archive() {
             if entry.id == self.snapshot.root().id {
+                record_size(
+                    &mut sizes,
+                    "Container file length",
+                    Bytes::Known(archive.container_bytes()),
+                );
                 field(
                     &mut fields,
                     "Container file length",
                     pretty(archive.container_bytes()),
                 );
             } else if let Some(length) = archive.compressed_bytes(entry.id) {
+                record_size(&mut sizes, "Packed ZIP length", Bytes::Known(length));
                 field(&mut fields, "Packed ZIP length", pretty(length));
             }
         }
@@ -1769,8 +1895,36 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 .and_then(|cache| cache.modification)
         {
             append_modification_bytes(&mut fields, breakdown, self.snapshot.archive().is_some());
+            for (label, value) in [
+                ("<24h", breakdown.recent),
+                ("24h-30d", breakdown.middle),
+                (">30d", breakdown.old),
+                ("Unknown mtime", breakdown.unknown_mtime),
+                ("Overhead / non-file", breakdown.other),
+                ("Unattributed", breakdown.unattributed),
+            ] {
+                record_size(&mut sizes, label, Bytes::Known(value));
+            }
+            record_size(&mut sizes, "Total", breakdown.total);
         }
-        (self.selection_path(entry), Details { summary, fields })
+        if let Some(child) = evidence
+            .and_then(|details| details.largest_child)
+            .and_then(|id| self.snapshot.entry(id))
+        {
+            record_size(
+                &mut sizes,
+                "Largest child",
+                child.subtree_bytes.get(self.area_metric()),
+            );
+        }
+        (
+            self.selection_path(entry),
+            Details {
+                summary,
+                fields,
+                sizes,
+            },
+        )
     }
 
     fn append_largest_child(&self, fields: &mut DetailFields, details: &DetailCache) {
@@ -1785,6 +1939,56 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 ),
             );
         }
+    }
+}
+
+fn accent_style(base: Style, theme: Theme) -> Style {
+    match theme {
+        Theme::Monochrome => base,
+        Theme::Dark => base.fg(Color::Yellow),
+        Theme::Light => base.fg(Color::Rgb(132, 80, 28)),
+    }
+}
+
+trait FooterHints {
+    fn footer_hints(&self, base: Style, theme: Theme, width: u16) -> Line<'static>;
+}
+
+impl FooterHints for str {
+    fn footer_hints(&self, base: Style, theme: Theme, width: u16) -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut used = 0;
+        for (index, item) in self.split(" | ").enumerate() {
+            let needed = item.chars().count()
+                + usize::from(item.contains(' '))
+                + if index == 0 { 0 } else { 3 };
+            if used + needed > usize::from(width) {
+                break;
+            }
+            used += needed;
+            if index != 0 {
+                spans.push(Span::styled(" | ", base));
+            }
+            if let Some((key, action)) = item.rsplit_once(' ') {
+                spans.push(Span::styled(format!("{key}: "), base));
+                spans.push(Span::styled(action.to_owned(), accent_style(base, theme)));
+            } else {
+                spans.push(Span::styled(item.to_owned(), base));
+            }
+        }
+        Line::from(spans)
+    }
+}
+
+fn paint_selection_size(
+    buf: &mut Buffer,
+    area: Rect,
+    line: &str,
+    value: Bytes,
+    ink: impl Fn(SizeColor) -> Style,
+) {
+    if let (Some(color), Bytes::Known(value) | Bytes::Partial(value)) = (size_color(value), value) {
+        super::paint_size_number(buf, area, line, &pretty(value), ink(color));
     }
 }
 
@@ -1852,65 +2056,6 @@ impl Regions {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Colors {
-    base: Style,
-    panel: Style,
-    focus: Style,
-    theme: Theme,
-}
-
-impl Colors {
-    fn new(theme: Theme) -> Self {
-        let (foreground, canvas, panel) = match theme {
-            Theme::Dark => (
-                Color::Rgb(237, 243, 255),
-                Color::Rgb(13, 20, 32),
-                Color::Rgb(24, 35, 53),
-            ),
-            Theme::Light => (
-                Color::Rgb(19, 36, 61),
-                Color::Rgb(247, 249, 253),
-                Color::Rgb(231, 238, 248),
-            ),
-            Theme::Monochrome => (Color::Reset, Color::Reset, Color::Reset),
-        };
-        let base = Style::new().fg(foreground).bg(canvas);
-        Self {
-            base,
-            panel: base.bg(panel),
-            focus: base.add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            theme,
-        }
-    }
-
-    fn tile(self, role: StyleRole) -> Style {
-        match (self.theme, role) {
-            (Theme::Monochrome, _) => self.panel,
-            (theme, StyleRole::SiblingGroup(id)) => {
-                const DARK: [(u8, u8, u8); 5] = [
-                    (99, 205, 193),
-                    (132, 182, 240),
-                    (186, 160, 241),
-                    (201, 223, 120),
-                    (238, 192, 138),
-                ];
-                const LIGHT: [(u8, u8, u8); 5] = [
-                    (0, 115, 104),
-                    (32, 91, 155),
-                    (104, 69, 159),
-                    (83, 106, 12),
-                    (132, 80, 28),
-                ];
-                let swatches = if theme == Theme::Dark { DARK } else { LIGHT };
-                let (r, g, b) = swatches[(id.0 % swatches.len() as u64) as usize];
-                self.panel.fg(Color::Rgb(r, g, b))
-            }
-            _ => self.panel,
-        }
-    }
-}
-
 fn draw_list(
     buf: &mut Buffer,
     area: Rect,
@@ -1923,7 +2068,12 @@ fn draw_list(
     text(
         buf,
         row(area, 0),
-        format!("{} ({})", list.title, list.entries.len()),
+        format!(
+            "{} ({})  |  s: {}",
+            list.title,
+            list.entries.len(),
+            list.sort.label()
+        ),
         colors.panel,
     );
     let rows = usize::from(area.height.saturating_sub(1));
@@ -1960,9 +2110,14 @@ fn draw_details(
     summary: &[String],
     selection: &[String],
     info: &[Vec<String>],
-    style: Style,
-    theme: Theme,
+    appearance: (Style, Theme),
+    size_styles: (
+        &HashMap<String, (String, SizeColor)>,
+        impl Fn(SizeColor) -> Style,
+    ),
 ) {
+    let (style, theme) = appearance;
+    let (sizes, size_ink) = size_styles;
     let height = usize::from(area.height);
     let width = usize::from(area.width);
     let compact = !selection.is_empty() && height <= summary.len() + selection.len() + 2;
@@ -1995,6 +2150,7 @@ fn draw_details(
             lines.extend(group.iter().map(String::as_str));
         }
     }
+    let mut previous_label = "";
     for (index, line) in lines.into_iter().take(shown).enumerate() {
         let target = row(area, index as u16);
         let style = if line == "Selection" {
@@ -2008,12 +2164,7 @@ fn draw_details(
                 && (end + 1 == line.len() || line[end + 1..].starts_with(' '))
         });
         let styled = if let Some(end) = key_end {
-            let key_style = match theme {
-                Theme::Dark => style.bg(Color::Rgb(91, 58, 132)),
-                Theme::Light => style.bg(Color::Rgb(220, 202, 242)),
-                Theme::Monochrome => style,
-            }
-            .add_modifier(Modifier::BOLD);
+            let key_style = super::colors::detail_key_style(style, theme);
             Line::from(vec![
                 Span::styled(line[..=end].to_owned(), key_style),
                 Span::styled(line[end + 1..].to_owned(), style),
@@ -2037,10 +2188,46 @@ fn draw_details(
         } else {
             styled.render(target, buf);
         }
+        let label = line
+            .split_once(": ")
+            .map(|(label, _)| label)
+            .filter(|label| sizes.contains_key(*label))
+            .unwrap_or(previous_label);
+        if let Some((formatted, color)) = sizes.get(label) {
+            super::paint_size_number(buf, target, line, formatted, size_ink(*color));
+        }
+        previous_label = line.strip_suffix(':').unwrap_or("");
     }
     if show_hint {
         text(buf, row(area, area.height - 1), "d  Full details", style);
     }
+}
+
+fn record_size(sizes: &mut HashMap<String, (String, SizeColor)>, label: &str, value: Bytes) {
+    if let Some(color) = size_color(value) {
+        sizes.insert(label.into(), (bytes(value), color));
+    }
+}
+
+fn detail_size_line<'a>(
+    line: &'a str,
+    size: Option<&(String, SizeColor)>,
+    ink: impl Fn(SizeColor) -> Style,
+) -> Line<'a> {
+    if let Some((formatted, color)) = size
+        && let Some(start) = line.rfind(formatted)
+    {
+        let digits = formatted
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .count();
+        return Line::from(vec![
+            Span::raw(&line[..start]),
+            Span::styled(&line[start..start + digits], ink(*color)),
+            Span::raw(&line[start + digits..]),
+        ]);
+    }
+    Line::raw(line)
 }
 
 fn append_age(
@@ -2226,6 +2413,30 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn details_color_exact_size_without_coloring_unit() {
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        let mut sizes = HashMap::new();
+        record_size(&mut sizes, "Alloc", Bytes::Known((4 << 20) + 1));
+        draw_details(
+            &mut buf,
+            area,
+            &["Alloc: 4.0 MiB".into()],
+            &[],
+            &[],
+            (Style::default(), Theme::Dark),
+            (&sizes, |_| Style::new().fg(Color::Green).bg(Color::White)),
+        );
+        for x in 7..10 {
+            assert_eq!(buf[(x, 0)].fg, Color::Green);
+            assert_eq!(buf[(x, 0)].bg, Color::White);
+        }
+        for x in 10..14 {
+            assert_ne!(buf[(x, 0)].fg, Color::Green);
+        }
+    }
+
+    #[test]
     fn details_render_local_times_and_ages_at_wide_and_narrow_widths() {
         use std::time::{Duration, UNIX_EPOCH};
 
@@ -2250,8 +2461,8 @@ mod tests {
                 &["Alloc: 418.8 MiB".into(), "Coverage: complete".into()],
                 &[],
                 &fields,
-                Style::default(),
-                Theme::Dark,
+                (Style::default(), Theme::Dark),
+                (&HashMap::new(), |_| Style::default()),
             );
             assert_eq!(buf[(0, 0)].bg, Color::Rgb(91, 58, 132));
             assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));

@@ -18,6 +18,10 @@ pub(super) struct SelectionSummary {
 }
 
 impl SelectionSummary {
+    pub(super) fn bytes(self, metric: ByteMetric) -> Bytes {
+        self.sizes.get(metric)
+    }
+
     pub(super) fn pending(selection: &CleanupSelection, type_groups: usize) -> Option<Self> {
         let marks = selection.filesystem();
         if marks.is_empty() && type_groups == 0 {
