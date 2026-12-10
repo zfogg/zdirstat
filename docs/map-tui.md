@@ -8,6 +8,8 @@ To inspect several local roots in one terminal, run `zdirstat --tui --root PATH 
 
 If an indexed directory loses the identity evidence needed to follow it safely, the map opens a fresh read-only view. Existing path and file-type marks stay unavailable until explicitly removed; they are never reauthorized just because a path looks the same. Navigate directories and pages normally, use **[** and **]** for fresh views of other roots, and use **Tab** to remove a visible path mark. **F3** lists unavailable marks, including paths that no longer exist: select a row and press **Space** or click **Unmark**. Editing, desktop opening, and cleanup remain disabled for the unverified view. Once identity evidence is available again, restart the indexed view and select the marks again.
 
+In an indexed or local workspace, **Ctrl+F3** opens the mark management view from the map, including path marks whose files are no longer visible and unavailable file-type marks. Select a row and press **Space** or click **Unmark**; other marks remain selected.
+
 | Action                    | Keyboard                                            | Mouse                                   |
 | ------------------------- | --------------------------------------------------- | --------------------------------------- |
 | Select a tile             | Arrows                                              | Click a tile                            |

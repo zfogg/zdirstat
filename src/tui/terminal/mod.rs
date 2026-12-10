@@ -329,7 +329,10 @@ fn draw_unresolved_types(
 ) {
     let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
     view.displayed = None;
-    frame.render_widget(Paragraph::new("Unavailable path and type marks"), header);
+    frame.render_widget(
+        Paragraph::new("Path marks and unavailable type marks"),
+        header,
+    );
     if area.height < 2 {
         return;
     }
@@ -362,7 +365,7 @@ fn draw_unresolved_types(
         .selected
         .saturating_sub(usize::from(height).saturating_sub(1));
     if total == 0 {
-        frame.render_widget(Paragraph::new("No unavailable marks"), list);
+        frame.render_widget(Paragraph::new("No marks to manage"), list);
         return;
     }
     for (line, index) in (start..total).take(usize::from(height)).enumerate() {
@@ -6134,6 +6137,42 @@ where
             } else {
                 workspace.unresolved_types = Some(view);
             }
+            dirty = true;
+            continue;
+        }
+        // The recovery view is also reachable after an ordinary replay gap:
+        // a quarantined path may have disappeared from every current page.
+        if let (Some(workspace), Some(map), Event::Key(key)) = (&mut workspace, &mut app, &event)
+            && !config_open
+            && !workspace.search_open
+            && !workspace.candidates_open
+            && !workspace.volume_open
+            && workspace.indexed_review.is_none()
+            && workspace.review.is_none()
+            && workspace.indexed_capture.is_none()
+            && workspace.multi_capture.is_none()
+            && !map.help.is_open()
+            && map.overlay.is_none()
+            && map.list.is_none()
+            && map.tree.editor.is_none()
+            && map.tree.review.is_none()
+            && map.context() == Context::Map
+            && map.panels.focus() == super::panels::Pane::Map
+            && map.input.unavailable_marks_action(*key) == Some(Action::ManageUnavailableMarks)
+        {
+            let mut input = Input::new(vim);
+            input.set_types_available(true);
+            let rows = map.type_recovery.unresolved_rows();
+            map.reset_input();
+            workspace.unresolved_types = Some(UnresolvedTypes {
+                rows,
+                selected: 0,
+                horizontal: 0,
+                message: None,
+                input,
+                help: ShortcutHelp::default(),
+                displayed: None,
+            });
             dirty = true;
             continue;
         }

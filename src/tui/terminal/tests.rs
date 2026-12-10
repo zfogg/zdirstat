@@ -1815,6 +1815,8 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&original));
+        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        wait(&|state| state.marks == 1);
         events
             .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
             .unwrap();
@@ -1846,7 +1848,22 @@ mod paged_host_races {
                 && state.directory.as_ref() == Some(&root)
                 && !state.degraded
                 && state.trusted_roots_count == 0
+                && state.marks == 1
+                && state.quarantined == 1
         });
+        // The old path is absent from the replacement root. It must remain
+        // possible to explicitly remove the quarantined mark without ever
+        // binding it to the replacement file.
+        events
+            .send(key(KeyCode::F(3), KeyModifiers::CONTROL))
+            .unwrap();
+        wait(&|state| state.unresolved_types_open && state.unresolved_types_displayed);
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| state.marks == 0 && state.quarantined == 0);
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.unresolved_types_open);
         events
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();

@@ -60,6 +60,7 @@ pub enum Action {
     ToggleEntries,
     ToggleTree,
     ToggleTypes,
+    ManageUnavailableMarks,
     FocusPane(Direction),
     ExpandTree,
     CollapseTree,
@@ -317,6 +318,7 @@ const UNRESOLVED_TYPES: &[Binding] = &[
     binding!(ToggleTypes, "Close unavailable marks", "F3" => [key(KeyCode::F(3))]),
 ];
 const MAP: &[Binding] = &[
+    binding!(ManageUnavailableMarks, "Manage path and unavailable type marks", "Ctrl+F3" => [ctrl(KeyCode::F(3))]),
     binding!(ZoomIn, "Zoom in", "+" => [key(Char('+')), key(Char('='))]),
     binding!(ZoomOut, "Zoom out", "-" => [key(Char('-'))]),
     binding!(Pan(Left), "Pan left", "Shift+Left" => [shift(KeyCode::Left)]),
@@ -619,6 +621,17 @@ impl Input {
             .map(|(_, row)| row.action)
     }
 
+    pub(super) fn unavailable_marks_action(&self, event: KeyEvent) -> Option<Action> {
+        let event = normalize(event)?;
+        self.bindings(Context::Map)
+            .find(|(_, row)| {
+                row.action == ManageUnavailableMarks
+                    && event.kind == KeyEventKind::Press
+                    && row.regular.matches(event)
+            })
+            .map(|(_, row)| row.action)
+    }
+
     fn bindings(
         &self,
         context: Context,
@@ -640,6 +653,7 @@ impl Input {
             FocusPane(_) => vim,
             OpenSearch => indexed,
             OpenCandidates | OpenVolumes | EditSelectedFile | OpenNative => workspace,
+            ManageUnavailableMarks => workspace,
             ToggleMark | ReviewCleanup | PermanentlyDeleteSelection => {
                 workspace
                     || matches!(
@@ -725,6 +739,7 @@ impl Input {
                         | ToggleMark
                         | ToggleTree
                         | ToggleTypes
+                        | ManageUnavailableMarks
                 ) || context == Context::CleanupConfirm && row.action == Activate)
                     && event.kind != KeyEventKind::Press
                 {
@@ -774,6 +789,31 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod file_action_tests {
     use super::*;
+
+    #[test]
+    fn unavailable_mark_shortcut_is_workspace_only_and_keeps_f3_for_types() {
+        let mut input = Input::new(false);
+        input.set_types_available(true);
+        let manage = KeyEvent::new(KeyCode::F(3), KeyModifiers::CONTROL);
+        assert_eq!(input.unavailable_marks_action(manage), None);
+        input.set_workspace_available(true, true);
+        assert_eq!(
+            input.unavailable_marks_action(manage),
+            Some(ManageUnavailableMarks)
+        );
+        assert_eq!(
+            input.key_label(Context::Map, ManageUnavailableMarks),
+            "Ctrl+F3"
+        );
+        assert_eq!(
+            input.resolve(
+                KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+                Context::Map
+            ),
+            Some(ToggleTypes)
+        );
+        assert_eq!(input.resolve(manage, Context::Help), None);
+    }
 
     #[test]
     fn indexed_page_keys_are_registered_only_when_available() {
