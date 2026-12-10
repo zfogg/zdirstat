@@ -5802,6 +5802,55 @@ where
                     map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
                 });
             if plain_map
+                && let Event::Mouse(mouse) = event
+                && let Some(map) = &mut app
+            {
+                if workspace.as_ref().is_some_and(|workspace| {
+                    !workspace.page_loading && workspace.gap_barrier.is_none()
+                }) && matches!(map.read_only_mouse(mouse, body), Outcome::Redraw)
+                {
+                    dirty = true;
+                }
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && workspace.gap_barrier.is_none()
+                && !workspace.page_loading
+                && let (Some(frame), Some(feed), Some(revision)) =
+                    (&workspace.displayed_page, &workspace.paged, map.revision)
+            {
+                let (after, before) = match map.input.map_page_action(*key) {
+                    Some(Action::PageDown) => (frame.page.next, None),
+                    Some(Action::PageUp) => (None, frame.page.previous),
+                    _ => (None, None),
+                };
+                if after.is_some() || before.is_some() {
+                    let directory = frame.page.directory.entry.id;
+                    let request = crate::api::DirectoryRequest {
+                        root: frame.snapshot.root().path.clone(),
+                        directory: Some(directory),
+                        after,
+                        before,
+                        limit: 256,
+                        watermark: None,
+                    };
+                    feed.navigate(request.clone());
+                    workspace.pending_page = Some(request);
+                    workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                        directory,
+                        source: map.snapshot.root().path.clone(),
+                        from: map.state.root(),
+                        revision,
+                    });
+                    workspace.page_loading = true;
+                    workspace.file_message = Some("Loading read-only page...".into());
+                    dirty = true;
+                    continue;
+                }
+            }
+            if plain_map
                 && matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map)) = (&mut workspace, &app)
                 && matches!(

@@ -7639,6 +7639,44 @@ mod paged_host_races {
     }
 
     #[test]
+    fn untrusted_pointer_selects_tiles_but_does_not_open_controls() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut map = app(snapshot(true));
+        let _ = draw(&mut map);
+        let area = Rect::new(0, 0, 100, 32);
+        let pane = map.painted.pane;
+        let cells = map.painted.cells.as_ref().unwrap();
+        let (x, y) = (pane.y..pane.bottom())
+            .flat_map(|y| (pane.x..pane.right()).map(move |x| (x, y)))
+            .find(|&(x, y)| cells.hit_test(x, y) == Some(crate::map::TileId::Entry(EntryId(2))))
+            .expect("directory tile must be visible");
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        map.read_only_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y), area);
+        map.read_only_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y), area);
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        let root = map.state.root();
+        if let Some((button, _)) = map.painted.open {
+            map.read_only_mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y),
+                area,
+            );
+            map.read_only_mouse(
+                mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y),
+                area,
+            );
+            assert_eq!(map.state.root(), root);
+        }
+    }
+
+    #[test]
     fn page_loading_blocks_map_pointer_but_keeps_help_and_exit_available() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let old = snapshot(true);
