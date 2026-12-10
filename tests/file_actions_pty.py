@@ -421,7 +421,7 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-marked-pty-") as temp:
         (root / f"file-{i}.txt").write_bytes(b"x" * size)
     try:
         start(root)
-        expect("Tab Mark")
+        expect("Tab: Mark")
         pick("file-0.txt")
         expect("> file-0.txt")
         key("Tab")
@@ -454,7 +454,7 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-marked-pty-") as temp:
         assert "3 targets" in review and "3 files" in review
         assert review.count(child.name) == 1
         key("Enter")
-        expect("Tab Mark")
+        expect("Tab: Mark")
         assert len(list(root.rglob("*.txt"))) == 4
         raw(b"\x1b[3;5~")
         expect("[No]")

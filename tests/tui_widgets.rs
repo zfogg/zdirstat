@@ -291,7 +291,7 @@ fn map_help_captures_keys_and_pointer_and_restores_the_view_after_resize() {
         assert_eq!(app.state().selection(), selection);
         draw(&mut app, &mut terminal);
         let footer = line(terminal.backend().buffer(), 11);
-        for hint in ["+/- Zoom", "Shift+Arrows Pan", "? Help"] {
+        for hint in ["+/-: Zoom", "Shift+Arrows: Pan", "?: Help"] {
             assert!(footer.contains(hint), "{footer}");
         }
         terminal.backend_mut().resize(wide.width, wide.height);
@@ -831,7 +831,7 @@ fn selection_summary_survives_focus_changes_and_fits_the_narrow_details() {
             .find(|&y| line(buf, y).trim_end().ends_with("Selection"))
             .unwrap();
         assert!(line(buf, heading + 1).contains("2 files | 1 directory"));
-        assert!(line(buf, heading + 2).contains("Allocated 48 B (partial)"));
+        assert!(line(buf, heading + 2).contains("Allocated: 48 B (partial)"));
     }
     terminal.backend_mut().resize(40, 12);
     app.set_selection_summary(summary(1, 0, Bytes::Unknown));
