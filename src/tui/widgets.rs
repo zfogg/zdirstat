@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     ops::Deref,
-    path::{Component, Path},
+    path::Path,
     sync::Arc,
     time::SystemTime,
 };
@@ -484,6 +484,25 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn untrusted_selection(
+        &mut self,
+        selection: &CleanupSelection,
+        type_groups: usize,
+        unresolved: usize,
+        quarantined: &std::collections::HashSet<std::path::PathBuf>,
+        quarantine_all: bool,
+    ) {
+        self.sync_selection(selection);
+        self.flags.retain(|id| {
+            !quarantine_all
+                && self
+                    .snapshot
+                    .entry(*id)
+                    .is_some_and(|entry| !quarantined.contains(&entry.path))
+        });
+        self.selection_summary = SelectionSummary::untrusted(selection, type_groups, unresolved);
+    }
+
     #[cfg(test)]
     pub(super) fn selection_test_counts(&self) -> Option<String> {
         self.selection_summary.map(SelectionSummary::counts)
@@ -744,6 +763,21 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.remember_group();
         }
         Ok(self.cached.as_ref().map(|(_, _, visible)| visible))
+    }
+
+    #[cfg(test)]
+    pub(super) fn visible_tiles_diagnostic(&self) -> String {
+        format!(
+            "{:?}",
+            self.cached.as_ref().map(|(_, frame, visible)| {
+                frame
+                    .cells
+                    .tiles()
+                    .iter()
+                    .map(|tile| (tile.id, tile.rect, visible.rect(tile.id)))
+                    .collect::<Vec<_>>()
+            })
+        )
     }
 
     pub(super) fn map_pane(&self, area: Rect) -> Rect {
@@ -1102,6 +1136,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     &[],
                     &info.fields,
                     colors.panel,
+                    colors.theme,
                 );
             } else if let Some(summary) = summary
                 && area.height >= 5
@@ -1283,19 +1318,32 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     });
                 let style = if selection == Some(tile.id) || type_match {
                     self.style(StyleRole::Selection, colors.focus)
+                        .remove_modifier(Modifier::UNDERLINED)
                         .add_modifier(Modifier::REVERSED)
                 } else {
                     self.style(tile.style, colors.tile(tile.style))
+                        .remove_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
                 };
                 (tile.id, style)
             })
             .collect();
+        let map_width = usize::from(regions.map.width);
+        let mut selected_cells = vec![false; map_width * usize::from(regions.map.height)];
         for cell in map.cells.tiles() {
+            let tile = rect(cell.rect).intersection(regions.map);
             if let Some(style) = styles.get(&cell.id) {
-                buf.set_style(rect(cell.rect).intersection(regions.map), *style);
+                buf.set_style(tile, *style);
+            }
+            for y in tile.top()..tile.bottom() {
+                let offset = usize::from(y - regions.map.top()) * map_width;
+                for x in tile.left()..tile.right() {
+                    selected_cells[offset + usize::from(x - regions.map.left())] =
+                        selection == Some(cell.id);
+                }
             }
         }
         let marker = selection.and_then(|id| visible.first_cell(id));
+        let selected_rect = selection.and_then(|id| visible.rect(id));
         let marks = self
             .flags
             .iter()
@@ -1309,7 +1357,20 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                 } else if marker == Some((x, y)) {
                     buf[(x, y)].set_symbol(">");
                 } else if !symbol.is_empty() {
-                    buf[(x, y)].set_symbol(symbol);
+                    // Keep the age swatch at the bottom, but leave the selected
+                    // tile's interior solid so its fill is legible in monochrome.
+                    let selected_cell = selected_cells[usize::from(y - regions.map.top())
+                        * map_width
+                        + usize::from(x - regions.map.left())];
+                    let interior = selected_cell
+                        && selected_rect.is_some_and(|rect| {
+                            x > rect.left
+                                && x + 1 < rect.right
+                                && y > rect.top + 1
+                                && y + 2 < rect.bottom
+                        });
+                    let age = ["#", ":", ".", "?", "▓", "▒", "░", "·"].contains(&symbol.as_ref());
+                    buf[(x, y)].set_symbol(if interior && age { " " } else { symbol });
                 }
             }
         }
@@ -1884,43 +1945,7 @@ fn display_path(path: &Path, glyphs: super::Glyphs) -> String {
         simplify_windows_verbatim_path(path).as_ref(),
         display_home().as_deref(),
     );
-    let mut output = String::new();
-    let mut after_name = false;
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                #[cfg(windows)]
-                {
-                    use std::path::Prefix;
-                    let safe = |part| escape_label(part, glyphs);
-                    output = match prefix.kind() {
-                        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
-                            format!("{}:", char::from(drive))
-                        }
-                        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                            format!(r"\\{}\{}", safe(server), safe(share))
-                        }
-                        Prefix::DeviceNS(device) => format!(r"\\.\{}", safe(device)),
-                        Prefix::Verbatim(device) => format!(r"\\?\{}", safe(device)),
-                    };
-                }
-                #[cfg(not(windows))]
-                let _ = prefix;
-            }
-            Component::RootDir => {
-                output.push(std::path::MAIN_SEPARATOR);
-                after_name = false;
-            }
-            name => {
-                if after_name {
-                    output.push(std::path::MAIN_SEPARATOR);
-                }
-                output.push_str(&escape_label(name.as_os_str(), glyphs));
-                after_name = true;
-            }
-        }
-    }
-    output
+    crate::util::format::display_path(&path, glyphs)
 }
 
 fn draw_details(
@@ -1930,6 +1955,7 @@ fn draw_details(
     selection: &[String],
     info: &[Vec<String>],
     style: Style,
+    theme: Theme,
 ) {
     let height = usize::from(area.height);
     let width = usize::from(area.width);
@@ -1970,9 +1996,30 @@ fn draw_details(
         } else {
             style
         };
+        let key_end = line.find(':').filter(|&end| {
+            end > 0
+                && line[..end].chars().next().is_some_and(char::is_alphabetic)
+                && (end + 1 == line.len() || line[end + 1..].starts_with(' '))
+        });
+        let styled = if let Some(end) = key_end {
+            let key_style = match theme {
+                Theme::Dark => style.bg(Color::Rgb(91, 58, 132)),
+                Theme::Light => style.bg(Color::Rgb(220, 202, 242)),
+                Theme::Monochrome => style,
+            }
+            .add_modifier(Modifier::BOLD);
+            Line::from(vec![
+                Span::styled(line[..=end].to_owned(), key_style),
+                Span::styled(line[end + 1..].to_owned(), style),
+            ])
+        } else if line.ends_with(" ago") {
+            Line::styled(line.to_owned(), style.add_modifier(Modifier::ITALIC))
+        } else {
+            Line::styled(line.to_owned(), style)
+        };
         if Line::from(line).width() > width {
             let clipped = Rect::new(target.x, target.y, target.width.saturating_sub(3), 1);
-            text(buf, clipped, line.to_owned(), style);
+            styled.render(clipped, buf);
             if target.width >= 3 {
                 text(
                     buf,
@@ -1982,7 +2029,7 @@ fn draw_details(
                 );
             }
         } else {
-            text(buf, target, line.to_owned(), style);
+            styled.render(target, buf);
         }
     }
     if show_hint {
@@ -2170,6 +2217,7 @@ mod browse_tests;
 mod tests {
     use super::*;
     use crate::map::Glyphs;
+    use std::path::Path;
 
     #[test]
     fn details_render_local_times_and_ages_at_wide_and_narrow_widths() {
@@ -2197,7 +2245,13 @@ mod tests {
                 &[],
                 &fields,
                 Style::default(),
+                Theme::Dark,
             );
+            assert_eq!(buf[(0, 0)].bg, Color::Rgb(91, 58, 132));
+            assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(6, 0)].bg, Color::Reset);
+            assert_eq!(buf[(0, 3)].bg, Color::Rgb(91, 58, 132));
+            assert!(buf[(0, 5)].modifier.contains(Modifier::ITALIC));
             let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
             for (y, expected) in [
                 (0, "Alloc: 418.8 MiB".into()),

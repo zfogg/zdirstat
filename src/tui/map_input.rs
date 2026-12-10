@@ -29,6 +29,27 @@ enum Hit {
 }
 
 impl<R: FrameSource> MapApp<'_, R> {
+    /// Restrict pointer interaction in an untrusted epoch to the painted map.
+    /// In particular, breadcrumbs, tree rows and the Open button must not
+    /// trigger identity-dependent navigation through the ordinary click path.
+    pub(super) fn read_only_mouse(&mut self, event: MouseEvent, area: Rect) -> Outcome {
+        if !self.options.mouse
+            || self.painted.area != Some(area)
+            || self.painted.root != Some(self.state.root())
+        {
+            self.drag = None;
+            return Outcome::Wait;
+        }
+        let position = Position::new(event.column, event.row);
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && !matches!(self.hit(position), Some(Hit::Tile(_)))
+        {
+            self.drag = None;
+            return Outcome::Wait;
+        }
+        self.mouse(event)
+    }
+
     pub(super) fn reconcile_pointer(&mut self, root_changed: bool) {
         if root_changed {
             self.drag = None;

@@ -23,7 +23,9 @@ zdirstat --tui ~/src
 zdirstat --tui backup.tar.gz
 ```
 
-Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. If access is denied anywhere in the scan, zdirstat reports the path and exits before showing or exporting a map.
+Omit the path or pass `.` to scan the working directory. Literal `~` and `~/...` resolve to your home, including `~\...` on Windows. Quote paths with spaces and put `--` before a path that starts with a dash. An explicitly requested directory link opens its target. A filesystem root or volume root requires an already elevated process. On Windows, denied reads are retried using the effective token's backup privilege when available. A Windows volume-root scan continues past remaining inaccessible paths and marks its coverage and byte totals as partial or unknown; check the reported issues for the paths. Other foreground directory scans fail on a permission denial. Directory junctions and other directory reparse points are shown but not traversed, and scans do not cross into another filesystem. Filesystem metadata, snapshots, and data that the filesystem does not expose as ordinary files are not included in the map.
+
+Interactive scans show files sized over files found so far; the number found can grow until discovery finishes. [Scanner design and performance](docs/scan-performance.md)
 
 Open ZIP, TAR, and gzip TAR directly by passing the archive filename. The archive map shows uncompressed member sizes and leaves the container unchanged. [Archive formats and limits](docs/archive-input.md)
 
@@ -40,6 +42,8 @@ If a build directory can be removed as a unit, show it once. If an ordinary proj
 Run `zdirstat cleanup --candidates PATH` for a read-only filesystem report. Use `--expand-candidates` to inspect grouped paths or repeat `--flag-candidate PATH` for a combined reclaim estimate. [Rules, thresholds and index access](docs/filesystem-candidates.md)
 
 Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
+
+Use `zdirstat --tui --read-only PATH` to prevent cleanup deletions in the interactive session. The TUI warns before reviewing paths that overlap operating system or package-managed directories, including Homebrew locations.
 
 Use `zdirstat cleanup --root PATH --path ENTRY` to preview a flagged filesystem path or repeat `--path` for a selection. Add `--execute` to review and confirm the same plan. The default sends eligible paths to OS Trash or the Windows Recycle Bin. `--permanent` requires a separate confirmation phrase. Use `zdirstat cleanup --docker-list` for exact Docker selectors and pass `--docker-object KIND:ID` to review one. [Cleanup review and execution](docs/cleanup.md)
 

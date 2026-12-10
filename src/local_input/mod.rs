@@ -1,7 +1,9 @@
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, IsTerminal, Write},
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use zdirstat::{
@@ -59,9 +61,11 @@ fn open_input(
         let volume_root = platform::is_volume_root(&path, &metadata)
             .map_err(|error| path_error("check filesystem root for", &path, error))?;
         check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
-        strict_directory_scan(&path, |on_event| {
+        let mut progress = ScanProgress::new(io::stderr().is_terminal());
+        directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
             NativeSnapshotProvider.scan(&path, None, |event| {
-                // The strict reader owns permission failures and cancellation.
+                progress.observe(&event);
+                // The foreground reader owns permission failures and cancellation.
                 if let ScanEvent::Observed(observation) = &event {
                     observe(observation);
                 }
@@ -74,6 +78,121 @@ fn open_input(
         })
     } else {
         Err(format!("open {path:?}: expected a directory or a supported archive").into())
+    }
+}
+
+struct ScanProgress {
+    enabled: bool,
+    found: u64,
+    sized: u64,
+    finding: bool,
+    last_draw: Instant,
+    width: usize,
+}
+
+impl ScanProgress {
+    fn new(enabled: bool) -> Self {
+        let mut progress = Self {
+            enabled,
+            found: 0,
+            sized: 0,
+            finding: true,
+            last_draw: Instant::now(),
+            width: 0,
+        };
+        progress.draw();
+        progress
+    }
+
+    fn observe(&mut self, event: &ScanEvent<'_>) {
+        if !self.enabled {
+            return;
+        }
+        match event {
+            ScanEvent::FileFound => self.found += 1,
+            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
+                self.sized += 1
+            }
+            ScanEvent::TraversalFinished => {
+                self.finding = false;
+                self.draw();
+            }
+            _ => {}
+        }
+        if self.last_draw.elapsed() >= Duration::from_millis(100) {
+            self.draw();
+        }
+    }
+
+    fn draw(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let columns = crossterm::terminal::size().map_or(80, |(width, _)| width as usize);
+        let text = progress_line(
+            self.sized,
+            self.found,
+            columns.saturating_sub(1),
+            self.finding,
+        );
+        let mut stderr = io::stderr().lock();
+        let padding = self.width.saturating_sub(text.len());
+        let _ = write!(stderr, "\r{text}{}", " ".repeat(padding));
+        let _ = stderr.flush();
+        self.width = text.len();
+        self.last_draw = Instant::now();
+    }
+}
+
+impl Drop for ScanProgress {
+    fn drop(&mut self) {
+        if self.enabled {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r{}\r", " ".repeat(self.width));
+            let _ = stderr.flush();
+        }
+    }
+}
+
+fn progress_line(sized: u64, found: u64, width: usize, finding: bool) -> String {
+    let phase = if finding {
+        "finding more"
+    } else {
+        "preparing map"
+    };
+    let suffix = format!(" {sized}/{found} files sized ({phase})");
+    let prefix = "Scanning [";
+    let bar_width = width
+        .saturating_sub(prefix.len() + 1 + suffix.len())
+        .min(20);
+    if bar_width >= 3 {
+        let filled = if found == 0 {
+            0
+        } else {
+            ((sized.min(found) as u128 * bar_width as u128) / found as u128) as usize
+        };
+        return format!(
+            "{prefix}{}{}]{suffix}",
+            "#".repeat(filled),
+            "-".repeat(bar_width - filled)
+        );
+    }
+    let phase = if finding { "finding" } else { "preparing" };
+    let compact_suffix = format!(" {sized}/{found} {phase}");
+    let compact_width = width.saturating_sub(2 + compact_suffix.len()).min(20);
+    if compact_width >= 3 {
+        let filled = if found == 0 {
+            0
+        } else {
+            ((sized.min(found) as u128 * compact_width as u128) / found as u128) as usize
+        };
+        format!(
+            "[{}{}]{compact_suffix}",
+            "#".repeat(filled),
+            "-".repeat(compact_width - filled)
+        )
+    } else {
+        format!("{sized}/{found}")
     }
 }
 
@@ -123,14 +242,16 @@ fn check_root_access(
     Ok(())
 }
 
-fn strict_directory_scan(
+fn directory_scan(
     path: &Path,
+    allow_partial: bool,
     scan: impl FnOnce(&mut dyn FnMut(ScanEvent<'_>) -> ControlFlow<()>) -> io::Result<Snapshot>,
 ) -> Result<Snapshot, FrameError> {
     let mut denied = None;
     let result = scan(&mut |event| {
         if let ScanEvent::Issue(issue) = event
             && issue.kind == io::ErrorKind::PermissionDenied
+            && (!allow_partial || issue.path == path)
         {
             denied = Some(issue.clone());
             return ControlFlow::Break(());
@@ -166,9 +287,26 @@ fn permission_error(action: &str, path: &Path, message: &str) -> String {
     format!("{action} {path:?}: permission denied ({message}). {guidance}")
 }
 
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+#[path = "../../tests/support/windows_security.rs"]
+mod windows_security;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_progress_labels_a_growing_denominator() {
+        assert_eq!(
+            progress_line(1, 4, 80, true),
+            "Scanning [#####---------------] 1/4 files sized (finding more)"
+        );
+        assert!(progress_line(0, 0, 80, true).contains("0/0 files sized (finding more)"));
+        assert!(progress_line(1, 4, 30, true).len() <= 30);
+        assert!(progress_line(1, 4, 30, true).starts_with('['));
+        assert!(progress_line(4, 4, 80, false).contains("preparing map"));
+    }
 
     fn open_with_archive(
         requested: &Path,
@@ -245,7 +383,7 @@ mod tests {
             path: inaccessible,
             message: "native metadata was denied".into(),
         };
-        let error = strict_directory_scan(path, |observe| {
+        let error = directory_scan(path, false, |observe| {
             assert_eq!(observe(ScanEvent::Issue(&other)), ControlFlow::Continue(()));
             assert_eq!(observe(ScanEvent::Issue(&denied)), ControlFlow::Break(()));
             Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
@@ -256,6 +394,90 @@ mod tests {
             error.contains("denied metadata") && error.contains(&denied.message),
             "{error}"
         );
+    }
+
+    #[test]
+    fn partial_scan_keeps_the_snapshot_after_a_descendant_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = NativeSnapshotProvider
+            .scan(temp.path(), None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let issue = ScanIssue {
+            path: temp.path().join("blocked"),
+            kind: io::ErrorKind::PermissionDenied,
+            message: "access denied".into(),
+        };
+        let result = directory_scan(temp.path(), true, |observe| {
+            assert_eq!(observe(ScanEvent::Issue(&issue)), ControlFlow::Continue(()));
+            Ok(snapshot)
+        })
+        .unwrap();
+        assert_eq!(result.root().kind, EntryKind::Directory);
+    }
+
+    #[test]
+    fn partial_scan_still_fails_when_the_root_is_denied() {
+        let path = Path::new("root");
+        let issue = ScanIssue {
+            path: path.to_owned(),
+            kind: io::ErrorKind::PermissionDenied,
+            message: "root denied".into(),
+        };
+        let error = directory_scan(path, true, |observe| {
+            assert_eq!(observe(ScanEvent::Issue(&issue)), ControlFlow::Break(()));
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("root denied"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_scan_retains_accessible_entries_when_a_real_acl_blocks_a_subtree() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+        use zdirstat::snapshot::Coverage;
+
+        if super::windows_security::process_has_backup_privilege().unwrap() {
+            eprintln!("backup privilege can bypass this ACL; partial-coverage test skipped");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let blocked = root.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("inaccessible"), b"hidden").unwrap();
+        fs::write(root.join("visible"), b"visible").unwrap();
+        let mut acl =
+            super::windows_security::DenyAcl::apply(&blocked, FILE_LIST_DIRECTORY).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            assert_eq!(
+                fs::read_dir(&blocked).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let snapshot = directory_scan(&root, true, |on_event| {
+                NativeSnapshotProvider.scan(&root, None, on_event)
+            })
+            .unwrap();
+            assert_eq!(snapshot.root().coverage, Coverage::Partial);
+            assert!(
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == root.join("visible"))
+            );
+            assert!(
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == blocked && entry.coverage == Coverage::Unobserved)
+            );
+            assert!(snapshot.issues().iter().any(
+                |issue| issue.path == blocked && issue.kind == io::ErrorKind::PermissionDenied
+            ));
+        });
+        acl.restore().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[cfg(windows)]
