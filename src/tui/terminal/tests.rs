@@ -1525,11 +1525,39 @@ mod paged_host_races {
         let mut map = Some(map);
         let mut live = LiveView::default();
         let mut dirty = false;
+        // Frame publication precedes installation of the terminal interest. Wait
+        // for the stream's Ready event and matching interest before releasing the
+        // first commit; otherwise the fixture can race the approval handshake.
+        let gate = workspace.paged.as_ref().unwrap().proof_gate.clone();
+        if time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = feed_view.borrow_and_update().clone();
+                if view.connected && view.interest_ready.is_some() {
+                    break;
+                }
+                feed_view.changed().await.unwrap();
+            }
+        })
+        .await
+        .is_err()
+        {
+            let view = feed_view.borrow().clone();
+            panic!(
+                "initial interest not ready: phase={}, observed={:?}, connected={}, problem={:?}",
+                gate.test_phase(),
+                view.observed,
+                view.connected,
+                view.problem
+            );
+        }
         start.send(true).unwrap();
         let ack2 = time::timeout(Duration::from_secs(10), received.recv())
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap_or_else(|_| {
+                let view = feed_view.borrow().clone();
+                panic!("ACK 2 timed out: phase={}, observed={:?}, connected={}, ready={:?}, problem={:?}, identity_changes={:?}", gate.test_phase(), view.observed, view.connected, view.interest_ready, view.problem, view.identity_changes);
+            })
+            .expect("stream closed before ACK 2");
         let applied2 = feed_view.borrow().clone();
         assert_eq!(applied2.observed, Some(Revision(2)));
         assert!(
