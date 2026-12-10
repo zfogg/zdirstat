@@ -80,10 +80,9 @@ impl IndexedReviewUnion {
                 if let Some(entry) = scope
                     .evidence()
                     .review_inventory_entry(id, store_for(scope))?
+                    && found.replace(entry).is_some()
                 {
-                    if found.replace(entry).is_some() {
-                        return Err(io::Error::other("duplicate indexed review identity"));
-                    }
+                    return Err(io::Error::other("duplicate indexed review identity"));
                 }
             }
             Some(found.ok_or_else(|| io::Error::other("invalid indexed review cursor"))?)
