@@ -65,6 +65,11 @@ pub struct IndexedReviewRow {
 }
 
 impl IndexedReviewRow {
+    /// A flattened path and its frozen selection position.
+    pub fn reviewed_member(item: InventoryEntry, selected: usize) -> Self {
+        Self::review(IndexedReviewEntry { item, selected }, None)
+    }
+
     pub(super) fn review(entry: IndexedReviewEntry, detail: Option<String>) -> Self {
         Self {
             id: entry.item.indexed.entry.id,
