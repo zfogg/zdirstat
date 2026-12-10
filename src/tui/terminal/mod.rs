@@ -2498,7 +2498,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         if let Some(modal) = &mut workspace.indexed_review {
             modal.host.invalidate_scope(&mut modal.input);
         }
-    } else if !valid_tree || !consistent || !valid_history || !valid_ancestry || !within_limit {
+    } else if !valid_ancestry {
+        workspace.file_message = Some(
+            "Directory identity unavailable; live updates paused. For a local path, reopen with zdirstat --tui PATH".into(),
+        );
+    } else if !valid_tree || !consistent || !valid_history || !within_limit {
         workspace.file_message =
             Some("Displayed identity evidence is unavailable; waiting for a safe refresh".into());
     }
