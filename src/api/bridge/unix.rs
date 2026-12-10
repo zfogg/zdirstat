@@ -6,10 +6,10 @@
 use std::{
     fs, io,
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -119,6 +119,79 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// A socket endpoint owned by the current writer. The caller must hold the
+/// index writer lease throughout this value's lifetime, including recovery.
+pub struct OwnedListener {
+    listener: tokio::net::UnixListener,
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    _lease: std::sync::Arc<super::super::WriterLease>,
+}
+
+impl OwnedListener {
+    pub fn bind_under_writer_lease(
+        path: &Path,
+        lease: std::sync::Arc<super::super::WriterLease>,
+    ) -> io::Result<Self> {
+        private_directory(path)?;
+        if let Ok(existing) = fs::symlink_metadata(path) {
+            // SAFETY: geteuid has no arguments or memory effects.
+            if !existing.file_type().is_socket() || existing.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "existing bridge endpoint is not an owned socket",
+                ));
+            }
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "bridge endpoint is already active",
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            let current = fs::symlink_metadata(path)?;
+            if current.dev() != existing.dev() || current.ino() != existing.ino() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "bridge endpoint changed during recovery",
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        let listener = bind(path)?;
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(Self {
+            listener: into_async_listener(listener)?,
+            path: path.into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            _lease: lease,
+        })
+    }
+
+    pub async fn accept(&self) -> io::Result<tokio::net::UnixStream> {
+        accept_async(&self.listener).await
+    }
+}
+
+impl Drop for OwnedListener {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub fn connect(path: &Path) -> io::Result<UnixStream> {
     private_directory(path)?;
     let stream = UnixStream::connect(path)?;
@@ -130,6 +203,28 @@ pub fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
     let (stream, _) = listener.accept()?;
     verify_peer(&stream)?;
     Ok(stream)
+}
+
+/// Convert a verified listener for use by an asynchronous bridge actor.
+pub fn into_async_listener(listener: UnixListener) -> io::Result<tokio::net::UnixListener> {
+    listener.set_nonblocking(true)?;
+    tokio::net::UnixListener::from_std(listener)
+}
+
+pub async fn connect_async(path: &Path) -> io::Result<tokio::net::UnixStream> {
+    private_directory(path)?;
+    let stream = tokio::net::UnixStream::connect(path).await?.into_std()?;
+    verify_peer(&stream)?;
+    tokio::net::UnixStream::from_std(stream)
+}
+
+pub async fn accept_async(
+    listener: &tokio::net::UnixListener,
+) -> io::Result<tokio::net::UnixStream> {
+    let (stream, _) = listener.accept().await?;
+    let stream = stream.into_std()?;
+    verify_peer(&stream)?;
+    tokio::net::UnixStream::from_std(stream)
 }
 
 #[cfg(test)]
@@ -156,5 +251,44 @@ mod tests {
             connect(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn async_socket_exchanges_bounded_frames() {
+        use crate::api::bridge::{Request, read_frame_async, write_frame_async};
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = temp.path().join("async.sock");
+        let listener = into_async_listener(bind(&path).unwrap()).unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = accept_async(&listener).await.unwrap();
+            let frame = read_frame_async::<Request>(&mut stream).await.unwrap();
+            assert_eq!(frame.id, 17);
+        });
+        let mut client = connect_async(&path).await.unwrap();
+        write_frame_async(&mut client, 17, Request::Roots)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leased_listener_recovers_stale_socket_and_preserves_active_one() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let lease = std::sync::Arc::new(crate::api::WriterLease::acquire(temp.path()).unwrap());
+        let path = temp.path().join("recovery.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        let listener = OwnedListener::bind_under_writer_lease(&path, lease.clone()).unwrap();
+        assert_eq!(
+            OwnedListener::bind_under_writer_lease(&path, lease)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(path.exists());
+        drop(listener);
+        assert!(!path.exists());
     }
 }

@@ -209,14 +209,71 @@ pub(super) fn server(
     let refresh = runs_indexer
         .then(|| RefreshHandle::new_on_demand(roots.clone()))
         .transpose()?;
+    let bridge = if runs_indexer {
+        None
+    } else {
+        let roots_index = index.clone();
+        Some(api::bridge::proxy::channel_dynamic(move || {
+            roots_index
+                .read()
+                .and_then(|read| read.roots())
+                .unwrap_or_default()
+        }))
+    };
     let refresh_api: Arc<dyn api::Refresh> = match &refresh {
         Some(handle) => Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
-        None => Arc::new(ReadOnlyRefresh(index.clone())),
+        None => bridge.as_ref().expect("standalone bridge").0.clone(),
     };
     let api = Api::new(index.clone(), refresh_api)?;
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
+        let bridge_thread = bridge.map(|(_, commands)| {
+            let bridge_api = api.clone();
+            let bridge_index = index.clone();
+            let disconnect_api = api.clone();
+            let active = Arc::new(std::sync::Mutex::new(None));
+            let disconnect_active = active.clone();
+            let bridge_database = database.clone();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let thread = thread::spawn(move || {
+                let Ok(runtime) = Builder::new_current_thread().enable_all().build() else { return; };
+                runtime.block_on(async move {
+                    tokio::select! {
+                        _ = stopped => {},
+                        _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
+                            use zdirstat::daemon::Preview;
+                            match event {
+                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
+                                StreamEvent::Preview { generation, base, root, snapshot, problem, .. } => {
+                                    let current = bridge_index.read().map(|read| read.watermark());
+                                    if current.ok() != Some(base) { return; }
+                                    if let Some(snapshot) = snapshot {
+                                        let Ok(snapshot) = snapshot.into_snapshot() else { return; };
+                                        if snapshot.root().path != root { return; }
+                                        *active.lock().expect("preview lock") = Some(generation);
+                                        bridge_api.preview(Preview::Snapshot { generation, base, root, snapshot });
+                                    } else if let Some(message) = problem {
+                                        *active.lock().expect("preview lock") = Some(generation);
+                                        bridge_api.preview(Preview::Failed { generation, base, root, message });
+                                    } else {
+                                        bridge_api.preview(Preview::Clear { generation });
+                                        let mut current = active.lock().expect("preview lock");
+                                        if *current == Some(generation) { *current = None; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }, move || {
+                            if let Some(generation) = disconnect_active.lock().expect("preview lock").take() {
+                                disconnect_api.preview(zdirstat::daemon::Preview::Clear { generation });
+                            }
+                        }) => {}
+                    }
+                });
+            });
+            (stop, thread)
+        });
         let commit_api = api.clone();
         let progress_api = api.clone();
         let preview_api = api.clone();
@@ -291,25 +348,14 @@ pub(super) fn server(
         if let Some(publisher) = publisher {
             publisher.abort();
         }
+        if let Some((stop, thread)) = bridge_thread {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
         drop(worker);
         drop(lease);
         Ok(result?)
     })
-}
-
-struct ReadOnlyRefresh(Index);
-
-impl api::Refresh for ReadOnlyRefresh {
-    fn roots(&self) -> Vec<PathBuf> {
-        self.0
-            .read()
-            .and_then(|read| read.roots())
-            .unwrap_or_default()
-    }
-
-    fn request(&self, _root: &Path) -> RefreshReply {
-        RefreshReply::Busy
-    }
 }
 
 pub(super) struct Interrupt {
