@@ -69,6 +69,16 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("ntfs-mft")
+                .long("ntfs-mft")
+                .value_name("BOOL")
+                .action(ArgAction::Set)
+                .value_parser(clap_builder::value_parser!(bool))
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .default_value(if cfg!(windows) { "true" } else { "false" })
+                .help("Prefer an NTFS MFT scan when the volume is accessible"),
             Arg::new("fps")
                 .long("fps")
                 .value_name("FPS")
@@ -672,7 +682,7 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let mut snapshots = Vec::new();
             for path in roots {
-                let snapshot = local_input::open(path)?;
+                let snapshot = local_input::open_with_ntfs(path, options.get_flag("ntfs-mft"))?;
                 report_scan(&snapshot, appearance);
                 let native = snapshot.display_path(snapshot.root());
                 if !snapshots
@@ -793,7 +803,8 @@ fn dispatch(
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
-        local_input::open(root).map(|snapshot| (snapshot, None))
+        local_input::open_with_ntfs(root, options.get_flag("ntfs-mft"))
+            .map(|snapshot| (snapshot, None))
     };
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {

@@ -60,6 +60,68 @@ pub struct MftRecords {
     pub unknown_bitmap_slots: u64,
 }
 
+/// Completeness evidence for one returned base record.
+#[derive(Debug)]
+pub struct MftEvidence {
+    /// Metadata categories inspected successfully, when the record was readable.
+    pub metadata: Option<ntfs_mft::MftMetadata>,
+    /// The two observations differed, or the verification read failed.
+    pub changed_or_unreadable: bool,
+}
+
+/// Inspect record attributes and detect records that changed during a live scan.
+///
+/// This reads the logical MFT stream, not the individual filesystem paths.
+/// A caller must not infer complete coverage from a missing or incomplete field.
+pub fn inspect_records(
+    mft: &RawMft<'_>,
+    records: &MftRecords,
+) -> ntfs_mft::MftResult<Vec<MftEvidence>> {
+    let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())?.resolve_extensions(true);
+    let reader = std::io::BufReader::with_capacity(1024 * 1024, mft.byte_reader()?);
+    let mut stream = ntfs_mft::MftStream::from_reader(reader, options)?;
+    Ok(records
+        .entries
+        .iter()
+        .map(|entry| match stream.read_record(entry.record_number) {
+            Ok(inspected) => {
+                let current = &inspected.entry;
+                let changed = entry.file_reference != current.file_reference
+                    || entry.is_used != current.is_used
+                    || entry.is_directory != current.is_directory
+                    || entry.is_reparse_point != current.is_reparse_point
+                    || entry.real_size != current.real_size
+                    || entry.allocated_size != current.allocated_size
+                    || entry.si_modified != current.si_modified
+                    || entry.si_mft_modified != current.si_mft_modified
+                    || entry.hard_link_count != current.hard_link_count
+                    || names(entry) != names(current);
+                MftEvidence {
+                    metadata: Some(inspected.metadata),
+                    changed_or_unreadable: changed,
+                }
+            }
+            Err(_) => MftEvidence {
+                metadata: None,
+                changed_or_unreadable: true,
+            },
+        })
+        .collect())
+}
+
+fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
+    let mut names: HashSet<_> = entry
+        .links
+        .iter()
+        .filter(|link| link.namespace != ntfs_mft::FileNameNamespace::Dos)
+        .map(|link| (link.parent_reference.get(), &link.file_name))
+        .collect();
+    if !entry.file_name.is_empty() {
+        names.insert((entry.parent_reference.get(), &entry.file_name));
+    }
+    names
+}
+
 /// One path reconstructed from an MFT record and its parent link.
 #[derive(Debug)]
 pub struct MftPath {
@@ -85,7 +147,10 @@ pub fn paths_under(
         .ok_or_else(|| io::Error::other("scan root is missing from the NTFS MFT"))?;
     let mut children: HashMap<u64, Vec<(usize, &ntfs_mft::NtfsName)>> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        if !entry.is_used || entry.base_reference().is_some() {
+        if !entry.is_used
+            || entry.base_reference().is_some()
+            || (entry.record_number < 24 && index != root)
+        {
             continue;
         }
         for link in &entry.links {

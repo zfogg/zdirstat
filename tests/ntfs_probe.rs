@@ -6,6 +6,55 @@ fn rejects_a_non_ntfs_image() {
     assert!(zdirstat::scan::ntfs::probe_device(path.path()).is_err());
 }
 
+#[test]
+fn preferred_mft_scan_falls_back_for_an_unavailable_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.txt"), b"hello").unwrap();
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(dir.path(), None, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let file = snapshot
+        .entries()
+        .find(|entry| entry.path.ends_with("sample.txt"))
+        .unwrap();
+    assert_eq!(
+        file.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(5)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn scans_mounted_ntfs_directory_from_records() {
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = mount.join("sample");
+    let mut used_mft = false;
+    let snapshot = zdirstat::scan::NativeSnapshotProvider
+        .scan_with_ntfs(&root, None, |event| {
+            used_mft |= matches!(event, zdirstat::scan::ScanEvent::MftProgress { .. });
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(
+        used_mft,
+        "the scan unexpectedly fell back to filesystem traversal"
+    );
+    let first = snapshot
+        .entries()
+        .find(|entry| entry.path == root.join("hello.txt"))
+        .unwrap();
+    let alias = snapshot
+        .entries()
+        .find(|entry| entry.path == root.join("sub/hardlink.txt"))
+        .unwrap();
+    assert_eq!(
+        first.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(5)
+    );
+    assert_eq!(first.object, alias.object);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE pointing to a disposable NTFS image"]
@@ -25,6 +74,19 @@ fn reads_ntfs_image_geometry() {
         |done, total| progress.push((done, total)),
     )
     .unwrap();
+    assert!(records.unaccounted_slots.is_empty());
+    assert_eq!(records.unknown_bitmap_slots, 0);
+    let evidence = zdirstat::scan::ntfs::inspect_records(&raw, &records).unwrap();
+    let file_index = records
+        .entries
+        .iter()
+        .position(|entry| entry.file_name.to_string_lossy() == "hello.txt")
+        .unwrap();
+    assert!(!evidence[file_index].changed_or_unreadable);
+    assert!(matches!(
+        evidence[file_index].metadata.unwrap().unnamed_data,
+        ntfs_mft::MftFieldState::Present { complete: true }
+    ));
     assert!(records.entries.iter().any(|entry| {
         entry
             .links
@@ -41,6 +103,18 @@ fn reads_ntfs_image_geometry() {
         .iter()
         .find(|entry| entry.is_directory && entry.file_name.to_string_lossy() == "sample")
         .unwrap();
+    let mut stream = ntfs_mft::MftStream::from_reader(
+        raw.byte_reader().unwrap(),
+        ntfs_mft::MftStreamOptions::new(raw.file_record_size())
+            .unwrap()
+            .resolve_extensions(true),
+    )
+    .unwrap();
+    let inspected = stream.read_record(sample.record_number).unwrap();
+    assert!(matches!(
+        inspected.metadata.file_names,
+        ntfs_mft::MftFieldState::Present { complete: true }
+    ));
     let paths = zdirstat::scan::ntfs::paths_under(
         &records.entries,
         sample.record_number,

@@ -2,6 +2,7 @@
 
 mod native;
 pub mod ntfs;
+mod ntfs_provider;
 mod parallel;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
@@ -57,6 +58,11 @@ pub struct Observation {
 #[derive(Debug)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
+    /// Raw MFT record slots processed; these are not file counts.
+    MftProgress {
+        processed: u64,
+        total: u64,
+    },
     /// A regular file discovered by directory enumeration; further files may be found.
     FileFound,
     /// All discovery and metadata jobs completed; snapshot accounting follows.
@@ -102,6 +108,27 @@ impl LocalSnapshotProvider for NativeSnapshotProvider {
 }
 
 impl NativeSnapshotProvider {
+    /// Prefer raw NTFS records and fall back to ordinary traversal when the
+    /// selected volume cannot be opened or decoded safely.
+    pub fn scan_with_ntfs(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        let mut emitted = false;
+        let result = ntfs_provider::scan(root, previous, |event| {
+            emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+            on_event(event)
+        });
+        match result {
+            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                self.scan(root, previous, on_event)
+            }
+            result => result,
+        }
+    }
+
     /// Stream provisional observations and freeze the result. Breaking from the callback
     /// stops all further callbacks. An interrupted traversal records an Interrupted issue
     /// in the returned snapshot if the root is available.

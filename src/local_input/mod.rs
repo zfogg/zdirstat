@@ -21,7 +21,11 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, |_| {})
+    open_with_ntfs(requested, cfg!(windows))
+}
+
+pub(super) fn open_with_ntfs(requested: &Path, ntfs_mft: bool) -> Result<Snapshot, FrameError> {
+    open_input(requested, open_supported_archive, |_| {}, ntfs_mft)
 }
 
 pub(super) fn open_observed(
@@ -34,6 +38,7 @@ pub(super) fn open_observed(
             Err(format!("open {path:?}: cleanup candidates require a filesystem directory").into())
         },
         observe,
+        cfg!(windows),
     )
 }
 
@@ -51,6 +56,7 @@ fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     mut observe: impl FnMut(&Observation),
+    ntfs_mft: bool,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -63,14 +69,19 @@ fn open_input(
         check_root_access(&path, volume_root, platform::is_elevated)?;
         let mut progress = ScanProgress::new(io::stderr().is_terminal());
         directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
-            NativeSnapshotProvider.scan(&path, None, |event| {
+            let mut visit = |event: ScanEvent<'_>| {
                 progress.observe(&event);
                 // The foreground reader owns permission failures and cancellation.
                 if let ScanEvent::Observed(observation) = &event {
                     observe(observation);
                 }
                 on_event(event)
-            })
+            };
+            if ntfs_mft {
+                NativeSnapshotProvider.scan_with_ntfs(&path, None, &mut visit)
+            } else {
+                NativeSnapshotProvider.scan(&path, None, &mut visit)
+            }
         })
     } else if metadata.is_file() {
         open_archive(&path)?.ok_or_else(|| {
@@ -86,6 +97,7 @@ struct ScanProgress {
     found: u64,
     sized: u64,
     finding: bool,
+    mft_progress: Option<(u64, u64)>,
     last_draw: Instant,
     width: usize,
 }
@@ -97,6 +109,7 @@ impl ScanProgress {
             found: 0,
             sized: 0,
             finding: true,
+            mft_progress: None,
             last_draw: Instant::now(),
             width: 0,
         };
@@ -109,6 +122,10 @@ impl ScanProgress {
             return;
         }
         match event {
+            ScanEvent::MftProgress { processed, total } => {
+                self.mft_progress = Some((*processed, *total))
+            }
+            ScanEvent::Started(_) => self.mft_progress = None,
             ScanEvent::FileFound => self.found += 1,
             ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
                 self.sized += 1
@@ -129,12 +146,20 @@ impl ScanProgress {
             return;
         }
         let columns = crossterm::terminal::size().map_or(80, |(width, _)| width as usize);
-        let text = progress_line(
-            self.sized,
-            self.found,
-            columns.saturating_sub(1),
-            self.finding,
-        );
+        let text = if let Some((processed, total)) = self.mft_progress {
+            format!(
+                "MFT {processed}/{total} records; {}/{} files sized",
+                self.sized, self.found
+            )
+        } else {
+            progress_line(
+                self.sized,
+                self.found,
+                columns.saturating_sub(1),
+                self.finding,
+            )
+        };
+        let text: String = text.chars().take(columns.saturating_sub(1)).collect();
         let mut stderr = io::stderr().lock();
         let padding = self.width.saturating_sub(text.len());
         let _ = write!(stderr, "\r{text}{}", " ".repeat(padding));
@@ -305,7 +330,7 @@ mod tests {
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {})
+        open_input(requested, open_archive, |_| {}, false)
     }
 
     #[test]
