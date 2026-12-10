@@ -1,9 +1,7 @@
 # Managed indexing
 
 The managed service watches configured directories and keeps a last-known map in
-SQLite. Use the local commands without a service, or select an indexed endpoint
-explicitly with `--indexed` and `--endpoint`. Both stdout and TUI open the
-committed snapshot and submit a catch-up hint. During the first scan there may
+SQLite. Normal scans use a live configured service when it covers the requested root, and otherwise scan in process. Use `--server HOST` to select a service explicitly. Adding `--indexed` uses its existing committed snapshot without requesting a refresh. `--indexed` without `--server` reads a local index, optionally selected with `--index-file`. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs.
 
@@ -60,8 +58,8 @@ directory does not supply launch configuration.
 ```sh
 ./scripts/service.sh --install=user --binary="/absolute/path/to/zdirstat"
 ./scripts/service.sh --start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
-zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
+zdirstat --server http://127.0.0.1:8118 /absolute/path/to/scan
+zdirstat --tui --server http://127.0.0.1:8118 /absolute/path/to/scan
 ./scripts/service.sh --status
 ./scripts/service.sh --restart
 ./scripts/service.sh --stop
@@ -71,7 +69,7 @@ zdirstat --tui --indexed --endpoint http://127.0.0.1:8118 /absolute/path/to/scan
 ```powershell
 .\scripts\service.ps1 -Install user -Binary 'C:\path with spaces\zdirstat.exe'
 .\scripts\service.ps1 -Start
-zdirstat --indexed --endpoint http://127.0.0.1:8118 'C:\Scan Fixture'
+zdirstat --server http://127.0.0.1:8118 'C:\Scan Fixture'
 .\scripts\service.ps1 -Status
 .\scripts\service.ps1 -Restart
 .\scripts\service.ps1 -Stop

@@ -268,7 +268,7 @@ fn home() -> Result<PathBuf, RunError> {
     })
 }
 
-fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
+pub(super) fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> {
     if cfg!(windows) {
         let folder = if system {
             "ProgramFiles"

@@ -1686,6 +1686,32 @@ pub fn run_local_appearance(
     )
 }
 
+/// Show a committed snapshot without starting a scan or granting local cleanup authority.
+#[expect(clippy::too_many_arguments, reason = "Snapshot-only launch settings")]
+pub fn run_existing_appearance(
+    snapshots: &[Snapshot],
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    configured_map(
+        snapshots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+        None,
+    )
+}
+
 /// Compatibility entry point for callers supplying an owned set of roots.
 pub fn run_local_roots_configured(
     snapshots: Vec<Snapshot>,

@@ -208,14 +208,6 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
         &["--tui", "--fps", "24"],
         &["--tui", "--root", "."],
         &["--tui", "--root", ".", "--root", "other"],
-        &[
-            "--tui",
-            "--indexed",
-            "--trust-local-cleanup-root",
-            ".",
-            "--trust-local-cleanup-root",
-            "other",
-        ],
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
@@ -239,7 +231,8 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     for args in [
         &["--tui", "--fps", "0"][..],
         &["--fps", "24"],
-        &["--indexed", "--tui", "--refresh-index"],
+        &["--tui", "--refresh-index"],
+        &["--server", "localhost", "--index-file", "other"],
         &["--trust-local-cleanup-index"],
         &["--tui", "--trust-local-cleanup-index"],
         &["--indexed", "--trust-local-cleanup-index"],
@@ -920,4 +913,39 @@ fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::Un
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let db = temp.path().join("selected.sqlite3");
+    let index = Index::open(&db).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit(&[update]).unwrap();
+    fs::write(root.join("file"), b"new content").unwrap();
+    let run = |refresh| {
+        let mut command = zdirstat();
+        command
+            .args(["--indexed", "--index-file"])
+            .arg(&db)
+            .arg("--metric")
+            .arg("apparent")
+            .arg(&root);
+        if refresh {
+            command.arg("--refresh-index");
+        }
+        command.output().unwrap()
+    };
+    let old = run(false);
+    assert_success(&old);
+    assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let refreshed = run(true);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));
 }

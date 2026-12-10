@@ -333,7 +333,7 @@ async fn indexed_stdout_is_visible_while_the_refresh_response_is_blocked() {
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut child = Server(
         binary(temp.path())
-            .args(["--indexed", "--endpoint", &endpoint, "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(root)
             .stdout(Stdio::piped())
             .spawn()
@@ -428,7 +428,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let config = dir.join("selected.toml");
     fs::write(&config, format!("[api]\nendpoint = {endpoint:?}\n")).unwrap();
     let map = binary(dir)
-        .args(["--indexed", "--api-config"])
+        .args(["--server", &endpoint, "--api-config"])
         .arg(&config)
         .args(["--metric", "apparent", "--color", "never", "--age", "birth"])
         .arg(
@@ -467,7 +467,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
     // terminal check before starting its live worker.
     fs::write(root.join("added-with-no-subscriber"), b"more bytes").unwrap();
     let tui = binary(dir)
-        .args(["--indexed", "--tui", "--endpoint", &endpoint])
+        .args(["--tui", "--server", &endpoint])
         .arg(&root)
         .output()
         .unwrap();
@@ -504,7 +504,7 @@ async fn foreground_binary_and_indexed_clients_share_committed_state() {
 
     drop(server);
     let unavailable = binary(dir)
-        .args(["--indexed", "--endpoint", &endpoint])
+        .args(["--server", &endpoint])
         .arg(&root)
         .output()
         .unwrap();
@@ -2841,4 +2841,257 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
     assert!(selected.path.exists());
     assert!(client.selection_close(&stale_session).await.unwrap());
     server.abort();
+}
+
+#[tokio::test]
+async fn explicit_server_indexed_reads_snapshot_without_probe_or_refresh() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cached"), b"1234567").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let response = SnapshotResponse {
+        watermark: Revision(1),
+        snapshot: Some(SnapshotData {
+            root: snapshot.root().id,
+            entries: snapshot.entries().cloned().collect(),
+            times: snapshot.times(),
+            issues: vec![],
+            completed_scan: None,
+            subtree_scans: vec![],
+        }),
+    };
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route("/v1/snapshot", post(move || async move { Json(response) }))
+        .route(
+            "/v1/refresh",
+            post({
+                let unexpected = unexpected.clone();
+                move || {
+                    let unexpected = unexpected.clone();
+                    async move {
+                        unexpected.fetch_add(1, Ordering::SeqCst);
+                        Json(RefreshReply::Queued)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/status",
+            get({
+                let unexpected = unexpected.clone();
+                move || {
+                    let unexpected = unexpected.clone();
+                    async move {
+                        unexpected.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let current = temp.path().to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&current)
+            .args(["--server", &endpoint, "--indexed", "--metric", "apparent"])
+            .arg(root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 7 B"));
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn automatic_index_detection_uses_service_but_explicit_false_never_probes() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zdirstat::api::{RootStatus, Status};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cached"), b"1234567").unwrap();
+    let index = Index::open(temp.path().join("db")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+    let response = SnapshotResponse {
+        watermark: Revision(1),
+        snapshot: Some(SnapshotData {
+            root: snapshot.root().id,
+            entries: snapshot.entries().cloned().collect(),
+            times: snapshot.times(),
+            issues: vec![],
+            completed_scan: None,
+            subtree_scans: vec![],
+        }),
+    };
+    let status = Status {
+        pid: 1,
+        watermark: Revision(1),
+        roots: vec![RootStatus {
+            root: root.clone(),
+            configured: Some(true),
+            revision: Revision(1),
+            reference_at: None,
+        }],
+        progress: vec![],
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route(
+            "/v1/status",
+            get({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    let status = status.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(status)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/snapshot",
+            post(move || {
+                let response = response.clone();
+                async move { Json(response) }
+            }),
+        )
+        .route("/v1/refresh", post(|| async { Json(RefreshReply::Fresh) }));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    fs::write(root.join("cached"), b"new contents").unwrap();
+    let current = temp.path().to_owned();
+    let root1 = root.clone();
+    let endpoint1 = endpoint.clone();
+    let current1 = current.clone();
+    let auto = tokio::task::spawn_blocking(move || {
+        binary(&current1)
+            .env("ZDIRSTAT_ENDPOINT", endpoint1)
+            .args(["--metric", "apparent"])
+            .arg(root1)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(auto.status.success(), "{auto:?}");
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("Apparent: 7 B"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let direct = tokio::task::spawn_blocking(move || {
+        binary(&current)
+            .env("ZDIRSTAT_ENDPOINT", endpoint)
+            .args(["--indexed=false", "--metric", "apparent"])
+            .arg(root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(String::from_utf8_lossy(&direct.stdout).contains("Apparent: 12 B"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn foreground_server_uses_its_selected_index_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let data_dir = temp.path().join("state");
+    let database = temp.path().join("index").join("chosen.sqlite3");
+    let (_server, endpoint) = Server::start(
+        binary(temp.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(&data_dir)
+            .arg("--index-file")
+            .arg(&database)
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    next_commit(&mut stream).await;
+    assert!(database.is_file());
+    assert!(!data_dir.join("index.sqlite3").exists());
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+}
+
+#[tokio::test]
+async fn explicit_server_refresh_waits_for_new_committed_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(temp.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(temp.path().join("state"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    let first = next_commit(&mut stream).await;
+    fs::write(root.join("file"), b"new content").unwrap();
+    let cwd = temp.path().to_owned();
+    let target = root.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args([
+                "--server",
+                &endpoint,
+                "--indexed",
+                "--refresh-index",
+                "--metric",
+                "apparent",
+            ])
+            .arg(target)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Apparent: 11 B"),
+        "{output:?}"
+    );
+    assert!(client.status().await.unwrap().watermark > first.revision);
 }

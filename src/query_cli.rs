@@ -38,7 +38,6 @@ pub fn args() -> [Arg; 7] {
             .long("index-file")
             .value_name("DB")
             .value_parser(PathBufValueParser::new())
-            .requires("view")
             .help("Read an existing local index database"),
         Arg::new("query")
             .long("query")

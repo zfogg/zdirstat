@@ -66,7 +66,9 @@ pub(super) fn command() -> Command {
                 .requires("tls-key")
                 .help("File containing the encrypted private key's password"),
             path_arg("token-file").help("Require the bearer token from this file"),
-            path_arg("data-dir").help("Directory containing index.sqlite3 and the writer lock"),
+            path_arg("data-dir").help("Directory containing service state and the writer lock"),
+            path_arg("index-file")
+                .help("Use this index database instead of DATA-DIR/index.sqlite3"),
             path_arg("root").action(ArgAction::Append).help(
                 "Directory clients may refresh (repeatable, defaults to the working directory)",
             ),
@@ -80,29 +82,34 @@ fn path_arg(name: &'static str) -> Arg {
         .value_parser(PathBufValueParser::new())
 }
 
-pub(super) fn indexed_args() -> [Arg; 5] {
+pub(super) fn indexed_args() -> [Arg; 6] {
     [
         Arg::new("indexed")
             .long("indexed")
-            .action(ArgAction::SetTrue)
-            .conflicts_with_all(["volumes", "index-file"])
-            .help("Open a committed map from the API and request catch-up"),
+            .value_name("true|false")
+            .value_parser(clap_builder::value_parser!(bool))
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value("true")
+            .conflicts_with("volumes")
+            .help("Use existing indexed data without refreshing; false forces an in-process scan"),
+        Arg::new("server")
+            .long("server")
+            .value_name("HOST_OR_URL")
+            .conflicts_with_all(["endpoint", "index-file", "volumes"])
+            .help("Use the index server at this host or HTTP(S) origin"),
         Arg::new("endpoint")
             .long("endpoint")
             .value_name("URL")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Indexed API origin [default: http://127.0.0.1:8118]"),
         path_arg("api-token-file")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Bearer token for the indexed API"),
         path_arg("api-ca-file")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Trusted PEM CA certificates for the indexed API"),
         path_arg("api-config")
-            .requires("indexed-selection")
             .conflicts_with("index-file")
             .help("Explicit TOML file for API connection settings"),
     ]
@@ -173,7 +180,25 @@ pub(super) fn server(
 
     let _lease = WriterLease::acquire(&data_dir)
         .map_err(|error| format!("open writer data directory {data_dir:?}: {error}"))?;
-    let index = Index::open(data_dir.join("index.sqlite3"))?;
+    let database = matches
+        .get_one::<PathBuf>("index-file")
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?
+        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
+    let parent = database
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let same_directory = match (fs::canonicalize(parent), fs::canonicalize(&data_dir)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => parent == data_dir,
+    };
+    let _database_lease = if same_directory {
+        None
+    } else {
+        Some(WriterLease::acquire(parent)?)
+    };
+    let index = Index::open(database)?;
     let (foreground, worker) = Foreground::new(roots);
     let api = Api::new(index.clone(), foreground.clone())?;
     runtime()?.block_on(async {
@@ -253,6 +278,43 @@ impl Interrupt {
 
 fn runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
+}
+
+/// Probe the configured service without delaying local scans indefinitely.
+pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Path) -> bool {
+    let Ok(client) = client(config, args) else {
+        return false;
+    };
+    let Ok(root) = crate::local_input::expand_home(requested).and_then(std::path::absolute) else {
+        return false;
+    };
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let Ok(runtime) = runtime() else {
+        return false;
+    };
+    runtime.block_on(async {
+        match tokio::time::timeout(Duration::from_millis(750), client.status()).await {
+            Ok(Ok(status)) => status.roots.iter().any(|entry| {
+                entry.configured != Some(false)
+                    && (dunce::simplified(&entry.root) == dunce::simplified(&root)
+                        || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
+            }),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+fn status_is_live(client: &Client) -> bool {
+    let Ok(runtime) = runtime() else {
+        return false;
+    };
+    runtime.block_on(async {
+        matches!(
+            tokio::time::timeout(Duration::from_millis(750), client.status()).await,
+            Ok(Ok(_))
+        )
+    })
 }
 
 pub(super) fn open(
@@ -359,12 +421,171 @@ impl CatchUp {
 pub(super) fn client(config: &Config, args: &ArgMatches) -> Result<Client, FrameError> {
     config.api_client(
         ClientOverrides {
-            endpoint: args.get_one::<String>("endpoint").cloned(),
+            endpoint: args.get_one::<String>("endpoint").cloned().or_else(|| {
+                args.get_one::<String>("server")
+                    .map(|server| server_endpoint(server))
+            }),
             token_file: args.get_one::<PathBuf>("api-token-file").cloned(),
             ca_file: args.get_one::<PathBuf>("api-ca-file").cloned(),
         },
         args.get_one::<PathBuf>("api-config").map(PathBuf::as_path),
     )
+}
+
+fn server_endpoint(server: &str) -> String {
+    if server.contains("://") {
+        return server.to_owned();
+    }
+    let (authority, local) = if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        let authority = match ip {
+            std::net::IpAddr::V4(_) => format!("{ip}:{}", api::DEFAULT_PORT),
+            std::net::IpAddr::V6(_) => format!("[{ip}]:{}", api::DEFAULT_PORT),
+        };
+        (authority, ip.is_loopback())
+    } else if let Ok(address) = server.parse::<std::net::SocketAddr>() {
+        (server.to_owned(), address.ip().is_loopback())
+    } else {
+        let local = server.eq_ignore_ascii_case("localhost")
+            || server.to_ascii_lowercase().starts_with("localhost:");
+        let authority = if server.contains(':') {
+            server.to_owned()
+        } else {
+            format!("{server}:{}", api::DEFAULT_PORT)
+        };
+        (authority, local)
+    };
+    format!("{}://{}", if local { "http" } else { "https" }, authority)
+}
+
+/// Fetch only the committed snapshot; never request scan admission or catch-up.
+pub(super) fn open_existing(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let client = client(config, args)?;
+    let path = crate::local_input::expand_home(requested)?;
+    let root = std::path::absolute(path)?;
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let result = runtime()?
+        .block_on(async {
+            match client.snapshot(&root).await {
+                Err(api::Error::Response { status, code, .. })
+                    if canonical != root && (status == 404 || code == "invalid_request") =>
+                {
+                    client.snapshot(&canonical).await
+                }
+                result => result,
+            }
+        })
+        .map_err(|error| connect_error(&client, error))?;
+    result
+        .snapshot
+        .ok_or_else(|| format!("no committed index exists for {}", root.display()))?
+        .into_snapshot()
+        .map_err(Into::into)
+}
+
+fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
+    if let Some(path) = args.get_one::<PathBuf>("index-file") {
+        return Ok(path.clone());
+    }
+    let managed = crate::daemon_cli::defaults(false, false)?.join("index.sqlite3");
+    Ok(if managed.is_file() {
+        managed
+    } else {
+        default_data_dir()?.join("index.sqlite3")
+    })
+}
+
+/// Scan and commit under the same writer lease used by the local service.
+pub(super) fn open_local_refreshed(
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let root = crate::local_input::resolve_directory(requested)?;
+    let database = local_database(args)?;
+    let parent = database
+        .parent()
+        .ok_or("index database has no parent directory")?;
+    let _lease = WriterLease::acquire(parent)?;
+    let index = Index::open(&database)?;
+    let mut count = 0usize;
+    eprintln!("zdirstat: refreshing local index for {}", root.display());
+    let update = index.scan(&root, |event| {
+        if matches!(event, zdirstat::scan::ScanEvent::Observed(_)) {
+            count += 1;
+            if count.is_multiple_of(100_000) {
+                eprintln!("zdirstat: scanned {count} entries");
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    })?;
+    index.commit(&[update])?;
+    index
+        .read()?
+        .snapshot(&root)?
+        .ok_or_else(|| "refresh produced no committed snapshot".into())
+}
+
+pub(super) fn open_server_refreshed(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&root).unwrap_or(root);
+    let client = client(config, args)?;
+    eprintln!(
+        "zdirstat: refreshing server index for {}",
+        canonical.display()
+    );
+    runtime()?.block_on(async {
+        let after = client.status().await.map(|status| status.watermark).unwrap_or(Revision(0));
+        let mut stream = client.subscribe(after).await.ok();
+        let refresh = client.reconcile_after_mutation(&canonical);
+        tokio::pin!(refresh);
+        loop {
+            tokio::select! {
+                result = &mut refresh => break result,
+                event = async { stream.as_mut().expect("stream present").recv().await }, if stream.is_some() => {
+                    match event {
+                        Ok(StreamEvent::Progress { roots }) => {
+                            if let Some(progress) = roots.iter().find(|progress| progress.root == canonical) {
+                                eprintln!("zdirstat: {:?}, {} entries", progress.phase, progress.observed);
+                            }
+                        }
+                        Err(_) => stream = None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }).map_err(|error| connect_error(&client, error))?;
+    open_existing(config, args, &canonical)
+}
+
+pub(super) fn open_local_existing(
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<Snapshot, FrameError> {
+    let database = local_database(args)?;
+    let read = Index::read_existing(&database)?;
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let snapshot = match read.snapshot(&root)? {
+        Some(snapshot) => Some(snapshot),
+        None if canonical != root => read.snapshot(&canonical)?,
+        None => None,
+    };
+    snapshot.ok_or_else(|| {
+        format!(
+            "no committed index exists for {} in {}",
+            root.display(),
+            database.display()
+        )
+        .into()
+    })
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {
@@ -419,6 +640,10 @@ async fn first_snapshot(
                             ) && last_progress.as_ref() != Some(&progress)
                             {
                                 deadline = Instant::now() + idle_timeout;
+                                eprintln!(
+                                    "zdirstat: {:?}, {} entries",
+                                    progress.phase, progress.observed
+                                );
                                 last_progress = Some(progress);
                             }
                         }
@@ -550,5 +775,100 @@ mod tests {
         );
         assert!(connections.load(Ordering::Relaxed) > 1);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod automatic_service_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn local_existing_snapshot_does_not_scan_and_refresh_replaces_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"old").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temporary.path().join("chosen.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        fs::write(root.join("file"), b"new content").unwrap();
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+            ])
+            .unwrap();
+        let existing = open_local_existing(&args, &root).unwrap();
+        let original = existing
+            .entries()
+            .find(|entry| entry.path == root.join("file"))
+            .unwrap();
+        assert_eq!(
+            original.subtree_bytes.apparent,
+            zdirstat::snapshot::Bytes::Known(3)
+        );
+        let refreshed = open_local_refreshed(&args, &root).unwrap();
+        let latest = refreshed
+            .entries()
+            .find(|entry| entry.path == root.join("file"))
+            .unwrap();
+        assert_eq!(
+            latest.subtree_bytes.apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+    }
+
+    #[test]
+    fn server_host_defaults_to_service_port_and_secure_remote() {
+        assert_eq!(server_endpoint("localhost"), "http://localhost:8118");
+        assert_eq!(server_endpoint("127.0.0.1"), "http://127.0.0.1:8118");
+        assert_eq!(server_endpoint("::1"), "http://[::1]:8118");
+        assert_eq!(server_endpoint("example.org"), "https://example.org:8118");
+        assert_eq!(
+            server_endpoint("https://example.org:9999"),
+            "https://example.org:9999"
+        );
+    }
+
+    #[test]
+    fn probe_requires_a_valid_service_status() {
+        for (body, expected) in [
+            (r#"{"pid":1,"watermark":0,"roots":[],"progress":[]}"#, true),
+            (r#"{"not":"zdirstat"}"#, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let size = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /v1/status "));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            });
+            let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+            assert_eq!(status_is_live(&client), expected);
+            worker.join().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        assert!(!status_is_live(&client));
     }
 }

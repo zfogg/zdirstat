@@ -295,13 +295,7 @@ mod extensive {
             loop {
                 let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
                     .args([
-                        "--indexed",
-                        "--endpoint",
-                        &endpoint,
-                        "--metric",
-                        "apparent",
-                        "--color",
-                        "never",
+                        "--server", &endpoint, "--metric", "apparent", "--color", "never",
                     ])
                     .arg(&root)
                     .output()

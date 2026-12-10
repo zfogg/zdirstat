@@ -49,10 +49,10 @@ pub use state::{
     PagedHistory, Viewport, VisibleTiles,
 };
 pub use terminal::{
-    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at, run_indexed,
-    run_indexed_appearance, run_indexed_appearance_with_cleanup_roots,
-    run_indexed_appearance_with_local_cleanup, run_indexed_directory,
-    run_indexed_directory_appearance, run_indexed_with_local_files,
+    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at,
+    run_existing_appearance, run_indexed, run_indexed_appearance,
+    run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
+    run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
     run_local_configured_at, run_local_roots_configured, run_map_configured, run_map_configured_at,
     run_roots_configured, run_roots_configured_at, run_with_vim,
