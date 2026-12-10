@@ -2279,6 +2279,11 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.mark_evidence.clear();
         workspace.quarantined_marks.clear();
         workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
+        // Launch-time native authority cannot prove continuity across a gap.
+        // A same-looking root after the reset must require a new launch assertion.
+        workspace.trusted_cleanup_roots.clear();
+        workspace.local_file_root = None;
+        workspace.local = false;
         workspace.page_history = super::PagedHistory::default();
         workspace.history_changes.clear();
         workspace.maps.clear();
@@ -2395,11 +2400,6 @@ fn update_degraded_epoch<R: FrameSource>(
     if !verified && workspace.degraded_source.as_ref() != Some(&source) {
         workspace.type_marks.quarantine_all()?;
         workspace.saved_sources = Default::default();
-        // A later same-looking path cannot restore launch-time native authority
-        // after an interval in which its ancestry was not provable.
-        workspace.trusted_cleanup_roots.clear();
-        workspace.local_file_root = None;
-        workspace.local = false;
         if let Some(map) = app.as_mut() {
             map.panels.set_focus(super::panels::Pane::Map);
             map.reset_input();
