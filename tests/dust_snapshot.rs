@@ -88,6 +88,19 @@ fn sparse_file_keeps_dust_walk_and_native_apparent_and_allocated_bytes() {
         return;
     }
     drop(file);
+    let alias = tree.path().join("sparse-alias");
+    let linked = match fs::hard_link(&path, &alias) {
+        Ok(()) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            false
+        }
+        Err(error) => panic!("sparse hard-link creation failed: {error}"),
+    };
 
     let native = NativeSnapshotProvider
         .scan(tree.path(), None, |_| ControlFlow::Continue(()))
@@ -104,6 +117,16 @@ fn sparse_file_keeps_dust_walk_and_native_apparent_and_allocated_bytes() {
     let dust_file = dust.entries().find(|entry| entry.path == path).unwrap();
     assert_eq!(comparable(dust_file), comparable(native_file));
     assert_eq!(dust_file.observed_bytes.apparent, Bytes::Known(1024 * 1024));
+    assert_eq!(dust.root().subtree_bytes, native.root().subtree_bytes);
+    assert_eq!(
+        dust.root().subtree_bytes.apparent,
+        Bytes::Known(1024 * 1024)
+    );
+    if linked {
+        let alias = dust.entries().find(|entry| entry.path == alias).unwrap();
+        assert_eq!(alias.object, dust_file.object);
+        eprintln!("verified sparse hard-link attribution");
+    }
     let apparent = DustSnapshotProvider
         .dust_try_open_apparent(tree.path())
         .unwrap()
@@ -115,4 +138,8 @@ fn sparse_file_keeps_dust_walk_and_native_apparent_and_allocated_bytes() {
         Bytes::Known(1024 * 1024)
     );
     assert_eq!(apparent_file.observed_bytes.allocated, Bytes::Unknown);
+    assert_eq!(
+        apparent.root().subtree_bytes.apparent,
+        Bytes::Known(1024 * 1024)
+    );
 }
