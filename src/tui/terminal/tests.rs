@@ -4473,10 +4473,22 @@ mod paged_host_races {
             }
         }
         let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
         let db = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         db.commit(&[scan]).unwrap();
+        let child_id = db
+            .read()
+            .unwrap()
+            .by_path(&root, &child)
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
         let api = Api::new(db, Arc::new(Fresh(root.clone()))).unwrap();
         let bound = ListenerConfig {
             port: 0,
@@ -4498,7 +4510,7 @@ mod paged_host_races {
             client,
             DirectoryRequest {
                 root,
-                directory: None,
+                directory: Some(child_id),
                 after: None,
                 before: None,
                 limit: 256,
@@ -4522,7 +4534,22 @@ mod paged_host_races {
         let (entered, arrived) = std::sync::mpsc::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         feed.proof_gate.pause_root_fetch_for_test(entered, released);
-        let (_, first_generation) = feed.fresh_root_after_quarantine().unwrap();
+        let (incremented, increment_seen) = std::sync::mpsc::channel();
+        let (continue_reset, reset_gate) = std::sync::mpsc::channel();
+        let reset = std::thread::spawn(move || {
+            let result = feed.fresh_root_with_test_hook(|| {
+                feed.refresh();
+                incremented.send(()).unwrap();
+                reset_gate.recv().unwrap();
+            });
+            (feed, result)
+        });
+        increment_seen
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        continue_reset.send(()).unwrap();
+        let (feed, first_result) = reset.join().unwrap();
+        let (_, first_generation) = first_result.unwrap();
         assert_eq!(
             arrived.recv_timeout(Duration::from_secs(15)).unwrap(),
             first.page.watermark
