@@ -89,8 +89,23 @@ pub fn inspect_records(
 pub fn inspect_records_cancellable(
     mft: &RawMft<'_>,
     records: &MftRecords,
-    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
 ) -> io::Result<Vec<MftEvidence>> {
+    let mut output = Vec::with_capacity(records.entries.len());
+    inspect_records_visit(mft, records, progress, |_, evidence| {
+        output.push(evidence);
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+/// Visit verified records individually so callers can stage evidence on disk.
+pub(crate) fn inspect_records_visit(
+    mft: &RawMft<'_>,
+    records: &MftRecords,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    mut visit: impl FnMut(&RawMftEntry, MftEvidence) -> io::Result<()>,
+) -> io::Result<()> {
     let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
         .map_err(io::Error::other)?
         .resolve_extensions(true);
@@ -99,7 +114,6 @@ pub fn inspect_records_cancellable(
         mft.byte_reader().map_err(io::Error::other)?,
     );
     let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
-    let mut output = Vec::with_capacity(records.entries.len());
     let mut raw_reader = mft
         .byte_reader()
         .ok()
@@ -112,7 +126,7 @@ pub fn inspect_records_cancellable(
                 "NTFS scan cancelled",
             ));
         }
-        output.push(match stream.read_record(entry.record_number) {
+        let evidence = match stream.read_record(entry.record_number) {
             Ok(inspected) => {
                 let current = &inspected.entry;
                 let changed = entry.file_reference != current.file_reference
@@ -157,9 +171,10 @@ pub fn inspect_records_cancellable(
                 changed_or_unreadable: true,
                 physical_allocation: None,
             },
-        });
+        };
+        visit(entry, evidence)?;
     }
-    Ok(output)
+    Ok(())
 }
 
 fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
