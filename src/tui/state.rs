@@ -1384,6 +1384,53 @@ mod paged_history_tests {
     }
 
     #[test]
+    fn ancestor_recovery_preserves_verified_unrelated_indexed_history() {
+        use crate::tui::paged_projection::IdentityChange;
+        let a = entry(2, Some(1), "root/a", EntryKind::Directory);
+        let b = entry(3, Some(2), "root/a/b", EntryKind::Directory);
+        let old = page([a.clone(), b.clone()]);
+        let new = page([a.clone()]);
+        let mut state = MapState::new(&old);
+        let mut history = PagedHistory::default();
+        state.select(TileId::Entry(a.id));
+        history
+            .install(&mut state, &old, &old, a.id, Revision(7), Revision(7))
+            .unwrap();
+        state.select(TileId::Entry(b.id));
+        history
+            .install(&mut state, &old, &old, b.id, Revision(7), Revision(7))
+            .unwrap();
+        let invalidated = std::collections::HashSet::from([b.id]);
+        assert!(state.recover_ancestor(&old, &new, &a, &invalidated));
+        let change = IdentityChange {
+            id: b.id,
+            disappeared: true,
+            replaced: false,
+            moved: false,
+            unresolved: false,
+        };
+        let evidence: Vec<_> = new.entries().cloned().collect();
+        assert_eq!(
+            history.advance_interests(Revision(7), Revision(8), &evidence, &[change]),
+            1
+        );
+        let target = history.target(HistoryDirection::Back, Revision(8)).unwrap();
+        assert_eq!(target.directory, new.root().id);
+        history
+            .restore(
+                &mut state,
+                &new,
+                &new,
+                HistoryDirection::Back,
+                &target,
+                Revision(8),
+            )
+            .unwrap();
+        assert_eq!(state.root(), new.root().id);
+        assert_eq!(state.selection(), Some(TileId::Entry(a.id)));
+    }
+
+    #[test]
     fn history_refetches_evicted_pages_without_drawing_a_missing_root() {
         let directory = entry(2, Some(1), "root/dir", EntryKind::Directory);
         let file = entry(3, Some(2), "root/dir/file", EntryKind::File);
