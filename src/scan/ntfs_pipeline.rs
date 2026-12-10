@@ -162,12 +162,10 @@ pub(super) fn verify_and_size(
     volume: u64,
     mft: &RawMft<'_>,
     inspector: &mut MftInspector,
-    discovered: &mut dyn FnMut() -> io::Result<()>,
+    discovered: &mut dyn FnMut(bool) -> io::Result<()>,
 ) -> io::Result<Observation> {
     let entry = verify_reference(&job, mft, inspector)?;
-    if ntfs_provider::entry_kind(&entry) == crate::snapshot::EntryKind::File {
-        discovered()?;
-    }
+    discovered(ntfs_provider::entry_kind(&entry) == crate::snapshot::EntryKind::File)?;
     let evidence = inspector.inspect(&entry);
     if evidence.changed_or_unreadable {
         return Err(io::Error::other("NTFS record changed during verification"));
@@ -236,6 +234,7 @@ mod tests {
             |event| {
                 match event {
                     Event::Discovered => found += 1,
+                    Event::DiscoveryFinished => {}
                     Event::Processed(entry) => entries.push(entry),
                 }
                 ControlFlow::Continue(())
