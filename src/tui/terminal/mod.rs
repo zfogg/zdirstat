@@ -3937,6 +3937,7 @@ where
     let mut config_view = None::<ConfigView>;
     let mut config_open = false;
     let mut previous_pane = None;
+    let mut previous_title = String::new();
     #[cfg(test)]
     let mut previous_observation = None::<LoopObservation>;
     #[cfg(test)]
@@ -5494,6 +5495,15 @@ where
                 }
             })
             })?;
+            if let Some(map) = &app {
+                let title = map.terminal_title();
+                if title != previous_title {
+                    if io::stdout().is_terminal() {
+                        execute!(io::stdout(), terminal::SetTitle(&title))?;
+                    }
+                    previous_title = title;
+                }
+            }
             if endpoint.is_some() && !config_open {
                 metrics::displayed(app.as_ref().and_then(|map| map.revision));
             }
