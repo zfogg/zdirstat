@@ -242,6 +242,7 @@ const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review p
 const PANELS: &[Binding] = &[
     binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
     binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
+    binding!(FocusNext, "Focus next pane", "Tab" => [key(Tab)]),
     binding!(FocusPrevious, "Focus previous pane", "Shift+Tab" => [shift(BackTab), shift(Tab)]),
     Binding {
         sequence: Some([ctrl(Char('w')), key(Char('h'))]),
@@ -272,7 +273,7 @@ const PANE_ACTIONS: &[Binding] = &[
 ];
 const TREE: &[Binding] = &[
     PROMOTE_ROOT,
-    binding!(ToggleMark, "Toggle cleanup mark", "Tab" => [key(Tab)]),
+    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
     binding!(Activate, "Expand or collapse directory", "Enter" => [key(Enter)]),
     binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
@@ -322,7 +323,7 @@ const MAP: &[Binding] = &[
     // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
     binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
-    binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
+    binding!(ToggleMark, "Toggle mark on map tile", "Space" => [key(Char(' '))]),
     REVIEW_MARKS,
     PROMOTE_ROOT,
     REVIEW_PERMANENT,
@@ -757,6 +758,29 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod file_action_tests {
     use super::*;
+
+    #[test]
+    fn pane_cycle_and_marks_are_distinct_in_browse_contexts() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            input.set_workspace_available(true, true);
+            input.set_types_available(true);
+            for context in [Context::Map, Context::Tree, Context::Types] {
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Tab, KeyModifiers::NONE), context),
+                    Some(FocusNext)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(BackTab, KeyModifiers::SHIFT), context),
+                    Some(FocusPrevious)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Char(' '), KeyModifiers::NONE), context),
+                    Some(ToggleMark)
+                );
+            }
+        }
+    }
 
     #[test]
     fn indexed_page_keys_are_registered_only_when_available() {
