@@ -285,6 +285,7 @@ impl<R: FrameSource> MapApp<'_, R> {
                         Outcome::Redraw
                     }
                     TypeIntent::ReviewCleanup => Outcome::Review,
+                    TypeIntent::ClearUnresolvedTypeMarks => Outcome::ClearUnresolvedTypeMarks,
                     TypeIntent::RankedWindow(navigation) => {
                         self.ranked_navigation = Some(navigation);
                         Outcome::Redraw
