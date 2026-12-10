@@ -1156,6 +1156,12 @@ mod paged_host_races {
                     && state.snapshot_children.contains("item-000")
                     && state.quarantined == 1
             });
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.active.as_ref() == Some(&marked));
+            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.marks == 0 && state.quarantined == 0);
         } else if replace_root {
             let old_root = temp.path().join("old-root");
             fs::rename(&root, &old_root).unwrap();
