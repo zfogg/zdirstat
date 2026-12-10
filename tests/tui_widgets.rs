@@ -107,6 +107,7 @@ fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> 
         layout,
         cells: TerminalFrame::new(cells),
         symbols,
+        size_colors: vec![],
         age_legend: "Mtime <1d | 1-30d | >30d | unknown".into(),
     })
 }
@@ -610,6 +611,7 @@ fn empty_snapshot_identifies_root_and_measured_zero() {
                 layout,
                 cells: TerminalFrame::new(vec![]),
                 symbols: vec![],
+                size_colors: vec![],
                 age_legend: String::new(),
             })
         },

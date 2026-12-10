@@ -435,7 +435,7 @@ impl IndexedReview {
     pub fn evidence(&self) -> &IndexedEvidence {
         &self.evidence
     }
-    pub(super) fn source_root(&self) -> Option<&Path> {
+    pub(crate) fn source_root(&self) -> Option<&Path> {
         self.evidence.root.as_ref().map(|root| root.path.as_path())
     }
     pub(super) fn resolved_root(&self) -> Option<&Path> {
@@ -1313,6 +1313,9 @@ pub(super) struct IndexedTelemetryTotals {
 }
 
 impl IndexedCleanupResults {
+    pub(crate) fn source_root(&self) -> &Path {
+        &self.refresh_root.path
+    }
     pub(super) fn refresh_deferred(
         &mut self,
         mode: CleanupMode,

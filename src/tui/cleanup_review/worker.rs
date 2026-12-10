@@ -855,6 +855,20 @@ fn make_page(
             total
         }
     };
+    if !matches!(
+        kind,
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+    ) {
+        let root = reason_store
+            .map(IndexedMarks::root)
+            .or_else(|| plan.and_then(|plan| plan.filesystem().source_root()))
+            .or_else(|| results.map(|results| results.filesystem.source_root()));
+        if let Some(root) = root {
+            for row in &mut rows {
+                row.make_relative(root, None);
+            }
+        }
+    }
     let len = rows.len() as u64;
     let offset = match direction {
         First => Some(0),
@@ -1012,6 +1026,44 @@ fn make_union_page(
             total
         }
     };
+    if !matches!(
+        kind,
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
+    ) {
+        let mut roots: Vec<&std::path::Path> = plan
+            .map(|plan| {
+                plan.scopes()
+                    .iter()
+                    .filter_map(|scope| scope.source_root())
+                    .collect()
+            })
+            .or_else(|| {
+                results.map(|results| {
+                    results
+                        .scopes
+                        .iter()
+                        .map(|scope| match scope {
+                            crate::cleanup::IndexedUnionScopeResult::Untouched(item) => item.root(),
+                            crate::cleanup::IndexedUnionScopeResult::Complete { root, .. } => {
+                                root.as_path()
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_else(|| reasons.iter().map(IndexedMarks::root).collect());
+        roots.sort();
+        roots.dedup();
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|index| std::cmp::Reverse(roots[*index].components().count()));
+        for row in &mut rows {
+            for &index in &order {
+                if row.make_relative(roots[index], (roots.len() > 1).then_some(index + 1)) {
+                    break;
+                }
+            }
+        }
+    }
     let len = rows.len() as u64;
     let offset = match direction {
         First => Some(0),
@@ -2420,6 +2472,28 @@ mod tests {
             _ => panic!("expected union page"),
         };
         assert_eq!((page.total, page.rows.len()), (2, 2));
+        let labels: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| row.label_for_test().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("[1:one] ") && label.ends_with("file")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("[2:two] ") && label.ends_with("file")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains(temp.path().to_string_lossy().as_ref()))
+        );
         widget.set_page(page).unwrap();
         let mut input = Input::new(false);
         assert_eq!(

@@ -131,6 +131,7 @@ impl CleanupSelection {
             };
             let mut row = CleanupRow {
                 target: CleanupTarget::Docker(Box::new(object.object_ref.clone())),
+                source_root: None,
                 reasons: vec![format!("{:?}", object.disposition)],
                 members: Vec::new(),
                 coverage: None,
@@ -156,6 +157,8 @@ impl CleanupSelection {
 #[derive(Debug)]
 pub struct CleanupRow {
     pub target: CleanupTarget,
+    /// The scan root that supplied this filesystem target.
+    pub source_root: Option<PathBuf>,
     pub reasons: Vec<String>,
     /// Exact reviewed descendants for a whole-directory operation.
     pub members: Vec<PathBuf>,

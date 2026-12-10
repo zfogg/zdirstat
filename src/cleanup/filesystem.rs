@@ -600,6 +600,7 @@ pub(super) fn review(
         let entry = paths.get(mark.path()).copied();
         let mut row = CleanupRow {
             target: CleanupTarget::Filesystem(mark.path.clone()),
+            source_root: Some(mark.root.clone()),
             reasons: mark.reasons.clone(),
             members: Vec::new(),
             coverage: entry.map(|entry| entry.coverage),

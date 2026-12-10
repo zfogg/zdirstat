@@ -62,6 +62,29 @@ pub struct IndexedReviewRow {
 
 impl IndexedReviewRow {
     #[cfg(test)]
+    pub(super) fn label_for_test(&self) -> &std::ffi::OsStr {
+        &self.label
+    }
+    pub(super) fn make_relative(
+        &mut self,
+        root: &std::path::Path,
+        root_number: Option<usize>,
+    ) -> bool {
+        let path = std::path::Path::new(&self.label);
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let mut label = OsString::new();
+        if let Some(number) = root_number {
+            label.push(format!("[{number}:"));
+            label.push(root.file_name().unwrap_or(root.as_os_str()));
+            label.push("] ");
+        }
+        label.push(relative.as_os_str());
+        self.label = label;
+        true
+    }
+    #[cfg(test)]
     pub(crate) fn test_rendered_result(self) -> String {
         let mut review = IndexedCleanupReview::new(
             Revision(1),
@@ -1025,13 +1048,25 @@ impl IndexedCleanupReview {
             summary.push(escape_label(message.as_ref(), glyphs));
         }
         let mut y = inner.y;
-        for line in &summary {
+        for (index, line) in summary.iter().enumerate() {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
             Line::raw(line.as_str())
                 .style(accent)
                 .render(Rect::new(inner.x, y, inner.width, 1), buf);
+            if index == 0
+                && let Some(color) = crate::util::format::size_color(self.estimate)
+                && let Some(ink) = super::size_style(style, color)
+            {
+                super::super::paint_size_number(
+                    buf,
+                    Rect::new(inner.x, y, inner.width, 1),
+                    line,
+                    &bytes(self.estimate),
+                    ink,
+                );
+            }
             y += 1;
         }
         if y.saturating_add(1) < footer_top && !summary.is_empty() {
@@ -1062,17 +1097,42 @@ impl IndexedCleanupReview {
                     let marker = if offset == self.selected { "> " } else { "  " };
                     let mut text = row_label(page.kind, row, glyphs);
                     if let Some(detail) = &row.detail {
-                        text.push_str(&format!("  {}", escape_label(detail.as_ref(), glyphs)));
+                        let detail = format!("  {}", escape_label(detail.as_ref(), glyphs));
+                        if !matches!(
+                            page.kind,
+                            IndexedPageKind::Targets | IndexedPageKind::Members(_)
+                        ) || unicode_width::UnicodeWidthStr::width(text.as_str())
+                            + unicode_width::UnicodeWidthStr::width(detail.as_str())
+                            <= usize::from(body.width.saturating_sub(2))
+                        {
+                            text.push_str(&detail);
+                        }
                     }
                     let horizontal = if offset == self.selected {
                         self.horizontal
                     } else {
                         0
                     };
-                    Line::raw(format!(
-                        "{marker}{}",
+                    let text = if horizontal == 0 {
+                        let (prefix, path) = text
+                            .strip_prefix('[')
+                            .and_then(|_| text.find("] "))
+                            .map_or(("", text.as_str()), |end| {
+                                (&text[..end + 2], &text[end + 2..])
+                            });
+                        format!(
+                            "{prefix}{}",
+                            crate::util::format::truncate_path_start(
+                                path,
+                                usize::from(body.width.saturating_sub(2))
+                                    .saturating_sub(unicode_width::UnicodeWidthStr::width(prefix)),
+                                glyphs
+                            )
+                        )
+                    } else {
                         text.graphemes(true).skip(horizontal).collect::<String>()
-                    ))
+                    };
+                    Line::raw(format!("{marker}{text}"))
                 })
                 .collect::<Vec<_>>();
             super::render_rows(lines, body, buf, style);
@@ -1143,6 +1203,22 @@ fn row_label(kind: IndexedPageKind, row: &IndexedReviewRow, glyphs: Glyphs) -> S
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn indexed_review_paths_keep_their_source_identity_without_the_root_prefix() {
+        let root = std::path::Path::new("/one/project");
+        let mut row = IndexedReviewRow {
+            id: EntryId(1),
+            label: root.join("src/example.rs").into_os_string(),
+            detail: None,
+            member_count: Some(1),
+        };
+        assert!(row.make_relative(root, Some(2)));
+        let rendered = row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8);
+        assert!(rendered.starts_with("[2:project] "));
+        assert!(rendered.ends_with("example.rs"));
+        assert!(!rendered.contains("/one/project"));
+    }
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
