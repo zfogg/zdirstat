@@ -60,14 +60,30 @@ async fn start_session(
     if *cancel.borrow() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    tokio::select! {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let operation = client.selection_start(start);
+    tokio::pin!(operation);
+    let cancelled = tokio::select! {
         biased;
-        _ = cancel.changed() => Err(other("selection start cancelled; remote session ownership is unknown")),
-        result = tokio::time::timeout(timeout, client.selection_start(start)) => match result {
+        _ = cancel.changed() => true,
+        result = tokio::time::timeout_at(deadline, &mut operation) => return match result {
             Ok(Ok(session)) => Ok(session),
             Ok(Err(error)) => Err(other(format!("selection start failed; remote session ownership is unknown: {error}"))),
             Err(_) => Err(other("selection start timed out; remote session ownership is unknown")),
         },
+    };
+    debug_assert!(cancelled);
+    match tokio::time::timeout_at(deadline, &mut operation).await {
+        Ok(Ok(session)) => {
+            close_session(client, &session, timeout).await?;
+            Err(io::ErrorKind::Interrupted.into())
+        }
+        Ok(Err(error)) => Err(other(format!(
+            "selection start cancelled; remote session ownership is unknown: {error}"
+        ))),
+        Err(_) => Err(other(
+            "selection start cancelled; remote session ownership is unknown",
+        )),
     }
 }
 
@@ -515,6 +531,32 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("ownership is unknown"));
         assert_eq!(started.load(Ordering::SeqCst), 1);
+        let (stop, mut cancelled) = tokio::sync::watch::channel(false);
+        let pending_client = client.clone();
+        let pending_start = start.clone();
+        let pending = tokio::spawn(async move {
+            start_session(
+                &pending_client,
+                &pending_start,
+                &mut cancelled,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(true);
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cancelled; remote session ownership is unknown")
+        );
         let session = crate::api::SelectionSession {
             session: "fixture".into(),
         };
@@ -523,6 +565,200 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("may remain open"));
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_waits_for_created_session_and_closes_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let on_start = arrived.clone();
+        let start_release = release.clone();
+        let on_close = closed.clone();
+        let routes = axum::Router::new()
+            .route(
+                "/v1/selection/start",
+                axum::routing::post(move || {
+                    let arrived = on_start.clone();
+                    let release = start_release.clone();
+                    async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        axum::Json(crate::api::SelectionSession {
+                            session: "created".into(),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/selection/close",
+                axum::routing::post(move || {
+                    let closed = on_close.clone();
+                    async move {
+                        closed.store(true, Ordering::SeqCst);
+                        axum::Json(true)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (stop, mut cancel) = tokio::sync::watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let start = SelectionStart {
+            root: dir.path().to_owned(),
+            root_identity: None,
+            watermark: crate::index::Revision(1),
+        };
+        let task = tokio::spawn(async move {
+            start_session(
+                &client,
+                &start,
+                &mut cancel,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .unwrap();
+        stop.send_replace(true);
+        release.notify_one();
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(closed.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nonfile_direct_bytes_match_indexed_selection() {
+        use crate::{
+            index::{Change, Update},
+            scan::Observation,
+            snapshot::Coverage,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let initial = index.commit(&[scan]).unwrap().unwrap().revision;
+        let read = index.read().unwrap();
+        let directory = read
+            .by_path(&root, &root.join("dir"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        drop(read);
+        let bytes = ByteSizes {
+            apparent: Bytes::Known(123),
+            allocated: Bytes::Known(456),
+        };
+        let observed = std::time::SystemTime::now();
+        let make = |path, kind, object, created_at| Change::Put {
+            observation: Observation {
+                path,
+                kind,
+                object,
+                links: None,
+                bytes,
+                observed_at: observed,
+                modified_at: None,
+                created_at,
+            },
+            coverage: Coverage::Complete,
+        };
+        index
+            .commit(&[Update::changes(
+                root.clone(),
+                initial,
+                vec![
+                    make(
+                        directory.path.clone(),
+                        EntryKind::Directory,
+                        directory.object,
+                        directory.created_at,
+                    ),
+                    make(
+                        root.join("link"),
+                        EntryKind::Symlink,
+                        directory.object,
+                        None,
+                    ),
+                    make(
+                        root.join("special"),
+                        EntryKind::Other,
+                        directory.object,
+                        None,
+                    ),
+                ],
+            )])
+            .unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let source = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entries: Vec<_> = [root.join("dir"), root.join("link"), root.join("special")]
+            .iter()
+            .map(|path| read.by_path(&root, path).unwrap().unwrap().entry)
+            .collect();
+        assert!(entries.iter().all(|entry| entry.observed_bytes == bytes));
+        let selection: Vec<_> = entries
+            .iter()
+            .map(|entry| SelectionMark {
+                path: entry.path.clone(),
+                object: entry.object,
+                kind: entry.kind,
+                created: entry.created_at,
+            })
+            .collect();
+        let mut stage = crate::index::selection::SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            source.object,
+            revision,
+        )
+        .unwrap();
+        stage.append(0, &selection).unwrap();
+        let expected = stage.resolve(&read).unwrap();
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        marks.append(&root, revision, &selection).unwrap();
+        drop(read);
+        let api = Api::new(index, Arc::new(Fresh(vec![root]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let actual = summarize(
+            &client,
+            temp.path(),
+            vec![IndexedScopeMarks {
+                root: source,
+                marks,
+            }],
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual.sizes, expected.sizes);
+        assert_eq!(actual.sizes.apparent, Bytes::Known(0));
         server.abort();
     }
 
