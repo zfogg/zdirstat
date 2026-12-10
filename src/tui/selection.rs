@@ -146,6 +146,10 @@ impl SelectionSummary {
         )
     }
 
+    pub(super) fn bytes(self, metric: ByteMetric) -> Bytes {
+        self.sizes.get(metric)
+    }
+
     pub fn size(self, metric: ByteMetric, compact: bool) -> String {
         let (short, long) = match metric {
             ByteMetric::Apparent => ("App", "Apparent"),
