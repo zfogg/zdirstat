@@ -409,8 +409,11 @@ fn render_inner(
     } else {
         ((80, 24), None)
     };
-    let (width, height) = size;
-    let metrics = TerminalMetrics::from_viewport(width, height, pixels);
+    let metrics = TerminalMetrics::from_viewport(size.0, size.1, pixels);
+    let (width, height) = cli_map_size(
+        size,
+        matches!(output, Output::Stdout) && stdout.is_terminal(),
+    );
     let clip = CellRect {
         left: 0,
         top: 0,
@@ -861,4 +864,22 @@ fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(test)]
+mod cli_viewport_tests {
+    #[test]
+    fn interactive_map_leaves_last_console_column_unused() {
+        let (width, _) = super::cli_map_size((80, 24), true);
+        assert_eq!(
+            width, 79,
+            "a full-width row wraps before its newline in Windows consoles"
+        );
+        assert_eq!(super::cli_map_size((80, 24), false), (80, 24));
+        assert_eq!(super::cli_map_size((1, 24), true), (0, 24));
+    }
+}
+
+fn cli_map_size((width, height): Dimensions, interactive: bool) -> Dimensions {
+    (width.saturating_sub(u16::from(interactive)), height)
 }
