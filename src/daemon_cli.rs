@@ -189,6 +189,10 @@ impl FileConfig {
     }
 }
 
+pub(super) fn validate_managed_config(path: &Path) -> RunResult {
+    FileConfig::read(path).map(|_| ())
+}
+
 impl ApiConfig {
     fn listener(&self) -> Result<ListenerConfig, RunError> {
         let tls = match (&self.tls_cert, &self.tls_key, &self.tls_key_password_file) {
