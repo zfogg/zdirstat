@@ -16,7 +16,7 @@ pub struct IndexedScopeMarks {
     pub marks: IndexedMarks,
 }
 
-fn same_root(left: &Entry, right: &Entry) -> bool {
+fn same_root(left: &Entry, right: &Entry, allow_stale: bool) -> bool {
     left.id == right.id
         && left.path == right.path
         && left.parent.is_none()
@@ -26,8 +26,7 @@ fn same_root(left: &Entry, right: &Entry) -> bool {
         && left.object.is_some()
         && left.object == right.object
         && left.created_at == right.created_at
-        && !left.stale
-        && !right.stale
+        && (allow_stale || (!left.stale && !right.stale))
 }
 
 async fn by_path(
@@ -68,6 +67,26 @@ pub async fn normalize_indexed_scopes(
     scopes: Vec<IndexedScopeMarks>,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<IndexedScopeMarks>, IndexedEvidenceError> {
+    normalize_indexed_scopes_inner(directory, client, scopes, cancel, false).await
+}
+
+/// Summary-only normalization retains stale indexed observations as partial.
+pub(crate) async fn normalize_indexed_scopes_for_summary(
+    directory: &Path,
+    client: &Client,
+    scopes: Vec<IndexedScopeMarks>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Vec<IndexedScopeMarks>, IndexedEvidenceError> {
+    normalize_indexed_scopes_inner(directory, client, scopes, cancel, true).await
+}
+
+async fn normalize_indexed_scopes_inner(
+    directory: &Path,
+    client: &Client,
+    scopes: Vec<IndexedScopeMarks>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    allow_stale: bool,
+) -> Result<Vec<IndexedScopeMarks>, IndexedEvidenceError> {
     let revision = scopes
         .first()
         .ok_or_else(|| io::Error::other("no indexed scopes"))?
@@ -81,7 +100,7 @@ pub async fn normalize_indexed_scopes(
             return Err(io::Error::other("indexed scope is incomplete").into());
         }
         let current = by_path(client, &scope.root.path, &scope.root.path, revision, cancel).await?;
-        if !same_root(&scope.root, &current) {
+        if !same_root(&scope.root, &current, allow_stale) {
             return Err(io::Error::other("indexed source root changed").into());
         }
     }
@@ -131,7 +150,7 @@ pub async fn normalize_indexed_scopes(
                     || entry.object != mark.object
                     || entry.kind != mark.kind
                     || entry.created_at != mark.created
-                    || entry.stale
+                    || (entry.stale && !allow_stale)
                 {
                     return Err(io::Error::other("indexed mark identity changed").into());
                 }
