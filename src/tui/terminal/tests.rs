@@ -5685,7 +5685,7 @@ mod paged_host_races {
     }
 
     #[test]
-    fn closing_blocked_group_retries_latest_revision_without_another_index_change() {
+    fn changed_group_installs_latest_revision_without_another_index_change() {
         let old = snapshot(true);
         let missing = snapshot(false);
         let original = frame(&old, EntryId(1), 1);
@@ -5713,28 +5713,6 @@ mod paged_host_races {
         };
         let mut dirty = false;
         assert!(
-            accept_paged_view(
-                &mut workspace,
-                &mut map,
-                &mut live,
-                view(frame(&missing, EntryId(1), 2)),
-                "map",
-                &mut dirty
-            )
-            .unwrap()
-        );
-        assert!(workspace.refresh_blocked.is_some());
-        assert_eq!(live.revision, Some(Revision(1)));
-        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
-        assert!(!requests.has_changed().unwrap());
-        assert!(map.as_mut().unwrap().state.history_back());
-        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
-        assert!(workspace.refresh_blocked.is_none());
-        assert!(requests.has_changed().unwrap());
-        requests.borrow_and_update();
-        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
-        assert!(!requests.has_changed().unwrap());
-        assert!(
             !accept_paged_view(
                 &mut workspace,
                 &mut map,
@@ -5745,8 +5723,80 @@ mod paged_host_races {
             )
             .unwrap()
         );
+        assert!(workspace.refresh_blocked.is_none());
+        assert!(map.as_ref().unwrap().state.group().is_none());
+        assert_eq!(
+            map.as_ref().unwrap().state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
         assert_eq!(live.revision, Some(Revision(2)));
+        assert!(!requests.has_changed().unwrap());
         assert!(draw(map.as_mut().unwrap()).contains("root"));
+    }
+
+    #[test]
+    fn changed_view_retries_a_blocked_root_without_another_index_change() {
+        let old = snapshot(true);
+        let mut replacement_root = entry(1, None, "root", EntryKind::Directory);
+        replacement_root.object.as_mut().unwrap().file = 999;
+        let replacement = Arc::new(
+            Snapshot::new(
+                EntryId(1),
+                vec![
+                    replacement_root,
+                    entry(2, Some(1), "root/dir", EntryKind::Directory),
+                ],
+                SnapshotTimes {
+                    started_at: UNIX_EPOCH,
+                    finished_at: UNIX_EPOCH,
+                    reference_at: UNIX_EPOCH,
+                },
+                ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let original = frame(&old, EntryId(1), 1);
+        let (feed, mut requests, _updates) = PagedFeed::fixture(request(EntryId(1)));
+        let mut map = Some(app(Arc::clone(&old)));
+        let mut workspace = Workspace {
+            paged: Some(feed),
+            displayed_page: Some(Arc::clone(&original)),
+            paged_view: view(original),
+            ..Workspace::default()
+        };
+        requests.borrow_and_update();
+        let mut live = LiveView {
+            snapshot: Some(Arc::clone(&old)),
+            revision: Some(Revision(1)),
+            ..LiveView::default()
+        };
+        let mut dirty = false;
+        assert!(
+            accept_paged_view(
+                &mut workspace,
+                &mut map,
+                &mut live,
+                view(frame(&replacement, EntryId(1), 2)),
+                "map",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        assert!(workspace.refresh_blocked.is_some());
+        assert_eq!(live.revision, Some(Revision(1)));
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(!requests.has_changed().unwrap());
+        map.as_mut()
+            .unwrap()
+            .state
+            .select(crate::map::TileId::Entry(EntryId(2)));
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(workspace.refresh_blocked.is_none());
+        assert!(requests.has_changed().unwrap());
+        requests.borrow_and_update();
+        retry_blocked_refresh(&mut workspace, map.as_ref().unwrap());
+        assert!(!requests.has_changed().unwrap());
     }
 
     #[test]
