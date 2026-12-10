@@ -1539,7 +1539,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     fn selection_path(&self, entry: &Entry) -> String {
-        tui_path(self.snapshot.display_path(entry), self.options.glyphs)
+        let path = self.snapshot.display_path(entry);
+        let scope = self.snapshot.entry(self.state.browse_root()).unwrap();
+        match path.strip_prefix(self.snapshot.display_path(scope)) {
+            Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
+            Ok(relative) => display_path(relative, self.options.glyphs),
+            Err(_) => tui_path(path, self.options.glyphs),
+        }
     }
 
     fn listed_entry(&self) -> Option<EntryId> {
