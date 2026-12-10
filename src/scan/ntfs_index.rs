@@ -59,6 +59,11 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         Ok(Self { ntfs, reader })
     }
 
+    /// NTFS boot-sector serial number, useful for checking the selected volume.
+    pub fn volume_serial(&self) -> u64 {
+        self.ntfs.serial_number()
+    }
+
     pub fn root_reference(&mut self) -> io::Result<u64> {
         let root = self
             .ntfs

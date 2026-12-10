@@ -6,6 +6,7 @@ pub mod ntfs;
 mod ntfs_alloc;
 pub mod ntfs_index;
 mod ntfs_provider;
+pub mod ntfs_volume;
 mod parallel;
 pub mod preview;
 pub mod progressive;
@@ -71,11 +72,13 @@ pub enum ScanEvent<'a> {
         total: u64,
         verifying: bool,
     },
+    /// A discovery heartbeat that permits cancellation without claiming a file count.
+    Discovering,
     /// A regular file discovered by directory enumeration; further files may be found.
     FileFound,
     /// File discovery is complete; the number of files found will not increase.
     DiscoveryFinished,
-    /// The MFT attempt was abandoned before observations; discard its progress.
+    /// The MFT attempt was abandoned before observations; discard its start and progress events.
     Fallback,
     /// All discovery and metadata jobs completed; snapshot accounting follows.
     TraversalFinished,
@@ -130,7 +133,13 @@ impl NativeSnapshotProvider {
     ) -> io::Result<Snapshot> {
         let mut emitted = false;
         let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
-            emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+            emitted |= !matches!(
+                event,
+                ScanEvent::MftProgress { .. }
+                    | ScanEvent::Started(_)
+                    | ScanEvent::Discovering
+                    | ScanEvent::FileFound
+            );
             on_event(event)
         });
         match result {
@@ -175,7 +184,13 @@ impl NativeSnapshotProvider {
         let previous = previous.load()?;
         let mut emitted = false;
         let result = ntfs_provider::scan(root, previous.as_deref(), worker_limit, |event| {
-            emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+            emitted |= !matches!(
+                event,
+                ScanEvent::MftProgress { .. }
+                    | ScanEvent::Started(_)
+                    | ScanEvent::Discovering
+                    | ScanEvent::FileFound
+            );
             on_event(event)
         });
         match result {

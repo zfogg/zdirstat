@@ -119,6 +119,7 @@ impl IncrementalSnapshotSource for ProgressiveSnapshot {
         match event {
             ScanEvent::Started(_) => {}
             ScanEvent::MftProgress { .. }
+            | ScanEvent::Discovering
             | ScanEvent::FileFound
             | ScanEvent::DiscoveryFinished
             | ScanEvent::TraversalFinished

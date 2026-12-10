@@ -116,6 +116,7 @@ impl LoadingScan {
                         total: Some(total),
                         verifying,
                     }),
+                    ScanEvent::Discovering => None,
                     ScanEvent::FileFound => Some(LoadingEvent::FileFound { generation }),
                     ScanEvent::DiscoveryFinished => {
                         Some(LoadingEvent::DiscoveryFinished { generation })
