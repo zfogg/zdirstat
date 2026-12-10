@@ -2918,7 +2918,7 @@ mod paged_host_races {
         if injection == 12 {
             let job_rejected = wait_summary_barrier(
                 &result_wait,
-                &output,
+                &observer_last,
                 "summary worker did not reach result barrier",
             );
             assert!(
@@ -2976,7 +2976,7 @@ mod paged_host_races {
         if injection == 10 || injection == 11 {
             let (updates, active_gate) = wait_summary_barrier(
                 &summary_wait,
-                &output,
+                &observer_last,
                 "summary did not reach install barrier",
             );
             fs::write(b.join("external-change.tmp"), b"outside").unwrap();
