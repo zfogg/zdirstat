@@ -21,7 +21,7 @@ use windows_sys::Win32::{
         SE_PRIVILEGE_ENABLED, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
         TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenImpersonation,
     },
-    Storage::FileSystem::{FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY},
+    Storage::FileSystem::{FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, GetVolumeInformationByHandleW},
     System::Threading::{
         GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
     },
@@ -328,7 +328,12 @@ unsafe fn query<T>(file: &fs::File, class: i32) -> io::Result<T> {
     Ok(unsafe { buffer.assume_init() })
 }
 
-pub(super) fn details(path: &Path, metadata: &fs::Metadata) -> io::Result<Details> {
+pub(super) fn details(
+    path: &Path,
+    metadata: &fs::Metadata,
+    include_allocation: bool,
+    ntfs_volume: Option<u64>,
+) -> io::Result<Details> {
     let mut details = Details {
         metadata: None,
         object: None,
@@ -361,37 +366,95 @@ pub(super) fn details(path: &Path, metadata: &fs::Metadata) -> io::Result<Detail
     let metadata = file.metadata()?;
     details.reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     // SAFETY: Each query uses the C layout documented for that Win32 information class.
-    let standard = unsafe { query::<FileStandardInfo>(&file, FILE_STANDARD_INFO) };
-    match file_identity(&file) {
-        Ok(identity) => details.object = identity,
-        Err(error) => details.errors.push(error),
+    let standard = if include_allocation || !metadata.is_file() {
+        Some(unsafe { query::<FileStandardInfo>(&file, FILE_STANDARD_INFO) })
+    } else {
+        None
+    };
+    // NTFS file IDs use the 64-bit file index with a zero high half. The
+    // handle metadata already contains that index, avoiding a second ID query.
+    // ReFS and other filesystems continue to use the full 128-bit query.
+    // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0
+    let ntfs_identity = if !include_allocation && metadata.is_file() && !details.reparse {
+        ntfs_volume.and_then(|volume| {
+            let index = metadata.file_index()?;
+            let serial = metadata.volume_serial_number()?;
+            (index != 0 && index != u64::MAX && serial == volume as u32).then_some(ObjectId {
+                volume,
+                file: u128::from(index),
+            })
+        })
+    } else {
+        None
+    };
+    if let Some(identity) = ntfs_identity {
+        details.object = Some(identity);
+        details.links = metadata.number_of_links().map(u64::from);
+    } else {
+        match file_identity(&file) {
+            Ok(identity) => details.object = identity,
+            Err(error) => details.errors.push(error),
+        }
     }
-    match standard {
-        Ok(info) => {
-            details.links = Some(info.number_of_links.into());
-            if (metadata.is_file() || metadata.is_dir()) && !details.reparse {
-                let allocation = if metadata.is_dir()
-                    || metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_OR_COMPRESSED == 0
-                {
-                    Ok(info.allocation_size)
-                } else {
-                    // SAFETY: FILE_COMPRESSION_INFO writes exactly a FileCompressionInfo.
-                    unsafe { query::<FileCompressionInfo>(&file, FILE_COMPRESSION_INFO) }
-                        .map(|info| info.compressed_file_size)
-                };
-                match allocation {
-                    Ok(bytes) => {
-                        details.allocated =
-                            u64::try_from(bytes).map_or(Bytes::Unknown, Bytes::Known);
+    if let Some(standard) = standard {
+        match standard {
+            Ok(info) => {
+                details.links = Some(info.number_of_links.into());
+                if (metadata.is_file() || metadata.is_dir()) && !details.reparse {
+                    let allocation = if metadata.is_dir()
+                        || metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_OR_COMPRESSED == 0
+                    {
+                        Ok(info.allocation_size)
+                    } else {
+                        // SAFETY: FILE_COMPRESSION_INFO writes exactly a FileCompressionInfo.
+                        unsafe { query::<FileCompressionInfo>(&file, FILE_COMPRESSION_INFO) }
+                            .map(|info| info.compressed_file_size)
+                    };
+                    match allocation {
+                        Ok(bytes) => {
+                            details.allocated =
+                                u64::try_from(bytes).map_or(Bytes::Unknown, Bytes::Known);
+                        }
+                        Err(error) => details.errors.push(error),
                     }
-                    Err(error) => details.errors.push(error),
                 }
             }
+            Err(error) => details.errors.push(error),
         }
-        Err(error) => details.errors.push(error),
     }
     details.metadata = Some(metadata);
     Ok(details)
+}
+
+/// Return the already-observed volume ID only when the root is on NTFS.
+/// Any unsupported or ambiguous result disables the fast identity path.
+pub(in crate::scan) fn dust_ntfs_volume(path: &Path, expected: ObjectId) -> Option<u64> {
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut name = [0u16; 32];
+    let mut serial = 0u32;
+    // SAFETY: The handle is valid and the writable output buffers have the
+    // lengths supplied to the API; null pointers omit unused outputs.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            &mut serial,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    let end = name.iter().position(|&unit| unit == 0)?;
+    (ok != 0
+        && name[..end] == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16]
+        && serial == expected.volume as u32)
+        .then_some(expected.volume)
 }
 
 pub(crate) fn file_identity(file: &fs::File) -> io::Result<Option<ObjectId>> {

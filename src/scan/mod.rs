@@ -1,8 +1,10 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
 pub mod dust;
+mod dust_adapter;
 mod native;
 mod parallel;
+pub use dust_adapter::DustSnapshotProvider;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -15,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, mpsc},
     thread,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::accounting::{incomplete, sum};
@@ -32,6 +34,56 @@ static BYTES: Size = Size::new("zdirstat.scan.bytes", "By");
 static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
+
+fn record_scan_metrics(
+    operation: &telemetry::Operation,
+    scope: &'static str,
+    counts: [u64; 4],
+    mut issue_count: u64,
+    elapsed: Duration,
+    snapshot: Option<&Snapshot>,
+) {
+    let scope = KeyValue::new("scan.scope", scope);
+    for (kind, count) in ["file", "directory", "symlink", "other"]
+        .into_iter()
+        .zip(counts)
+    {
+        ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
+    }
+    if elapsed.as_secs_f64() > 0.0 {
+        THROUGHPUT.record(
+            counts.iter().sum::<u64>() as f64 / elapsed.as_secs_f64(),
+            std::slice::from_ref(&scope),
+        );
+    }
+    if let Some(snapshot) = snapshot {
+        issue_count = snapshot.issues().len() as u64;
+        let root = snapshot.root();
+        for (metric, bytes) in [
+            ("apparent", root.subtree_bytes.apparent),
+            ("allocated", root.subtree_bytes.allocated),
+        ] {
+            if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
+                BYTES.record(
+                    value,
+                    &[scope.clone(), KeyValue::new("byte.metric", metric)],
+                );
+            }
+        }
+        if root.coverage != Coverage::Complete {
+            PARTIAL.add(1, std::slice::from_ref(&scope));
+            operation.event(
+                Severity::Warn,
+                "scan incomplete",
+                &[
+                    scope.clone(),
+                    KeyValue::new("scan.coverage", root.coverage.as_str()),
+                ],
+            );
+        }
+    }
+    ISSUES.add(issue_count, &[scope]);
+}
 
 const BATCH_SIZE: usize = 32;
 const MAX_WORKERS: usize = 8;
@@ -178,48 +230,14 @@ impl NativeSnapshotProvider {
                 flow
             },
         );
-        let scope = KeyValue::new("scan.scope", scope);
-        let elapsed = started.elapsed().as_secs_f64();
-        for (kind, count) in ["file", "directory", "symlink", "other"]
-            .into_iter()
-            .zip(counts)
-        {
-            ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
-        }
-        if elapsed > 0.0 {
-            THROUGHPUT.record(
-                counts.iter().sum::<u64>() as f64 / elapsed,
-                std::slice::from_ref(&scope),
-            );
-        }
-        if let Ok(tree) = &result {
-            let snapshot = &tree.snapshot;
-            issue_count = snapshot.issues().len() as u64;
-            let root = snapshot.root();
-            for (metric, bytes) in [
-                ("apparent", root.subtree_bytes.apparent),
-                ("allocated", root.subtree_bytes.allocated),
-            ] {
-                if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
-                    BYTES.record(
-                        value,
-                        &[scope.clone(), KeyValue::new("byte.metric", metric)],
-                    );
-                }
-            }
-            if root.coverage != Coverage::Complete {
-                PARTIAL.add(1, std::slice::from_ref(&scope));
-                operation.event(
-                    Severity::Warn,
-                    "scan incomplete",
-                    &[
-                        scope.clone(),
-                        KeyValue::new("scan.coverage", root.coverage.as_str()),
-                    ],
-                );
-            }
-        }
-        ISSUES.add(issue_count, &[scope]);
+        record_scan_metrics(
+            &operation,
+            scope,
+            counts,
+            issue_count,
+            started.elapsed(),
+            result.as_ref().ok().map(|tree| &tree.snapshot),
+        );
         drop(attached);
         operation.finish(if cancelled {
             Outcome::Cancelled

@@ -816,7 +816,12 @@ fn dispatch(
     let snapshot = if options.get_flag("indexed") {
         api_cli::open(config.as_ref().expect("indexed config"), options, root)
     } else {
-        local_input::open(root).map(|snapshot| (snapshot, None))
+        let snapshot = if output.is_some() && metric == ByteMetric::Apparent {
+            local_input::open_apparent(root)
+        } else {
+            local_input::open(root)
+        };
+        snapshot.map(|snapshot| (snapshot, None))
     };
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {

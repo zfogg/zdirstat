@@ -1,4 +1,9 @@
-use std::{fs, io, path::Path, time::SystemTime};
+use std::{
+    borrow::Cow,
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
 
@@ -12,17 +17,38 @@ pub(super) fn observe_with_metadata(
     path: &Path,
     cached: Option<fs::Metadata>,
 ) -> io::Result<(Observation, Vec<io::Error>)> {
+    observe_with_metadata_mode(Cow::Borrowed(path), cached, true, None)
+}
+
+pub(super) fn observe_owned_with_metadata(
+    path: PathBuf,
+    cached: Option<fs::Metadata>,
+    include_allocation: bool,
+    ntfs_volume: Option<u64>,
+) -> io::Result<(Observation, Vec<io::Error>)> {
+    observe_with_metadata_mode(Cow::Owned(path), cached, include_allocation, ntfs_volume)
+}
+
+fn observe_with_metadata_mode(
+    path: Cow<'_, Path>,
+    cached: Option<fs::Metadata>,
+    _include_allocation: bool,
+    _ntfs_volume: Option<u64>,
+) -> io::Result<(Observation, Vec<io::Error>)> {
     #[cfg(windows)]
     let metadata = match cached {
         Some(metadata) => metadata,
-        None => platform::metadata(path)?,
+        None => platform::metadata(&path)?,
     };
     #[cfg(not(windows))]
     let metadata = match cached {
         Some(metadata) => metadata,
-        None => fs::symlink_metadata(path)?,
+        None => fs::symlink_metadata(&path)?,
     };
-    let native = platform::details(path, &metadata)?;
+    #[cfg(windows)]
+    let native = platform::details(&path, &metadata, _include_allocation, _ntfs_volume)?;
+    #[cfg(not(windows))]
+    let native = platform::details(&path, &metadata)?;
     let metadata = native.metadata.unwrap_or(metadata);
     let file_type = metadata.file_type();
     let kind = if file_type.is_symlink() || (native.reparse && file_type.is_dir()) {
@@ -36,7 +62,7 @@ pub(super) fn observe_with_metadata(
     };
     Ok((
         Observation {
-            path: path.to_owned(),
+            path: path.into_owned(),
             kind,
             object: native.object,
             links: native.links,
@@ -115,6 +141,9 @@ mod platform;
 
 #[cfg(windows)]
 pub(crate) use platform::file_identity;
+
+#[cfg(windows)]
+pub(super) use platform::dust_ntfs_volume;
 
 #[cfg(windows)]
 pub(super) use platform::{apply_worker_token, worker_token};

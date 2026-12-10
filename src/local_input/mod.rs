@@ -8,8 +8,8 @@ use std::{
 
 use zdirstat::{
     archive::{ArchiveError, open_archive},
-    scan::{NativeSnapshotProvider, Observation, ScanEvent},
-    snapshot::{EntryKind, ScanIssue, Snapshot},
+    scan::{DustSnapshotProvider, NativeSnapshotProvider, Observation, ScanEvent},
+    snapshot::{EntryKind, LocalSnapshotProvider, ScanIssue, Snapshot},
     tui::FrameError,
 };
 
@@ -21,7 +21,11 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, |_| {})
+    open_input(requested, open_supported_archive, |_| {}, false, false)
+}
+
+pub(super) fn open_apparent(requested: &Path) -> Result<Snapshot, FrameError> {
+    open_input(requested, open_supported_archive, |_| {}, false, true)
 }
 
 pub(super) fn open_observed(
@@ -34,6 +38,8 @@ pub(super) fn open_observed(
             Err(format!("open {path:?}: cleanup candidates require a filesystem directory").into())
         },
         observe,
+        true,
+        false,
     )
 }
 
@@ -51,6 +57,8 @@ fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     mut observe: impl FnMut(&Observation),
+    observed: bool,
+    apparent_only: bool,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -63,6 +71,23 @@ fn open_input(
         check_root_access(&path, volume_root, platform::is_elevated)?;
         let mut progress = ScanProgress::new(io::stderr().is_terminal());
         directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
+            if !observed {
+                let provider = DustSnapshotProvider;
+                let snapshot = if progress.enabled {
+                    provider
+                        .dust_open_with_progress(&path, apparent_only, || progress.dust_tick())?
+                } else if apparent_only {
+                    provider.dust_open_apparent(&path)?
+                } else {
+                    provider.open(&path)?
+                };
+                for issue in snapshot.issues() {
+                    if on_event(ScanEvent::Issue(issue)).is_break() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"));
+                    }
+                }
+                return Ok(snapshot);
+            }
             NativeSnapshotProvider.scan(&path, None, |event| {
                 progress.observe(&event);
                 // The foreground reader owns permission failures and cancellation.
@@ -91,6 +116,20 @@ struct ScanProgress {
 }
 
 impl ScanProgress {
+    fn dust_tick(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let columns = crossterm::terminal::size().map_or(80, |(width, _)| width as usize);
+        let text = "Scanning filesystem (checking metadata)";
+        let text = &text[..text.len().min(columns.saturating_sub(1))];
+        let mut stderr = io::stderr().lock();
+        let padding = self.width.saturating_sub(text.len());
+        let _ = write!(stderr, "\r{text}{}", " ".repeat(padding));
+        let _ = stderr.flush();
+        self.width = text.len();
+    }
+
     fn new(enabled: bool) -> Self {
         let mut progress = Self {
             enabled,
@@ -310,7 +349,7 @@ mod tests {
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {})
+        open_input(requested, open_archive, |_| {}, false, false)
     }
 
     #[test]

@@ -16,8 +16,10 @@
 //! zdirstat CLI. The probe was 47% faster than that CLI median, but does less
 //! work: it does not build a zdirstat snapshot or render a map, and Dust's
 //! Windows fast path does not collect all metadata required by zdirstat.
-//! The extracted walker is exercised by `examples/dust_probe.rs`; it is not
-//! yet the default snapshot provider.
+//! The extracted walker is exercised by `examples/dust_probe.rs` and used by
+//! the local CLI through `DustSnapshotProvider`. The adapter additionally
+//! collects and validates the metadata needed for accurate snapshots, and
+//! falls back to the native scanner when it cannot reconcile the walk.
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;

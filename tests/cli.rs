@@ -129,6 +129,7 @@ fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
     ] {
         let result = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path().join("programdata"))
             .args(["--tui", flag, "tree"])
             .output()
             .unwrap();
@@ -142,6 +143,7 @@ fn vim_flags_accept_bare_and_explicit_values_without_consuming_path() {
     ] {
         let result = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path().join("programdata"))
             .args(&args)
             .output()
             .unwrap();
@@ -232,6 +234,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path().join("programdata"))
             .args(args)
             .output()
             .unwrap();
@@ -244,6 +247,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     }
     let output = zdirstat()
         .current_dir(temp.path())
+        .env("PROGRAMDATA", temp.path().join("programdata"))
         .args(["--tui", "--output-file", "out.txt"])
         .output()
         .unwrap();
@@ -265,6 +269,7 @@ fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     ] {
         let output = zdirstat()
             .current_dir(temp.path())
+            .env("PROGRAMDATA", temp.path().join("programdata"))
             .args(args)
             .output()
             .unwrap();
