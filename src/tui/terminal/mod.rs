@@ -104,6 +104,7 @@ struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
     initial_preview_feed: bool,
+    initial_local_directory: Option<crate::api::LocalDirectory>,
     local_scan: Option<LocalScanFeed>,
     force_follow_root: Option<PathBuf>,
     local_after_scan: bool,
@@ -601,6 +602,7 @@ struct LoopObservation {
     revision: Option<Revision>,
     observed: Option<Revision>,
     directory: Option<PathBuf>,
+    browse_root: Option<PathBuf>,
     active: Option<PathBuf>,
     selected_tile: String,
     selected_tile_id: Option<crate::map::TileId>,
@@ -2435,6 +2437,7 @@ pub fn run_indexed_with_local_files(
         client,
         root,
         canonical,
+        None,
         local_file_root,
         None,
         Vec::new(),
@@ -2470,6 +2473,7 @@ pub fn run_indexed_appearance(
         client,
         root,
         canonical,
+        None,
         local_file_root,
         None,
         Vec::new(),
@@ -2544,6 +2548,45 @@ pub fn run_indexed_appearance_with_cleanup_roots(
         client,
         root,
         canonical,
+        None,
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_roots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+    )
+}
+
+/// Launch an indexed view at a specific directory within its source root.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch settings and initial directory"
+)]
+pub fn run_local_indexed_paged_appearance(
+    client: Client,
+    initial: crate::api::LocalDirectory,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    run_indexed_inner(
+        client,
+        initial.source.path.clone(),
+        initial.source.path.clone(),
+        Some(initial),
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2617,6 +2660,7 @@ fn run_indexed_inner(
     client: Client,
     root: PathBuf,
     canonical: PathBuf,
+    initial_directory: Option<crate::api::LocalDirectory>,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_roots: Vec<PathBuf>,
@@ -2646,27 +2690,37 @@ fn run_indexed_inner(
         .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
         .collect::<io::Result<Vec<_>>>()?;
     let vim = config.open(scope.clone())?.vim_bindings()?;
-    let name = format!(
-        "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
-        client.endpoint()
-    );
+    let name = if initial_directory.is_some() {
+        "local indexed view".to_owned()
+    } else {
+        format!(
+            "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
+            client.endpoint()
+        )
+    };
     with_terminal_appearance(
         &name,
         "indexed_map",
         options.mouse,
         automatic,
         |terminal, session| {
-            let initial = LiveFeed::start_initial(
-                client.clone(),
-                root.clone(),
-                canonical.clone(),
-                frame_interval(fps),
-            )?;
+            let initial = if initial_directory.is_none() {
+                Some(LiveFeed::start_initial(
+                    client.clone(),
+                    root.clone(),
+                    canonical.clone(),
+                    frame_interval(fps),
+                )?)
+            } else {
+                None
+            };
             let feed = PagedFeed::start_read_only(
                 client.clone(),
                 crate::api::DirectoryRequest {
                     root,
-                    directory: None,
+                    directory: initial_directory
+                        .as_ref()
+                        .map(|initial| initial.directory.id),
                     after: None,
                     before: None,
                     limit: 256,
@@ -2677,8 +2731,9 @@ fn run_indexed_inner(
             )?;
             let workspace = Workspace {
                 client: Some(client),
-                feed: Some(initial),
-                initial_preview_feed: true,
+                initial_preview_feed: initial.is_some(),
+                feed: initial,
+                initial_local_directory: initial_directory,
                 paged: Some(feed),
                 local_file_root,
                 trusted_cleanup_roots,
@@ -3198,6 +3253,28 @@ fn install_snapshot_limit_fallback<R: FrameSource>(
     let token = (live_state.revision.unwrap_or(Revision(0)), u64::MAX);
     begin_untrusted_reset(workspace, app, live_state, token, dirty);
     live_state.snapshot_limit = false;
+}
+
+fn local_initial_page_matches(
+    initial: &crate::api::LocalDirectory,
+    frame: &paged_live::PagedSnapshot,
+) -> bool {
+    let same_revision = initial.revision == frame.page.watermark;
+    let same = |before: &crate::snapshot::Entry, after: &crate::snapshot::Entry| {
+        !before.stale
+            && !after.stale
+            && before.id == after.id
+            && before.path == after.path
+            && before.kind == after.kind
+            && before.object == after.object
+            && (before.object.is_some() || same_revision)
+            && before
+                .created_at
+                .is_none_or(|created| after.created_at == Some(created))
+    };
+    frame.page.watermark >= initial.revision
+        && same(&initial.source, frame.snapshot.root())
+        && same(&initial.directory, &frame.page.directory.entry)
 }
 
 fn finish_initial_preview<R: FrameSource>(
@@ -4131,6 +4208,21 @@ fn page_input_blocked<R: FrameSource>(
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
+        if matches!(event, Event::Key(key)
+            if matches!(key.code, crossterm::event::KeyCode::F(3) | crossterm::event::KeyCode::BackTab | crossterm::event::KeyCode::Tab)
+                && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
+        if map.panels.focus() == super::panels::Pane::Types
+            && map.type_recovery.unresolved_count() > 0
+            && matches!(event, Event::Key(key)
+                if (key.code == crossterm::event::KeyCode::Char('U')
+                    || key.code == crossterm::event::KeyCode::Char('u') && key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT))
+                    && !key.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT))
+        {
+            return false;
+        }
         return !matches!(event, Event::Key(key) if matches!(key.code, crossterm::event::KeyCode::Char('?') | crossterm::event::KeyCode::Char('q')) && key.modifiers.is_empty());
     }
     if workspace.is_some_and(|workspace| {
@@ -4881,6 +4973,15 @@ where
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             let mut next = feed.view.borrow_and_update().clone();
+            if workspace.initial_local_directory.is_some()
+                && next.frame.is_none()
+                && let Some(problem) = &next.problem
+            {
+                return Err(format!(
+                    "the requested local indexed directory changed or is unavailable: {problem}"
+                )
+                .into());
+            }
             if workspace.displayed_page.is_some() && !feed.interest_ready(&next) {
                 // Sticky transitions still reach the host, but the page that
                 // would replace the user's displayed identity waits until its
@@ -4892,6 +4993,15 @@ where
                 // provisional view instead of replacing its status with a page retry.
                 workspace.paged_view = next;
             } else {
+                if let (Some(initial), Some(frame)) =
+                    (&workspace.initial_local_directory, &next.frame)
+                    && !local_initial_page_matches(initial, frame)
+                {
+                    return Err(
+                        "the requested local indexed directory changed during startup; retry"
+                            .into(),
+                    );
+                }
                 finish_initial_preview(workspace, &mut app, &mut live_state, &next);
                 if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)?
                 {
@@ -4930,6 +5040,10 @@ where
                 directory: app
                     .as_ref()
                     .and_then(|map| map.snapshot.entry(map.state.root()))
+                    .map(|entry| entry.path.clone()),
+                browse_root: app
+                    .as_ref()
+                    .and_then(|map| map.snapshot.entry(map.state.browse_root()))
                     .map(|entry| entry.path.clone()),
                 active: app
                     .as_ref()
@@ -6196,6 +6310,17 @@ where
                     app.revision = live_state.revision;
                 } else if let Some(renderer) = live_renderer.take() {
                     let mut map = MapApp::shared(snapshot, options, renderer);
+                    if let Some(initial) = workspace
+                        .as_mut()
+                        .and_then(|workspace| workspace.initial_local_directory.take())
+                    {
+                        let directory = initial.directory.id;
+                        let snapshot = map.shared_snapshot();
+                        if directory != map.state.root() && !map.state.promote(&snapshot, directory)
+                        {
+                            return Err("the requested indexed directory is unavailable".into());
+                        }
+                    }
                     map.set_vim(vim);
                     map.set_config_available(configuration.is_some());
                     map.input.set_workspace_available(true, true);
@@ -7506,6 +7631,42 @@ where
                     if let Some((started, release)) = &workspace.after_flag {
                         let _ = started.send(());
                         let _ = release.recv();
+                    }
+                    dirty = true;
+                }
+            }
+            Outcome::ClearUnresolvedTypeMarks => {
+                if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    let discarded = map.type_recovery.unresolved_keys();
+                    let live = map
+                        .types
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(super::types::TypePanel::marked_scopes)
+                        .map(|(source, browse, key)| {
+                            (source.to_owned(), browse.to_owned(), key.clone())
+                        })
+                        .collect();
+                    match workspace.type_marks.discard_recovered(&discarded, &live) {
+                        Ok(()) => {
+                            map.type_recovery.clear_unresolved(map.types.as_mut());
+                            workspace.summary_job = None;
+                            workspace.summary_failed = None;
+                            workspace.summary_retry_at = None;
+                            map.pending_remote_selection(
+                                &workspace.selection,
+                                workspace.type_marks.len(),
+                            );
+                            workspace.file_message = Some(format!(
+                                "Cleared {} unresolved file-type marks",
+                                discarded.len()
+                            ));
+                        }
+                        Err(error) => {
+                            workspace.file_message = Some(format!(
+                                "Could not clear unresolved file-type marks: {error}"
+                            ))
+                        }
                     }
                     dirty = true;
                 }

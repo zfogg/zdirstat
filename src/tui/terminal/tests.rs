@@ -303,6 +303,165 @@ mod paged_host_races {
         event_loop_mark_replacement(true).await;
     }
 
+    #[test]
+    fn local_indexed_view_starts_at_requested_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let database = temp.path().join("index.sqlite");
+        let writer = crate::index::Index::open(&database).unwrap();
+        let update = writer
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        writer.commit_revision(&[update]).unwrap();
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let initial = local.resolve_directory(&branch).unwrap();
+        let browse = initial.directory.path.clone();
+        let client = local.client();
+        let feed = PagedFeed::start_read_only(
+            client.clone(),
+            DirectoryRequest {
+                root: initial.source.path.clone(),
+                directory: Some(initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (observations, output) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_local_directory: Some(initial),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            )
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("local indexed view did not reach the requested directory: {error}; last={last:?}"));
+            if state.revision == Some(Revision(1))
+                && state.directory.as_ref() == Some(&browse)
+                && state.browse_root.as_ref() == Some(&browse)
+            {
+                break;
+            }
+            last = Some(state);
+        }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        ui.join().unwrap();
+    }
+
+    #[test]
+    fn local_indexed_startup_rejects_replaced_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let database = temp.path().join("index.sqlite");
+        let writer = crate::index::Index::open(&database).unwrap();
+        let scan = |writer: &crate::index::Index| {
+            let update = writer
+                .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+                .unwrap();
+            writer.commit_revision(&[update]).unwrap();
+        };
+        scan(&writer);
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let initial = local.resolve_directory(&branch).unwrap();
+        fs::rename(&branch, temp.path().join("old-branch")).unwrap();
+        fs::create_dir(&branch).unwrap();
+        fs::write(branch.join("replacement"), b"new").unwrap();
+        scan(&writer);
+        let client = local.client();
+        let feed = PagedFeed::start_read_only(
+            client.clone(),
+            DirectoryRequest {
+                root: initial.source.path.clone(),
+                directory: Some(initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_local_directory: Some(initial),
+                paged: Some(feed),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let value = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(value.map_err(|error| error.to_string()));
+        });
+        let observed = result.recv_timeout(Duration::from_secs(15));
+        if observed.is_err() {
+            let _ = events.send(key(KeyCode::Char('q'), KeyModifiers::NONE));
+        }
+        ui.join().unwrap();
+        let error = observed.expect("startup did not finish").unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert_eq!(fs::read(branch.join("replacement")).unwrap(), b"new");
+    }
+
     async fn event_loop_mark_replacement(pause_after_flag: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
@@ -412,7 +571,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         if pause_after_flag {
             flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
         } else {
@@ -630,7 +791,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
         let (fetch_entered, fetch_seen) = std::sync::mpsc::channel();
         let (fetch_release, fetch_released) = tokio::sync::oneshot::channel();
@@ -2502,7 +2665,9 @@ mod paged_host_races {
             }
         };
         wait(&|state| state.active.is_none() && state.revision == Some(Revision(1)));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         events
             .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
             .unwrap();
@@ -2565,7 +2730,9 @@ mod paged_host_races {
         assert!(state.active.is_none());
         assert_eq!(state.marks, 0);
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         let state = wait(&|state| state.processed_inputs >= 9 && state.marks == 1);
         assert_eq!(state.active.as_ref(), Some(&file));
         events
@@ -2639,7 +2806,9 @@ mod paged_host_races {
             );
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         flag_seen.recv_timeout(Duration::from_secs(10)).unwrap();
         let mut pending = view(newer.clone());
         pending.observed = Some(Revision(2));
@@ -4649,7 +4818,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
         if injection >= 6 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -4713,7 +4884,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| {
             state.marks == 2
                 && state.tracked == 2
@@ -4723,6 +4896,9 @@ mod paged_host_races {
                     .as_deref()
                     .is_some_and(|counts| counts.contains("2 files"))
         });
+        if injection < 6 {
+            wait(&|state| !state.summary_active && !state.summary_source_admission_busy);
+        }
         if injection >= 6 {
             wait(&|state| state.types_ready && state.type_mark_feed_ready);
         }
@@ -6916,6 +7092,42 @@ mod paged_host_races {
                 map.event(edit, Rect::new(0, 0, 80, 24), 2.0).unwrap();
                 assert_eq!(map.tree.editor.as_ref().unwrap().text(), "draftx");
                 map.tree.editor = None;
+                assert!(page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::F(3), KeyModifiers::NONE)
+                ));
+                map.tree.review = None;
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::F(3), KeyModifiers::NONE)
+                ));
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::Tab, KeyModifiers::NONE)
+                ));
+                assert!(page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::Char(' '), KeyModifiers::NONE)
+                ));
+                assert!(!page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::BackTab, KeyModifiers::SHIFT)
+                ));
+                map.panels.toggle(crate::tui::panels::Pane::Types);
+                map.panels.set_focus(crate::tui::panels::Pane::Types);
+                for code in ['U', 'u'] {
+                    assert!(!page_input_blocked(
+                        Some(&workspace),
+                        Some(map),
+                        &key(KeyCode::Char(code), KeyModifiers::SHIFT)
+                    ));
+                }
+                map.panels.set_focus(crate::tui::panels::Pane::Map);
                 workspace.page_loading = false; // The gap itself must gate actions.
                 for event in [
                     key(KeyCode::Delete, KeyModifiers::NONE),
@@ -7048,11 +7260,38 @@ mod paged_host_races {
             assert!(map.types.is_none());
             assert_eq!(map.type_recovery.unresolved_count(), 1);
 
+            map.panels.toggle(crate::tui::panels::Pane::Types);
+            map.panels.set_focus(crate::tui::panels::Pane::Types);
+            for remote in [false, true] {
+                map.remote_types = remote;
+                map.remote_types_ready = false;
+                assert!(matches!(
+                    map.event(
+                        key(KeyCode::Char('U'), KeyModifiers::SHIFT),
+                        Rect::new(0, 0, 80, 24),
+                        2.0,
+                    )
+                    .unwrap(),
+                    Outcome::ClearUnresolvedTypeMarks
+                ));
+            }
+
             let mut fresh = crate::tui::types::TypePanel::new(index(2), ByteMetric::Apparent);
             map.type_recovery.restore_draft(&mut fresh);
             assert_eq!(map.type_recovery.unresolved_count(), 1);
             assert_eq!(fresh.marked_keys().count(), 0);
             assert!(fresh.review_selection([]).is_none());
+            assert_eq!(
+                fresh.action(
+                    Action::ClearUnresolvedTypeMarks,
+                    false,
+                    Rect::new(0, 0, 50, 20)
+                ),
+                crate::tui::types::TypeIntent::ClearUnresolvedTypeMarks
+            );
+            map.type_recovery.clear_unresolved(Some(&mut fresh));
+            assert_eq!(map.type_recovery.unresolved_count(), 0);
+            assert_eq!(fresh.marked_keys().count(), 0);
         }
     }
 
@@ -7339,7 +7578,7 @@ mod paged_host_races {
         for event in [
             key(KeyCode::Down, KeyModifiers::NONE),
             key(KeyCode::Enter, KeyModifiers::NONE),
-            key(KeyCode::Tab, KeyModifiers::NONE),
+            key(KeyCode::Char(' '), KeyModifiers::NONE),
         ] {
             let _ = map.event(event, area, 2.0).unwrap();
             assert!(map.active_entry().is_none());

@@ -273,7 +273,7 @@ fn tui_toggle_and_details_use_the_production_map() {
         let original = read(&mut app, &mut terminal);
         assert!(original.iter().any(|row| row.contains("Mtime:")));
         assert!(!original.iter().any(|row| row.contains("Mtime by bytes")));
-        assert!(original.last().unwrap().contains("a Age"));
+        assert!(original.last().unwrap().contains("a: Age"));
         app.event(press(KeyCode::Char('d')), area, 2.0).unwrap();
         let mut details = read(&mut app, &mut terminal);
         for code in [KeyCode::PageDown, KeyCode::End] {

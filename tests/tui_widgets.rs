@@ -157,8 +157,22 @@ fn windows_reflow_details_and_keep_root_and_selection() {
             "{width}x{height} {}",
             line(buf, details_row)
         );
+        if width >= 80 {
+            assert!((0..height).any(|y| line(buf, y).contains("Items: 1 file")));
+        }
     }
     assert_eq!(app.state().selection(), Some(TileId::Entry(snapshot::OLD)));
+}
+
+#[test]
+fn directory_details_label_descendant_counts_as_contents() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), fixture);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    draw(&mut app, &mut terminal);
+    assert!(
+        (0..40).any(|y| line(terminal.backend().buffer(), y).contains("Contents: 6 files, 1 dirs"))
+    );
 }
 
 #[test]
@@ -291,7 +305,7 @@ fn map_help_captures_keys_and_pointer_and_restores_the_view_after_resize() {
         assert_eq!(app.state().selection(), selection);
         draw(&mut app, &mut terminal);
         let footer = line(terminal.backend().buffer(), 11);
-        for hint in ["+/- Zoom", "Shift+Arrows Pan", "? Help"] {
+        for hint in ["+/-: Zoom", "Shift+Arrows: Pan", "?: Help"] {
             assert!(footer.contains(hint), "{footer}");
         }
         terminal.backend_mut().resize(wide.width, wide.height);
@@ -427,14 +441,10 @@ fn aggregate_leaves_open_details_with_enter_and_click() {
         Some(TileId::Entry(snapshot::ALIAS))
     );
     assert!(line(terminal.backend().buffer(), 1).contains("alias.dat"));
-    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 0 B"));
+    assert!(line(terminal.backend().buffer(), 3).contains("Alloc: 40 B"));
     let buf = terminal.backend().buffer();
-    let direct = (3..23)
-        .find(|&y| line(buf, y).contains("Direct app:"))
-        .unwrap();
-    assert!(line(buf, direct + 1).contains("64 B"));
-    assert!(line(buf, direct + 2).contains("Direct alloc:"));
-    assert!(line(buf, direct + 3).contains("40 B"));
+    assert!((3..23).any(|y| line(buf, y).contains("Items: 1 file")));
+    assert!((3..23).any(|y| line(buf, y).contains("Attributed alloc: 0 B")));
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     app.event(key(KeyCode::Backspace), area, 2.0).unwrap();
     draw(&mut app, &mut terminal);
@@ -831,7 +841,7 @@ fn selection_summary_survives_focus_changes_and_fits_the_narrow_details() {
             .find(|&y| line(buf, y).trim_end().ends_with("Selection"))
             .unwrap();
         assert!(line(buf, heading + 1).contains("2 files | 1 directory"));
-        assert!(line(buf, heading + 2).contains("Allocated 48 B (partial)"));
+        assert!(line(buf, heading + 2).contains("Allocated: 48 B (partial)"));
     }
     terminal.backend_mut().resize(40, 12);
     app.set_selection_summary(summary(1, 0, Bytes::Unknown));

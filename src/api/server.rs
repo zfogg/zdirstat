@@ -333,6 +333,14 @@ impl Api {
         self.inner.shutdown.send_replace(true);
     }
 
+    pub(super) fn stopped(&self) -> bool {
+        *self.inner.shutdown.borrow()
+    }
+
+    pub(super) fn published_revision(&self) -> Revision {
+        *self.inner.published.borrow()
+    }
+
     pub(super) fn routes(&self, token: Option<Token>) -> Router {
         let router = Router::new()
             .route("/v1/status", get(status))
@@ -2379,6 +2387,44 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[tokio::test]
+    async fn in_process_client_supports_requests_and_streams() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        client.status().await.unwrap();
+        let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 1,
+            base: Revision(0),
+            root,
+            snapshot,
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    stream.recv().await.unwrap(),
+                    StreamEvent::Preview { generation: 1, .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("in-process stream should deliver a preview");
+        api.stop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stream.recv().await.is_ok() {}
+        })
+        .await
+        .expect("in-process stream should stop before the index is removed");
     }
 
     #[test]

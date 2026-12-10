@@ -100,6 +100,38 @@ fn navigation_aliases_resolve_to_the_same_actions_and_hint_rows() {
 }
 
 #[test]
+fn editor_help_only_advertises_vim_commands_in_normal_mode() {
+    let mut input = Input::new(true);
+    for mode in [Mode::Insert, Mode::Modeless] {
+        let context = Context::Editor(mode);
+        assert!(input.shortcuts(context).all(|row| row.vim.is_empty()));
+        assert!(
+            !input
+                .shortcuts(context)
+                .any(|row| row.action == Action::InsertMode)
+        );
+        assert_eq!(
+            input.resolve(char_key('h'), context),
+            Some(Action::InsertChar('h'))
+        );
+        assert_eq!(
+            input.resolve(char_key('i'), context),
+            Some(Action::InsertChar('i'))
+        );
+    }
+    let normal = Context::Editor(Mode::Normal);
+    assert_eq!(input.vim_label(normal, Action::Move(Direction::Left)), "h");
+    assert_eq!(
+        input.resolve(char_key('h'), normal),
+        Some(Action::Move(Direction::Left))
+    );
+    assert_eq!(
+        input.resolve(char_key('i'), normal),
+        Some(Action::InsertMode)
+    );
+}
+
+#[test]
 fn pending_sequences_clear_on_context_focus_modal_and_setting_changes() {
     let mut input = Input::new(true);
     let context = Context::Config;
@@ -180,11 +212,11 @@ fn map_and_config_commands_respect_the_focused_widget() {
     assert_eq!(input.key_label(Context::Map, Action::ToggleTree), "F2");
     assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Map),
-        Some(Action::ToggleMark)
+        Some(Action::FocusNext)
     );
     for context in [Context::Map, Context::Tree, Context::Types] {
         assert_eq!(input.resolve(key(KeyCode::F(8)), context), None);
-        assert!(input.key_label(context, Action::FocusNext).is_empty());
+        assert_eq!(input.key_label(context, Action::FocusNext), "Tab");
         assert_eq!(input.key_label(context, Action::FocusPrevious), "Shift+Tab");
     }
     let ctrl_bracket = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
@@ -199,13 +231,16 @@ fn map_and_config_commands_respect_the_focused_widget() {
     );
     assert_eq!(
         input.resolve(key(KeyCode::Tab), Context::Tree),
-        Some(Action::ToggleMark)
+        Some(Action::FocusNext)
     );
     assert_eq!(
         input.resolve(key(KeyCode::BackTab), Context::Tree),
         Some(Action::FocusPrevious)
     );
-    assert_eq!(input.resolve(key(KeyCode::Tab), Context::Types), None);
+    assert_eq!(
+        input.resolve(key(KeyCode::Tab), Context::Types),
+        Some(Action::FocusNext)
+    );
     assert_eq!(
         input.resolve(char_key(' '), Context::Types),
         Some(Action::ToggleMark)
