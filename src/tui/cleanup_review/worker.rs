@@ -234,6 +234,10 @@ impl MixedReviewWorker {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         let (cancel, mut cancelled) = watch::channel(false);
+        #[cfg(test)]
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        #[cfg(test)]
+        let worker_phase = phase.clone();
         thread::Builder::new()
             .name("zdirstat-mixed-review".into())
             .spawn(move || {
@@ -242,6 +246,8 @@ impl MixedReviewWorker {
                     return;
                 }
                 if let Some(path) = local_root {
+                    #[cfg(test)]
+                    worker_phase.store(7, std::sync::atomic::Ordering::Relaxed);
                     match NativeCleanupRoot::capture(&path) {
                         Ok(root) => config.local_root = Some(root),
                         Err(error) => {
@@ -267,9 +273,20 @@ impl MixedReviewWorker {
                     }
                 };
                 runtime.block_on(async move {
+                    #[cfg(test)]
+                    worker_phase.store(3, std::sync::atomic::Ordering::Relaxed);
                     match stage(config, &send, &mut cancelled).await {
                         Ok(Some((config, marks))) => {
-                            run(config, Some(marks), requests, send, cancelled).await
+                            run(
+                                config,
+                                Some(marks),
+                                requests,
+                                send,
+                                cancelled,
+                                #[cfg(test)]
+                                worker_phase,
+                            )
+                            .await
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -286,7 +303,7 @@ impl MixedReviewWorker {
             replies,
             cancel,
             #[cfg(test)]
-            phase: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            phase,
         })
     }
 
@@ -294,6 +311,10 @@ impl MixedReviewWorker {
         let (jobs, requests) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         let (cancel, cancelled) = watch::channel(false);
+        #[cfg(test)]
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        #[cfg(test)]
+        let worker_phase = phase.clone();
         thread::Builder::new()
             .name("zdirstat-mixed-review".into())
             .spawn(move || {
@@ -310,14 +331,22 @@ impl MixedReviewWorker {
                         return;
                     }
                 };
-                runtime.block_on(run(config, None, requests, send, cancelled));
+                runtime.block_on(run(
+                    config,
+                    None,
+                    requests,
+                    send,
+                    cancelled,
+                    #[cfg(test)]
+                    worker_phase,
+                ));
             })?;
         Ok(Self {
             jobs,
             replies,
             cancel,
             #[cfg(test)]
-            phase: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            phase,
         })
     }
     pub fn submit(&self, event: IndexedReviewEvent) -> io::Result<()> {
@@ -350,6 +379,7 @@ impl MixedReviewWorker {
             4 => "loading evidence",
             5 => "estimating reclaim",
             6 => "ready",
+            7 => "capturing local root",
             _ => "starting",
         }
     }
@@ -374,7 +404,10 @@ async fn run(
     requests: mpsc::Receiver<IndexedReviewEvent>,
     replies: mpsc::Sender<MixedWorkerReply>,
     mut cancelled: watch::Receiver<bool>,
+    #[cfg(test)] phase: std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) {
+    #[cfg(test)]
+    phase.store(4, std::sync::atomic::Ordering::Relaxed);
     let evidence = IndexedEvidence::from_session_cancellable(
         &config.directory,
         &config.client,
@@ -424,6 +457,8 @@ async fn run(
         }
         *cancelled.borrow()
     };
+    #[cfg(test)]
+    phase.store(5, std::sync::atomic::Ordering::Relaxed);
     let estimate = plan
         .as_ref()
         .and_then(|p| {
@@ -449,6 +484,8 @@ async fn run(
         }
     };
     let review_id = widget.review_id();
+    #[cfg(test)]
+    phase.store(6, std::sync::atomic::Ordering::Relaxed);
     if replies
         .send(MixedWorkerReply::Ready(Box::new(widget)))
         .is_err()
@@ -1677,7 +1714,8 @@ mod tests {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "worker reply timed out at {phase}; progress {observed}; {}",
+                "worker reply timed out at {phase}; worker phase: {}; progress {observed}; {}",
+                worker.test_phase(),
                 diagnostic()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2871,7 +2909,8 @@ mod tests {
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "local-review barrier timed out; evidence checks: {}",
+                    "local-review barrier timed out; worker phase: {}; evidence checks: {}",
+                    cancel_worker.test_phase(),
                     count.load(std::sync::atomic::Ordering::SeqCst)
                 )
             });
