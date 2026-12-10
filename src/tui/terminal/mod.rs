@@ -2246,6 +2246,9 @@ fn begin_untrusted_reset<R: FrameSource>(
 ) {
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
+        workspace.trusted_cleanup_roots.clear();
+        workspace.local_file_root = None;
+        workspace.local = false;
         if let Some(feed) = &workspace.paged {
             feed.invalidate_interest();
         }
