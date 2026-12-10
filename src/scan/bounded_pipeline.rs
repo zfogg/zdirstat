@@ -42,7 +42,10 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// check the cancellation flag during long operations. An error or cancelled
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
-pub(super) fn run<J, O, D, F, W, P>(
+type Processor<'a, J, O> = dyn FnMut(J, &AtomicBool) -> io::Result<O> + 'a;
+type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
+
+pub(super) fn run<J, O, D, F, P>(
     cancelled: &AtomicBool,
     capacity: usize,
     workers: usize,
@@ -54,8 +57,7 @@ where
     J: Send,
     O: Send,
     D: FnOnce(&mut dyn FnMut(J) -> io::Result<()>, &AtomicBool) -> io::Result<()> + Send,
-    F: Fn() -> io::Result<W> + Sync,
-    W: FnMut(J, &AtomicBool) -> io::Result<O>,
+    F: Fn(&mut Drive<'_, J, O>, &AtomicBool) -> io::Result<()> + Sync,
     P: FnMut(O) -> ControlFlow<()>,
 {
     let capacity = capacity.max(1);
@@ -95,47 +97,39 @@ where
             let results = results_tx.clone();
             let make_worker = &make_worker;
             scope.spawn(move || {
-                let mut process =
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_worker)) {
-                        Ok(Ok(worker)) => worker,
-                        Ok(Err(error)) => {
-                            let _ = send(&results, cancel, (None, Err(error)));
-                            return;
+                let mut drive = |process: &mut Processor<'_, J, O>| {
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(interrupted());
                         }
-                        Err(_) => {
-                            let _ = send(
-                                &results,
-                                cancel,
-                                (
-                                    None,
-                                    Err(io::Error::other("scan worker initialization panicked")),
-                                ),
-                            );
-                            return;
-                        }
-                    };
-                loop {
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let job = jobs
-                        .lock()
-                        .expect("job queue poisoned")
-                        .recv_timeout(Duration::from_millis(10));
-                    match job {
-                        Ok((sequence, job)) => {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    process(job, cancel)
-                                }))
-                                .unwrap_or_else(|_| Err(io::Error::other("scan worker panicked")));
-                            if send(&results, cancel, (Some(sequence), result)).is_err() {
-                                break;
+                        let job = jobs
+                            .lock()
+                            .expect("job queue poisoned")
+                            .recv_timeout(Duration::from_millis(10));
+                        match job {
+                            Ok((sequence, job)) => {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        process(job, cancel)
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        Err(io::Error::other("scan worker panicked"))
+                                    });
+                                if send(&results, cancel, (Some(sequence), result)).is_err() {
+                                    return Err(interrupted());
+                                }
                             }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    make_worker(&mut drive, cancel)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("scan worker initialization panicked")));
+                if let Err(error) = result {
+                    let _ = send(&results, cancel, (None, Err(error)));
                 }
             });
         }
@@ -213,8 +207,8 @@ mod tests {
                 }
                 Ok(())
             },
-            || {
-                Ok(|n, _: &AtomicBool| {
+            |drive, _| {
+                drive(&mut |n, _: &AtomicBool| {
                     if n == 0 {
                         thread::sleep(Duration::from_millis(20));
                     }
@@ -241,7 +235,7 @@ mod tests {
                 }
                 Ok(())
             },
-            || Ok(|n, _: &AtomicBool| Ok(n)),
+            |drive, _| drive(&mut |n, _: &AtomicBool| Ok(n)),
             |_| ControlFlow::Break(()),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -260,8 +254,8 @@ mod tests {
                 }
                 Ok(())
             },
-            || {
-                Ok(|n, _: &AtomicBool| {
+            |drive, _| {
+                drive(&mut |n, _: &AtomicBool| {
                     if n == 1 {
                         Err(io::Error::other("verification failed"))
                     } else {
@@ -290,7 +284,9 @@ mod tests {
                 }
                 Ok(())
             },
-            || Ok(|_, _: &AtomicBool| -> io::Result<()> { panic!("worker failed") }),
+            |drive, _| {
+                drive(&mut |_, _: &AtomicBool| -> io::Result<()> { panic!("worker failed") })
+            },
             |_| ControlFlow::Continue(()),
         );
         assert_eq!(result.unwrap_err().to_string(), "scan worker panicked");
@@ -308,9 +304,7 @@ mod tests {
                 }
                 Ok(())
             },
-            || -> io::Result<fn(u32, &AtomicBool) -> io::Result<u32>> {
-                Err(io::Error::other("cannot open inspector"))
-            },
+            |_: &mut Drive<'_, u32, u32>, _| Err(io::Error::other("cannot open inspector")),
             |_| ControlFlow::Continue(()),
         );
         assert_eq!(result.unwrap_err().to_string(), "cannot open inspector");
@@ -328,7 +322,7 @@ mod tests {
                 }
                 Ok(())
             },
-            || Ok(|n, _: &AtomicBool| Ok(n)),
+            |drive, _| drive(&mut |n, _: &AtomicBool| Ok(n)),
             |_| -> ControlFlow<()> { panic!("publication failed") },
         );
         assert_eq!(result.unwrap_err().to_string(), "scan publication panicked");
@@ -347,8 +341,8 @@ mod tests {
                 1,
                 1,
                 |submit, _| submit(()),
-                || {
-                    Ok(|(), stop: &AtomicBool| -> io::Result<()> {
+                |drive, _| {
+                    drive(&mut |(), stop: &AtomicBool| -> io::Result<()> {
                         while !stop.load(Ordering::Acquire) {
                             thread::yield_now();
                         }
