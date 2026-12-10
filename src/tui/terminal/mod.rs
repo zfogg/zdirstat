@@ -129,7 +129,11 @@ struct Workspace {
     #[cfg(test)]
     summary_result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    summary_stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
+    #[cfg(test)]
     summary_result_rejected: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_hold_summary_start: Arc<AtomicBool>,
     #[cfg(test)]
     multi_execution_probe: Option<TestExecutionProbe>,
     #[cfg(test)]
@@ -549,6 +553,12 @@ fn start_selection_proof<R: FrameSource>(
         #[cfg(test)]
         if workspace.type_marks.len() == 3 {
             workspace.summary_result_probe.clone()
+        } else {
+            None
+        },
+        #[cfg(test)]
+        if workspace.type_marks.len() == 3 {
+            workspace.summary_stage_probe.clone()
         } else {
             None
         },
@@ -4543,6 +4553,8 @@ where
                             multi_feed_ready(feed, &feed.view.borrow(), fence.revision, frame)
                         })
                 });
+            #[cfg(test)]
+            let ready = ready && !workspace.test_hold_summary_start.load(Ordering::Acquire);
             let stale = workspace.summary_job.as_ref().is_some_and(|job| {
                 !has_marks
                     || !ready

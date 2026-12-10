@@ -42,6 +42,8 @@ pub(super) struct SummaryProof {
     #[cfg(test)]
     result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
+    #[cfg(test)]
     rejected: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -59,6 +61,7 @@ impl SummaryProof {
         timeout: Duration,
         #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
         #[cfg(test)] result_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(test)] stage_probe: Option<crate::tui::selection_union::TestStageProbe>,
         #[cfg(test)] rejected: Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<Self> {
         let source = inputs
@@ -108,6 +111,8 @@ impl SummaryProof {
             running,
             #[cfg(test)]
             result_probe,
+            #[cfg(test)]
+            stage_probe,
             #[cfg(test)]
             rejected,
         })
@@ -257,9 +262,13 @@ impl SummaryProof {
         let probe = self.result_probe.take();
         #[cfg(test)]
         let rejected = self.rejected.clone();
+        #[cfg(test)]
+        let stage_probe = self.stage_probe.clone();
         self.job = Some(Job::start(move || {
             #[cfg(test)]
             let _running = running;
+            #[cfg(test)]
+            crate::tui::selection_union::set_test_stage_probe(stage_probe);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -270,7 +279,9 @@ impl SummaryProof {
                 &mut cancel,
             ));
             #[cfg(test)]
-            if let Some(probe) = probe {
+            if result.is_ok()
+                && let Some(probe) = probe
+            {
                 probe();
             }
             let cancelled = receiver_cancelled(&cancel);

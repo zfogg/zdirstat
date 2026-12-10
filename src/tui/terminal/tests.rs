@@ -2296,6 +2296,11 @@ mod paged_host_races {
         indexed_root_review_case(12).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn root_switch_cancels_summary_and_closes_open_session() {
+        indexed_root_review_case(13).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2419,6 +2424,15 @@ mod paged_host_races {
         let (execution_finished, execution_done) = std::sync::mpsc::sync_channel(1);
         let (ui_paused, ui_pause_wait) = std::sync::mpsc::sync_channel(1);
         let (ui_resume, ui_resume_wait) = std::sync::mpsc::sync_channel(1);
+        let (stage_entered, stage_wait) = mpsc::sync_channel(1);
+        let (stage_closed, close_wait) = mpsc::sync_channel(1);
+        let (stage_release, stage_continue) = mpsc::sync_channel(1);
+        let stage_continue = Arc::new(std::sync::Mutex::new(stage_continue));
+        let stage_used = Arc::new(AtomicBool::new(false));
+        let stage_close_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_stage_close_count = Arc::clone(&stage_close_count);
+        let hold_summary_start = Arc::new(AtomicBool::new(false));
+        let ui_hold_summary_start = Arc::clone(&hold_summary_start);
         let (result_entered, result_wait) = mpsc::sync_channel(1);
         let (result_release, result_continue) = mpsc::sync_channel(1);
         let result_continue = Arc::new(std::sync::Mutex::new(result_continue));
@@ -2478,7 +2492,25 @@ mod paged_host_races {
                             .unwrap();
                     }) as Arc<dyn Fn() + Send + Sync>
                 }),
+                summary_stage_probe: (injection == 12 || injection == 13).then(|| {
+                    Arc::new(move |open| {
+                        if injection == 13 && open && !stage_used.swap(true, Ordering::AcqRel) {
+                            stage_entered.send(()).unwrap();
+                            stage_continue
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(15))
+                                .unwrap();
+                        } else if !open {
+                            ui_stage_close_count.fetch_add(1, Ordering::AcqRel);
+                            if injection == 13 && stage_used.load(Ordering::Acquire) {
+                                let _ = stage_closed.try_send(());
+                            }
+                        }
+                    }) as crate::tui::selection_union::TestStageProbe
+                }),
                 summary_result_rejected: ui_result_rejected,
+                test_hold_summary_start: ui_hold_summary_start,
                 multi_execution_probe: (injection >= 7).then(|| {
                     Arc::new(move |scope: Option<usize>| {
                         if scope == Some(usize::MAX) {
@@ -2731,15 +2763,64 @@ mod paged_host_races {
                     state.type_mark_revisions == vec![state.revision]
                 }
         });
-        if injection == 12 {
-            result_wait
+        if injection == 13 {
+            stage_wait
                 .recv_timeout(Duration::from_secs(25))
-                .expect("summary worker did not reach result barrier");
+                .expect("summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Char('['), KeyModifiers::NONE))
                 .unwrap();
             wait(&|state| state.directory.as_ref() == Some(&a));
+            stage_release.send(()).unwrap();
+            close_wait
+                .recv_timeout(Duration::from_secs(15))
+                .expect("cancelled summary did not close its stage");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !result_rejected.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled summary did not reject its result"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if injection == 12 {
+            result_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("summary worker did not reach result barrier");
+            assert!(
+                stage_close_count.load(Ordering::Acquire) > 0,
+                "successful summary must close a known session"
+            );
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char('['), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.directory.as_ref() == Some(&a));
+            hold_summary_start.store(true, Ordering::Release);
             result_release.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(15);
             while !result_rejected.load(Ordering::Acquire) {
@@ -2749,6 +2830,11 @@ mod paged_host_races {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let observed = wait(&|state| {
+                state.directory.as_ref() == Some(&a)
+                    && state.selection_apparent.as_deref() == Some("Apparent unavailable")
+            });
+            assert_eq!(observed.directory.as_ref(), Some(&a));
             events
                 .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
                 .unwrap();
