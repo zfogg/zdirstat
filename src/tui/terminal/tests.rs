@@ -5130,10 +5130,15 @@ mod paged_host_races {
                     Some(map),
                     &key(KeyCode::F(3), KeyModifiers::NONE)
                 ));
-                assert!(page_input_blocked(
+                assert!(!page_input_blocked(
                     Some(&workspace),
                     Some(map),
                     &key(KeyCode::Tab, KeyModifiers::NONE)
+                ));
+                assert!(page_input_blocked(
+                    Some(&workspace),
+                    Some(map),
+                    &key(KeyCode::Char(' '), KeyModifiers::NONE)
                 ));
                 assert!(!page_input_blocked(
                     Some(&workspace),
