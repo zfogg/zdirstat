@@ -121,12 +121,20 @@ impl RecordSource for ntfs_mft::RawMft<'_> {
                 });
             }
         }
+        // A name can occur in more than one NTFS namespace. Keep distinct
+        // hard-link names while reporting the same parent/name pair only once.
+        deduplicate_links(&mut links);
         Ok(Slot::Record(Record {
             reference: entry.file_reference.get(),
             directory: entry.is_directory,
             links,
         }))
     }
+}
+
+fn deduplicate_links(links: &mut Vec<Link>) {
+    let mut seen = std::collections::HashSet::new();
+    links.retain(|link| seen.insert((link.parent, link.name.clone())));
 }
 
 /// Read a base record and verify its complete file reference, including sequence.
@@ -352,5 +360,12 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn duplicate_namespace_names_are_deduplicated_without_losing_aliases() {
+        let mut links = vec![link(1, "a"), link(1, "a"), link(1, "b"), link(2, "a")];
+        deduplicate_links(&mut links);
+        assert_eq!(links, vec![link(1, "a"), link(1, "b"), link(2, "a")]);
     }
 }
