@@ -2675,7 +2675,7 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.review_open);
+        wait(&|state| state.review_open && !state.summary_active);
         if injection >= 3 {
             wait(&|state| {
                 state

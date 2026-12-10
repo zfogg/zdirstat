@@ -253,6 +253,7 @@ struct LoopObservation {
     review_targets: Option<u64>,
     selection_counts: Option<String>,
     selection_apparent: Option<String>,
+    summary_active: bool,
     types_ready: bool,
     type_mark_feed_ready: bool,
     type_pending: bool,
@@ -1041,6 +1042,10 @@ impl Workspace {
         {
             self.review_attempts += 1;
         }
+        // Summary proofs are read-only and can restart after the modal.
+        // Cancel them before cleanup proof feeds start; teardown is asynchronous.
+        self.summary_job = None;
+        map.pending_remote_selection(&self.selection, self.type_marks.len());
         if self.interest_blocked {
             self.file_message =
                 Some("Displayed identity evidence is unavailable; wait for refresh".into());
@@ -3803,6 +3808,7 @@ where
                     .and_then(|modal| modal.host.terminal_test_target_count()),
                 selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
                 selection_apparent: app.as_ref().and_then(MapApp::selection_test_apparent),
+                summary_active: workspace.summary_job.is_some(),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
                 type_mark_feed_ready: workspace
                     .displayed_page
@@ -4569,6 +4575,10 @@ where
                         browse_object: browse.object,
                     });
             let ready = !workspace.flags_changed
+                && workspace.indexed_capture.is_none()
+                && workspace.multi_capture.is_none()
+                && workspace.indexed_review.is_none()
+                && workspace.review.is_none()
                 && workspace.gap_barrier.is_none()
                 && !workspace.page_loading
                 && workspace.source_jump.is_none()
