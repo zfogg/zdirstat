@@ -50,6 +50,8 @@ Temporary instrumentation of the later CLI measured five scan phases at 1.382–
 
 With a local OpenTelemetry collector listening, five instrumented `--help` runs spent 0.005–0.014 seconds initializing telemetry and 1.040–1.273 seconds shutting it down. This delay is independent of filesystem traversal; the benchmark above includes it in the full CLI time. The instrumentation was removed after measurement.
 
+Switching the local collector transport from its default HTTP/protobuf to gRPC did not remove the delay: five randomized `--help` pairs had medians of 1.596 and 1.521 seconds respectively. No telemetry transport or delivery defaults were changed.
+
 The Dust-backed provider retains the existing scan span and metrics when telemetry is enabled. In a live collector check, the scan and render spans were children of the same CLI command span. Telemetry-disabled scans bypass that reporting work.
 
 As a diagnostic control, seven further randomized runs with `OTEL_SDK_DISABLED=true` gave medians of 1.691 seconds for the zdirstat CLI, 1.869 seconds for the no-fallback apparent-snapshot probe, and 1.052 seconds for Dust. The full CLI still exceeded Dust by 61% in that variable warm-cache run. Disabling telemetry was limited to this comparison; normal application behavior was not changed.
