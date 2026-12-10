@@ -137,7 +137,7 @@ impl TypeMarks {
         browse_id: EntryId,
     ) -> io::Result<()> {
         let mut staged = self.clone();
-        staged.update(source, browse, before, after, frame, browse_id)?;
+        staged.update_inner(source, browse, before, after, frame, browse_id)?;
         if after.difference(before).any(|key| {
             !staged
                 .marks
