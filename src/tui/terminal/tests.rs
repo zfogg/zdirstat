@@ -782,8 +782,29 @@ mod paged_host_races {
             .copied()
             .find(|address| address.is_ipv4())
             .unwrap();
-        let server =
-            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let (shutdown, shutdown_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_received.await;
+                })
+                .await
+                .unwrap()
+        });
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked_running);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         let request = DirectoryRequest {
             root: root.clone(),
@@ -806,6 +827,12 @@ mod paged_host_races {
                 client: Some(client),
                 paged: Some(feed),
                 observer: Some(observations),
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
                 ..Workspace::default()
             };
             let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
@@ -991,7 +1018,23 @@ mod paged_host_races {
             .expect("event loop exit")
             .unwrap();
         ui.join().unwrap();
-        server.abort();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("objectless fixture workers did not stop");
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("objectless fixture server did not stop")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1032,8 +1075,29 @@ mod paged_host_races {
             .copied()
             .find(|address| address.is_ipv4())
             .unwrap();
-        let server =
-            tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+        let (shutdown, shutdown_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            bound
+                .serve(async {
+                    let _ = shutdown_received.await;
+                })
+                .await
+                .unwrap()
+        });
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ranked_running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ui_running = Arc::clone(&running);
+        let ui_ranked = Arc::clone(&ranked_running);
+        let source_admission = source_proofs::ProofAdmission::default();
+        let type_admission = source_proofs::ProofAdmission::default();
+        let summary_source_admission = source_proofs::ProofAdmission::default();
+        let summary_type_admission = source_proofs::ProofAdmission::default();
+        let admissions = [
+            source_admission.clone(),
+            type_admission.clone(),
+            summary_source_admission.clone(),
+            summary_type_admission.clone(),
+        ];
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         let request = DirectoryRequest {
             root: root.clone(),
@@ -1043,7 +1107,9 @@ mod paged_host_races {
             limit: 256,
             watermark: None,
         };
+        let query_client = client.clone();
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let fetch_gate = Arc::clone(&feed.proof_gate);
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let palette = TerminalPalette {
@@ -1056,6 +1122,12 @@ mod paged_host_races {
                 client: Some(client),
                 paged: Some(feed),
                 observer: Some(observations),
+                selection_jobs_running: ui_running,
+                ranked_jobs_running: ui_ranked,
+                proof_admission: source_admission,
+                type_proof_admission: type_admission,
+                summary_source_admission,
+                summary_type_admission,
                 ..Workspace::default()
             };
             let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
@@ -1084,7 +1156,7 @@ mod paged_host_races {
                         panic!("objectless observation: {error}; last={last:?}")
                     });
                 if predicate(&state) {
-                    break;
+                    break state;
                 }
                 last = Some(state);
             }
@@ -1148,13 +1220,67 @@ mod paged_host_races {
             .unwrap()
             .unwrap();
         api.publish(&[commit]).unwrap();
-        wait(&|state| {
+        let mut state = wait(&|state| {
             state.degraded && state.revision == Some(Revision(3)) && state.quarantined == 1
         });
-        events
-            .send(key(KeyCode::Right, KeyModifiers::NONE))
+        for direction in [
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+        ] {
+            if state.active.as_ref() == Some(&branch) {
+                break;
+            }
+            let before = state.processed_inputs;
+            events.send(key(direction, KeyModifiers::NONE)).unwrap();
+            state = wait(&|state| state.processed_inputs > before);
+        }
+        assert_eq!(
+            state.active.as_ref(),
+            Some(&branch),
+            "could not select branch: {state:?}"
+        );
+        let page = query_client
+            .directory(&DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: Some(Revision(3)),
+            })
+            .await
             .unwrap();
-        wait(&|state| state.active.as_ref() == Some(&branch));
+        let branch_id = page
+            .children
+            .iter()
+            .find(|entry| entry.entry.path == branch)
+            .unwrap()
+            .entry
+            .id;
+        let (entered, seen) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        fetch_gate.pause_fetch_for_test(branch_id, entered, released);
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(15)).unwrap(),
+            Revision(3)
+        );
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| {
+            state.degraded
+                && state.directory.as_ref() == Some(&root)
+                && !state.page_loading
+                && state.quarantined == 1
+        });
+        let _ = release.send(());
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
@@ -1182,7 +1308,23 @@ mod paged_host_races {
             .expect("event loop exit")
             .unwrap();
         ui.join().unwrap();
-        server.abort();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running.load(Ordering::Acquire) != 0
+                || ranked_running.load(Ordering::Acquire) != 0
+                || admissions
+                    .iter()
+                    .any(source_proofs::ProofAdmission::is_busy)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("objectless fixture workers did not stop");
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("objectless fixture server did not stop")
+            .unwrap();
     }
 
     #[test]

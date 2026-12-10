@@ -3092,10 +3092,13 @@ fn accept_paged_view<R: FrameSource>(
                             && next.observed == Some(revision)
                             && next.identity_changes.is_empty()
                             && next.transition_revision.is_none()
-                            && frame.request.directory == Some(directory)
+                            && workspace.pending_page.as_ref() == Some(&frame.request)
                             && frame.snapshot.root().path == *source
                             && frame.page.directory.entry.id == directory;
-                        if valid && map.state.install_untrusted_page(&snapshot, directory) {
+                        if valid
+                            && (directory == from
+                                || map.state.install_untrusted_page(&snapshot, directory))
+                        {
                             Ok(())
                         } else {
                             Err(super::HistoryError::InvalidFallback)
@@ -5777,6 +5780,29 @@ where
                 && app.as_ref().is_some_and(|map| {
                     map.context() == Context::Map && map.panels.focus() == super::panels::Pane::Map
                 });
+            if plain_map
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Esc && key.modifiers.is_empty())
+                && let (Some(workspace), Some(map)) = (&mut workspace, &app)
+                && matches!(
+                    workspace.page_transition,
+                    Some(PageTransition::ReadOnlyBrowse { .. })
+                )
+                && let (Some(feed), Some(frame), Some(revision)) =
+                    (&workspace.paged, &workspace.displayed_page, map.revision)
+            {
+                let request = frame.request.clone();
+                feed.navigate(request.clone());
+                workspace.pending_page = Some(request);
+                workspace.page_transition = Some(PageTransition::ReadOnlyBrowse {
+                    directory: map.state.root(),
+                    source: map.snapshot.root().path.clone(),
+                    from: map.state.root(),
+                    revision,
+                });
+                workspace.file_message = Some("Cancelling read-only navigation...".into());
+                dirty = true;
+                continue;
+            }
             let group_action = plain_map && app.as_ref().is_some_and(|map| {
                 matches!(event, Event::Key(key) if key.modifiers.is_empty() &&
                     ((key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
