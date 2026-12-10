@@ -5709,7 +5709,13 @@ where
                 if let Some(map) = &mut app
                     && (workspace.flags_changed || map.flags_dirty)
                 {
-                    if map.remote_tree.is_some() {
+                    if workspace.degraded_source.is_some()
+                        || workspace.gap_barrier.is_some()
+                        || workspace.quarantine_all_marks
+                    {
+                        map.untrusted_selection(&workspace.selection, workspace.type_marks.len());
+                        workspace.summary_job = None;
+                    } else if map.remote_tree.is_some() {
                         map.pending_remote_selection(
                             &workspace.selection,
                             workspace.type_marks.len(),

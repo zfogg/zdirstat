@@ -459,6 +459,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
     }
 
+    pub(super) fn untrusted_selection(&mut self, selection: &CleanupSelection, type_groups: usize) {
+        self.sync_selection(selection);
+        self.selection_summary = SelectionSummary::untrusted(selection, type_groups);
+    }
+
     #[cfg(test)]
     pub(super) fn selection_test_counts(&self) -> Option<String> {
         self.selection_summary.map(SelectionSummary::counts)

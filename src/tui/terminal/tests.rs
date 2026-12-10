@@ -982,6 +982,7 @@ mod paged_host_races {
                 && state.marks == 1
                 && state.quarantined == 1
                 && state.trusted_roots_count == 0
+                && state.selection_apparent.as_deref() == Some("Apparent unavailable")
         });
         let inputs = std::cell::Cell::new(0);
         wait(&|state| {
