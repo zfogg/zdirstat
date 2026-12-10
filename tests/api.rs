@@ -1040,7 +1040,9 @@ async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publicat
             .await
             .is_err()
     );
-    api.publish(std::slice::from_ref(&committed)).unwrap();
+    assert!(api.publish_revisions(&[Revision(3)]).is_err());
+    assert!(api.publish_revisions(&[Revision(2), Revision(2)]).is_err());
+    api.publish_revisions(&[committed.revision]).unwrap();
     api.publish(std::slice::from_ref(&committed)).unwrap();
     assert_eq!(next_commit(&mut stream).await, committed);
     drop(stream);

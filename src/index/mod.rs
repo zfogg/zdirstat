@@ -332,6 +332,84 @@ impl IndexWriter {
     }
 }
 
+/// A writer that publishes revisions without materializing journal payloads.
+pub struct RevisionIndexWriter {
+    index: Index,
+    pipeline: CommitPipeline<Submission, Revision>,
+}
+
+impl RevisionIndexWriter {
+    pub fn new(
+        index: Index,
+        input_capacity: NonZeroUsize,
+        publication_capacity: NonZeroUsize,
+    ) -> Self {
+        Self {
+            index,
+            pipeline: CommitPipeline::new(input_capacity, publication_capacity),
+        }
+    }
+
+    pub fn try_push(
+        &mut self,
+        submission: Submission,
+        now: Instant,
+    ) -> Result<(), PushError<Submission>> {
+        self.pipeline.try_push(submission, now)
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pipeline.next_deadline()
+    }
+
+    pub fn close(&mut self) {
+        self.pipeline.close();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.pipeline.is_finished()
+    }
+
+    /// Drive once from the service's monotonic clock. The publication sink must
+    /// tolerate an identical retry after it reports a failure.
+    pub fn drive<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+    ) -> WriterResult<PublishError> {
+        let mut rejected = Vec::new();
+        let stages = self.pipeline.drive(
+            clock,
+            |submissions| {
+                let updates = submissions.iter().map(|item| (item.ticket, &item.update));
+                match writer::commit_revision(&self.index.database, updates, true) {
+                    Ok((commit, failures)) => {
+                        rejected = failures;
+                        Ok(commit)
+                    }
+                    Err(Error::LimitExceeded {
+                        operation,
+                        limit,
+                        unit,
+                    }) => {
+                        // The transaction rolled back. Retrying the same oversized batch
+                        // would block every later submission.
+                        rejected.extend(submissions.iter().map(|submission| RejectedUpdate {
+                            ticket: submission.ticket,
+                            root: submission.update.root.clone(),
+                            error: Error::limit(operation, limit, unit),
+                        }));
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            },
+            publish,
+        );
+        WriterResult { stages, rejected }
+    }
+}
+
 /// A file-backed index handle. Open independent readers while a scan or commit is active.
 #[derive(Debug, Clone)]
 pub struct Index {
@@ -425,9 +503,7 @@ impl Index {
                 .database
                 .parent()
                 .ok_or(Error::Invalid("index has no staging directory"))?;
-            let mut observed = 0_u32;
             let mut issues = 0_u32;
-            let mut scan_bytes = 0_usize;
             let mut limit_error = None;
             let staged = NativeSnapshotProvider.scan_walk_staged(
                 &path,
@@ -435,33 +511,7 @@ impl Index {
                 worker_limit,
                 staging,
                 |event| {
-                    scan_bytes += match &event {
-                        ScanEvent::Observed(observation) => observation.path.as_os_str().len(),
-                        ScanEvent::Issue(issue) => {
-                            issue.path.as_os_str().len() + issue.message.len()
-                        }
-                        _ => 0,
-                    };
-                    if scan_bytes > storage::MAX_MATERIALIZED_BYTES as usize {
-                        limit_error = Some(Error::limit(
-                            "indexed scan",
-                            storage::MAX_MATERIALIZED_BYTES,
-                            "path and issue bytes",
-                        ));
-                        return ControlFlow::Break(());
-                    }
                     match &event {
-                        ScanEvent::Observed(_) => {
-                            if observed == storage::MAX_ENTRIES {
-                                limit_error = Some(Error::limit(
-                                    "indexed scan",
-                                    storage::MAX_ENTRIES,
-                                    "entries",
-                                ));
-                                return ControlFlow::Break(());
-                            }
-                            observed += 1;
-                        }
                         ScanEvent::Issue(_) => {
                             if issues == storage::MAX_SCAN_ISSUES {
                                 limit_error = Some(Error::limit(
@@ -654,6 +704,59 @@ impl Read {
 mod staged_scan_tests {
     use super::*;
     use std::{fs, ops::ControlFlow};
+
+    #[test]
+    #[ignore = "extensive"]
+    fn staged_walk_indexes_over_100000_entries_with_revision_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for directory in 0..101 {
+            let path = root.join(format!("d{directory:03}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..1000 {
+                fs::write(path.join(format!("f{file:04}")), b"x").unwrap();
+            }
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let first = index.commit_revision(&[scan]).unwrap().unwrap();
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            101_000
+        );
+        fs::remove_file(root.join("d000/f0000")).unwrap();
+        let scan = index
+            .prepare_scan_mode(&root, None, 4, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(index.commit_revision(&[scan]).unwrap().unwrap() > first);
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.by_path(&root, &root)
+                .unwrap()
+                .unwrap()
+                .entry
+                .descendants
+                .files,
+            100_999
+        );
+        assert!(
+            read.by_path(&root, &root.join("d000/f0000"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn staged_walk_refresh_preserves_identity_and_removes_missing_files() {

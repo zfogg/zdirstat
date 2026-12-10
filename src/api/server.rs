@@ -150,24 +150,36 @@ impl Api {
     /// Advance the delivery gate from the IndexWriter publication callback.
     /// The durable journal holds the payload. Repeating an accepted prefix is safe.
     pub fn publish(&self, commits: &[Commit]) -> Result<(), PublishError> {
-        if commits
-            .windows(2)
-            .any(|pair| pair[0].revision >= pair[1].revision)
-        {
-            return Err(PublishError);
-        }
+        self.publish_revisions_iter(commits.iter().map(|commit| commit.revision))
+    }
+
+    /// Publish durable revision watermarks without materializing journal payloads.
+    pub fn publish_revisions(&self, revisions: &[Revision]) -> Result<(), PublishError> {
+        self.publish_revisions_iter(revisions.iter().copied())
+    }
+
+    fn publish_revisions_iter(
+        &self,
+        revisions: impl Iterator<Item = Revision>,
+    ) -> Result<(), PublishError> {
+        let mut previous = None;
         let mut result = Ok(());
         self.inner.published.send_if_modified(|current| {
             let mut next = *current;
-            for commit in commits {
-                if commit.revision <= *current {
-                    continue;
-                }
-                if next.0.checked_add(1) != Some(commit.revision.0) {
+            for revision in revisions {
+                if previous.is_some_and(|last| last >= revision) {
                     result = Err(PublishError);
                     return false;
                 }
-                next = commit.revision;
+                previous = Some(revision);
+                if revision <= *current {
+                    continue;
+                }
+                if next.0.checked_add(1) != Some(revision.0) {
+                    result = Err(PublishError);
+                    return false;
+                }
+                next = revision;
             }
             let changed = next != *current;
             *current = next;

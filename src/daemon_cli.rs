@@ -364,11 +364,11 @@ async fn serve(
     })?;
     let commit_api = api.clone();
     let preview_api = api.clone();
-    let runtime = Runtime::start_with_preview(
+    let runtime = Runtime::start_revisions_with_preview(
         index,
         settings,
         refresh,
-        move |commits| Ok(commit_api.publish(commits)?),
+        move |commits| Ok(commit_api.publish_revisions(commits)?),
         move |progress| {
             let phase = if progress.committing {
                 RefreshPhase::Committing

@@ -69,13 +69,8 @@ impl Refresh {
             .tempfile_in(staging_directory)?;
         let mut output = BufWriter::new(entries.as_file_mut());
         let mut entry_count = 0;
-        let mut path_bytes = issues
-            .iter()
-            .map(|issue| issue.path.as_os_str().len() + issue.message.len())
-            .sum::<usize>();
         stage.visit_nodes_by_path::<Error>(|node| {
             let entry = &node.entry;
-            path_bytes = path_bytes.saturating_add(entry.path.as_os_str().len());
             let key = NativePath::new(&entry.path);
             let previous = by_path(&read.connection, &root_key, &key)?;
             let parent_path = node
@@ -124,7 +119,6 @@ impl Refresh {
                     &record,
                 )?
             {
-                path_bytes = path_bytes.saturating_add(native_path.as_os_str().len());
                 let parent_path = if native_path == path {
                     None
                 } else {
@@ -155,20 +149,6 @@ impl Refresh {
             }
             Ok(())
         })?;
-        if entry_count > MAX_ENTRIES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                MAX_ENTRIES,
-                "entries",
-            ));
-        }
-        if path_bytes > MAX_MATERIALIZED_BYTES as usize {
-            return Err(Error::limit(
-                "indexed scan with retained entries",
-                MAX_MATERIALIZED_BYTES,
-                "path and issue bytes",
-            ));
-        }
         let mut removed_count = 0;
         visit_prior_records(read, &root_key, path, |record| {
             let native_path = record.path.decode()?;
