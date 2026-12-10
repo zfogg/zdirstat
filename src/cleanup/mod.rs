@@ -28,6 +28,7 @@ pub use indexed_evidence::{
     IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
     IndexedReview, NativeCleanupRoot,
 };
+pub(crate) use indexed_scopes::normalize_indexed_scopes_for_summary;
 pub use indexed_scopes::{IndexedScopeMarks, normalize_indexed_scopes};
 pub use indexed_union::{
     ConfirmedIndexedUnion, IndexedReviewUnion, IndexedUnionResults, IndexedUnionScopeResult,

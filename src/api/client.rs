@@ -239,6 +239,14 @@ impl Client {
     ) -> Result<crate::index::selection::SelectionPage, Error> {
         self.post("/v1/selection/page", request, false).await
     }
+    pub async fn selection_summary_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<crate::index::selection::InventoryPage, Error> {
+        self.post("/v1/selection/summary-inventory", request, false)
+            .await
+    }
+
     pub async fn selection_inventory(
         &self,
         request: &super::SelectionInventoryRequest,

@@ -22,6 +22,7 @@ pub mod panels;
 mod renderer;
 mod search;
 mod selection;
+mod selection_union;
 mod state;
 mod terminal;
 #[cfg(unix)]
