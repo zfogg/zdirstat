@@ -4,14 +4,34 @@
 //! A production source must establish the identity of the volume and its
 //! journal and detect all changes, gaps and replacement before it can return
 //! a checkpoint. A source without that evidence must return an error.
+//! A matching USN journal head alone is not such a proof: repeated changes
+//! with an already recorded reason can occur without another USN record.
+//! See <https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-records>.
 
-use std::{io, ops::ControlFlow};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    io,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+};
 
 use crate::scan::direct_mft::{self, Child, Cursor, RecordSource};
 
 const MAX_RECORDS: usize = 65_536;
 const MAX_CHILDREN: usize = 1_024;
 const MAX_NAME_BYTES: usize = 4_096;
+const MAX_IDENTITIES: usize = 250_000;
+const MAX_IDENTITY_NAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BATCH_PATH_BYTES: usize = 4 * 1024 * 1024;
+
+fn valid_name(name: &std::ffi::OsStr) -> bool {
+    let mut components = std::path::Path::new(name).components();
+    name.len() <= MAX_NAME_BYTES
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
 
 /// A source-defined, process-scoped revision. All fields participate in the
 /// comparison: a restarted provider, replaced volume, journal reset or any
@@ -24,15 +44,434 @@ pub struct Checkpoint {
     pub generation: u64,
 }
 
-/// A source supplies bounded raw reads and a verified scope and continuity
+/// A directory link has its own identity even when another name points at the
+/// same MFT record. The complete reference includes the NTFS sequence number.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LinkIdentity {
+    pub parent: u64,
+    pub reference: u64,
+    pub name: OsString,
+}
+
+/// Verifies a native directory path against the chosen NTFS volume and full
+/// reference. Reparse points and paths resolving outside the root are refused.
+#[allow(
+    dead_code,
+    reason = "direct-MFT service wiring consumes this scope verifier"
+)]
+pub(crate) struct NativeScope {
+    root: PathBuf,
+    root_reference: u64,
+    volume: u64,
+}
+
+#[allow(
+    dead_code,
+    reason = "direct-MFT service wiring consumes this scope verifier"
+)]
+impl NativeScope {
+    pub(crate) fn new(root: &Path, root_reference: u64, volume: u64) -> io::Result<Self> {
+        let root = dunce::canonicalize(root)?;
+        let scope = Self {
+            root,
+            root_reference,
+            volume,
+        };
+        scope.check_directory(scope.root_reference, &scope.root)?;
+        Ok(scope)
+    }
+
+    fn check_directory(&self, reference: u64, path: &Path) -> io::Result<()> {
+        let canonical = dunce::canonicalize(path)?;
+        if canonical != path || !canonical.starts_with(&self.root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "MFT directory path escaped its configured root",
+            ));
+        }
+        let (observation, issues) = crate::scan::observe_file(&canonical)?;
+        if !issues.is_empty() || observation.kind != crate::snapshot::EntryKind::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "MFT directory path is unavailable or is a reparse point",
+            ));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("MFT directory identity unavailable"))?;
+        #[cfg(windows)]
+        let matches = object.file == u128::from(reference);
+        #[cfg(not(windows))]
+        let matches = object.file == u128::from(reference & 0x0000_ffff_ffff_ffff);
+        if object.volume != self.volume || !matches {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT directory identity changed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize(&self, reference: u64, path: &Path) -> io::Result<()> {
+        self.check_directory(self.root_reference, &self.root)?;
+        if path != self.root {
+            self.check_directory(reference, path)?;
+        } else if reference != self.root_reference {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT root reference changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sequence-checks a link and reuses the scanner's metadata interpretation.
+/// The verifier must prove that both opened readers still identify the same
+/// selected volume; the caller must also authorize the exact parent path.
+#[allow(dead_code, reason = "direct-MFT service wiring consumes this adapter")]
+pub(crate) struct VerifiedObservation<'a, 'volume, R, V> {
+    mft: &'a ntfs_mft::RawMft<'volume>,
+    inspector: RefCell<crate::scan::ntfs::MftInspector>,
+    index: RefCell<crate::scan::ntfs_index::DirectoryIndex<R>>,
+    volume: u64,
+    verify_volume: V,
+}
+
+#[allow(dead_code, reason = "direct-MFT service wiring consumes this adapter")]
+impl<'a, 'volume, R, V> VerifiedObservation<'a, 'volume, R, V>
+where
+    R: io::Read + io::Seek,
+    V: Fn() -> io::Result<()>,
+{
+    pub(crate) fn new(
+        mft: &'a ntfs_mft::RawMft<'volume>,
+        index: crate::scan::ntfs_index::DirectoryIndex<R>,
+        volume: u64,
+        verify_volume: V,
+    ) -> io::Result<Self> {
+        verify_volume()?;
+        Ok(Self {
+            mft,
+            inspector: RefCell::new(crate::scan::ntfs::MftInspector::new(mft)?),
+            index: RefCell::new(index),
+            volume,
+            verify_volume,
+        })
+    }
+
+    pub(crate) fn read(
+        &self,
+        parent_path: &Path,
+        link: &LinkIdentity,
+    ) -> io::Result<crate::scan::Observation> {
+        if !parent_path.is_absolute() || !valid_name(&link.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT observation path",
+            ));
+        }
+        (self.verify_volume)()?;
+        let mut inspector = self.inspector.borrow_mut();
+        let record = inspector.read_reference(self.mft, link.reference)?;
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStrExt;
+            link.name.encode_wide().collect()
+        };
+        #[cfg(not(windows))]
+        let name = link
+            .name
+            .to_str()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "NTFS name cannot be represented on this host",
+                )
+            })?
+            .encode_utf16()
+            .collect();
+        let child = crate::scan::ntfs_index::Child {
+            reference: link.reference,
+            name,
+            namespace: crate::scan::ntfs_index::Namespace::Win32,
+            directory: record.is_directory,
+        };
+        let (observation, evidence) = crate::scan::verified_mft_link_observation(
+            parent_path.join(&link.name),
+            link.parent,
+            child,
+            self.volume,
+            self.mft,
+            &mut inspector,
+            &mut self.index.borrow_mut(),
+        )?;
+        if evidence.changed_or_unreadable {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT metadata changed during observation",
+            ));
+        }
+        (self.verify_volume)()?;
+        Ok(observation)
+    }
+}
+
+/// Bounded process-local IDs for API consumers that still use u64 entry IDs.
+/// Eviction and a new checkpoint explicitly expire old IDs; IDs are never
+/// recycled in this table, so an expired selection cannot name another file.
+pub struct IdentityCache {
+    checkpoint: Checkpoint,
+    next: u64,
+    max_entries: usize,
+    max_name_bytes: usize,
+    name_bytes: usize,
+    by_link: HashMap<LinkIdentity, u64>,
+    by_id: HashMap<u64, LinkIdentity>,
+    order: VecDeque<u64>,
+}
+
+impl IdentityCache {
+    pub fn new(
+        checkpoint: Checkpoint,
+        max_entries: usize,
+        max_name_bytes: usize,
+    ) -> io::Result<Self> {
+        if !(1..=MAX_IDENTITIES).contains(&max_entries)
+            || !(1..=MAX_IDENTITY_NAME_BYTES).contains(&max_name_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid identity cache bounds",
+            ));
+        }
+        Ok(Self {
+            checkpoint,
+            // ID 1 is reserved for the session's root directory.
+            next: 2,
+            max_entries,
+            max_name_bytes,
+            name_bytes: 0,
+            by_link: HashMap::new(),
+            by_id: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    }
+
+    /// Invalidates all old identities when the source revision changes.
+    pub fn advance(&mut self, checkpoint: Checkpoint) {
+        if self.checkpoint != checkpoint {
+            self.checkpoint = checkpoint;
+            self.by_link.clear();
+            self.by_id.clear();
+            self.order.clear();
+            self.name_bytes = 0;
+        }
+    }
+
+    pub fn intern(&mut self, checkpoint: &Checkpoint, link: LinkIdentity) -> io::Result<u64> {
+        if checkpoint != &self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT identity generation is stale",
+            ));
+        }
+        let bytes = link.name.len();
+        if !valid_name(&link.name) || bytes > self.max_name_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT identity exceeds cache bounds",
+            ));
+        }
+        if let Some(id) = self.by_link.get(&link) {
+            return Ok(*id);
+        }
+        while self.by_id.len() >= self.max_entries || self.name_bytes > self.max_name_bytes - bytes
+        {
+            let id = self
+                .order
+                .pop_front()
+                .ok_or_else(|| io::Error::other("MFT identity cache is inconsistent"))?;
+            let removed = self
+                .by_id
+                .remove(&id)
+                .ok_or_else(|| io::Error::other("MFT identity cache is inconsistent"))?;
+            self.by_link.remove(&removed);
+            self.name_bytes -= removed.name.len();
+        }
+        let id = self.next;
+        self.next = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("MFT identity space exhausted"))?;
+        self.name_bytes += bytes;
+        self.by_id.insert(id, link.clone());
+        self.by_link.insert(link, id);
+        self.order.push_back(id);
+        Ok(id)
+    }
+
+    pub fn resolve(&self, checkpoint: &Checkpoint, id: u64) -> io::Result<&LinkIdentity> {
+        if checkpoint != &self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT identity generation is stale",
+            ));
+        }
+        self.by_id.get(&id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT identity expired; reload the directory",
+            )
+        })
+    }
+}
+
+/// A bounded directory reader. The source-specific position may represent a
+/// raw MFT slot or a seekable directory-index cursor. Implementations must
+/// bound cursor memory and honor both work and result limits.
+pub trait DirectorySource {
+    type Position: Clone + Eq;
+
+    fn page(
+        &self,
+        parent: u64,
+        position: Option<&Self::Position>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<SourcePage<Self::Position>>;
+}
+
+pub struct SourcePage<P> {
+    pub children: Vec<Child>,
+    pub next: Option<P>,
+}
+
+/// A source supplies bounded directory reads and a verified scope and continuity
 /// boundary. `checkpoint` must fail when continuity cannot be proven, rather
 /// than return a value representing an unfenced observation.
-pub trait FencedMft: RecordSource {
+pub trait FencedMft: DirectorySource {
     fn checkpoint(&self) -> io::Result<Checkpoint>;
 
     /// Verify this full sequence-bearing reference remains within the root
     /// authorized for this source. Fail closed on ambiguous ancestry.
-    fn authorize_directory(&self, reference: u64) -> io::Result<()>;
+    fn authorize_directory(&self, reference: u64, path: &Path) -> io::Result<()>;
+}
+
+/// Metadata reads must verify the complete child reference and exact link,
+/// including extension attributes, on the same authorized volume. Unknown
+/// or changing metadata must remain unknown rather than become zero.
+pub trait MetadataSource: FencedMft {
+    /// Prove this exact path identifies the authorized, sequence-bearing parent.
+    fn authorize_path(&self, parent: u64, path: &Path) -> io::Result<()>;
+    fn observation(
+        &self,
+        parent_path: &Path,
+        link: &LinkIdentity,
+    ) -> io::Result<crate::scan::Observation>;
+}
+
+/// Add verified per-link metadata reads to an existing fenced directory source.
+pub struct WithMetadata<S, M, A> {
+    source: S,
+    read: M,
+    authorize_path: A,
+}
+
+impl<S, M, A> WithMetadata<S, M, A> {
+    pub fn new(source: S, read: M, authorize_path: A) -> Self {
+        Self {
+            source,
+            read,
+            authorize_path,
+        }
+    }
+}
+
+impl<S: DirectorySource, M, A> DirectorySource for WithMetadata<S, M, A> {
+    type Position = S::Position;
+    fn page(
+        &self,
+        parent: u64,
+        position: Option<&Self::Position>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<SourcePage<Self::Position>> {
+        self.source
+            .page(parent, position, max_work, max_children, cancelled)
+    }
+}
+
+impl<S: FencedMft, M, A> FencedMft for WithMetadata<S, M, A> {
+    fn checkpoint(&self) -> io::Result<Checkpoint> {
+        self.source.checkpoint()
+    }
+    fn authorize_directory(&self, reference: u64, path: &Path) -> io::Result<()> {
+        self.source.authorize_directory(reference, path)
+    }
+}
+
+impl<S, M, A> MetadataSource for WithMetadata<S, M, A>
+where
+    S: FencedMft,
+    M: Fn(&Path, &LinkIdentity) -> io::Result<crate::scan::Observation>,
+    A: Fn(u64, &Path) -> io::Result<()>,
+{
+    fn authorize_path(&self, parent: u64, path: &Path) -> io::Result<()> {
+        (self.authorize_path)(parent, path)
+    }
+    fn observation(
+        &self,
+        parent_path: &Path,
+        link: &LinkIdentity,
+    ) -> io::Result<crate::scan::Observation> {
+        (self.read)(parent_path, link)
+    }
+}
+
+/// Obtain one link's metadata without using a persistent per-file index.
+/// Nothing is returned when the checkpoint changes or the link is stale.
+pub fn observation<S: MetadataSource>(
+    source: &S,
+    checkpoint: &Checkpoint,
+    parent_path: &Path,
+    link: &LinkIdentity,
+) -> io::Result<crate::scan::Observation> {
+    if !valid_name(&link.name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MFT link name",
+        ));
+    }
+    if source.checkpoint()? != *checkpoint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT metadata checkpoint is stale",
+        ));
+    }
+    source.authorize_directory(link.parent, parent_path)?;
+    if !parent_path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MFT parent path must be absolute",
+        ));
+    }
+    source.authorize_path(link.parent, parent_path)?;
+    let observation = source.observation(parent_path, link)?;
+    if observation.path != parent_path.join(&link.name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT link and observation disagree",
+        ));
+    }
+    if source.checkpoint()? != *checkpoint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT changed during metadata query",
+        ));
+    }
+    Ok(observation)
 }
 
 /// Bind a raw record reader to independently supplied continuity and scope
@@ -43,8 +482,8 @@ pub struct Guarded<S, C, A> {
     authorize: A,
 }
 
-/// Borrow an already opened MFT so its owner can keep the selected volume
-/// pinned for the entire query.
+/// Borrow an already opened MFT for the query. The owner must separately
+/// prove and pin the matching volume identity for all reopened readers.
 pub struct Raw<'a, 'volume>(pub &'a ntfs_mft::RawMft<'volume>);
 
 impl RecordSource for Raw<'_, '_> {
@@ -53,6 +492,32 @@ impl RecordSource for Raw<'_, '_> {
     }
     fn slot(&self, number: u64) -> io::Result<direct_mft::Slot> {
         self.0.slot(number)
+    }
+}
+
+impl DirectorySource for Raw<'_, '_> {
+    type Position = Cursor;
+
+    fn page(
+        &self,
+        parent: u64,
+        position: Option<&Cursor>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<SourcePage<Cursor>> {
+        let page = direct_mft::children_page(
+            self,
+            parent,
+            position.copied().unwrap_or_default(),
+            max_work,
+            max_children,
+            cancelled,
+        )?;
+        Ok(SourcePage {
+            children: page.children,
+            next: page.next,
+        })
     }
 }
 
@@ -66,85 +531,219 @@ impl<S, C, A> Guarded<S, C, A> {
     }
 }
 
-impl<S: RecordSource, C, A> RecordSource for Guarded<S, C, A> {
-    fn count(&self) -> u64 {
-        self.source.count()
-    }
-    fn slot(&self, number: u64) -> io::Result<direct_mft::Slot> {
-        self.source.slot(number)
+impl<S: DirectorySource, C, A> DirectorySource for Guarded<S, C, A> {
+    type Position = S::Position;
+    fn page(
+        &self,
+        parent: u64,
+        position: Option<&Self::Position>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<SourcePage<Self::Position>> {
+        self.source
+            .page(parent, position, max_work, max_children, cancelled)
     }
 }
 
 impl<S, C, A> FencedMft for Guarded<S, C, A>
 where
-    S: RecordSource,
+    S: DirectorySource,
     C: Fn() -> io::Result<Checkpoint>,
-    A: Fn(u64) -> io::Result<()>,
+    A: Fn(u64, &Path) -> io::Result<()>,
 {
     fn checkpoint(&self) -> io::Result<Checkpoint> {
         (self.checkpoint)()
     }
-    fn authorize_directory(&self, reference: u64) -> io::Result<()> {
-        (self.authorize)(reference)
+    fn authorize_directory(&self, reference: u64, path: &Path) -> io::Result<()> {
+        (self.authorize)(reference, path)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DirectoryCursor {
+pub struct DirectoryCursor<P> {
     checkpoint: Checkpoint,
     parent: u64,
-    next: Cursor,
+    path: PathBuf,
+    next: P,
+}
+
+/// Process-local, bounded continuation handles suitable for client requests.
+/// Handles expire on eviction or source generation changes; callers must
+/// restart paging rather than treating an expired handle as the first page.
+pub struct CursorStore<P> {
+    checkpoint: Checkpoint,
+    max_entries: usize,
+    next_sequence: u64,
+    path_bytes: usize,
+    entries: HashMap<String, DirectoryCursor<P>>,
+    order: VecDeque<String>,
+}
+
+impl<P: Clone> CursorStore<P> {
+    pub fn new(checkpoint: Checkpoint, max_entries: usize) -> io::Result<Self> {
+        if !(1..=4096).contains(&max_entries) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT cursor store bound",
+            ));
+        }
+        Ok(Self {
+            checkpoint,
+            max_entries,
+            next_sequence: 1,
+            path_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    }
+
+    pub fn insert(&mut self, cursor: DirectoryCursor<P>) -> io::Result<String> {
+        const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = cursor.path.as_os_str().len();
+        if cursor.checkpoint != self.checkpoint || bytes > MAX_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT cursor is stale or too large",
+            ));
+        }
+        while self.entries.len() >= self.max_entries || self.path_bytes > MAX_PATH_BYTES - bytes {
+            let oldest = self
+                .order
+                .pop_front()
+                .ok_or_else(|| io::Error::other("MFT cursor store is inconsistent"))?;
+            let removed = self
+                .entries
+                .remove(&oldest)
+                .ok_or_else(|| io::Error::other("MFT cursor store is inconsistent"))?;
+            self.path_bytes -= removed.path.as_os_str().len();
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("MFT cursor sequence exhausted"))?;
+        let mut random = [0u8; 16];
+        for _ in 0..8 {
+            crate::api::listener::tls_provider()
+                .secure_random
+                .fill(&mut random)
+                .map_err(|_| io::Error::other("MFT cursor randomness unavailable"))?;
+            let token = format!("{}{:016x}", hex::encode(random), sequence);
+            if !self.entries.contains_key(&token) {
+                self.path_bytes += bytes;
+                self.entries.insert(token.clone(), cursor);
+                self.order.push_back(token.clone());
+                return Ok(token);
+            }
+        }
+        Err(io::Error::other("could not allocate a unique MFT cursor"))
+    }
+
+    pub fn resolve(
+        &self,
+        source: &impl FencedMft<Position = P>,
+        token: &str,
+    ) -> io::Result<DirectoryCursor<P>> {
+        if token.len() != 48 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT cursor",
+            ));
+        }
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT cursor generation is stale",
+            ));
+        }
+        let cursor = self.entries.get(token).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT cursor expired; restart paging",
+            )
+        })?;
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during cursor lookup",
+            ));
+        }
+        Ok(cursor)
+    }
 }
 
 /// The raw reader does not prove complete names or directory coverage. Results
 /// are explicitly provisional even if the bounded scan reaches its end.
-pub struct DirectoryPage {
+pub struct DirectoryPage<P> {
     pub checkpoint: Checkpoint,
     pub children: Vec<Child>,
-    pub next: Option<DirectoryCursor>,
+    pub next: Option<DirectoryCursor<P>>,
 }
 
-/// Inspect a bounded number of records and return at most `max_children`
+/// Inspect at most `max_work` source records or index entries and return at most `max_children`
 /// names. A changed or unavailable checkpoint rejects the entire page, so no
 /// caller can mistake mixed live reads for one stable revision.
 pub fn children<S: FencedMft>(
     source: &S,
     parent: u64,
-    cursor: Option<&DirectoryCursor>,
-    max_records: usize,
+    path: &Path,
+    cursor: Option<&DirectoryCursor<S::Position>>,
+    max_work: usize,
     max_children: usize,
-    cancelled: impl FnMut() -> ControlFlow<()>,
-) -> io::Result<DirectoryPage> {
-    if !(1..=MAX_RECORDS).contains(&max_records) || !(1..=MAX_CHILDREN).contains(&max_children) {
+    mut cancelled: impl FnMut() -> ControlFlow<()>,
+) -> io::Result<DirectoryPage<S::Position>> {
+    if !(1..=MAX_RECORDS).contains(&max_work) || !(1..=MAX_CHILDREN).contains(&max_children) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid MFT query bounds",
         ));
     }
     let before = source.checkpoint()?;
-    if cursor.is_some_and(|cursor| cursor.parent != parent || cursor.checkpoint != before) {
+    if !path.is_absolute() || path.as_os_str().len() > 256 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MFT directory path",
+        ));
+    }
+    if cursor.is_some_and(|cursor| {
+        cursor.parent != parent || cursor.path != path || cursor.checkpoint != before
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MFT query cursor is stale",
         ));
     }
-    source.authorize_directory(parent)?;
-    let page = direct_mft::children_page(
-        source,
+    source.authorize_directory(parent, path)?;
+    let page = source.page(
         parent,
-        cursor.map_or_else(Cursor::default, |cursor| cursor.next),
-        max_records,
+        cursor.map(|cursor| &cursor.next),
+        max_work,
         max_children,
-        cancelled,
+        &mut cancelled,
     )?;
-    if page
-        .children
-        .iter()
-        .any(|child| child.name.len() > MAX_NAME_BYTES)
+    if page.children.len() > max_children
+        || cursor.is_some_and(|cursor| page.next.as_ref() == Some(&cursor.next))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "MFT name exceeds query limit",
+            "MFT directory source violated its page bounds",
+        ));
+    }
+    if page.children.iter().any(|child| !valid_name(&child.name)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid or oversized MFT name",
+        ));
+    }
+    let mut names = HashSet::with_capacity(page.children.len());
+    if page
+        .children
+        .iter()
+        .any(|child| !names.insert(child.name.as_os_str()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT directory page contains duplicate names",
         ));
     }
     if source.checkpoint()? != before {
@@ -156,6 +755,7 @@ pub fn children<S: FencedMft>(
     let next = page.next.map(|next| DirectoryCursor {
         checkpoint: before.clone(),
         parent,
+        path: path.to_owned(),
         next,
     });
     Ok(DirectoryPage {
@@ -163,6 +763,1409 @@ pub fn children<S: FencedMft>(
         children: page.children,
         next,
     })
+}
+
+/// Directory-only traversal state. Implementations may spill directory
+/// references to temporary storage; they must reject duplicate references
+/// rather than silently traversing a cycle twice.
+pub trait DirectoryFrontier {
+    fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()>;
+    fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>>;
+    /// Resolve a directory ID in this traversal, including already visited directories.
+    fn lookup(&self, id: u64) -> io::Result<Option<DirectoryNode>>;
+    fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>>;
+}
+
+#[derive(Clone)]
+pub struct DirectoryNode {
+    pub reference: u64,
+    pub id: u64,
+    pub path: PathBuf,
+}
+
+/// An explicitly bounded in-memory frontier for small and medium trees.
+/// A caller that needs a larger tree can supply a spillable frontier instead.
+pub struct MemoryFrontier {
+    max_directories: usize,
+    retained_path_bytes: usize,
+    seen: HashMap<u64, u64>,
+    seen_ids: HashSet<u64>,
+    directories: HashMap<u64, DirectoryNode>,
+    pending: VecDeque<DirectoryNode>,
+}
+
+impl MemoryFrontier {
+    pub fn new(max_directories: usize) -> io::Result<Self> {
+        if !(1..=1_000_000).contains(&max_directories) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory frontier bound",
+            ));
+        }
+        Ok(Self {
+            max_directories,
+            retained_path_bytes: 0,
+            seen: HashMap::new(),
+            seen_ids: HashSet::new(),
+            directories: HashMap::new(),
+            pending: VecDeque::new(),
+        })
+    }
+}
+
+impl DirectoryFrontier for MemoryFrontier {
+    fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+        if directory.id == 0
+            || !directory.path.is_absolute()
+            || directory.path.as_os_str().len()
+                > MAX_IDENTITY_NAME_BYTES.saturating_sub(self.retained_path_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT directory frontier path is invalid or too large",
+            ));
+        }
+        if self.seen.contains_key(&directory.reference) || self.seen_ids.contains(&directory.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate or cyclic MFT directory",
+            ));
+        }
+        if self.seen.len() == self.max_directories {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "MFT directory frontier is full",
+            ));
+        }
+        self.seen.insert(directory.reference, directory.id);
+        self.seen_ids.insert(directory.id);
+        self.retained_path_bytes += directory.path.as_os_str().len();
+        self.directories.insert(directory.id, directory.clone());
+        self.pending.push_back(directory);
+        Ok(())
+    }
+
+    fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>> {
+        Ok(self.pending.pop_front())
+    }
+
+    fn lookup(&self, id: u64) -> io::Result<Option<DirectoryNode>> {
+        Ok(self.directories.get(&id).cloned())
+    }
+
+    fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>> {
+        Ok(self
+            .seen
+            .get(&reference)
+            .and_then(|id| self.directories.get(id))
+            .cloned())
+    }
+}
+
+/// A transient, disk-backed directory frontier for large trees. The SQLite
+/// empty filename creates a private temporary database that is deleted when
+/// its connection closes; it stores only directory references and paths,
+/// never file observations or persistent index data.
+pub struct TemporaryFrontier {
+    connection: rusqlite::Connection,
+}
+
+impl TemporaryFrontier {
+    pub fn new() -> io::Result<Self> {
+        let connection = rusqlite::Connection::open("").map_err(io::Error::other)?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
+             CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL);\
+             CREATE INDEX pending_directories ON directories(pending, sequence);"
+        ).map_err(io::Error::other)?;
+        Ok(Self { connection })
+    }
+}
+
+impl DirectoryFrontier for TemporaryFrontier {
+    fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+        if directory.id == 0
+            || !directory.path.is_absolute()
+            || directory.path.as_os_str().len() > 256 * 1024
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid or oversized MFT directory path",
+            ));
+        }
+        let path = serde_json::to_vec(&crate::api::RootRequest {
+            root: directory.path,
+        })
+        .map_err(io::Error::other)?;
+        let inserted = self.connection.execute(
+            "INSERT OR IGNORE INTO directories(reference, entry_id, path, pending) VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path],
+        ).map_err(io::Error::other)?;
+        if inserted != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate or cyclic MFT directory",
+            ));
+        }
+        Ok(())
+    }
+
+    fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = self.connection.query_row(
+            "SELECT sequence, reference, entry_id, path FROM directories WHERE pending=1 ORDER BY sequence LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).optional().map_err(io::Error::other)?;
+        let Some((sequence, reference, id, path)) = row else {
+            return Ok(None);
+        };
+        let reference: [u8; 8] = reference.try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid temporary MFT reference",
+            )
+        })?;
+        let id: [u8; 8] = id.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid temporary MFT entry ID")
+        })?;
+        let path: crate::api::RootRequest =
+            serde_json::from_slice(&path).map_err(io::Error::other)?;
+        if !path.root.is_absolute() || path.root.as_os_str().len() > 256 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid temporary MFT directory path",
+            ));
+        }
+        if self
+            .connection
+            .execute(
+                "UPDATE directories SET pending=0 WHERE sequence=?1 AND pending=1",
+                [sequence],
+            )
+            .map_err(io::Error::other)?
+            != 1
+        {
+            return Err(io::Error::other("temporary MFT directory frontier changed"));
+        }
+        Ok(Some(DirectoryNode {
+            reference: u64::from_be_bytes(reference),
+            id: u64::from_be_bytes(id),
+            path: path.root,
+        }))
+    }
+
+    fn lookup(&self, id: u64) -> io::Result<Option<DirectoryNode>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .connection
+            .query_row(
+                "SELECT reference, path FROM directories WHERE entry_id=?1",
+                [id.to_be_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        let Some((reference, path)) = row else {
+            return Ok(None);
+        };
+        let reference: [u8; 8] = reference.try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid temporary MFT reference",
+            )
+        })?;
+        let path: crate::api::RootRequest =
+            serde_json::from_slice(&path).map_err(io::Error::other)?;
+        if !path.root.is_absolute() || path.root.as_os_str().len() > 256 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid temporary MFT directory path",
+            ));
+        }
+        Ok(Some(DirectoryNode {
+            reference: u64::from_be_bytes(reference),
+            id,
+            path: path.root,
+        }))
+    }
+
+    fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>> {
+        use rusqlite::OptionalExtension;
+        let id: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT entry_id FROM directories WHERE reference=?1",
+                [reference.to_be_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let id: [u8; 8] = id.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid temporary MFT entry ID")
+        })?;
+        self.lookup(u64::from_be_bytes(id))
+    }
+}
+
+/// Incremental, checkpoint-fenced traversal. It retains directory references
+/// and one page of observations, never a persistent per-file metadata index.
+pub struct Traversal<P, Q> {
+    checkpoint: Checkpoint,
+    frontier: Q,
+    current: Option<(DirectoryNode, Option<DirectoryCursor<P>>)>,
+    failed: bool,
+}
+
+/// One path observation and its sequence-bearing native link identity.
+pub struct ObservedLink {
+    pub id: u64,
+    pub parent_id: u64,
+    pub link: LinkIdentity,
+    pub observation: crate::scan::Observation,
+}
+
+impl ObservedLink {
+    /// Convert an observation to the shared query representation without
+    /// inventing subtree totals or choosing a hard-link owner prematurely.
+    /// A later aggregate pass may replace the unknown attributed sizes.
+    pub fn into_provisional_indexed(self) -> crate::index::IndexedEntry {
+        use crate::snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind};
+        let item = self.observation;
+        let unknown = ByteSizes {
+            apparent: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+        };
+        let partial = |bytes| match bytes {
+            Bytes::Known(value) | Bytes::Partial(value) => Bytes::Partial(value),
+            Bytes::Unknown => Bytes::Unknown,
+        };
+        let attributed = if item.kind == EntryKind::File && item.links == Some(1) {
+            ByteSizes {
+                apparent: partial(item.bytes.apparent),
+                allocated: partial(item.bytes.allocated),
+            }
+        } else {
+            unknown
+        };
+        let file_mtime = (item.kind == EntryKind::File)
+            .then_some(item.modified_at)
+            .flatten();
+        let file_birth = (item.kind == EntryKind::File)
+            .then_some(item.created_at)
+            .flatten();
+        crate::index::IndexedEntry {
+            entry: Entry {
+                id: EntryId(self.id),
+                parent: Some(EntryId(self.parent_id)),
+                path: item.path,
+                kind: item.kind,
+                object: item.object,
+                observed_bytes: item.bytes,
+                subtree_bytes: attributed,
+                descendants: Counts::default(),
+                observed_at: Some(item.observed_at),
+                modified_at: item.modified_at,
+                created_at: item.created_at,
+                coverage: Coverage::Partial,
+                stale: false,
+            },
+            links: item.links,
+            direct_coverage: Coverage::Partial,
+            newest_file_mtime: file_mtime,
+            earliest_file_birth: file_birth,
+        }
+    }
+}
+
+/// A bounded directory page whose links have been verified and observed.
+/// Coverage is provisional until the provider proves complete enumeration
+/// and continuity across the whole query.
+pub struct ObservedDirectoryPage<P> {
+    pub entries: Vec<ObservedLink>,
+    pub next: Option<DirectoryCursor<P>>,
+}
+
+/// Bounded, provisional subtree totals for a single ordered traversal. Only
+/// directory state is retained. Files with unresolved hard-link attribution
+/// contribute to counts but not byte lower bounds.
+pub struct ProvisionalTotals {
+    directories: HashMap<u64, ProvisionalDirectory>,
+    max_directories: usize,
+    next_sequence: u64,
+    failed: bool,
+    checkpoint: Checkpoint,
+    dirty: HashSet<u64>,
+    pending: VecDeque<u64>,
+}
+
+/// A partial directory summary suitable for a batched live update.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DirectoryProgress {
+    pub id: crate::snapshot::EntryId,
+    pub descendants: crate::snapshot::Counts,
+    pub subtree_bytes: crate::snapshot::ByteSizes,
+}
+
+#[derive(Clone, Copy)]
+struct ProvisionalDirectory {
+    parent: Option<u64>,
+    files: u64,
+    directories: u64,
+    apparent: Option<u64>,
+    allocated: Option<u64>,
+}
+
+impl ProvisionalTotals {
+    pub fn new(checkpoint: Checkpoint, max_directories: usize) -> io::Result<Self> {
+        if !(1..=1_000_000).contains(&max_directories) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT aggregate bound",
+            ));
+        }
+        let root = ProvisionalDirectory {
+            parent: None,
+            files: 0,
+            directories: 0,
+            apparent: None,
+            allocated: None,
+        };
+        Ok(Self {
+            directories: HashMap::from([(1, root)]),
+            max_directories,
+            next_sequence: 1,
+            failed: false,
+            checkpoint,
+            dirty: HashSet::from([1]),
+            pending: VecDeque::from([1]),
+        })
+    }
+
+    /// Apply each traversal event exactly once in consecutive sequence order.
+    /// Replayed, skipped or out-of-order events must restart the aggregate.
+    pub fn apply(&mut self, sequence: u64, item: &ObservedLink) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("MFT aggregate must be restarted"));
+        }
+        let result = self.apply_checked(sequence, item);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn apply_checked(&mut self, sequence: u64, item: &ObservedLink) -> io::Result<()> {
+        use crate::snapshot::{Bytes, EntryKind};
+        if sequence != self.next_sequence || sequence == u64::MAX || item.id <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT aggregate event sequence changed",
+            ));
+        }
+        let is_directory = item.observation.kind == EntryKind::Directory;
+        let is_file = item.observation.kind == EntryKind::File;
+        if is_directory
+            && (self.directories.len() >= self.max_directories
+                || self.directories.contains_key(&item.id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT aggregate directory limit or duplicate ID",
+            ));
+        }
+        let contribution = |value| match value {
+            Bytes::Known(n) | Bytes::Partial(n) => Some(n),
+            Bytes::Unknown => None,
+        };
+        let sizes =
+            (is_file && item.observation.links == Some(1)).then_some(item.observation.bytes);
+        let apparent = sizes.and_then(|s| contribution(s.apparent));
+        let allocated = sizes.and_then(|s| contribution(s.allocated));
+        let mut chain = Vec::new();
+        let mut parent = Some(item.parent_id);
+        while let Some(id) = parent {
+            if chain.len() >= 4096 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT aggregate ancestry exceeds its bound",
+                ));
+            }
+            let directory = self.directories.get(&id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "MFT aggregate parent missing")
+            })?;
+            directory
+                .files
+                .checked_add(u64::from(is_file))
+                .ok_or_else(|| io::Error::other("MFT file count overflow"))?;
+            directory
+                .directories
+                .checked_add(u64::from(is_directory))
+                .ok_or_else(|| io::Error::other("MFT directory count overflow"))?;
+            for (total, added) in [
+                (directory.apparent, apparent),
+                (directory.allocated, allocated),
+            ] {
+                if let (Some(total), Some(added)) = (total, added) {
+                    total
+                        .checked_add(added)
+                        .ok_or_else(|| io::Error::other("MFT byte total overflow"))?;
+                }
+            }
+            chain.push(id);
+            parent = directory.parent;
+        }
+        for id in chain {
+            let directory = self.directories.get_mut(&id).expect("validated directory");
+            directory.files += u64::from(is_file);
+            directory.directories += u64::from(is_directory);
+            if let Some(value) = apparent {
+                directory.apparent = Some(directory.apparent.unwrap_or(0) + value);
+            }
+            if let Some(value) = allocated {
+                directory.allocated = Some(directory.allocated.unwrap_or(0) + value);
+            }
+            if self.dirty.insert(id) {
+                self.pending.push_back(id);
+            }
+        }
+        if is_directory {
+            self.directories.insert(
+                item.id,
+                ProvisionalDirectory {
+                    parent: Some(item.parent_id),
+                    files: 0,
+                    directories: 0,
+                    apparent: None,
+                    allocated: None,
+                },
+            );
+            if self.dirty.insert(item.id) {
+                self.pending.push_back(item.id);
+            }
+        }
+        self.next_sequence += 1;
+        Ok(())
+    }
+
+    pub fn get(
+        &self,
+        source: &impl FencedMft,
+        id: u64,
+    ) -> io::Result<Option<(crate::snapshot::Counts, crate::snapshot::ByteSizes)>> {
+        use crate::snapshot::{ByteSizes, Bytes, Counts};
+        if self.failed || source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT aggregate is stale",
+            ));
+        }
+        let value = |n: Option<u64>| n.map_or(Bytes::Unknown, Bytes::Partial);
+        let result = self.directories.get(&id).map(|directory| {
+            (
+                Counts {
+                    files: directory.files,
+                    directories: directory.directories,
+                },
+                ByteSizes {
+                    apparent: value(directory.apparent),
+                    allocated: value(directory.allocated),
+                },
+            )
+        });
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during aggregate query",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Attach the currently observed lower bounds to a provisional directory
+    /// entry before it is sent to a query or live-preview consumer.
+    pub fn annotate_directory(
+        &self,
+        source: &impl FencedMft,
+        entry: &mut crate::index::IndexedEntry,
+    ) -> io::Result<()> {
+        if entry.entry.kind != crate::snapshot::EntryKind::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT aggregate target is not a directory",
+            ));
+        }
+        let (counts, bytes) = self.get(source, entry.entry.id.0)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT aggregate directory is unavailable",
+            )
+        })?;
+        entry.entry.descendants = counts;
+        entry.entry.subtree_bytes = bytes;
+        entry.entry.coverage = crate::snapshot::Coverage::Partial;
+        entry.direct_coverage = crate::snapshot::Coverage::Partial;
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed while preparing aggregate",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Drain coalesced directory changes with an explicit per-message limit.
+    /// If continuity fails while preparing the batch, invalidate all totals.
+    pub fn drain_updates(
+        &mut self,
+        source: &impl FencedMft,
+        limit: usize,
+    ) -> io::Result<Vec<DirectoryProgress>> {
+        if !(1..=MAX_CHILDREN).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT aggregate update limit",
+            ));
+        }
+        if self.failed {
+            return Err(io::Error::other("MFT aggregate must be restarted"));
+        }
+        let result = (|| {
+            let mut updates = Vec::with_capacity(limit.min(self.pending.len()));
+            while updates.len() < limit {
+                let Some(id) = self.pending.pop_front() else {
+                    break;
+                };
+                self.dirty.remove(&id);
+                let (descendants, subtree_bytes) = self
+                    .get(source, id)?
+                    .ok_or_else(|| io::Error::other("MFT aggregate directory disappeared"))?;
+                updates.push(DirectoryProgress {
+                    id: crate::snapshot::EntryId(id),
+                    descendants,
+                    subtree_bytes,
+                });
+            }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during aggregate update",
+                ));
+            }
+            Ok(updates)
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl<P> ObservedDirectoryPage<P> {
+    /// Convert a page to shared query entries without implying complete totals.
+    pub fn into_provisional_entries(
+        self,
+    ) -> (Vec<crate::index::IndexedEntry>, Option<DirectoryCursor<P>>) {
+        (
+            self.entries
+                .into_iter()
+                .map(ObservedLink::into_provisional_indexed)
+                .collect(),
+            self.next,
+        )
+    }
+}
+
+impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
+    pub fn new(checkpoint: Checkpoint, root: DirectoryNode, mut frontier: Q) -> io::Result<Self> {
+        if !root.path.is_absolute() || root.id != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT traversal root must be absolute",
+            ));
+        }
+        frontier.enqueue(root)?;
+        Ok(Self {
+            checkpoint,
+            frontier,
+            current: None,
+            failed: false,
+        })
+    }
+
+    /// Resolve a previously visited directory only while its source generation
+    /// and native directory identity still match this traversal.
+    pub fn lookup_directory<S: FencedMft<Position = P>>(
+        &self,
+        source: &S,
+        id: u64,
+    ) -> io::Result<Option<DirectoryNode>> {
+        if self.failed || source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal is stale",
+            ));
+        }
+        let directory = self.frontier.lookup(id)?;
+        if let Some(directory) = &directory {
+            source.authorize_directory(directory.reference, &directory.path)?;
+        }
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal changed during lookup",
+            ));
+        }
+        Ok(directory)
+    }
+
+    /// Re-read an entry by its process-local ID. Evicted identities and stale
+    /// traversal generations fail closed rather than resolving another link.
+    pub fn lookup_entry<S: MetadataSource<Position = P>>(
+        &self,
+        source: &S,
+        identities: &IdentityCache,
+        id: u64,
+    ) -> io::Result<crate::scan::Observation> {
+        if self.failed || source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal is stale",
+            ));
+        }
+        let link = identities.resolve(&self.checkpoint, id)?;
+        let parent = self
+            .frontier
+            .lookup_reference(link.parent)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "MFT parent identity expired")
+            })?;
+        observation(source, &self.checkpoint, &parent.path, link)
+    }
+
+    /// Page a previously discovered directory by its traversal ID. The
+    /// cursor remains bound to the exact parent, path and source checkpoint.
+    pub fn directory_page<S: FencedMft<Position = P>>(
+        &self,
+        source: &S,
+        id: u64,
+        cursor: Option<&DirectoryCursor<P>>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<DirectoryPage<P>> {
+        let directory = self.lookup_directory(source, id)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "MFT directory identity expired")
+        })?;
+        let page = children(
+            source,
+            directory.reference,
+            &directory.path,
+            cursor,
+            max_work,
+            max_children,
+            cancelled,
+        )?;
+        if page.checkpoint != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal changed during directory query",
+            ));
+        }
+        Ok(page)
+    }
+
+    /// Read verified metadata for a directory page and register child
+    /// directories so that clients can navigate to them by ID.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source, paging limits and cancellation are independent"
+    )]
+    pub fn observed_directory_page<S: MetadataSource<Position = P>>(
+        &mut self,
+        source: &S,
+        identities: &mut IdentityCache,
+        id: u64,
+        cursor: Option<&DirectoryCursor<P>>,
+        max_work: usize,
+        max_children: usize,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<ObservedDirectoryPage<P>> {
+        let result = (|| {
+            let parent = self.lookup_directory(source, id)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "MFT directory identity expired")
+            })?;
+            if !(1..=MAX_CHILDREN).contains(&max_children) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid MFT query bounds",
+                ));
+            }
+            let path_cost = parent
+                .path
+                .as_os_str()
+                .len()
+                .saturating_add(MAX_NAME_BYTES)
+                .saturating_add(1)
+                .saturating_mul(4);
+            let limit = max_children.min((MAX_BATCH_PATH_BYTES / path_cost).max(1));
+            let page = self.directory_page(source, id, cursor, max_work, limit, &mut cancelled)?;
+            let mut entries = Vec::with_capacity(page.children.len());
+            let mut directories = Vec::new();
+            for child in page.children {
+                if cancelled().is_break() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let link = LinkIdentity {
+                    parent: parent.reference,
+                    reference: child.reference,
+                    name: child.name,
+                };
+                let item = observation(source, &self.checkpoint, &parent.path, &link)?;
+                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MFT directory type changed",
+                    ));
+                }
+                let child_id = identities.intern(&self.checkpoint, link.clone())?;
+                if child.directory {
+                    match self.frontier.lookup_reference(child.reference)? {
+                        Some(existing) if existing.id == child_id && existing.path == item.path => {
+                        }
+                        Some(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "MFT directory identity changed",
+                            ));
+                        }
+                        None => directories.push(DirectoryNode {
+                            reference: child.reference,
+                            id: child_id,
+                            path: item.path.clone(),
+                        }),
+                    }
+                }
+                entries.push(ObservedLink {
+                    id: child_id,
+                    parent_id: id,
+                    link,
+                    observation: item,
+                });
+            }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during directory query",
+                ));
+            }
+            for directory in directories {
+                self.frontier.enqueue(directory)?;
+            }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during directory query",
+                ));
+            }
+            Ok(ObservedDirectoryPage {
+                entries,
+                next: page.next,
+            })
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    /// Advance a traversal and update its provisional directory totals before
+    /// returning any of the batch to a caller.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source, state, limits and cancellation are independent"
+    )]
+    pub fn next_batch_with_totals<S: MetadataSource<Position = P>>(
+        &mut self,
+        source: &S,
+        identities: &mut IdentityCache,
+        totals: &mut ProvisionalTotals,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<ObservedLink>>> {
+        if totals.failed || totals.checkpoint != self.checkpoint {
+            totals.failed = true;
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT aggregate checkpoint changed",
+            ));
+        }
+        let result = self.next_batch(source, identities, max_work, max_children, cancelled);
+        match result {
+            Ok(Some(batch)) => {
+                for item in &batch {
+                    if let Err(error) = totals.apply(totals.next_sequence, item) {
+                        self.failed = true;
+                        return Err(error);
+                    }
+                }
+                Ok(Some(batch))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                totals.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns the next bounded batch; `None` means the frontier is empty.
+    /// The caller must still label these observations partial unless its
+    /// provider establishes complete names, coverage and continuity.
+    pub fn next_batch<S: MetadataSource<Position = P>>(
+        &mut self,
+        source: &S,
+        identities: &mut IdentityCache,
+        max_work: usize,
+        max_children: usize,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<ObservedLink>>> {
+        if self.failed {
+            return Err(io::Error::other("MFT traversal must be restarted"));
+        }
+        let result = (|| {
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT traversal checkpoint is stale",
+                ));
+            }
+            if self.current.is_none() {
+                self.current = self.frontier.dequeue()?.map(|directory| (directory, None));
+            }
+            let Some((parent, cursor)) = &self.current else {
+                return Ok(None);
+            };
+            if !(1..=MAX_CHILDREN).contains(&max_children) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid MFT query bounds",
+                ));
+            }
+            // Directory observations may retain several copies of their native
+            // path in the result and frontier. Limit that payload independently
+            // of the item count, including for unusually long parent paths.
+            let path_cost = parent
+                .path
+                .as_os_str()
+                .len()
+                .saturating_add(MAX_NAME_BYTES)
+                .saturating_add(1)
+                .saturating_mul(4);
+            let page_children = max_children.min((MAX_BATCH_PATH_BYTES / path_cost).max(1));
+            let page = children(
+                source,
+                parent.reference,
+                &parent.path,
+                cursor.as_ref(),
+                max_work,
+                page_children,
+                &mut cancelled,
+            )?;
+            if page.checkpoint != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT traversal checkpoint changed",
+                ));
+            }
+            let mut observations = Vec::with_capacity(page.children.len());
+            let mut directories = Vec::new();
+            for child in page.children {
+                if cancelled().is_break() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let link = LinkIdentity {
+                    parent: parent.reference,
+                    reference: child.reference,
+                    name: child.name,
+                };
+                let item = observation(source, &self.checkpoint, &parent.path, &link)?;
+                let id = identities.intern(&self.checkpoint, link.clone())?;
+                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MFT directory type changed",
+                    ));
+                }
+                if child.directory {
+                    match self.frontier.lookup_reference(child.reference)? {
+                        Some(existing) if existing.id == id && existing.path == item.path => {}
+                        Some(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "MFT directory identity changed",
+                            ));
+                        }
+                        None => directories.push(DirectoryNode {
+                            reference: child.reference,
+                            id,
+                            path: item.path.clone(),
+                        }),
+                    }
+                }
+                observations.push(ObservedLink {
+                    id,
+                    parent_id: parent.id,
+                    link,
+                    observation: item,
+                });
+            }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during traversal",
+                ));
+            }
+            for directory in directories {
+                self.frontier.enqueue(directory)?;
+            }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during traversal",
+                ));
+            }
+            if let Some(next) = page.next {
+                self.current.as_mut().expect("current directory").1 = Some(next);
+            } else {
+                self.current = None;
+            }
+            Ok(Some(observations))
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+/// One generation of direct-MFT queries and incremental traversal. All state is
+/// process-local; no file observations are written to a persistent index.
+pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
+    source: S,
+    traversal: Traversal<S::Position, Q>,
+    identities: IdentityCache,
+    totals: ProvisionalTotals,
+    cursors: CursorStore<S::Position>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct QueryPage {
+    pub entries: Vec<crate::index::IndexedEntry>,
+    pub next: Option<String>,
+}
+
+/// A direct query source may live on its own worker thread; raw volume handles
+/// need not be shared across async request handlers. Implementations must keep
+/// returned pages bounded and invalidate them on generation changes.
+pub trait DirectQuery {
+    fn page(
+        &mut self,
+        directory_id: u64,
+        continuation: Option<&str>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<QueryPage>;
+    fn scan_next(
+        &mut self,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>>;
+    fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation>;
+    fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>>;
+}
+
+impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
+    pub fn new(
+        source: S,
+        root: DirectoryNode,
+        frontier: Q,
+        max_directories: usize,
+    ) -> io::Result<Self> {
+        let checkpoint = source.checkpoint()?;
+        source.authorize_directory(root.reference, &root.path)?;
+        if source.checkpoint()? != checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed while opening query session",
+            ));
+        }
+        Ok(Self {
+            traversal: Traversal::new(checkpoint.clone(), root, frontier)?,
+            identities: IdentityCache::new(
+                checkpoint.clone(),
+                MAX_IDENTITIES,
+                MAX_IDENTITY_NAME_BYTES,
+            )?,
+            totals: ProvisionalTotals::new(checkpoint.clone(), max_directories)?,
+            cursors: CursorStore::new(checkpoint, 1024)?,
+            source,
+        })
+    }
+
+    /// Advance the scan by one bounded batch and update provisional totals.
+    pub fn scan_next(
+        &mut self,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        self.traversal
+            .next_batch_with_totals(
+                &self.source,
+                &mut self.identities,
+                &mut self.totals,
+                max_work,
+                max_children,
+                cancelled,
+            )
+            .map(|batch| {
+                batch.map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(ObservedLink::into_provisional_indexed)
+                        .collect()
+                })
+            })
+    }
+
+    /// Read one page for a discovered directory using an opaque continuation.
+    pub fn page(
+        &mut self,
+        directory_id: u64,
+        continuation: Option<&str>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<QueryPage> {
+        let cursor = continuation
+            .map(|token| self.cursors.resolve(&self.source, token))
+            .transpose()?;
+        let page = self.traversal.observed_directory_page(
+            &self.source,
+            &mut self.identities,
+            directory_id,
+            cursor.as_ref(),
+            max_work,
+            max_children,
+            cancelled,
+        )?;
+        let (mut entries, next) = page.into_provisional_entries();
+        for entry in &mut entries {
+            if entry.entry.kind == crate::snapshot::EntryKind::Directory
+                && self.totals.get(&self.source, entry.entry.id.0)?.is_some()
+            {
+                self.totals.annotate_directory(&self.source, entry)?;
+            }
+        }
+        let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
+        if self.source.checkpoint()? != self.traversal.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed while preparing query page",
+            ));
+        }
+        Ok(QueryPage { entries, next })
+    }
+
+    pub fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        self.traversal
+            .lookup_entry(&self.source, &self.identities, id)
+    }
+
+    pub fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
+        self.totals.drain_updates(&self.source, limit)
+    }
+}
+
+impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q> {
+    fn page(
+        &mut self,
+        directory_id: u64,
+        continuation: Option<&str>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<QueryPage> {
+        QuerySession::page(
+            self,
+            directory_id,
+            continuation,
+            max_work,
+            max_children,
+            cancelled,
+        )
+    }
+    fn scan_next(
+        &mut self,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        QuerySession::scan_next(self, max_work, max_children, cancelled)
+    }
+    fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        QuerySession::lookup(self, id)
+    }
+    fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
+        QuerySession::take_directory_updates(self, limit)
+    }
+}
+
+/// Bounded requests sent to a worker that owns its raw MFT readers.
+pub enum DirectRequest {
+    Page {
+        directory_id: u64,
+        continuation: Option<String>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: DirectReplySender<QueryPage>,
+    },
+    Scan {
+        max_work: usize,
+        max_children: usize,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: DirectReplySender<Option<Vec<crate::index::IndexedEntry>>>,
+    },
+    Updates {
+        limit: usize,
+        reply: DirectReplySender<Vec<DirectoryProgress>>,
+    },
+    Lookup {
+        id: u64,
+        reply: DirectReplySender<crate::scan::Observation>,
+    },
+}
+
+/// Construct a bounded channel for one direct-query worker. Queue saturation
+/// is reported to callers by `try_send` rather than accumulating requests.
+#[derive(Clone)]
+pub struct DirectRequestSender(std::sync::mpsc::SyncSender<DirectRequest>);
+
+impl DirectRequestSender {
+    pub fn try_send(&self, request: DirectRequest) -> io::Result<()> {
+        let valid = match &request {
+            DirectRequest::Page {
+                directory_id,
+                continuation,
+                max_work,
+                max_children,
+                ..
+            } => {
+                *directory_id != 0
+                    && continuation.as_ref().is_none_or(|token| {
+                        token.len() == 48 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    && (1..=MAX_RECORDS).contains(max_work)
+                    && (1..=MAX_CHILDREN).contains(max_children)
+            }
+            DirectRequest::Scan {
+                max_work,
+                max_children,
+                ..
+            } => (1..=MAX_RECORDS).contains(max_work) && (1..=MAX_CHILDREN).contains(max_children),
+            DirectRequest::Updates { limit, .. } => (1..=MAX_CHILDREN).contains(limit),
+            DirectRequest::Lookup { id, .. } => *id != 0,
+        };
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid direct MFT request",
+            ));
+        }
+        self.0.try_send(request).map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "direct MFT request queue is full",
+            ),
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT worker stopped")
+            }
+        })
+    }
+
+    pub async fn page(
+        &self,
+        directory_id: u64,
+        continuation: Option<String>,
+        max_work: usize,
+        max_children: usize,
+    ) -> io::Result<QueryPage> {
+        let cancellation = DirectCancellation::new();
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Page {
+            directory_id,
+            continuation,
+            max_work,
+            max_children,
+            cancelled: cancellation.0.clone(),
+            reply,
+        })?;
+        wait_direct_reply(receiver).await
+    }
+
+    pub async fn scan_next(
+        &self,
+        max_work: usize,
+        max_children: usize,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        let cancellation = DirectCancellation::new();
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Scan {
+            max_work,
+            max_children,
+            cancelled: cancellation.0.clone(),
+            reply,
+        })?;
+        wait_direct_reply(receiver).await
+    }
+
+    pub async fn directory_updates(&self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Updates { limit, reply })?;
+        wait_direct_reply(receiver).await
+    }
+
+    pub async fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Lookup { id, reply })?;
+        wait_direct_reply(receiver).await
+    }
+}
+
+struct DirectCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl DirectCancellation {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))
+    }
+}
+
+impl Drop for DirectCancellation {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn wait_direct_reply<T>(receiver: DirectReplyReceiver<T>) -> io::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct MFT worker timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT worker stopped"))?
+}
+
+pub fn direct_request_channel(
+    capacity: usize,
+) -> io::Result<(
+    DirectRequestSender,
+    std::sync::mpsc::Receiver<DirectRequest>,
+)> {
+    if !(1..=64).contains(&capacity) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid direct MFT request capacity",
+        ));
+    }
+    let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
+    Ok((DirectRequestSender(sender), receiver))
+}
+
+pub type DirectReplySender<T> = tokio::sync::oneshot::Sender<io::Result<T>>;
+pub type DirectReplyReceiver<T> = tokio::sync::oneshot::Receiver<io::Result<T>>;
+
+/// Create a single-result reply channel. The worker never waits for callers
+/// that have timed out or dropped their receiver.
+pub fn direct_reply_channel<T>() -> (DirectReplySender<T>, DirectReplyReceiver<T>) {
+    tokio::sync::oneshot::channel()
+}
+
+/// Run on the thread that opened the MFT handles. Dropped callers cannot
+/// block this loop, and scans observe the request's cancellation flag.
+pub fn serve_direct_requests(
+    query: &mut dyn DirectQuery,
+    requests: std::sync::mpsc::Receiver<DirectRequest>,
+) {
+    use std::sync::atomic::Ordering;
+    for request in requests {
+        match request {
+            DirectRequest::Page {
+                directory_id,
+                continuation,
+                max_work,
+                max_children,
+                cancelled,
+                reply,
+            } => {
+                let result = if cancelled.load(Ordering::Acquire) || reply.is_closed() {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    query.page(
+                        directory_id,
+                        continuation.as_deref(),
+                        max_work,
+                        max_children,
+                        &mut || {
+                            if cancelled.load(Ordering::Acquire) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    )
+                };
+                let _ = reply.send(result);
+            }
+            DirectRequest::Scan {
+                max_work,
+                max_children,
+                cancelled,
+                reply,
+            } => {
+                let result = if cancelled.load(Ordering::Acquire) || reply.is_closed() {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    query.scan_next(max_work, max_children, &mut || {
+                        if cancelled.load(Ordering::Acquire) {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                };
+                let _ = reply.send(result);
+            }
+            DirectRequest::Updates { limit, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(query.take_directory_updates(limit));
+                }
+            }
+            DirectRequest::Lookup { id, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(query.lookup(id));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +2209,32 @@ mod tests {
         }
     }
 
+    impl DirectorySource for Source {
+        type Position = Cursor;
+
+        fn page(
+            &self,
+            parent: u64,
+            position: Option<&Cursor>,
+            max_work: usize,
+            max_children: usize,
+            cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+        ) -> io::Result<SourcePage<Cursor>> {
+            let page = direct_mft::children_page(
+                self,
+                parent,
+                position.copied().unwrap_or_default(),
+                max_work,
+                max_children,
+                cancelled,
+            )?;
+            Ok(SourcePage {
+                children: page.children,
+                next: page.next,
+            })
+        }
+    }
+
     impl FencedMft for Source {
         fn checkpoint(&self) -> io::Result<Checkpoint> {
             if !self.continuity.get() {
@@ -221,7 +2250,7 @@ mod tests {
                 generation: self.generation.get(),
             })
         }
-        fn authorize_directory(&self, _: u64) -> io::Result<()> {
+        fn authorize_directory(&self, _: u64, _: &Path) -> io::Result<()> {
             if self.allowed.get() {
                 Ok(())
             } else {
@@ -243,27 +2272,55 @@ mod tests {
     fn pages_are_bounded_and_cursor_rejects_a_changed_generation() {
         let source = source();
         let parent = 1_u64 << 48;
-        let first = children(&source, parent, None, 3, 1, || ControlFlow::Continue(())).unwrap();
-        assert_eq!(first.children.len(), 1);
-        let cursor = first.next.unwrap();
-        let second = children(&source, parent, Some(&cursor), 3, 1, || {
+        let first = children(&source, parent, &std::env::temp_dir(), None, 3, 1, || {
             ControlFlow::Continue(())
         })
+        .unwrap();
+        assert_eq!(first.children.len(), 1);
+        let cursor = first.next.unwrap();
+        let mut handles = CursorStore::new(source.checkpoint().unwrap(), 1).unwrap();
+        let first_handle = handles.insert(cursor.clone()).unwrap();
+        assert_eq!(handles.resolve(&source, &first_handle).unwrap(), cursor);
+        let second_handle = handles.insert(cursor.clone()).unwrap();
+        assert!(handles.resolve(&source, &first_handle).is_err());
+        assert_eq!(handles.resolve(&source, &second_handle).unwrap(), cursor);
+        let second = children(
+            &source,
+            parent,
+            &std::env::temp_dir(),
+            Some(&cursor),
+            3,
+            1,
+            || ControlFlow::Continue(()),
+        )
         .unwrap();
         assert_eq!(second.children.len(), 1);
         assert_ne!(first.children[0].name, second.children[0].name);
         source.generation.set(2);
+        assert!(handles.resolve(&source, &second_handle).is_err());
         assert!(
-            children(&source, parent, Some(&cursor), 3, 1, || {
-                ControlFlow::Continue(())
-            })
+            children(
+                &source,
+                parent,
+                &std::env::temp_dir(),
+                Some(&cursor),
+                3,
+                1,
+                || { ControlFlow::Continue(()) }
+            )
             .is_err()
         );
         source.generation.set(1);
         assert!(
-            children(&source, parent + 1, Some(&cursor), 3, 1, || {
-                ControlFlow::Continue(())
-            })
+            children(
+                &source,
+                parent + 1,
+                &std::env::temp_dir(),
+                Some(&cursor),
+                3,
+                1,
+                || { ControlFlow::Continue(()) }
+            )
             .is_err()
         );
     }
@@ -273,22 +2330,31 @@ mod tests {
         let source = source();
         let parent = 1_u64 << 48;
         source.change_during_read.set(true);
-        assert!(children(&source, parent, None, 3, 2, || ControlFlow::Continue(())).is_err());
+        assert!(
+            children(&source, parent, &std::env::temp_dir(), None, 3, 2, || {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        );
         source.allowed.set(false);
         assert_eq!(
-            children(&source, parent, None, 3, 2, || ControlFlow::Continue(()))
-                .err()
-                .unwrap()
-                .kind(),
+            children(&source, parent, &std::env::temp_dir(), None, 3, 2, || {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
             io::ErrorKind::PermissionDenied
         );
         source.allowed.set(true);
         source.continuity.set(false);
         assert_eq!(
-            children(&source, parent, None, 3, 2, || ControlFlow::Continue(()))
-                .err()
-                .unwrap()
-                .kind(),
+            children(&source, parent, &std::env::temp_dir(), None, 3, 2, || {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
             io::ErrorKind::Unsupported
         );
     }
@@ -298,20 +2364,645 @@ mod tests {
         let source = source();
         let parent = 1_u64 << 48;
         assert_eq!(
-            children(&source, parent, None, 3, 2, || ControlFlow::Break(()))
-                .err()
-                .unwrap()
-                .kind(),
+            children(&source, parent, &std::env::temp_dir(), None, 3, 2, || {
+                ControlFlow::Break(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
             io::ErrorKind::Interrupted
         );
         assert_eq!(
-            children(&source, parent, None, MAX_RECORDS + 1, 2, || {
-                ControlFlow::Continue(())
-            })
+            children(
+                &source,
+                parent,
+                &std::env::temp_dir(),
+                None,
+                MAX_RECORDS + 1,
+                2,
+                || { ControlFlow::Continue(()) }
+            )
             .err()
             .unwrap()
             .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn rejects_a_directory_provider_that_exceeds_its_result_limit() {
+        struct Overproducing;
+        impl DirectorySource for Overproducing {
+            type Position = u64;
+            fn page(
+                &self,
+                _: u64,
+                _: Option<&u64>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<u64>> {
+                Ok(SourcePage {
+                    children: vec![
+                        Child {
+                            reference: 1,
+                            directory: false,
+                            name: "a".into(),
+                        },
+                        Child {
+                            reference: 2,
+                            directory: false,
+                            name: "a".into(),
+                        },
+                    ],
+                    next: None,
+                })
+            }
+        }
+        let source = Guarded::new(
+            Overproducing,
+            || {
+                Ok(Checkpoint {
+                    instance: [1; 16],
+                    volume: [2; 16],
+                    journal: 3,
+                    generation: 4,
+                })
+            },
+            |_, _| Ok(()),
+        );
+        assert_eq!(
+            children(&source, 1, &std::env::temp_dir(), None, 1, 1, || {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            children(&source, 1, &std::env::temp_dir(), None, 2, 2, || {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn link_ids_distinguish_hard_links_and_never_alias_after_eviction_or_restart() {
+        let checkpoint = source().checkpoint().unwrap();
+        let mut cache = IdentityCache::new(checkpoint.clone(), 2, 64).unwrap();
+        let a = LinkIdentity {
+            parent: 10,
+            reference: 20,
+            name: "first".into(),
+        };
+        let b = LinkIdentity {
+            parent: 10,
+            reference: 20,
+            name: "second".into(),
+        };
+        let a_id = cache.intern(&checkpoint, a.clone()).unwrap();
+        let b_id = cache.intern(&checkpoint, b.clone()).unwrap();
+        assert_ne!(a_id, b_id);
+        assert_eq!(cache.resolve(&checkpoint, a_id).unwrap(), &a);
+        assert_eq!(cache.intern(&checkpoint, a.clone()).unwrap(), a_id);
+        let c_id = cache
+            .intern(
+                &checkpoint,
+                LinkIdentity {
+                    parent: 10,
+                    reference: 21,
+                    name: "third".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cache.resolve(&checkpoint, a_id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_ne!(c_id, a_id);
+        let mut restarted = checkpoint.clone();
+        restarted.instance[0] += 1;
+        cache.advance(restarted.clone());
+        assert!(cache.resolve(&checkpoint, b_id).is_err());
+        let new_id = cache.intern(&restarted, b).unwrap();
+        assert!(new_id > c_id);
+        assert!(cache.resolve(&restarted, b_id).is_err());
+    }
+
+    #[test]
+    fn temporary_frontier_keeps_only_directory_paths_and_rejects_cycles() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let child = root.join("child");
+        let mut queue = TemporaryFrontier::new().unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: u64::MAX,
+                id: 1,
+                path: root.clone(),
+            })
+            .unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 7,
+                id: 2,
+                path: child.clone(),
+            })
+            .unwrap();
+        let first = queue.dequeue().unwrap().unwrap();
+        assert_eq!(
+            (first.reference, first.id, first.path),
+            (u64::MAX, 1, root.clone())
+        );
+        let second = queue.dequeue().unwrap().unwrap();
+        assert_eq!((second.reference, second.id, second.path), (7, 2, child));
+        assert!(queue.dequeue().unwrap().is_none());
+        let retained = queue.lookup(1).unwrap().unwrap();
+        assert_eq!(
+            (retained.reference, retained.path),
+            (u64::MAX, root.clone())
+        );
+        assert!(queue.lookup(999).unwrap().is_none());
+        assert_eq!(
+            queue
+                .enqueue(DirectoryNode {
+                    reference: 8,
+                    id: 2,
+                    path: root.clone()
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            queue
+                .enqueue(DirectoryNode {
+                    reference: 8,
+                    id: 0,
+                    path: root.clone()
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            queue
+                .enqueue(DirectoryNode {
+                    reference: u64::MAX,
+                    id: 3,
+                    path: root
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn memory_frontier_retains_directory_identity_after_dequeue() {
+        let root = std::env::temp_dir().join("zdirstat-frontier-root");
+        let mut queue = MemoryFrontier::new(2).unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 42,
+                id: 1,
+                path: root.clone(),
+            })
+            .unwrap();
+        assert_eq!(queue.dequeue().unwrap().unwrap().reference, 42);
+        assert_eq!(queue.lookup(1).unwrap().unwrap().path, root.clone());
+        assert!(queue.lookup(2).unwrap().is_none());
+        assert_eq!(
+            queue
+                .enqueue(DirectoryNode {
+                    reference: 43,
+                    id: 1,
+                    path: root
+                })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn traversal_returns_bounded_observations_and_rejects_stale_lookups() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let root = std::env::temp_dir().join("zdirstat-direct-root");
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: None,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(1),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let mut ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+        let mut traversal = Traversal::new(
+            checkpoint.clone(),
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        let first = traversal
+            .next_batch(&source, &mut ids, 3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].parent_id, 1);
+        assert_eq!(first[0].observation.path, root.join(&first[0].link.name));
+        let mut totals = ProvisionalTotals::new(checkpoint.clone(), 4).unwrap();
+        totals.apply(1, &first[0]).unwrap();
+        let (counts, bytes) = totals.get(&source, 1).unwrap().unwrap();
+        assert_eq!(counts.files, 1);
+        assert_eq!(bytes.apparent, Bytes::Unknown);
+        assert!(totals.apply(1, &first[0]).is_err());
+        assert!(totals.get(&source, 1).is_err());
+        let mut live_totals = ProvisionalTotals::new(checkpoint.clone(), 4).unwrap();
+        live_totals.apply(1, &first[0]).unwrap();
+        let next = traversal
+            .next_batch_with_totals(&source, &mut ids, &mut live_totals, 3, 1, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(live_totals.get(&source, 1).unwrap().unwrap().0.files, 2);
+        assert_eq!(
+            traversal
+                .lookup_entry(&source, &ids, first[0].id)
+                .unwrap()
+                .path,
+            first[0].observation.path
+        );
+        assert_eq!(
+            traversal
+                .lookup_directory(&source, 1)
+                .unwrap()
+                .unwrap()
+                .path,
+            root
+        );
+        let page = traversal
+            .directory_page(&source, 1, None, 3, 1, || ControlFlow::Continue(()))
+            .unwrap();
+        let observed = traversal
+            .observed_directory_page(&source, &mut ids, 1, None, 3, 1, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(observed.entries.len(), 1);
+        assert_eq!(observed.entries[0].id, first[0].id);
+        assert!(observed.next.is_some());
+        let provisional = observed
+            .entries
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_provisional_indexed();
+        assert_eq!(
+            provisional.entry.coverage,
+            crate::snapshot::Coverage::Partial
+        );
+        assert_eq!(provisional.entry.observed_bytes.apparent, Bytes::Known(1));
+        assert_eq!(provisional.entry.subtree_bytes.apparent, Bytes::Unknown);
+        let cursor = page.next.unwrap();
+        assert_eq!(page.children.len(), 1);
+        assert_eq!(
+            traversal
+                .directory_page(
+                    &source,
+                    1,
+                    Some(&cursor),
+                    3,
+                    1,
+                    || ControlFlow::Continue(())
+                )
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        assert!(
+            traversal
+                .directory_page(&source, 999, None, 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+        source.source.generation.set(2);
+        assert!(live_totals.get(&source, 1).is_err());
+        assert!(
+            traversal
+                .directory_page(
+                    &source,
+                    1,
+                    Some(&cursor),
+                    3,
+                    1,
+                    || ControlFlow::Continue(())
+                )
+                .is_err()
+        );
+        assert!(traversal.lookup_directory(&source, 1).is_err());
+        assert!(traversal.lookup_entry(&source, &ids, first[0].id).is_err());
+        assert!(
+            traversal
+                .next_batch(&source, &mut ids, 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn traversal_rejects_a_file_that_became_a_directory() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::Directory,
+                    object: None,
+                    links: None,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Unknown,
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let mut identities = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+        let mut traversal = Traversal::new(
+            checkpoint,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            traversal
+                .next_batch(&source, &mut identities, 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+        assert!(traversal.lookup_directory(&source, 1).is_err());
+    }
+
+    #[test]
+    fn provisional_single_link_size_remains_partial() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let link = LinkIdentity {
+            parent: 1,
+            reference: 2,
+            name: "file".into(),
+        };
+        let item = ObservedLink {
+            id: 2,
+            parent_id: 1,
+            observation: crate::scan::Observation {
+                path: std::env::temp_dir().join("file"),
+                kind: EntryKind::File,
+                object: None,
+                links: Some(1),
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(7),
+                    allocated: Bytes::Unknown,
+                },
+                observed_at: std::time::SystemTime::UNIX_EPOCH,
+                modified_at: None,
+                created_at: None,
+            },
+            link,
+        }
+        .into_provisional_indexed();
+        assert_eq!(item.entry.observed_bytes.apparent, Bytes::Known(7));
+        assert_eq!(item.entry.subtree_bytes.apparent, Bytes::Partial(7));
+        assert_eq!(item.entry.subtree_bytes.allocated, Bytes::Unknown);
+    }
+
+    #[test]
+    fn provisional_totals_propagate_nested_single_link_bytes() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let source = source();
+        let mut totals = ProvisionalTotals::new(source.checkpoint().unwrap(), 4).unwrap();
+        let make = |id, parent, kind, links, value| ObservedLink {
+            id,
+            parent_id: parent,
+            link: LinkIdentity {
+                parent,
+                reference: id,
+                name: format!("entry-{id}").into(),
+            },
+            observation: crate::scan::Observation {
+                path: std::env::temp_dir().join(format!("entry-{id}")),
+                kind,
+                object: None,
+                links,
+                bytes: ByteSizes {
+                    apparent: value,
+                    allocated: Bytes::Unknown,
+                },
+                observed_at: std::time::SystemTime::UNIX_EPOCH,
+                modified_at: None,
+                created_at: None,
+            },
+        };
+        totals
+            .apply(1, &make(2, 1, EntryKind::Directory, None, Bytes::Unknown))
+            .unwrap();
+        totals
+            .apply(2, &make(3, 2, EntryKind::File, Some(1), Bytes::Known(7)))
+            .unwrap();
+        totals
+            .apply(3, &make(4, 2, EntryKind::File, Some(2), Bytes::Known(100)))
+            .unwrap();
+        let (root_counts, root_bytes) = totals.get(&source, 1).unwrap().unwrap();
+        assert_eq!((root_counts.files, root_counts.directories), (2, 1));
+        assert_eq!(root_bytes.apparent, Bytes::Partial(7));
+        let (child_counts, child_bytes) = totals.get(&source, 2).unwrap().unwrap();
+        assert_eq!((child_counts.files, child_counts.directories), (2, 0));
+        assert_eq!(child_bytes.apparent, Bytes::Partial(7));
+    }
+
+    #[test]
+    fn query_session_pages_scans_and_rejects_a_stale_cursor() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        let first = session
+            .page(1, None, 3, 1, || ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(first.entries.len(), 1);
+        let token = first.next.unwrap();
+        let batch = session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch[0].entry.id, first.entries[0].entry.id);
+        let updates = session.take_directory_updates(1).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id.0, 1);
+        assert_eq!(updates[0].descendants.files, 1);
+        assert_eq!(updates[0].subtree_bytes.apparent, Bytes::Partial(7));
+        assert!(session.take_directory_updates(1).unwrap().is_empty());
+        assert_eq!(
+            session.lookup(batch[0].entry.id.0).unwrap().bytes.apparent,
+            Bytes::Known(7)
+        );
+        assert_eq!(
+            session
+                .page(1, Some(&token), 3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        session.source.source.generation.set(2);
+        assert!(session.take_directory_updates(1).is_err());
+        assert!(
+            session
+                .page(1, Some(&token), 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+        assert!(session.lookup(batch[0].entry.id.0).is_err());
+    }
+
+    #[test]
+    fn direct_worker_queue_enforces_capacity_and_request_bounds() {
+        let (sender, receiver) = direct_request_channel(1).unwrap();
+        let request = |limit| {
+            let (reply, _) = direct_reply_channel();
+            DirectRequest::Updates { limit, reply }
+        };
+        sender.try_send(request(1)).unwrap();
+        assert_eq!(
+            sender.try_send(request(1)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            sender.try_send(request(0)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        drop(receiver);
+        assert_eq!(
+            sender.try_send(request(1)).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_an_async_direct_request_cancels_queued_work() {
+        let (sender, receiver) = direct_request_channel(1).unwrap();
+        let timeout = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            sender.page(1, None, 1, 1),
+        )
+        .await;
+        assert!(timeout.is_err());
+        let DirectRequest::Page { cancelled, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected page request")
+        };
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn direct_worker_serves_async_pages_and_stops_on_disconnect() {
+        struct Stub;
+        impl DirectQuery for Stub {
+            fn page(
+                &mut self,
+                directory_id: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                assert_eq!(directory_id, 1);
+                Ok(QueryPage {
+                    entries: Vec::new(),
+                    next: None,
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let (sender, receiver) = direct_request_channel(1).unwrap();
+        let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub, receiver));
+        let page = sender.page(1, None, 1, 1).await.unwrap();
+        assert!(page.entries.is_empty());
+        assert!(sender.scan_next(1, 1).await.unwrap().is_none());
+        assert!(sender.directory_updates(1).await.unwrap().is_empty());
+        assert_eq!(
+            sender.lookup(1).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        drop(sender);
+        worker.join().unwrap();
     }
 }

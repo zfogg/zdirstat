@@ -21,8 +21,8 @@ fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
                 generation: 4,
             })
         },
-        |parent| {
-            if parent == root {
+        |parent, path: &std::path::Path| {
+            if parent == root && path == std::path::Path::new("/") {
                 Ok(())
             } else {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
@@ -32,9 +32,15 @@ fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
     let mut cursor = None;
     let mut sample_found = false;
     loop {
-        let page = children(&source, root, cursor.as_ref(), 4_096, 64, || {
-            ControlFlow::Continue(())
-        })
+        let page = children(
+            &source,
+            root,
+            std::path::Path::new("/"),
+            cursor.as_ref(),
+            4_096,
+            64,
+            || ControlFlow::Continue(()),
+        )
         .unwrap();
         sample_found |= page.children.iter().any(|child| child.name == "sample");
         cursor = page.next;
