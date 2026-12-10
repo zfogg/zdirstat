@@ -75,7 +75,9 @@ pub enum RefreshDecision {
     },
     /// Pinned evidence confirms that the selection disappeared or changed.
     ApplyWithoutSelection,
-    /// A root or open group is missing or changed. Retain the displayed frame.
+    /// The old group cannot be reconstructed from this page; leave it safely.
+    ApplyOutsideGroup { selection: Option<EntryId> },
+    /// A root is missing or changed. Retain the displayed frame.
     Unavailable,
     /// The candidate or lookup belongs to another revision.
     Stale,
@@ -146,6 +148,10 @@ impl PagedRefresh {
         if revision != self.revision {
             return RefreshDecision::Stale;
         }
+        if matches!(&evidence, SelectionEvidence::Missing { revision: seen } | SelectionEvidence::Found { revision: seen, .. } if *seen != self.revision)
+        {
+            return RefreshDecision::Stale;
+        }
         if candidate.root().id != self.scan_root.id
             || !self.scan_root.matches(candidate.root())
             || [&self.directory, &self.browse_root]
@@ -155,13 +161,35 @@ impl PagedRefresh {
                         .entry(identity.id)
                         .is_some_and(|entry| identity.matches(entry))
                 })
-            || self.group_members.iter().any(|identity| {
-                !candidate
-                    .entry(identity.id)
-                    .is_some_and(|entry| identity.matches(entry))
-            })
         {
             return RefreshDecision::Unavailable;
+        }
+        if self.group_members.iter().any(|identity| {
+            !candidate.entry(identity.id).is_some_and(|entry| {
+                identity.matches(entry) && entry.parent == Some(self.directory.id)
+            })
+        }) {
+            let pivot = self
+                .selection
+                .as_ref()
+                .and_then(|selected| {
+                    self.group_members
+                        .iter()
+                        .position(|member| member.id == selected.id)
+                })
+                .unwrap_or(0);
+            let selection = self
+                .group_members
+                .iter()
+                .enumerate()
+                .filter(|(_, identity)| {
+                    candidate.entry(identity.id).is_some_and(|entry| {
+                        identity.matches(entry) && entry.parent == Some(self.directory.id)
+                    })
+                })
+                .min_by_key(|(index, _)| (index.abs_diff(pivot), *index))
+                .map(|(_, identity)| identity.id);
+            return RefreshDecision::ApplyOutsideGroup { selection };
         }
         let Some(selected) = &self.selection else {
             return RefreshDecision::Apply;
@@ -406,11 +434,61 @@ mod tests {
         let group_refresh = PagedRefresh::capture(&grouped, &old, Revision(4)).unwrap();
         assert_eq!(
             group_refresh.decide(
-                &page([directory]),
+                &page([directory.clone()]),
                 Revision(4),
                 SelectionEvidence::Unchecked
             ),
-            RefreshDecision::Unavailable
+            RefreshDecision::ApplyOutsideGroup {
+                selection: Some(directory.id)
+            }
+        );
+    }
+
+    #[test]
+    fn changed_group_selects_nearest_verified_member_and_preserves_viewport() {
+        let entries: Vec<_> = (2..=5)
+            .map(|id| entry(id, Some(1), &format!("root/{id}"), EntryKind::File))
+            .collect();
+        let old = page(entries.clone());
+        let mut state = MapState::new(&old);
+        state.open_group(
+            TileId::Group(crate::map::GroupId {
+                parent: EntryId(1),
+                anchor: EntryId(2),
+            }),
+            entries.iter().map(|entry| entry.id).collect(),
+        );
+        state.select(TileId::Entry(EntryId(4)));
+        state.viewport_mut().zoom(true, (0.5, 0.5));
+        let viewport = state.viewport();
+        let refresh = PagedRefresh::capture(&state, &old, Revision(2)).unwrap();
+        let mut replaced = entries[2].clone();
+        replaced.object = Some(ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        let candidate = page([
+            entries[0].clone(),
+            entries[1].clone(),
+            replaced,
+            entries[3].clone(),
+        ]);
+        let decision = refresh.decide(&candidate, Revision(2), SelectionEvidence::Unchecked);
+        assert_eq!(
+            decision,
+            RefreshDecision::ApplyOutsideGroup {
+                selection: Some(EntryId(3))
+            }
+        );
+        if let RefreshDecision::ApplyOutsideGroup { selection } = decision {
+            state.leave_group_for_refresh(selection);
+        }
+        assert!(state.group().is_none());
+        assert_eq!(state.viewport(), viewport);
+        assert_eq!(state.selection(), Some(TileId::Entry(EntryId(3))));
+        assert_eq!(
+            refresh.decide(&page([]), Revision(2), SelectionEvidence::Unchecked),
+            RefreshDecision::ApplyOutsideGroup { selection: None }
         );
     }
 
