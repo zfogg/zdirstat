@@ -361,8 +361,9 @@ async fn serve(
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
     config.api.client()?;
-    let lease = WriterLease::acquire(data_dir)?;
-    let index = Index::open(data_dir.join("index.sqlite3"))?;
+    let (lease, database) =
+        WriterLease::acquire_for_index(data_dir, &data_dir.join("index.sqlite3"))?;
+    let index = Index::open(database)?;
     let mut control = Control::create(data_dir)?;
     let refresh = RefreshHandle::new(settings.roots.clone())?;
     let api = Api::new(index.clone(), Arc::new(ManagedRefresh(refresh.clone())))?;

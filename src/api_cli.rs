@@ -181,12 +181,13 @@ pub(super) fn server(
     if runs_indexer {
         fs::create_dir_all(&data_dir)?;
     }
-    let _lease = if runs_indexer {
-        Some(WriterLease::acquire(&data_dir)?)
-    } else {
-        None
-    };
     let database = data_dir.join("index.sqlite3");
+    let (_lease, database) = if runs_indexer {
+        let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
+        (Some(lease), path)
+    } else {
+        (None, database)
+    };
     let index = if runs_indexer {
         Index::open(&database)?
     } else {

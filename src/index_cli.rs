@@ -92,8 +92,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .map_or_else(default_data_dir, Ok)?;
     fs::create_dir_all(&data)?;
     let data = dunce::canonicalize(data)?;
-    let _lease = WriterLease::acquire(&data)?;
-    let index = Index::open(data.join("index.sqlite3"))?;
+    let (_lease, database) = WriterLease::acquire_for_index(&data, &data.join("index.sqlite3"))?;
+    let index = Index::open(database)?;
     let roots = vec![root.clone()];
     let settings = Settings {
         roots: roots.clone(),
