@@ -4,7 +4,7 @@ use crate::{
     api::{
         Client, SelectionAppend, SelectionInventoryRequest, SelectionPageRequest, SelectionStart,
     },
-    cleanup::{IndexedMarks, IndexedScopeMarks, normalize_indexed_scopes},
+    cleanup::{IndexedMarks, IndexedScopeMarks, normalize_indexed_scopes_for_summary},
     index::selection::SelectionResult,
     snapshot::{ByteSizes, Bytes, EntryKind},
 };
@@ -49,6 +49,43 @@ async fn request<T, E: std::fmt::Display>(
     }
 }
 
+const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn start_session(
+    client: &Client,
+    start: &SelectionStart,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    timeout: std::time::Duration,
+) -> io::Result<crate::api::SelectionSession> {
+    if *cancel.borrow() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => Err(other("selection start cancelled; remote session ownership is unknown")),
+        result = tokio::time::timeout(timeout, client.selection_start(start)) => match result {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(error)) => Err(other(format!("selection start failed; remote session ownership is unknown: {error}"))),
+            Err(_) => Err(other("selection start timed out; remote session ownership is unknown")),
+        },
+    }
+}
+
+async fn close_session(
+    client: &Client,
+    session: &crate::api::SelectionSession,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    match tokio::time::timeout(timeout, client.selection_close(session)).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(other("selection close was not acknowledged")),
+        Ok(Err(error)) => Err(other(format!("selection close failed: {error}"))),
+        Err(_) => Err(other(
+            "selection close timed out; remote session may remain open",
+        )),
+    }
+}
+
 async fn resolve_scope(
     client: &Client,
     directory: &Path,
@@ -56,14 +93,17 @@ async fn resolve_scope(
     revision: crate::index::Revision,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<(Option<IndexedScopeMarks>, u64)> {
-    let session = client
-        .selection_start(&SelectionStart {
+    let session = start_session(
+        client,
+        &SelectionStart {
             root: scope.root.path.clone(),
             root_identity: scope.root.object,
             watermark: revision,
-        })
-        .await
-        .map_err(other)?;
+        },
+        cancel,
+        SESSION_TIMEOUT,
+    )
+    .await?;
     let result: io::Result<(Option<IndexedScopeMarks>, u64)> = async {
         let mut offset = 0;
         loop {
@@ -149,7 +189,7 @@ async fn resolve_scope(
         ))
     }
     .await;
-    let close = client.selection_close(&session).await.map_err(other);
+    let close = close_session(client, &session, SESSION_TIMEOUT).await;
     match (result, close) {
         (Ok(result), Ok(_)) => Ok(result),
         (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
@@ -236,7 +276,7 @@ pub(super) async fn summarize(
             identities_resolved: false,
         });
     }
-    let scopes = normalize_indexed_scopes(directory, client, resolved, cancel)
+    let scopes = normalize_indexed_scopes_for_summary(directory, client, resolved, cancel)
         .await
         .map_err(other)?;
     let file = tempfile::Builder::new()
@@ -257,14 +297,17 @@ pub(super) async fn summarize(
         if *cancel.borrow() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let session = client
-            .selection_start(&SelectionStart {
+        let session = start_session(
+            client,
+            &SelectionStart {
                 root: scope.root.path.clone(),
                 root_identity: scope.root.object,
                 watermark: revision,
-            })
-            .await
-            .map_err(other)?;
+            },
+            cancel,
+            SESSION_TIMEOUT,
+        )
+        .await?;
         let result: io::Result<()> = async {
             let mut offset = 0;
             loop {
@@ -316,7 +359,7 @@ pub(super) async fn summarize(
             }
             Ok(())
         }.await;
-        let close = client.selection_close(&session).await.map_err(other);
+        let close = close_session(client, &session, SESSION_TIMEOUT).await;
         match (result, close) {
             (Err(error), Err(close)) => {
                 return Err(other(format!("{error}; selection close: {close}")));
@@ -415,6 +458,136 @@ mod tests {
             merge_charge(Bytes::Unknown, Bytes::Known(10)),
             Bytes::Partial(10)
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_session_start_and_close_are_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let start_count = started.clone();
+        let close_count = closed.clone();
+        let routes = axum::Router::new()
+            .route(
+                "/v1/selection/start",
+                axum::routing::post(move || {
+                    let count = start_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<axum::Json<bool>>().await
+                    }
+                }),
+            )
+            .route(
+                "/v1/selection/close",
+                axum::routing::post(move || {
+                    let count = close_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<axum::Json<bool>>().await
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let start = SelectionStart {
+            root: dir.path().to_owned(),
+            root_identity: None,
+            watermark: crate::index::Revision(1),
+        };
+        let error = start_session(
+            &client,
+            &start,
+            &mut cancel,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("ownership is unknown"));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let session = crate::api::SelectionSession {
+            session: "fixture".into(),
+        };
+        let error = close_session(&client, &session, std::time::Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("may remain open"));
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_contribution_matches_single_root_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("target"), b"payload").unwrap();
+        std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.watermark();
+        let source = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let entry = read
+            .by_path(&root, &root.join("link"))
+            .unwrap()
+            .unwrap()
+            .entry;
+        let mark = SelectionMark {
+            path: entry.path,
+            object: entry.object,
+            kind: entry.kind,
+            created: entry.created_at,
+        };
+        let mut stage = crate::index::selection::SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            source.object,
+            revision,
+        )
+        .unwrap();
+        stage.append(0, std::slice::from_ref(&mark)).unwrap();
+        let expected = stage.resolve(&read).unwrap();
+        let mut marks = IndexedMarks::new(temp.path(), &root, revision).unwrap();
+        marks.append(&root, revision, &[mark]).unwrap();
+        drop(read);
+        let api = Api::new(index, Arc::new(Fresh(vec![root]))).unwrap();
+        let bound = ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api)
+        .await
+        .unwrap();
+        let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let actual = summarize(
+            &client,
+            temp.path(),
+            vec![IndexedScopeMarks {
+                root: source,
+                marks,
+            }],
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual.sizes, expected.sizes);
+        server.abort();
     }
 
     #[tokio::test]
@@ -541,7 +714,11 @@ mod tests {
             marks: missing_marks,
         };
         drop(read);
-        let api = Api::new(index, Arc::new(Fresh(vec![a.clone(), nested, b]))).unwrap();
+        let api = Api::new(
+            index.clone(),
+            Arc::new(Fresh(vec![a.clone(), nested.clone(), b])),
+        )
+        .unwrap();
         let bound = ListenerConfig {
             port: 0,
             ..Default::default()
@@ -581,7 +758,7 @@ mod tests {
         // same server-side session, even for the same cursor.
         let session = client
             .selection_start(&SelectionStart {
-                root: a,
+                root: a.clone(),
                 root_identity: root_entry.object,
                 watermark: revision,
             })
@@ -616,6 +793,56 @@ mod tests {
         client.selection_summary_inventory(&request).await.unwrap();
         assert!(client.selection_inventory(&request).await.is_err());
         client.selection_close(&session).await.unwrap();
+        // A stale retained child produces a partial indexed subtree. Compare
+        // the union path with the existing single-root finish contract.
+        index
+            .commit(&[crate::index::Update::changes(
+                a.clone(),
+                revision,
+                vec![crate::index::Change::MarkStale {
+                    path: nested.join("file"),
+                    at: std::time::SystemTime::now(),
+                }],
+            )])
+            .unwrap();
+        let read = index.read().unwrap();
+        let partial_revision = read.watermark();
+        let partial_root = read.by_path(&a, &a).unwrap().unwrap().entry;
+        let partial_dir = read.by_path(&a, &nested).unwrap().unwrap().entry;
+        let mark = SelectionMark {
+            path: partial_dir.path,
+            object: partial_dir.object,
+            kind: partial_dir.kind,
+            created: partial_dir.created_at,
+        };
+        let mut stage = crate::index::selection::SelectionStage::new(
+            temp.path(),
+            a.clone(),
+            partial_root.object,
+            partial_revision,
+        )
+        .unwrap();
+        stage.append(0, std::slice::from_ref(&mark)).unwrap();
+        let expected = stage.resolve(&read).unwrap();
+        assert!(matches!(
+            expected.sizes.apparent,
+            Bytes::Partial(_) | Bytes::Unknown
+        ));
+        let mut marks = IndexedMarks::new(temp.path(), &a, partial_revision).unwrap();
+        marks.append(&a, partial_revision, &[mark]).unwrap();
+        drop(read);
+        let partial = summarize(
+            &client,
+            temp.path(),
+            vec![IndexedScopeMarks {
+                root: partial_root,
+                marks,
+            }],
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.sizes, expected.sizes);
         server.abort();
     }
 }
