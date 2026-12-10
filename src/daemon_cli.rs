@@ -236,6 +236,10 @@ impl Refresh for ManagedRefresh {
         }
     }
 
+    fn force(&self, root: &Path, completion: api::ReconcileCompletion) -> Option<u64> {
+        self.0.force_refresh(root, completion)
+    }
+
     fn reconcile_path(
         &self,
         root: &Path,

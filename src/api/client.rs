@@ -409,6 +409,25 @@ impl Client {
             .await
     }
 
+    /// Admit a new scan, even when the committed root is currently fresh.
+    pub async fn force_refresh(&self, root: &Path) -> Result<super::ForceRefreshTicket, Error> {
+        self.post(
+            "/v1/refresh/force",
+            &RootRequest { root: root.into() },
+            false,
+        )
+        .await
+    }
+
+    /// Query a forced scan's terminal outcome. Unknown tickets must be treated
+    /// as invalid after service restart or bounded-history eviction.
+    pub async fn force_refresh_status(
+        &self,
+        ticket: &super::ForceRefreshTicket,
+    ) -> Result<super::ForceRefreshStatus, Error> {
+        self.post("/v1/refresh/force-status", ticket, false).await
+    }
+
     /// Request a full scan after a local mutation and wait for its committed
     /// completion. On a long scan, the server keeps working after reporting
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions

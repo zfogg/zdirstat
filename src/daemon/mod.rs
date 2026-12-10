@@ -138,6 +138,7 @@ struct RootState {
 struct ReconcileRequest {
     path: PathBuf,
     completion: ReconcileCompletion,
+    generation: Option<u64>,
     queued_at: Instant,
     parent: Option<Context>,
 }
@@ -323,7 +324,14 @@ impl RefreshHandle {
     /// Queue a reconciliation that starts after this request, including if an
     /// earlier scan is still traversing or committing this root.
     pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
-        self.enqueue_mutation(root, root, completion)
+        self.enqueue_mutation(root, root, completion, None)
+    }
+
+    /// Queue a fresh full-root scan and reserve the generation used by its preview.
+    pub fn force_refresh(&self, root: &Path, completion: ReconcileCompletion) -> Option<u64> {
+        let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.enqueue_mutation(root, root, completion, Some(generation))
+            .then_some(generation)
     }
 
     pub fn reconcile_path_after_mutation(
@@ -333,10 +341,16 @@ impl RefreshHandle {
         completion: ReconcileCompletion,
     ) -> bool {
         crate::api::mutation_path_in_scope(root, path)
-            && self.enqueue_mutation(root, path, completion)
+            && self.enqueue_mutation(root, path, completion, None)
     }
 
-    fn enqueue_mutation(&self, root: &Path, path: &Path, completion: ReconcileCompletion) -> bool {
+    fn enqueue_mutation(
+        &self,
+        root: &Path,
+        path: &Path,
+        completion: ReconcileCompletion,
+        generation: Option<u64>,
+    ) -> bool {
         if self.0.stopping() {
             return false;
         }
@@ -350,6 +364,7 @@ impl RefreshHandle {
         state.queued_reconcile = Some(ReconcileRequest {
             path: path.into(),
             completion,
+            generation,
             queued_at: Instant::now(),
             parent: telemetry::enabled().then(Context::current),
         });
@@ -820,7 +835,7 @@ fn work(
                 if active[slot].is_some() {
                     continue;
                 }
-                let Some((started, parent)) =
+                let Some((started, parent, generation)) =
                     take_job(shared, last_roots[slot].as_deref(), now, class)
                 else {
                     continue;
@@ -845,7 +860,7 @@ fn work(
                         &mut retries,
                         progress,
                         preview,
-                        (inspect_root, settings.ntfs_mft, preview_enabled),
+                        (inspect_root, settings.ntfs_mft, preview_enabled, generation),
                     );
                     shared.wake();
                     ScanOutcome {
@@ -1009,7 +1024,7 @@ fn take_job(
     last_root: Option<&Path>,
     now: Instant,
     class: ScanClass,
-) -> Option<(Progress, Context)> {
+) -> Option<(Progress, Context, Option<u64>)> {
     let mut states = shared.roots.lock().unwrap();
     let eligible = |state: &RootState| {
         !state.active
@@ -1031,12 +1046,14 @@ fn take_job(
         .0
         .clone();
     let state = states.get_mut(&root).unwrap();
+    let mut generation = None;
     let (path, ready_at, kind) = match class {
         ScanClass::Reconcile => {
             let mut path = root.clone();
             let mut ready_at = state.reconcile_at;
             let kind = reconcile_class(state.queued_reconcile.is_some());
             if let Some(request) = state.queued_reconcile.take() {
+                generation = request.generation;
                 state.active_reconcile = Some(request.completion);
                 state.request_parent = request.parent;
                 ready_at = request.queued_at;
@@ -1087,6 +1104,7 @@ fn take_job(
             error: None,
         },
         state.request_parent.take().unwrap_or_default(),
+        generation,
     ))
 }
 
@@ -1102,9 +1120,14 @@ fn refresh(
     retries: &mut BTreeSet<PathBuf>,
     report: &impl Fn(Progress),
     preview: &impl Fn(Preview),
-    options: (impl Fn(&Path) -> io::Result<Option<ObjectId>>, bool, bool),
+    options: (
+        impl Fn(&Path) -> io::Result<Option<ObjectId>>,
+        bool,
+        bool,
+        Option<u64>,
+    ),
 ) -> Result<Update, Error> {
-    let (inspect, ntfs_mft, preview_enabled) = options;
+    let (inspect, ntfs_mft, preview_enabled, forced_generation) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let first_scan = previous.is_none();
@@ -1181,7 +1204,8 @@ fn refresh(
     let mut last_report = Instant::now();
     let root = status.root.clone();
     let mut changed = false;
-    let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let generation =
+        forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
     let new_builder = || {
         if !preview_enabled || subtree.is_some() {
             None
@@ -1456,6 +1480,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forced_refresh_reserves_a_generation_and_waits_for_active_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots().remove(0);
+        let (first, _first_receiver) = tokio::sync::oneshot::channel();
+        let first_generation = handle.force_refresh(&root, first).unwrap();
+        let (busy, _busy_receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.force_refresh(&root, busy).is_none());
+        let (job, _, generation) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+        assert_eq!(job.path, root);
+        assert_eq!(generation, Some(first_generation));
+        let (second, _second_receiver) = tokio::sync::oneshot::channel();
+        let second_generation = handle.force_refresh(&root, second).unwrap();
+        assert_ne!(first_generation, second_generation);
+        assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).is_none());
+        let mut roots = handle.0.roots.lock().unwrap();
+        let state = roots.get_mut(&root).unwrap();
+        state.active = false;
+        state.active_reconcile.take();
+        drop(roots);
+        let (job, _, generation) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+        assert_eq!(job.path, root);
+        assert_eq!(generation, Some(second_generation));
+    }
+
+    #[test]
     fn explicit_reconciliation_exports_queue_depth_and_requested_class() {
         use opentelemetry_proto::tonic::{
             collector::metrics::v1::ExportMetricsServiceRequest,
@@ -1723,6 +1775,7 @@ mod tests {
                 },
                 false,
                 false,
+                None,
             ),
         )
         .unwrap();
@@ -1751,7 +1804,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
-            (inspect_root, false, false),
+            (inspect_root, false, false, None),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
@@ -1780,7 +1833,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
-            (inspect_root, false, false),
+            (inspect_root, false, false, None),
         )
         .unwrap();
         index.commit(&[update]).unwrap();

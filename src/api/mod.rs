@@ -68,6 +68,10 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    /// Queue a new root scan after admission and return its unique preview generation.
+    fn force(&self, _root: &Path, _completion: ReconcileCompletion) -> Option<u64> {
+        None
+    }
     fn reconcile_path(&self, _root: &Path, _path: &Path, _completion: ReconcileCompletion) -> bool {
         false
     }
@@ -77,6 +81,36 @@ pub trait Refresh: Send + Sync + 'static {
 }
 
 pub type ReconcileCompletion = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceRefreshTicket {
+    pub generation: u64,
+    pub instance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ForceRefreshState {
+    Pending,
+    /// The scan attempt and publication finished. Coverage and staleness still
+    /// need to be checked in the resulting snapshot.
+    Complete {
+        watermark: Revision,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForceRefreshStatus {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub generation: u64,
+    pub instance: String,
+    #[serde(flatten)]
+    pub state: ForceRefreshState,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -347,10 +381,11 @@ pub enum StreamEvent {
     /// Ephemeral scan data. It is not a committed revision and cannot authorize mutations.
     Preview {
         generation: u64,
+        instance: String,
         base: Revision,
         #[serde(with = "codec::path")]
         root: PathBuf,
-        snapshot: Option<SnapshotData>,
+        snapshot: Option<Box<SnapshotData>>,
         #[serde(default)]
         problem: Option<String>,
     },

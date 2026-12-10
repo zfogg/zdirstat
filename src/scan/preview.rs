@@ -251,4 +251,58 @@ mod tests {
         assert!(error.to_string().contains("limit"));
         assert_eq!(source.snapshot().unwrap().unwrap().entries().len(), 1);
     }
+
+    #[test]
+    fn seeded_preview_reuses_ids_but_never_copies_old_observations() {
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\fixture"
+        } else {
+            "/fixture"
+        });
+        let mut old = ProgressiveSnapshot::new(10);
+        old.accept(ScanEvent::Observed(&observation(
+            root.clone(),
+            EntryKind::Directory,
+        )))
+        .unwrap();
+        old.accept(ScanEvent::Observed(&observation(
+            root.join("removed"),
+            EntryKind::File,
+        )))
+        .unwrap();
+        old.accept(ScanEvent::Observed(&observation(
+            root.join("changed"),
+            EntryKind::File,
+        )))
+        .unwrap();
+        let previous = old.snapshot().unwrap().unwrap();
+        let prior_id = previous
+            .entries()
+            .find(|entry| entry.path.ends_with("changed"))
+            .unwrap()
+            .id;
+        let mut fresh = ProgressiveSnapshot::with_previous(10, previous);
+        fresh
+            .accept(ScanEvent::Observed(&observation(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        let mut changed = observation(root.join("changed"), EntryKind::File);
+        changed.bytes.apparent = Bytes::Known(123);
+        fresh.accept(ScanEvent::Observed(&changed)).unwrap();
+        let snapshot = fresh.snapshot().unwrap().unwrap();
+        assert!(
+            !snapshot
+                .entries()
+                .any(|entry| entry.path.ends_with("removed"))
+        );
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path.ends_with("changed"))
+            .unwrap();
+        assert_eq!(entry.id, prior_id);
+        assert_eq!(entry.observed_bytes.apparent, Bytes::Known(123));
+        assert!(!entry.stale);
+    }
 }
