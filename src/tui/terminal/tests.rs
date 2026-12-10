@@ -1220,31 +1220,6 @@ mod paged_host_races {
             .unwrap()
             .unwrap();
         api.publish(&[commit]).unwrap();
-        let mut state = wait(&|state| {
-            state.degraded && state.revision == Some(Revision(3)) && state.quarantined == 1
-        });
-        for direction in [
-            KeyCode::Right,
-            KeyCode::Down,
-            KeyCode::Left,
-            KeyCode::Up,
-            KeyCode::Right,
-            KeyCode::Down,
-            KeyCode::Left,
-            KeyCode::Up,
-        ] {
-            if state.active.as_ref() == Some(&branch) {
-                break;
-            }
-            let before = state.processed_inputs;
-            events.send(key(direction, KeyModifiers::NONE)).unwrap();
-            state = wait(&|state| state.processed_inputs > before);
-        }
-        assert_eq!(
-            state.active.as_ref(),
-            Some(&branch),
-            "could not select branch: {state:?}"
-        );
         let page = query_client
             .directory(&DirectoryRequest {
                 root: root.clone(),
@@ -1263,6 +1238,55 @@ mod paged_host_races {
             .unwrap()
             .entry
             .id;
+        let target = |state: &LoopObservation| {
+            state.active.as_ref() == Some(&branch)
+                || matches!(state.selected_tile_id, Some(crate::map::TileId::Group(group)) if group.anchor == branch_id)
+        };
+        let mut state = wait(&|state| {
+            state.degraded && state.revision == Some(Revision(3)) && state.quarantined == 1
+        });
+        for direction in [
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Up,
+        ] {
+            if target(&state) {
+                break;
+            }
+            let before = state.processed_inputs;
+            events.send(key(direction, KeyModifiers::NONE)).unwrap();
+            state = wait(&|state| state.processed_inputs > before);
+        }
+        assert!(
+            target(&state),
+            "could not select branch or its group: {state:?}"
+        );
+        if matches!(state.selected_tile_id, Some(crate::map::TileId::Group(_))) {
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open);
+            events
+                .send(key(KeyCode::Backspace, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                !state.group_open
+                    && matches!(state.selected_tile_id, Some(crate::map::TileId::Group(_)))
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open);
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.group_open && state.active.as_ref() == Some(&branch));
+        }
         let (entered, seen) = std::sync::mpsc::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         fetch_gate.pause_fetch_for_test(branch_id, entered, released);

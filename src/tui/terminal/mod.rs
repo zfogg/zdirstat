@@ -253,6 +253,8 @@ struct LoopObservation {
     directory: Option<PathBuf>,
     active: Option<PathBuf>,
     selected_tile: String,
+    selected_tile_id: Option<crate::map::TileId>,
+    group_open: bool,
     visible_tiles: String,
     snapshot_children: String,
     marks: usize,
@@ -4233,6 +4235,8 @@ where
                     .and_then(MapApp::active_entry)
                     .map(|entry| entry.path.clone()),
                 selected_tile: format!("{:?}", app.as_ref().and_then(|map| map.state.selection())),
+                selected_tile_id: app.as_ref().and_then(|map| map.state.selection()),
+                group_open: app.as_ref().is_some_and(|map| map.state.group().is_some()),
                 visible_tiles: app.as_ref().map_or_else(String::new, |map| map.visible_tiles_diagnostic()),
                 snapshot_children: format!("{:?}", app.as_ref().map(|map| map.snapshot.children(map.state.root())
                     .map(|entry| (entry.id, entry.path.clone(), entry.kind, entry.subtree_bytes)).collect::<Vec<_>>())),
