@@ -58,9 +58,7 @@ impl SummaryProof {
         interval: Duration,
         timeout: Duration,
         #[cfg(test)] running: Arc<std::sync::atomic::AtomicUsize>,
-        #[cfg(test)] result_probe: Option<
-            Arc<dyn Fn(Arc<std::sync::atomic::AtomicBool>) + Send + Sync>,
-        >,
+        #[cfg(test)] result_probe: Option<Arc<dyn Fn(Arc<super::TestSummaryJob>) + Send + Sync>>,
         #[cfg(test)] stage_probe: Option<super::TestHostStageProbe>,
     ) -> io::Result<Self> {
         let source = inputs
@@ -268,7 +266,7 @@ impl SummaryProof {
             {
                 let token = job_rejected.clone();
                 crate::tui::selection_union::set_test_stage_probe(stage_probe.map(|probe| {
-                    Arc::new(move |open| {
+                    Arc::new(move |open: bool| {
                         if !open {
                             token
                                 .closed
