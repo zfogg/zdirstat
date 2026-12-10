@@ -61,6 +61,8 @@ pub struct Settings {
     /// The daemon's own state (journal, logs, and control files) should not
     /// schedule further refreshes when it is under a watched root.
     pub state_directory: Option<PathBuf>,
+    /// Index files can be outside the state directory, including under a root.
+    pub index_file: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -71,8 +73,30 @@ impl Default for Settings {
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
             state_directory: None,
+            index_file: None,
         }
     }
+}
+
+fn is_internal_path(
+    path: &Path,
+    state_directory: Option<&Path>,
+    index_file: Option<&Path>,
+) -> bool {
+    if state_directory.is_some_and(|directory| path.starts_with(directory)) {
+        return true;
+    }
+    let Some(database) = index_file else {
+        return false;
+    };
+    if path == database {
+        return true;
+    }
+    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        path == Path::new(&name)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +448,7 @@ impl RootWatch {
         root_id: usize,
         shared: &Arc<Shared>,
         state_directory: Option<&Path>,
+        index_file: Option<&Path>,
         ntfs_mft: bool,
     ) {
         let identity = resolved_root(&self.path)
@@ -450,6 +475,7 @@ impl RootWatch {
             let overflow = Arc::clone(&self.overflow);
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
+            let index_file = index_file.map(Path::to_path_buf);
             #[cfg(windows)]
             let journal = ntfs_mft
                 .then(|| ntfs_journal::JournalWatch::open(&self.path))
@@ -475,10 +501,14 @@ impl RootWatch {
                                 ) {
                                     return;
                                 }
-                                if let Some(directory) = &state_directory
-                                    && !event.paths.is_empty()
-                                {
-                                    event.paths.retain(|path| !path.starts_with(directory));
+                                if !event.paths.is_empty() {
+                                    event.paths.retain(|path| {
+                                        !is_internal_path(
+                                            path,
+                                            state_directory.as_deref(),
+                                            index_file.as_deref(),
+                                        )
+                                    });
                                     if event.paths.is_empty() {
                                         return;
                                     }
@@ -532,18 +562,22 @@ impl RootWatch {
         root_id: usize,
         shared: &Shared,
         state_directory: Option<&Path>,
+        index_file: Option<&Path>,
     ) {
         let Some((_, WatchBackend::Journal(journal))) = &mut self.current else {
             return;
         };
-        let result = journal.poll(|event| {
+        let result = journal.poll(|mut event| {
             if !event.paths.iter().any(|path| path.starts_with(&self.path)) {
                 return;
             }
-            if state_directory
-                .is_some_and(|directory| event.paths.iter().all(|path| path.starts_with(directory)))
-            {
-                return;
+            if !event.paths.is_empty() {
+                event
+                    .paths
+                    .retain(|path| !is_internal_path(path, state_directory, index_file));
+                if event.paths.is_empty() {
+                    return;
+                }
             }
             if matches!(
                 sender.try_send((root_id, event)),
@@ -741,6 +775,7 @@ fn work(
                         id,
                         shared,
                         settings.state_directory.as_deref(),
+                        settings.index_file.as_deref(),
                         settings.ntfs_mft,
                     );
                 }
@@ -749,7 +784,13 @@ fn work(
             }
             #[cfg(windows)]
             for (id, watch) in watches.iter_mut().enumerate() {
-                watch.poll_journal(&sender, id, shared, settings.state_directory.as_deref());
+                watch.poll_journal(
+                    &sender,
+                    id,
+                    shared,
+                    settings.state_directory.as_deref(),
+                    settings.index_file.as_deref(),
+                );
             }
             apply_events(index, &events, &watches, shared);
             for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed]
@@ -1295,6 +1336,30 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_only_index_files_and_state_directory() {
+        let state = Path::new("/state");
+        let db = Path::new("/tree/my.sqlite3");
+        for path in [
+            "/state/log",
+            "/tree/my.sqlite3",
+            "/tree/my.sqlite3-wal",
+            "/tree/my.sqlite3-shm",
+            "/tree/my.sqlite3-journal",
+        ] {
+            assert!(
+                is_internal_path(Path::new(path), Some(state), Some(db)),
+                "{path}"
+            );
+        }
+        for path in ["/tree/other", "/tree/my.sqlite3-backup", "/stateful/file"] {
+            assert!(
+                !is_internal_path(Path::new(path), Some(state), Some(db)),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn explicit_reconciliation_exports_queue_depth_and_requested_class() {

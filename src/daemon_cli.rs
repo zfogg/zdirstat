@@ -83,6 +83,7 @@ struct FileConfig {
 #[serde(default, deny_unknown_fields)]
 struct RefreshConfig {
     roots: Vec<PathBuf>,
+    index_file: Option<PathBuf>,
     ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
@@ -114,6 +115,7 @@ impl FileConfig {
         })?;
         let directory = path.parent().expect("absolute TOML file has a parent");
         for value in [
+            &mut config.daemon.index_file,
             &mut config.api.ca_file,
             &mut config.api.token_file,
             &mut config.api.tls_cert,
@@ -160,6 +162,7 @@ impl FileConfig {
             roots: self.daemon.roots.clone(),
             ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
+            index_file: None,
             reconcile_interval: self
                 .daemon
                 .reconcile_seconds
@@ -332,8 +335,13 @@ async fn serve(
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
     config.api.client()?;
-    let (lease, database) =
-        WriterLease::acquire_for_index(data_dir, &data_dir.join("index.sqlite3"))?;
+    let requested_database = config
+        .daemon
+        .index_file
+        .clone()
+        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
+    let (lease, database) = WriterLease::acquire_for_index(data_dir, &requested_database)?;
+    settings.index_file = Some(database.clone());
     let index = Index::open(database)?;
     let mut control = Control::create(data_dir)?;
     let refresh = RefreshHandle::new(settings.roots.clone())?;
@@ -478,4 +486,21 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileConfig;
+
+    #[test]
+    fn index_file_is_resolved_from_managed_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[daemon]\nindex_file = 'indexes/custom.sqlite3'\n").unwrap();
+        let config = FileConfig::read(&path).unwrap();
+        assert_eq!(
+            config.daemon.index_file.unwrap(),
+            dir.path().join("indexes/custom.sqlite3")
+        );
+    }
 }

@@ -17,6 +17,8 @@ installs preserve that config. The default configuration has no scan roots.
 ```toml
 [daemon]
 roots = ["/absolute/path/to/scan"]
+# Optional; relative paths are resolved against this config file's directory.
+index_file = "/absolute/path/to/index.sqlite3"
 reconcile_seconds = 900
 observations_per_second = 1000
 # ntfs_mft = true
@@ -39,6 +41,8 @@ such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
 accounting and revision. An unavailable root with an existing snapshot retains
 its last-known entries. Configuration, index state, and service identity are
 specific to the selected scope and instance.
+
+The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
 
 `ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
 also be overridden with `zdirstat daemon --scan-method walk|mft` or
