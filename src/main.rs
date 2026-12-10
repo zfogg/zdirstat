@@ -69,6 +69,11 @@ fn command() -> Command {
                 .long("tui")
                 .action(ArgAction::SetTrue)
                 .help("Open an interactive view in your terminal"),
+            Arg::new("read-only")
+                .long("read-only")
+                .action(ArgAction::SetTrue)
+                .requires("tui")
+                .help("Prevent deletion of files and directories in the interactive view"),
             Arg::new("fps")
                 .long("fps")
                 .value_name("FPS")
@@ -661,6 +666,7 @@ fn dispatch(
         age_source,
         glyphs,
         mouse: !options.get_flag("no-mouse"),
+        read_only: options.get_flag("read-only"),
         ..tui::Options::default()
     };
     let fps = options

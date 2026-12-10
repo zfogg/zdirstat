@@ -86,9 +86,9 @@ The [M1 performance baseline](m1-performance.md) has workloads for the productio
 
 ## Compiler cache
 
-Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) uses it as the rustc wrapper and disables incremental compilation so debug library builds are cacheable. Cargo uses the existing sccache configuration and cache. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
+Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) enables incremental compilation and uses sccache as the rustc wrapper, with `SCCACHE_ALLOW_INCREMENTAL=cache` so eligible incremental crates can also use the shared cache. Reuse the same target directory for subsequent builds. An sccache hit does not populate the incremental directory, so the first rebuild after an edit may be slower. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
 
-To verify caching, run `cargo build --locked --workspace --target-dir PATH` twice from this checkout, using two different empty target directories. Keep the same toolchain, profile, and build options and set `CARGO_INCREMENTAL=0` if the environment overrides the repository config. Run `sccache --show-stats` immediately before and after the second build and compare the Rust hit count. The `zdirstat` library can hit the cache. Linking the executable runs on each clean build. [sccache Rust behavior](https://github.com/mozilla/sccache/blob/main/docs/Rust.md)
+To verify sccache across clean targets, set `CARGO_INCREMENTAL=0` and run `cargo build --locked --workspace --target-dir PATH` twice using two different empty target directories. Keep the same toolchain, profile, and build options. Run `sccache --show-stats` immediately before and after the second build and compare the Rust hit count. The `zdirstat` library can hit the cache. Linking the executable runs on each clean build. [sccache Rust behavior](https://github.com/mozilla/sccache/blob/main/docs/Rust.md)
 
 ## Staged formatting
 
@@ -201,3 +201,15 @@ Run `cargo test --locked --test telemetry` for subprocess and OTLP tests.
 Use [the dedicated Spaniel stack](telemetry-spaniel.md) to inspect all three
 signals through HTTP and MCP. The [metric catalog](telemetry-metrics.md) lists
 the units and emitting production callsites.
+
+### Windows ConPTY screenshots
+
+Use `uv run scripts/conpty-screenshot.py` to capture the actual terminal cell grid from a Windows ConPTY. `uv` installs the script's declared Python dependencies into its cache. For example:
+
+```powershell
+uv run scripts/conpty-screenshot.py --output map.png -- target/debug/zdirstat.exe C:/path/to/fixture
+uv run scripts/conpty-screenshot.py --output help.png --wait-for "Help" --key "?" --expect "Keyboard shortcuts" -- target/debug/zdirstat.exe --tui C:/path/to/fixture
+uv run scripts/test_conpty_screenshot.py
+```
+
+Use repeatable `--key` arguments to navigate before capture. Named keys include arrows, Enter, Escape, Tab, PageUp, PageDown, Home, End, Delete, F2–F5, F7, Shift+arrows, and Ctrl+letters; other values are sent literally. `--columns`, `--rows`, `--settle`, and `--timeout` control the terminal and synchronization. Completed CLI captures include terminal scrollback; live TUI captures show the current screen. `--wait-for` and `--expect` wait for visible text and fail on a timeout. PNGs are rendered from the ConPTY stream with terminal styles, not captured from a desktop window.

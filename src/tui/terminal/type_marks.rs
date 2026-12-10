@@ -344,6 +344,12 @@ impl TypeMarks {
         self.marks.is_empty()
     }
 
+    pub(super) fn has_protected_scope(&self) -> bool {
+        self.marks
+            .keys()
+            .any(|(_, browse, _)| super::super::protected_paths::protected(browse))
+    }
+
     pub(super) fn len(&self) -> usize {
         self.marks.len()
     }

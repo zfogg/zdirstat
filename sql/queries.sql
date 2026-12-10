@@ -1,69 +1,242 @@
 -- name: MigrationEntries :many
-SELECT id,path,parent,data FROM entries WHERE id>:after ORDER BY id LIMIT 1024;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  id > :after
+ORDER BY
+  id
+LIMIT 1024;
 
 -- name: SetEntryExtension :exec
-UPDATE entries SET extension=:extension WHERE id=:id;
+UPDATE entries
+SET
+  extension = :extension
+WHERE
+  id = :id;
 
 -- name: ReadWatermark :one
-SELECT revision FROM state LIMIT 2;
+SELECT
+  revision
+FROM state
+LIMIT 2;
 
 -- name: FindEntryByPath :one
-SELECT id,path,parent,data FROM entries WHERE root=:root AND path=:path;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path = :path;
 
 -- name: FindEntryById :one
-SELECT id,path,parent,data FROM entries WHERE root=:root AND id=:id;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND id = :id;
 
 -- name: ListChildren :many
-SELECT id,path,parent,data FROM entries WHERE root=:root AND parent=:parent ORDER BY id LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :parent
+ORDER BY
+  id
+LIMIT :limit;
 
 -- name: VisitChildRollups :many
-SELECT data FROM entries WHERE root=:root AND parent=:directory ORDER BY id;
+SELECT
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+ORDER BY
+  id;
 
 -- name: PageChildren :many
-SELECT id,path,parent,data FROM entries
-WHERE root=:root AND parent=:directory AND id>:after ORDER BY id LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit;
 
 -- name: PagePreviousChildren :many
-SELECT id,path,parent,data FROM entries
-WHERE root=:root AND parent=:directory AND id<:before ORDER BY id DESC LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND parent = :directory
+  AND id < :before
+ORDER BY
+  id DESC
+LIMIT :limit;
 
 -- name: ListAliases :many
-SELECT id,path,parent,data FROM entries WHERE root=:root AND object=:object LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND object = :object
+LIMIT :limit;
 
 -- name: ListSubtree :many
 WITH RECURSIVE tree(id) AS (
-SELECT entries.id FROM entries WHERE entries.root=:root AND entries.id=:id
-UNION
-SELECT e.id FROM tree t CROSS JOIN entries e WHERE e.root=:root AND e.parent=t.id
-LIMIT :limit
+  SELECT
+    entries.id
+  FROM entries
+  WHERE
+    entries.root = :root
+    AND entries.id = :id
+  UNION
+  SELECT
+    e.id
+  FROM tree t CROSS
+  JOIN entries e
+  WHERE
+    e.root = :root
+    AND e.parent = t.id
+  LIMIT :limit
 )
-SELECT id,path,parent,data FROM entries
-WHERE entries.id IN (SELECT tree.id FROM tree) ORDER BY id;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  entries.id IN (
+  SELECT
+    tree.id
+  FROM tree
+)
+ORDER BY
+  id;
 
 -- name: ListRootEntries :many
-SELECT id,path,parent,data FROM entries WHERE root=:root ORDER BY id LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+ORDER BY
+  id
+LIMIT :limit;
 
 -- name: ReadRootRevision :one
-SELECT revision FROM roots WHERE path=:path;
+SELECT
+  revision
+FROM roots
+WHERE
+  path = :path;
 
 -- name: ListRoots :many
-SELECT path FROM roots WHERE revision > 0 ORDER BY path LIMIT :limit;
+SELECT
+  path
+FROM roots
+WHERE
+  revision > 0
+ORDER BY
+  path
+LIMIT :limit;
 
 -- name: ReadRootReference :one
-SELECT reference FROM roots WHERE path=:path;
+SELECT
+  reference
+FROM roots
+WHERE
+  path = :path;
 
 -- name: PageEntries :many
-SELECT id,path,parent,data FROM entries WHERE root=:root AND id>:after ORDER BY id LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit;
 
 -- name: VisitScopedEntries :many
-SELECT id,path,parent,data FROM entries WHERE root=:root AND path>=:lower AND path<:upper ORDER BY path;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path >= :lower
+  AND path < :upper
+ORDER BY
+  path;
 
 -- name: VisitRootEntries :many
-SELECT id,path,parent,data FROM entries WHERE root=:root AND path>=:lower ORDER BY path;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND path >= :lower
+ORDER BY
+  path;
 
 -- name: PageExtensionEntries :many
-SELECT id,path,parent,data FROM entries
-WHERE root=:root AND extension=:extension AND id>:after ORDER BY id LIMIT :limit;
+SELECT
+  id,
+  path,
+  parent,
+  data
+FROM entries
+WHERE
+  root = :root
+  AND extension = :extension
+  AND id > :after
+ORDER BY
+  id
+LIMIT :limit;
 
 -- name: ListRootTypeKeys :many
 SELECT id,extension FROM entries INDEXED BY files_by_extension
@@ -74,117 +247,309 @@ SELECT id,extension FROM entries
 WHERE root=:root AND path>=:lower AND path<:upper AND extension IS NOT NULL LIMIT :limit;
 
 -- name: ReadRootScan :one
-SELECT CAST(coalesce(CASE WHEN length(scan) <= CAST(:max_bytes AS INTEGER) THEN scan END, x'') AS BLOB) AS scan,
-       CAST(coalesce(length(scan), -1) AS INTEGER) AS size
-FROM roots WHERE path=:path;
+SELECT
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN scan
+      END, x'') AS BLOB) AS scan,
+  CAST (coalesce(length(scan), -1) AS INTEGER) AS size
+FROM roots
+WHERE
+  path = :path;
 
 -- name: ReadSubtreeScan :one
-SELECT s.path, CAST(coalesce(CASE WHEN length(s.scan) <= CAST(:max_bytes AS INTEGER) THEN s.scan END, x'') AS BLOB) AS scan,
-       CAST(length(s.scan) AS INTEGER) AS size
-FROM subtree_scans s JOIN entries e ON e.id=s.entry
-WHERE s.root=:root AND s.entry=:entry AND s.path=e.path;
+SELECT
+  s.path,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(s.scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN s.scan
+      END, x'') AS BLOB) AS scan,
+  CAST (length(s.scan) AS INTEGER) AS size
+FROM subtree_scans s
+JOIN entries e
+  ON e.id = s.entry
+WHERE
+  s.root = :root
+  AND s.entry = :entry
+  AND s.path = e.path;
 
 -- name: ListSubtreeScans :many
-SELECT s.entry, s.path,
-       CAST(coalesce(CASE WHEN length(s.scan) <= CAST(:max_bytes AS INTEGER) THEN s.scan END, x'') AS BLOB) AS scan,
-       CAST(length(s.scan) AS INTEGER) AS size
-FROM subtree_scans s JOIN entries e ON e.id=s.entry
-WHERE s.root=:root AND s.path=e.path ORDER BY s.entry LIMIT :limit;
+SELECT
+  s.entry,
+  s.path,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(s.scan
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN s.scan
+      END, x'') AS BLOB) AS scan,
+  CAST (length(s.scan) AS INTEGER) AS size
+FROM subtree_scans s
+JOIN entries e
+  ON e.id = s.entry
+WHERE
+  s.root = :root
+  AND s.path = e.path
+ORDER BY
+  s.entry
+LIMIT :limit;
 
 -- name: PageCommits :many
-SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data, format,
-       CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size
-FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit;
+SELECT
+  revision,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(data
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN data
+      END, x'') AS BLOB) AS data,
+  format,
+  CAST (coalesce(payload_size, length(data)) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision > :after
+  AND revision <= :through
+ORDER BY
+  revision
+LIMIT :limit;
 
 -- name: PageLegacyCommits :many
-SELECT revision, CAST(coalesce(CASE WHEN length(data) <= CAST(:max_bytes AS INTEGER) THEN data END, x'') AS BLOB) AS data,
-       format, CAST(length(data) AS INTEGER) AS size
-FROM commits WHERE revision>:after AND revision<=:through ORDER BY revision LIMIT :limit;
+SELECT
+  revision,
+  CAST (
+    coalesce(
+      CASE
+        WHEN length(data
+      ) <= CAST (:max_bytes AS INTEGER
+      ) THEN data
+      END, x'') AS BLOB) AS data,
+  format,
+  CAST (length(data) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision > :after
+  AND revision <= :through
+ORDER BY
+  revision
+LIMIT :limit;
 
 -- name: ReadLegacyCommitSize :one
-SELECT CAST(length(data) AS INTEGER) AS size FROM commits WHERE revision=:revision;
+SELECT
+  CAST (length(data) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision = :revision;
 
 -- name: ReadCommitSize :one
-SELECT CAST(coalesce(payload_size,length(data)) AS INTEGER) AS size FROM commits WHERE revision=:revision;
+SELECT
+  CAST (coalesce(payload_size, length(data)) AS INTEGER) AS size
+FROM commits
+WHERE
+  revision = :revision;
 
 -- name: DeleteUncommittedRoot :exec
-DELETE FROM roots WHERE path=:path AND revision=0;
+DELETE
+FROM roots
+WHERE
+  path = :path
+  AND revision = 0;
 
 -- name: UpdateWatermark :exec
-UPDATE state SET revision=:revision WHERE revision=:previous;
+UPDATE state
+SET
+  revision = :revision
+WHERE
+  revision = :previous;
 
 -- name: UpdateRootRevision :exec
-UPDATE roots SET revision=:revision,reference=:reference WHERE path=:path;
+UPDATE roots
+SET
+  revision = :revision,
+  reference = :reference
+WHERE
+  path = :path;
 
 -- name: InsertCommit :exec
-INSERT INTO commits(revision,data,format,payload_size) VALUES (:revision,x'',3,:payload_size);
+INSERT INTO commits(revision, data, format, payload_size)
+VALUES
+  (:revision, x'', 3, :payload_size);
 
 -- name: InsertCommitChunk :exec
-INSERT INTO commit_chunks(revision,ordinal,data) VALUES (:revision,:ordinal,:data);
+INSERT INTO commit_chunks(revision, ordinal, data)
+VALUES
+  (:revision, :ordinal, :data);
 
 -- name: ReadCommitChunk :one
-SELECT data FROM commit_chunks WHERE revision=:revision AND ordinal=:ordinal;
+SELECT
+  data
+FROM commit_chunks
+WHERE
+  revision = :revision
+  AND ordinal = :ordinal;
 
 -- name: ReadChunkedCommitSize :one
-SELECT payload_size FROM commits WHERE revision=:revision AND format=3;
+SELECT
+  payload_size
+FROM commits
+WHERE
+  revision = :revision
+  AND format = 3;
 
 -- name: EnsureRoot :exec
-INSERT OR IGNORE INTO roots(path,revision) VALUES (:path,0);
+INSERT
+  OR IGNORE INTO roots(path, revision)
+VALUES
+  (:path, 0);
 
 -- name: ReadClock :one
-SELECT stamp FROM clocks WHERE root=:root AND path=:path;
+SELECT
+  stamp
+FROM clocks
+WHERE
+  root = :root
+  AND path = :path;
 
 -- name: UpsertClock :exec
-INSERT INTO clocks(root,path,stamp) VALUES (:root,:path,:stamp) ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp;
+INSERT INTO clocks(root, path, stamp)
+VALUES
+  (:root, :path, :stamp)
+  ON CONFLICT(root, path) DO UPDATE
+SET
+  stamp = excluded.stamp;
 
 -- name: ReadIncarnation :one
-SELECT incarnation FROM clocks WHERE root=:root AND path=:path;
+SELECT
+  incarnation
+FROM clocks
+WHERE
+  root = :root
+  AND path = :path;
 
 -- name: UpdateIncarnation :exec
-UPDATE clocks SET incarnation=:incarnation WHERE root=:root AND path=:path;
+UPDATE clocks
+SET
+  incarnation = :incarnation
+WHERE
+  root = :root
+  AND path = :path;
 
 -- name: DeleteSubtreeScan :exec
-DELETE FROM subtree_scans WHERE root=:root AND entry=:entry;
+DELETE
+FROM subtree_scans
+WHERE
+  root = :root
+  AND entry = :entry;
 
 -- name: UpsertSubtreeScan :exec
-INSERT INTO subtree_scans(root,entry,path,scan) VALUES (:root,:entry,:path,:scan)
-ON CONFLICT(root,entry) DO UPDATE SET path=excluded.path,scan=excluded.scan;
+INSERT INTO subtree_scans(root, entry, path, scan)
+VALUES
+  (:root, :entry, :path, :scan)
+  ON CONFLICT(root, entry) DO UPDATE
+SET
+  path = excluded.path,
+  scan = excluded.scan;
 
 -- name: DeleteRootSubtreeScans :exec
-DELETE FROM subtree_scans WHERE root=:root;
+DELETE
+FROM subtree_scans
+WHERE
+  root = :root;
 
 -- name: UpdateRootScan :exec
-UPDATE roots SET scan=:scan WHERE path=:path;
+UPDATE roots
+SET
+  scan = :scan
+WHERE
+  path = :path;
 
 -- name: InsertEntry :exec
-INSERT INTO entries(root,path,parent,object,data,extension) VALUES (:root,:path,:parent,:object,:data,:extension);
+INSERT INTO entries(root, path, parent, object, data, extension)
+VALUES
+  (:root, :path, :parent, :object, :data, :extension);
 
 -- name: DeleteEntry :exec
-DELETE FROM entries WHERE id=:id;
+DELETE
+FROM entries
+WHERE
+  id = :id;
 
 -- name: UpdateEntry :exec
-UPDATE entries SET path=:path,parent=:parent,object=:object,data=:data,extension=:extension WHERE id=:id;
+UPDATE entries
+SET
+  path = :path,
+  parent = :parent,
+  object = :object,
+  data = :data,
+  extension = :extension
+WHERE
+  id = :id;
 
 -- name: HasSubtreeScan :one
-SELECT CAST(EXISTS(SELECT 1 FROM subtree_scans WHERE root=:root AND entry=:entry AND path=:path) AS INTEGER) AS present;
+SELECT
+  CAST (EXISTS (
+    SELECT
+      1
+    FROM subtree_scans
+    WHERE
+      root = :root AND entry = :entry AND path = :path
+) AS INTEGER
+) AS present;
 
 -- name: AppendScanNode :exec
-INSERT INTO scan_nodes(position,pending,node) VALUES (:position,:pending,:node);
+INSERT INTO scan_nodes(position, pending, node)
+VALUES
+  (:position, :pending, :node);
 
 -- name: ReadScanNode :one
-SELECT node FROM scan_nodes WHERE position=:position;
+SELECT
+  node
+FROM scan_nodes
+WHERE
+  position = :position;
 
 -- name: NextScanDirectory :one
-SELECT position,node FROM scan_nodes WHERE pending=1 ORDER BY position LIMIT 1;
+SELECT
+  position,
+  node
+FROM scan_nodes
+WHERE
+  pending = 1
+ORDER BY
+  position
+LIMIT 1;
 
 -- name: StoreScannedDirectory :exec
-UPDATE scan_nodes SET pending=0,node=:node WHERE position=:position;
+UPDATE scan_nodes
+SET
+  pending = 0,
+  node = :node
+WHERE
+  position = :position;
 
 -- name: RewindScanNodes :exec
-DELETE FROM scan_nodes WHERE position>=:first;
+DELETE
+FROM scan_nodes
+WHERE
+  position >= :first;
 
 -- name: PageScanNodes :many
-SELECT position,node FROM scan_nodes WHERE position>:after ORDER BY position LIMIT :limit;
+SELECT
+  position,
+  node
+FROM scan_nodes
+WHERE
+  position > :after
+ORDER BY
+  position
+LIMIT :limit;
 
 -- name: AppendSelectionMark :exec
 INSERT INTO selection_marks(position, path, mark) VALUES (:position, :path, :mark);

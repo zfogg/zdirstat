@@ -72,3 +72,21 @@ fn removing_a_parent_cannot_publish_a_disconnected_snapshot() {
         Err(InvalidSnapshot::InvalidParent(fixture::RECENT))
     );
 }
+
+#[test]
+fn snapshot_rejects_duplicate_ids_in_unsorted_input() {
+    let snapshot = fixture::snapshot(Path::new("seed"));
+    let mut entries: Vec<_> = snapshot.entries().cloned().collect();
+    entries.reverse();
+    entries.push(snapshot.entry(fixture::DOCS).unwrap().clone());
+    assert_eq!(
+        Snapshot::new(
+            snapshot.root().id,
+            entries,
+            snapshot.times(),
+            snapshot.attribution(),
+            vec![]
+        ),
+        Err(InvalidSnapshot::DuplicateId(fixture::DOCS)),
+    );
+}
