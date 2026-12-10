@@ -104,7 +104,11 @@ where
                         .recv_timeout(Duration::from_millis(10));
                     match job {
                         Ok((sequence, job)) => {
-                            let result = process(job, cancel);
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    process(job, cancel)
+                                }))
+                                .unwrap_or_else(|_| Err(io::Error::other("scan worker panicked")));
                             if send(&results, cancel, (sequence, result)).is_err() {
                                 break;
                             }
@@ -225,5 +229,22 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "verification failed");
         assert_eq!(seen, [0]);
+    }
+
+    #[test]
+    fn worker_panic_unblocks_a_backpressured_producer() {
+        let result = run(
+            1,
+            1,
+            |submit, _| {
+                for n in 0..1000 {
+                    submit(n)?;
+                }
+                Ok(())
+            },
+            |_, _| -> io::Result<()> { panic!("worker failed") },
+            |_| ControlFlow::Continue(()),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "scan worker panicked");
     }
 }
