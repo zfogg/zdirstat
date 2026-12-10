@@ -5,6 +5,7 @@ pub mod ntfs;
 mod ntfs_alloc;
 mod ntfs_provider;
 mod parallel;
+pub mod progressive;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -69,6 +70,10 @@ pub enum ScanEvent<'a> {
     },
     /// A regular file discovered by directory enumeration; further files may be found.
     FileFound,
+    /// File discovery is complete; the number of files found will not increase.
+    DiscoveryFinished,
+    /// The MFT attempt was abandoned before observations; discard its progress.
+    Fallback,
     /// All discovery and metadata jobs completed; snapshot accounting follows.
     TraversalFinished,
     Observed(&'a Observation),
@@ -127,6 +132,12 @@ impl NativeSnapshotProvider {
         });
         match result {
             Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                if on_event(ScanEvent::Fallback).is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
                 self.scan(root, previous, on_event)
             }
             Ok(tree) => {
@@ -165,15 +176,22 @@ impl NativeSnapshotProvider {
             on_event(event)
         });
         match result {
-            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => self
-                .scan_with_ancestors(
+            Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
+                if on_event(ScanEvent::Fallback).is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                self.scan_with_ancestors(
                     root,
                     PriorSnapshot::Ready(previous.as_deref()),
                     ancestors,
                     worker_limit,
                     staging_directory,
                     on_event,
-                ),
+                )
+            }
             Ok(tree) => {
                 let _ = on_event(ScanEvent::Provider("ntfs-mft"));
                 Ok(tree)
@@ -342,6 +360,7 @@ impl NativeSnapshotProvider {
                 Ok((observation, issues)) => {
                     scan.add(None, observation, issues);
                     scan.walk(worker_limit)?;
+                    scan.emit(ScanEvent::DiscoveryFinished);
                     scan.emit(ScanEvent::TraversalFinished);
                 }
                 Err(error) => {

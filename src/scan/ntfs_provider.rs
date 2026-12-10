@@ -252,6 +252,7 @@ pub(super) fn scan(
             break;
         }
     }
+    scan.emit(ScanEvent::DiscoveryFinished);
     for path in paths.iter().skip(1) {
         if scan.cancelled {
             break;
