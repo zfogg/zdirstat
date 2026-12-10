@@ -1198,12 +1198,15 @@ mod paged_host_races {
         };
         let (finished, done) = std::sync::mpsc::channel();
         let launch_authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let file_authority = root.clone();
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
                 paged: Some(feed),
                 observer: Some(observations),
                 trusted_cleanup_roots: vec![launch_authority],
+                local_file_root: Some(file_authority),
+                native_dry_run: true,
                 selection_jobs_running: ui_running,
                 ranked_jobs_running: ui_ranked,
                 proof_admission: source_admission,
@@ -1327,7 +1330,7 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| {
             state.processed_inputs >= before.get() + 3
-                && state.native_action_attempts == 0
+                && state.native_authorized_attempts == 0
                 && !state.review_open
                 && !state.capture_open
                 && state.quarantined == 1

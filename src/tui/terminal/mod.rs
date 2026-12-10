@@ -137,6 +137,10 @@ struct Workspace {
     #[cfg(test)]
     native_action_attempts: usize,
     #[cfg(test)]
+    native_authorized_attempts: usize,
+    #[cfg(test)]
+    native_dry_run: bool,
+    #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
@@ -270,6 +274,7 @@ struct LoopObservation {
     review_open: bool,
     review_attempts: usize,
     native_action_attempts: usize,
+    native_authorized_attempts: usize,
     trusted_roots_count: usize,
     page_loading: bool,
     degraded: bool,
@@ -4271,6 +4276,7 @@ where
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 native_action_attempts: workspace.native_action_attempts,
+                native_authorized_attempts: workspace.native_authorized_attempts,
                 trusted_roots_count: workspace.trusted_cleanup_roots.len(),
                 page_loading: workspace.page_loading,
                 degraded: workspace.degraded_source.is_some(),
@@ -6439,6 +6445,11 @@ where
                     #[cfg(test)]
                     {
                         workspace.native_action_attempts += 1;
+                        if workspace.native_dry_run {
+                            workspace.native_authorized_attempts +=
+                                usize::from(workspace.verified_native_root(&map.snapshot));
+                            continue;
+                        }
                     }
                     workspace.open_native(map)?;
                     dirty = true;
@@ -6449,6 +6460,11 @@ where
                     #[cfg(test)]
                     {
                         workspace.native_action_attempts += 1;
+                        if workspace.native_dry_run {
+                            workspace.native_authorized_attempts +=
+                                usize::from(workspace.verified_native_root(&map.snapshot));
+                            continue;
+                        }
                     }
                     if !workspace.verified_native_root(&map.snapshot)
                         || workspace.file_target(map).is_none()
