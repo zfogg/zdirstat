@@ -6084,12 +6084,8 @@ where
                         dirty = true;
                         continue;
                     }
-                    if let Some(mut active) = reader.take() {
-                        active.finish()?;
-                    }
-                    let edited = workspace.edit(map, session, options.mouse);
-                    *reader = Some(MapInput::new(session.automatic)?);
-                    edited?;
+                    reader.as_mut().expect("reader active").before_handoff()?;
+                    workspace.edit(map, session, options.mouse)?;
                     terminal.clear()?;
                     map.reset_input();
                     let size = terminal.size()?;
