@@ -1168,9 +1168,9 @@ impl IndexedCleanupReview {
             "Enter  Confirm    i  Inspect    Esc  Close"
         };
         let control_line = if let Some(yes) = self.choice {
-            super::choice_line(yes, inner.width, accent)
+            super::choice_line(yes, inner.width, style, accent)
         } else {
-            Line::raw(controls).style(accent)
+            super::shortcut_line(controls, style, accent)
         };
         control_line.render(Rect::new(inner.x, footer_top, inner.width, 1), buf);
         if footer_rows > 1 {
@@ -1188,8 +1188,7 @@ impl IndexedCleanupReview {
             } else {
                 "Review the selected paths before confirming".into()
             };
-            Line::raw(text)
-                .style(accent)
+            super::shortcut_line(&text, style, accent)
                 .render(Rect::new(inner.x, footer_top + 1, inner.width, 1), buf);
         }
     }

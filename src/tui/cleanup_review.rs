@@ -426,12 +426,9 @@ impl CleanupReview {
             "Enter  Confirm    p  Permanent    t  Trash    Esc  Cancel"
         };
         let control_line = if let Some(yes) = self.choice {
-            choice_line(yes, inner.width, accent)
+            choice_line(yes, inner.width, style, accent)
         } else {
-            Line::from(vec![Span::styled(
-                controls,
-                accent.add_modifier(Modifier::BOLD),
-            )])
+            shortcut_line(controls, style, accent)
         };
         control_line.render(Rect::new(footer.x, footer.y, footer.width, 1), buf);
         if footer.height > 1 {
@@ -449,8 +446,7 @@ impl CleanupReview {
             } else {
                 "Review the selected paths before confirming".to_owned()
             };
-            Line::raw(scroll)
-                .style(accent)
+            shortcut_line(&scroll, style, accent)
                 .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
         }
         self.display = Some(display);
@@ -607,7 +603,7 @@ fn question_style(style: Style) -> Style {
     }
 }
 
-fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
+fn choice_line(yes: bool, width: u16, style: Style, accent: Style) -> Line<'static> {
     let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
         accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else if review_is_light(accent) {
@@ -631,7 +627,7 @@ fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
     } else {
         "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             if yes { "[Yes]" } else { " Yes " },
             if yes { selected } else { accent },
@@ -641,8 +637,44 @@ fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
             if yes { " No " } else { "[No]" },
             if yes { accent } else { selected },
         ),
-        Span::styled(prompt, accent),
-    ])
+    ];
+    spans.extend(shortcut_line(prompt, style, accent).spans);
+    Line::from(spans)
+}
+
+fn shortcut_line(text: &str, style: Style, accent: Style) -> Line<'static> {
+    let mut spans = Vec::new();
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        let key = matches!(
+            word,
+            "Esc"
+                | "Enter"
+                | "Tab"
+                | "y"
+                | "n"
+                | "p"
+                | "t"
+                | "i"
+                | "Up"
+                | "Down"
+                | "PgUp"
+                | "PgDn"
+                | "Up/Down"
+                | "PgUp/PgDn"
+        );
+        let trailing = &part[word.len()..];
+        if !word.is_empty() {
+            spans.push(Span::styled(
+                word.to_owned(),
+                if key { accent } else { style },
+            ));
+        }
+        if !trailing.is_empty() {
+            spans.push(Span::styled(trailing.to_owned(), style));
+        }
+    }
+    Line::from(spans)
 }
 
 fn draw_scrollbar(
