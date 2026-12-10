@@ -121,6 +121,7 @@ mod tests {
         generation: Cell<u64>,
         change_during_read: Cell<bool>,
         allowed: Cell<bool>,
+        continuity: Cell<bool>,
     }
 
     impl RecordSource for Source {
@@ -153,6 +154,12 @@ mod tests {
 
     impl FencedMft for Source {
         fn checkpoint(&self) -> io::Result<Checkpoint> {
+            if !self.continuity.get() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "journal continuity unavailable",
+                ));
+            }
             Ok(Checkpoint {
                 instance: [1; 16],
                 volume: [2; 16],
@@ -174,6 +181,7 @@ mod tests {
             generation: Cell::new(1),
             change_during_read: Cell::new(false),
             allowed: Cell::new(true),
+            continuity: Cell::new(true),
         }
     }
 
@@ -197,6 +205,13 @@ mod tests {
             })
             .is_err()
         );
+        source.generation.set(1);
+        assert!(
+            children(&source, parent + 1, Some(&cursor), 3, 1, || {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -212,6 +227,15 @@ mod tests {
                 .unwrap()
                 .kind(),
             io::ErrorKind::PermissionDenied
+        );
+        source.allowed.set(true);
+        source.continuity.set(false);
+        assert_eq!(
+            children(&source, parent, None, 3, 2, || ControlFlow::Continue(()))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
         );
     }
 
