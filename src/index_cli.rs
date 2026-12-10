@@ -95,13 +95,15 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let root = crate::local_input::resolve_directory(&requested)?;
     let data = matches
         .get_one::<PathBuf>("data-dir")
-        .cloned()
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?
         .map_or_else(default_data_dir, Ok)?;
     fs::create_dir_all(&data)?;
     let data = dunce::canonicalize(data)?;
     let requested_database = matches
         .get_one::<PathBuf>("index-file")
-        .cloned()
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?
         .unwrap_or_else(|| data.join("index.sqlite3"));
     let (_lease, database) = WriterLease::acquire_for_index(&data, &requested_database)?;
     let index = Index::open(&database)?;

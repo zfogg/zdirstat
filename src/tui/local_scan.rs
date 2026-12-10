@@ -41,6 +41,17 @@ pub(super) struct LocalScanFeed {
 }
 
 impl LocalScanFeed {
+    #[cfg(test)]
+    pub fn fixture(initial: LocalScanView) -> (Self, watch::Sender<LocalScanView>) {
+        let (sender, view) = watch::channel(initial);
+        (
+            Self {
+                view,
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+            sender,
+        )
+    }
     /// Consume the last value even when the producer has already exited.
     pub fn poll(&mut self) -> (Option<LocalScanView>, bool) {
         let changed = self.view.has_changed();
@@ -283,6 +294,186 @@ impl LocalScanFeed {
         Ok(Self { view, stop })
     }
 
+    /// Refresh a local index while publishing only observations from this scan.
+    pub fn start_local_refresh(
+        root: PathBuf,
+        database: PathBuf,
+        ntfs_mft: bool,
+    ) -> io::Result<Self> {
+        let placeholder = Self::placeholder(&root)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 0,
+                total: Some(0),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new()
+            .name("zdirstat-local-index-refresh".into())
+            .spawn(move || {
+                let mut state = updates.borrow().clone();
+                let result = (|| -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+                    let parent = database
+                        .parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or(std::path::Path::new("."));
+                    let (_lease, database) =
+                        crate::api::WriterLease::acquire_for_index(parent, &database)?;
+                    let index = crate::index::Index::open(&database)?;
+                    let mut builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                    let mut found = 0_u64;
+                    let mut sized = 0_u64;
+                    let mut denied = None;
+                    let mut next = Instant::now();
+                    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+                        if cancelled.load(Ordering::Acquire) {
+                            return ControlFlow::Break(());
+                        }
+                        match &event {
+                            ScanEvent::MftProgress {
+                                processed, total, ..
+                            } => {
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Mft,
+                                    completed: *processed,
+                                    total: Some(*total),
+                                };
+                            }
+                            ScanEvent::Started(_) => state.progress.kind = LoadingKind::Files,
+                            ScanEvent::FileFound => {
+                                found += 1;
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: sized,
+                                    total: Some(found),
+                                };
+                            }
+                            ScanEvent::Observed(observation)
+                                if observation.kind == EntryKind::File =>
+                            {
+                                sized += 1;
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: sized,
+                                    total: Some(found.max(sized)),
+                                };
+                            }
+                            ScanEvent::Fallback => {
+                                found = 0;
+                                sized = 0;
+                                builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                                state.snapshot = Some(placeholder.clone());
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: 0,
+                                    total: Some(0),
+                                };
+                                state.problem = None;
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::Issue(issue)
+                                if issue.kind == io::ErrorKind::PermissionDenied =>
+                            {
+                                denied = Some(format!(
+                                    "Permission denied while scanning {:?}: {}",
+                                    issue.path, issue.message
+                                ));
+                                return ControlFlow::Break(());
+                            }
+                            _ => {}
+                        }
+                        if let Some(preview) = &mut builder
+                            && let Err(error) = preview.accept(event)
+                        {
+                            state.problem = Some(error.to_string());
+                            builder = None;
+                        }
+                        if Instant::now() >= next {
+                            if let Some(preview) = &mut builder {
+                                match preview.snapshot() {
+                                    Ok(Some(snapshot)) => state.snapshot = Some(Arc::new(snapshot)),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        state.problem = Some(error.to_string());
+                                        builder = None;
+                                    }
+                                }
+                            }
+                            updates.send_replace(state.clone());
+                            next = Instant::now() + PREVIEW_INTERVAL;
+                        }
+                        ControlFlow::Continue(())
+                    });
+                    if let Some(error) = denied {
+                        return Err(error.into());
+                    }
+                    let update = update?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("refresh cancelled".into());
+                    }
+                    index.commit(&[update])?;
+                    let snapshot = index
+                        .read()?
+                        .snapshot(&root)?
+                        .ok_or("refresh produced no committed snapshot")?;
+                    if snapshot.entries().any(|entry| entry.stale) {
+                        return Err(
+                            "refresh retained stale entries; a refreshed-only view is unavailable"
+                                .into(),
+                        );
+                    }
+                    Ok(snapshot)
+                })();
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                state.active = false;
+                let should_follow = result.is_ok();
+                state.following = should_follow;
+                match result {
+                    Ok(snapshot) => {
+                        state.snapshot = Some(Arc::new(snapshot));
+                        state.problem = None;
+                        state.progress.total = Some(state.progress.completed);
+                    }
+                    Err(error) => {
+                        state.snapshot = Some(placeholder);
+                        state.problem = Some(error.to_string());
+                    }
+                }
+                updates.send_replace(state.clone());
+                if should_follow {
+                    match Self::start_index(root, database) {
+                        Ok(mut follower) => {
+                            while !cancelled.load(Ordering::Acquire) {
+                                let (latest, closed) = follower.poll();
+                                if let Some(latest) = latest {
+                                    updates.send_replace(latest);
+                                }
+                                if closed {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        Err(error) => {
+                            state.following = false;
+                            state.problem = Some(error.to_string());
+                            updates.send_replace(state);
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { view, stop })
+    }
+
     /// Load and follow a locally readable committed index without the API.
     pub fn start_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
         use crate::loading::SnapshotSource;
@@ -451,6 +642,107 @@ mod tests {
             assert!(state.problem.is_none(), "{:?}", state.problem);
             assert!(Instant::now() < deadline, "local index did not load");
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn local_refresh_never_displays_old_committed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        drop(index);
+        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        let feed =
+            LocalScanFeed::start_local_refresh(root.clone(), database.clone(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(snapshot) = &state.snapshot {
+                assert!(!snapshot.entries().any(|entry| entry.path.ends_with("old")));
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                assert!(
+                    state
+                        .snapshot
+                        .unwrap()
+                        .entries()
+                        .any(|entry| entry.path.ends_with("fresh"))
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "local refresh did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let committed = crate::index::Index::read_existing(&database)
+            .unwrap()
+            .snapshot(&root)
+            .unwrap()
+            .unwrap();
+        assert!(
+            committed
+                .entries()
+                .any(|entry| entry.path.ends_with("fresh"))
+        );
+        std::fs::write(root.join("later"), b"later").unwrap();
+        let (_lease, canonical) =
+            crate::api::WriterLease::acquire_for_index(dir.path(), &database).unwrap();
+        let index = crate::index::Index::open(canonical).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("later"))
+            }) {
+                assert!(state.following);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "local refresh did not follow the later commit"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn local_refresh_reports_writer_contention_without_old_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let (_lease, _) =
+            crate::api::WriterLease::acquire_for_index(dir.path(), &database).unwrap();
+        let feed = LocalScanFeed::start_local_refresh(root, database, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = feed.view.borrow().clone();
+            if !state.active {
+                assert!(state.problem.unwrap().contains("another zdirstat writer"));
+                assert_eq!(state.snapshot.unwrap().entries().len(), 1);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "writer contention was not reported"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
