@@ -9025,7 +9025,9 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         .send(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
     wait(&|state| state.active.as_ref() == Some(&root.join("fresh")));
-    events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+    events
+        .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+        .unwrap();
     wait(&|state| state.preview_tree_marks == 1);
     let mut disk_preview = crate::tui::preview_index::PreviewIndex::new(root.clone()).unwrap();
     let root_observation = crate::scan::observe_file(&root).unwrap().0;
