@@ -3,6 +3,7 @@
 mod filesystem;
 mod indexed_docker;
 mod indexed_evidence;
+pub(crate) use indexed_evidence::measure_missing_inventory;
 mod indexed_scopes;
 mod indexed_union;
 mod instrumentation;
