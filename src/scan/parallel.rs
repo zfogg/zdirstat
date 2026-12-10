@@ -12,6 +12,7 @@ const RESULT_CAPACITY: usize = 2048;
 const DIRECTORY_WORKERS: usize = 4;
 const SIZING_WORKERS: usize = 8;
 const PRIORITY_BURST: usize = 4;
+const RESULT_BATCH_SIZE: usize = 256;
 
 struct Job {
     parent: usize,
@@ -146,7 +147,7 @@ impl Pending {
     fn new(node: Node) -> Self {
         Self {
             node,
-            batch: Vec::with_capacity(BATCH_SIZE),
+            batch: Vec::with_capacity(RESULT_BATCH_SIZE),
             received: 0,
             end: None,
             coverage: Coverage::Complete,
@@ -399,7 +400,7 @@ pub(super) fn walk<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
                     if let Some(state) = pending.get_mut(&index) {
                         state.received += 1;
                         state.batch.push(*result);
-                        if directory || state.batch.len() >= BATCH_SIZE {
+                        if directory || state.batch.len() >= RESULT_BATCH_SIZE {
                             flush(scan, index, state);
                         }
                     }
