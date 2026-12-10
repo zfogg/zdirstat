@@ -2515,7 +2515,11 @@ mod paged_host_races {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or_else(|error| {
-                        panic!("waiting for source event: {error}; last {last:?}")
+                        panic!(
+                            "waiting for source event: {error}; worker phase: {:?}; last {last:?}",
+                            last.as_ref()
+                                .and_then(|state: &LoopObservation| state.review_phase)
+                        )
                     });
                 if predicate(&state) {
                     break state;

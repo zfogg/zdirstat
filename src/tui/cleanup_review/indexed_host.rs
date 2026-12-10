@@ -18,6 +18,10 @@ trait Worker {
     fn try_reply(&self) -> io::Result<Option<MixedWorkerReply>>;
     fn cancel(&self);
     fn invalidate(&self);
+    #[cfg(test)]
+    fn test_phase(&self) -> &'static str {
+        "test fixture"
+    }
 }
 
 impl Worker for MixedReviewWorker {
@@ -32,6 +36,10 @@ impl Worker for MixedReviewWorker {
     }
     fn invalidate(&self) {
         self.invalidate();
+    }
+    #[cfg(test)]
+    fn test_phase(&self) -> &'static str {
+        self.test_phase()
     }
 }
 
@@ -86,6 +94,10 @@ pub struct IndexedReviewHost {
 }
 
 impl IndexedReviewHost {
+    #[cfg(test)]
+    pub(crate) fn terminal_test_phase(&self) -> &'static str {
+        self.worker.test_phase()
+    }
     #[cfg(test)]
     pub(crate) fn terminal_fixture() -> (
         Self,

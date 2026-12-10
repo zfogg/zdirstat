@@ -255,6 +255,7 @@ struct LoopObservation {
     observed_path_present: Option<bool>,
     review_state: Option<(bool, CleanupMode, bool, bool, bool)>,
     review_error: Option<String>,
+    review_phase: Option<&'static str>,
     message: Option<String>,
     interest: Option<super::paged_interest::InterestToken>,
 }
@@ -3817,6 +3818,10 @@ where
                     .as_ref()
                     .and_then(|modal| modal.host.error())
                     .map(str::to_owned),
+                review_phase: workspace
+                    .indexed_review
+                    .as_ref()
+                    .map(|modal| modal.host.terminal_test_phase()),
                 message: workspace.file_message.clone(),
                 interest: workspace.paged.as_ref().and_then(PagedFeed::interest_token),
             };
