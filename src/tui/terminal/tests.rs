@@ -303,6 +303,162 @@ mod paged_host_races {
         event_loop_mark_replacement(true).await;
     }
 
+    #[test]
+    fn local_indexed_view_starts_at_requested_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let database = temp.path().join("index.sqlite");
+        let writer = crate::index::Index::open(&database).unwrap();
+        let update = writer
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        writer.commit_revision(&[update]).unwrap();
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let initial = local.resolve_directory(&branch).unwrap();
+        let browse = initial.directory.path.clone();
+        let client = local.client();
+        let feed = PagedFeed::start_read_only(
+            client.clone(),
+            DirectoryRequest {
+                root: initial.source.path.clone(),
+                directory: Some(initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (observations, output) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_local_directory: Some(initial),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            )
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("local indexed view did not reach the requested directory: {error}; last={last:?}"));
+            if state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&browse) {
+                break;
+            }
+            last = Some(state);
+        }
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        ui.join().unwrap();
+    }
+
+    #[test]
+    fn local_indexed_startup_rejects_replaced_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let database = temp.path().join("index.sqlite");
+        let writer = crate::index::Index::open(&database).unwrap();
+        let scan = |writer: &crate::index::Index| {
+            let update = writer
+                .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+                .unwrap();
+            writer.commit_revision(&[update]).unwrap();
+        };
+        scan(&writer);
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let initial = local.resolve_directory(&branch).unwrap();
+        fs::rename(&branch, temp.path().join("old-branch")).unwrap();
+        fs::create_dir(&branch).unwrap();
+        fs::write(branch.join("replacement"), b"new").unwrap();
+        scan(&writer);
+        let client = local.client();
+        let feed = PagedFeed::start_read_only(
+            client.clone(),
+            DirectoryRequest {
+                root: initial.source.path.clone(),
+                directory: Some(initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_local_directory: Some(initial),
+                paged: Some(feed),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let value = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(value.map_err(|error| error.to_string()));
+        });
+        let observed = result.recv_timeout(Duration::from_secs(15));
+        if observed.is_err() {
+            let _ = events.send(key(KeyCode::Char('q'), KeyModifiers::NONE));
+        }
+        ui.join().unwrap();
+        let error = observed.expect("startup did not finish").unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert_eq!(fs::read(branch.join("replacement")).unwrap(), b"new");
+    }
+
     async fn event_loop_mark_replacement(pause_after_flag: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;

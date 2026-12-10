@@ -34,6 +34,14 @@ pub struct LocalIndex {
     worker: Option<JoinHandle<()>>,
 }
 
+/// The exact indexed identities observed when a local directory was selected.
+#[derive(Clone)]
+pub struct LocalDirectory {
+    pub source: crate::snapshot::Entry,
+    pub directory: crate::snapshot::Entry,
+    pub revision: Revision,
+}
+
 impl LocalIndex {
     pub fn open(database: &Path) -> Result<Self, index::Error> {
         let index = Index::open_existing_pinned(database)?;
@@ -83,6 +91,39 @@ impl LocalIndex {
     pub fn client(&self) -> Client {
         Client::in_process(self.api.clone())
     }
+
+    /// Find the indexed source and directory corresponding to a local path.
+    pub fn resolve_directory(&self, requested: &Path) -> Result<LocalDirectory, index::Error> {
+        let requested = std::path::absolute(requested).map_err(index::Error::Scan)?;
+        let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+        let read = self.index.read()?;
+        let mut roots = read.roots()?;
+        roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+        for root in roots {
+            let entry = match read.by_path(&root, &requested)? {
+                Some(entry) => Some(entry),
+                None if canonical != requested => read.by_path(&root, &canonical)?,
+                None => None,
+            };
+            if let Some(entry) = entry {
+                if entry.entry.kind != crate::snapshot::EntryKind::Directory {
+                    return Err(index::Error::Invalid("indexed path is not a directory"));
+                }
+                let source = read
+                    .by_path(&root, &root)?
+                    .ok_or(index::Error::Invalid("indexed source root is missing"))?
+                    .entry;
+                return Ok(LocalDirectory {
+                    source,
+                    directory: entry.entry,
+                    revision: read.watermark(),
+                });
+            }
+        }
+        Err(index::Error::Invalid(
+            "path is not present in the local index",
+        ))
+    }
 }
 
 impl Drop for LocalIndex {
@@ -105,6 +146,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("file"), b"data").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let database = temp.path().join("index.sqlite");
@@ -132,6 +174,25 @@ mod tests {
         })
         .await
         .expect("local stream should deliver the committed revision");
+        let root_selection = local.resolve_directory(&root).unwrap();
+        assert_eq!(root_selection.source.path, root);
+        assert_eq!(root_selection.directory.path, root);
+        let selected = local.resolve_directory(&root.join("sub")).unwrap();
+        assert_eq!(selected.source.path, root);
+        assert_eq!(selected.directory.path, root.join("sub"));
+        assert_eq!(
+            local
+                .index()
+                .read()
+                .unwrap()
+                .by_path(&selected.source.path, &root.join("sub"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .id,
+            selected.directory.id
+        );
+        assert!(local.resolve_directory(&root.join("file")).is_err());
         local.api.stop();
         tokio::time::timeout(Duration::from_secs(5), async {
             while stream.recv().await.is_ok() {}
