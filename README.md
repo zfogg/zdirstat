@@ -43,6 +43,8 @@ Run `zdirstat cleanup --candidates PATH` for a read-only filesystem report. Use 
 
 Run `zdirstat --volumes` for mounted filesystem usage and read-only backing image inspection. Add `--tui` for the interactive view or `--disk-image PATH` for a specific backing file. The volume report shows guest free space, virtual capacity, host allocation, and available compaction evidence separately. [Volume inspection and provider support](docs/volumes.md)
 
+Use `zdirstat --tui --read-only PATH` to prevent cleanup deletions in the interactive session. The TUI warns before reviewing paths that overlap operating system or package-managed directories, including Homebrew locations.
+
 Use `zdirstat cleanup --root PATH --path ENTRY` to preview a flagged filesystem path or repeat `--path` for a selection. Add `--execute` to review and confirm the same plan. The default sends eligible paths to OS Trash or the Windows Recycle Bin. `--permanent` requires a separate confirmation phrase. Use `zdirstat cleanup --docker-list` for exact Docker selectors and pass `--docker-object KIND:ID` to review one. [Cleanup review and execution](docs/cleanup.md)
 
 ## Open it while the disk is busy

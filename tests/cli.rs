@@ -941,3 +941,11 @@ fn with_deny_acl(path: &Path, right: &str, check: impl FnOnce() + std::panic::Un
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+fn read_only_requires_interactive_mode() {
+    let output = zdirstat().arg("--read-only").output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--tui"), "{error}");
+}

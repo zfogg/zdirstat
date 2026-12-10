@@ -831,7 +831,7 @@ impl IndexedCleanupReview {
             }
             Some(Action::Move(Direction::Right)) => {
                 if let Some(row) = page.rows.get(self.selected) {
-                    let mut text = escape_label(&row.label, Glyphs::Utf8);
+                    let mut text = row_label(page.kind, row, Glyphs::Utf8);
                     if let Some(detail) = &row.detail {
                         text.push_str("  ");
                         text.push_str(&escape_label(detail.as_ref(), Glyphs::Utf8));
@@ -1017,7 +1017,7 @@ impl IndexedCleanupReview {
             let start = self.selected.saturating_sub(space.saturating_sub(1));
             for (offset, row) in page.rows.iter().enumerate().skip(start).take(space) {
                 let marker = if offset == self.selected { "> " } else { "  " };
-                let mut text = escape_label(&row.label, glyphs);
+                let mut text = row_label(page.kind, row, glyphs);
                 if let Some(detail) = &row.detail {
                     text.push_str(&format!("  {}", escape_label(detail.as_ref(), glyphs)));
                 }
@@ -1040,6 +1040,15 @@ impl IndexedCleanupReview {
             area.height.saturating_sub(1),
         );
         super::render_rows(lines, body, buf, style);
+    }
+}
+
+fn row_label(kind: IndexedPageKind, row: &IndexedReviewRow, glyphs: Glyphs) -> String {
+    match kind {
+        IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults => {
+            escape_label(&row.label, glyphs)
+        }
+        _ => crate::util::format::display_path(std::path::Path::new(&row.label), glyphs),
     }
 }
 
@@ -1712,4 +1721,18 @@ mod tests {
             }
         );
     }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn indexed_filesystem_paths_use_native_display_format() {
+    let row = IndexedReviewRow {
+        id: crate::snapshot::EntryId(1),
+        label: r"\\?\UNC\server\share\folder\file.txt".into(),
+        detail: None,
+        member_count: None,
+    };
+    assert_eq!(
+        row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8),
+        r"\\server\share\folder\file.txt"
+    );
 }

@@ -135,6 +135,8 @@ impl CleanupSelection {
                 members: Vec::new(),
                 coverage: None,
                 estimate: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+                unselected_links: false,
                 blocked: None,
                 checked: None,
                 docker_evidence: Some((object.disposition.is_candidate(), estimate)),
@@ -160,6 +162,10 @@ pub struct CleanupRow {
     pub coverage: Option<Coverage>,
     /// Allocated filesystem bytes or a standalone Docker estimate.
     pub estimate: Bytes,
+    /// Allocated bytes occupied by the selected objects, including shared hard links.
+    pub allocated: Bytes,
+    /// At least one selected object has hard links outside this target.
+    pub unselected_links: bool,
     pub blocked: Option<&'static str>,
     checked: Option<filesystem::CheckedTarget>,
     docker_evidence: Option<(bool, Bytes)>,

@@ -31,6 +31,7 @@ use crate::{
     cleanup::{CleanupMode, CleanupPlan, CleanupResults, CleanupTarget, ConfirmedCleanup},
     map::{Glyphs, escape_label},
     query::bytes,
+    util::format::display_path,
 };
 
 use super::{
@@ -337,7 +338,7 @@ impl CleanupReview {
                 lines.push(format!("{outcome}  {}", target(&item.target, glyphs)));
             }
             for refresh in &results.refresh {
-                let path = escape_label(refresh.root.as_os_str(), glyphs);
+                let path = display_path(&refresh.root, glyphs);
                 if let Some(error) = &refresh.error {
                     lines.push(format!(
                         "Refresh failed {path}  {}",
@@ -374,16 +375,26 @@ impl CleanupReview {
                 }
                 if let Some(coverage) = row.coverage {
                     lines.push(format!(
-                        "  {} | {} B | {} descendants",
+                        "  {} | allocated {} | reclaim {} | {} descendants",
                         coverage.as_str(),
-                        bytes(row.estimate),
+                        crate::util::format::format_byte_measure(
+                            row.allocated,
+                            crate::util::format::ByteUnits::Iec
+                        ),
+                        crate::util::format::format_byte_measure(
+                            row.estimate,
+                            crate::util::format::ByteUnits::Iec
+                        ),
                         row.members.len()
                     ));
+                    if row.unselected_links {
+                        lines.push("  Other hard links exist; this target alone cannot reclaim shared space.".into());
+                    }
                 }
                 lines.extend(
                     row.members
                         .iter()
-                        .map(|path| format!("  {}", escape_label(path.as_os_str(), glyphs))),
+                        .map(|path| format!("  {}", display_path(path, glyphs))),
                 );
             }
         } else {
@@ -427,7 +438,7 @@ fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {
 
 fn target(target: &CleanupTarget, glyphs: Glyphs) -> String {
     match target {
-        CleanupTarget::Filesystem(path) => escape_label(path.as_os_str(), glyphs),
+        CleanupTarget::Filesystem(path) => display_path(path, glyphs),
         CleanupTarget::Docker(object) => escape_label(
             format!("{:?} {}", object.kind(), object.id()).as_ref(),
             glyphs,
@@ -479,4 +490,13 @@ mod provider_preview_tests {
             ReviewEvent::Confirmed(_)
         ));
     }
+}
+#[cfg(windows)]
+#[test]
+fn cleanup_review_displays_windows_paths_without_verbatim_prefix_or_escaped_separators() {
+    let target = CleanupTarget::Filesystem(r"\\?\C:\Windows\System32\example.dll".into());
+    assert_eq!(
+        self::target(&target, Glyphs::Utf8),
+        r"C:\Windows\System32\example.dll"
+    );
 }

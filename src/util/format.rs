@@ -133,6 +133,47 @@ pub fn format_local_timestamp(
     })
 }
 
+/// Format a native path for display, keeping separators and escaping unsafe names.
+pub fn display_path(path: &std::path::Path, glyphs: crate::map::Glyphs) -> String {
+    let mut output = String::new();
+    let mut after_name = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                #[cfg(windows)]
+                {
+                    use std::path::Prefix;
+                    let safe = |part| crate::map::escape_label(part, glyphs);
+                    output = match prefix.kind() {
+                        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                            format!("{}:", char::from(drive))
+                        }
+                        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                            format!(r"\\{}\{}", safe(server), safe(share))
+                        }
+                        Prefix::DeviceNS(device) => format!(r"\\.\{}", safe(device)),
+                        Prefix::Verbatim(device) => format!(r"\\?\{}", safe(device)),
+                    };
+                }
+                #[cfg(not(windows))]
+                let _ = prefix;
+            }
+            std::path::Component::RootDir => {
+                output.push(std::path::MAIN_SEPARATOR);
+                after_name = false;
+            }
+            name => {
+                if after_name {
+                    output.push(std::path::MAIN_SEPARATOR);
+                }
+                output.push_str(&crate::map::escape_label(name.as_os_str(), glyphs));
+                after_name = true;
+            }
+        }
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
