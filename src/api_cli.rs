@@ -637,33 +637,35 @@ pub(super) fn open_server_refreshed(
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
-    eprintln!(
-        "zdirstat: refreshing server index for {}",
-        canonical.display()
-    );
-    runtime()?.block_on(async {
-        let after = client.status().await.map(|status| status.watermark).unwrap_or(Revision(0));
-        let mut stream = client.subscribe(after).await.ok();
-        let refresh = client.reconcile_after_mutation(&canonical);
-        tokio::pin!(refresh);
-        loop {
-            tokio::select! {
-                result = &mut refresh => break result,
-                event = async { stream.as_mut().expect("stream present").recv().await }, if stream.is_some() => {
-                    match event {
-                        Ok(StreamEvent::Progress { roots }) => {
-                            if let Some(progress) = roots.iter().find(|progress| progress.root == canonical) {
-                                eprintln!("zdirstat: {:?}, {} entries", progress.phase, progress.observed);
-                            }
-                        }
-                        Err(_) => stream = None,
-                        _ => {}
-                    }
+    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(
+        zdirstat::loading::LoadingKind::RemoteIndex,
+    ));
+    let unicode = args
+        .get_one::<String>("glyphs")
+        .is_none_or(|glyphs| glyphs != "ascii");
+    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    let snapshot = runtime()?
+        .block_on(api::stream_forced_refresh(
+            &client,
+            &canonical,
+            |update| match update {
+                api::ForcedRefreshUpdate::Preview(snapshot) => {
+                    let files = snapshot
+                        .entries()
+                        .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+                        .count();
+                    tracker.update(
+                        zdirstat::loading::LoadingKind::RemoteIndex,
+                        files as u64,
+                        None,
+                    );
                 }
-            }
-        }
-    }).map_err(|error| connect_error(&client, error))?;
-    require_refreshed_entries(open_existing(config, args, &canonical)?)
+                api::ForcedRefreshUpdate::Clear => tracker.reset(),
+                api::ForcedRefreshUpdate::Problem(_) => {}
+            },
+        ))
+        .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
+    require_refreshed_entries(snapshot)
 }
 
 pub(super) fn open_local_existing(

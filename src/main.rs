@@ -834,6 +834,43 @@ fn dispatch(
         );
     }
     let indexed = mode == ScanMode::ServerLive;
+    if options.get_flag("tui") && mode == ScanMode::ServerRefresh {
+        let result = (|| {
+            let config = config_cli::startup(options)?;
+            let client = api_cli::client(&config, options)?;
+            let root = std::path::absolute(local_input::expand_home(root)?)?;
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            let local_files = options
+                .get_flag("local-file-actions")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            let cleanup_root = options
+                .get_flag("trust-local-cleanup-index")
+                .then(|| local_input::resolve_directory(&root))
+                .transpose()?;
+            let cleanup_roots = options
+                .get_many::<PathBuf>("trust-local-cleanup-root")
+                .into_iter()
+                .flatten()
+                .map(|path| std::path::absolute(local_input::expand_home(path)?))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            tui::run_remote_refresh(
+                client,
+                root,
+                local_files,
+                cleanup_root,
+                cleanup_roots,
+                map_options,
+                TerminalMapSource::new(output_palette),
+                config,
+                config_cli::scope(options),
+                output_palette,
+                fps,
+                appearance,
+            )
+        })();
+        return finish(result, appearance);
+    }
     if options.get_flag("tui")
         && matches!(mode, ScanMode::LocalScan | ScanMode::LocalExisting)
         && !root.is_file()

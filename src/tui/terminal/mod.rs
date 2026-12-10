@@ -105,6 +105,7 @@ struct Workspace {
     feed: Option<LiveFeed>,
     initial_preview_feed: bool,
     local_scan: Option<LocalScanFeed>,
+    force_follow_root: Option<PathBuf>,
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
     paged_view: PagedView,
@@ -2178,6 +2179,79 @@ pub fn run_local_scanning(
                 Some((workspace, None, palette)),
                 vim,
                 fps.min(NonZeroU16::new(20).unwrap()),
+            )
+        },
+    )
+}
+
+/// Display only a newly admitted remote refresh before following committed data.
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+pub fn run_remote_refresh(
+    client: Client,
+    root: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    mut trusted_cleanup_paths: Vec<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    if (local_file_root.is_some()
+        || local_cleanup_root.is_some()
+        || !trusted_cleanup_paths.is_empty())
+        && !client.local_endpoint()
+    {
+        return Err("local file actions require a loopback indexed endpoint".into());
+    }
+    if let Some(root) = local_cleanup_root
+        && !trusted_cleanup_paths.contains(&root)
+    {
+        trusted_cleanup_paths.push(root);
+    }
+    let trusted_cleanup_roots = trusted_cleanup_paths
+        .iter()
+        .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
+        .collect::<io::Result<Vec<_>>>()?;
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the indexed disk map",
+        "indexed_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let feed = LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?;
+            let workspace = Workspace {
+                client: Some(client),
+                local_scan: Some(feed),
+                force_follow_root: Some(root),
+                local_file_root,
+                trusted_cleanup_roots,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
             )
         },
     )
@@ -4697,6 +4771,29 @@ where
             }
             if closed {
                 workspace.local_scan.take();
+            }
+            if local_scan_state.as_ref().is_some_and(|state| {
+                !state.active && state.problem.is_none() && state.snapshot.is_some()
+            }) && let Some(root) = workspace.force_follow_root.take()
+                && let Some(client) = workspace.client.clone()
+            {
+                workspace.paged = Some(PagedFeed::start_read_only(
+                    client,
+                    crate::api::DirectoryRequest {
+                        root: root.clone(),
+                        directory: None,
+                        after: None,
+                        before: None,
+                        limit: 256,
+                        watermark: None,
+                    },
+                    Some(root),
+                    interval,
+                )?);
+                workspace.initial_preview_feed = true;
+                if let Some(map) = app.as_mut() {
+                    map.input.set_workspace_available(true, true);
+                }
             }
         }
         if local_scan_state.as_ref().is_some_and(|state| state.active)
