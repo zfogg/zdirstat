@@ -67,9 +67,22 @@ pub struct IndexedReviewRow {
 }
 
 impl IndexedReviewRow {
+    pub(super) fn with_allocation(mut self, allocation: Bytes) -> Self {
+        self.size = allocation;
+        self
+    }
+
     /// A flattened path and its frozen selection position.
     pub fn reviewed_member(item: InventoryEntry, selected: usize) -> Self {
-        Self::review(IndexedReviewEntry { item, selected }, None)
+        let allocated = item.indexed.entry.observed_bytes.allocated;
+        Self::review(
+            IndexedReviewEntry {
+                item,
+                selected,
+                allocated,
+            },
+            None,
+        )
     }
 
     pub(super) fn review(entry: IndexedReviewEntry, detail: Option<String>) -> Self {
@@ -1112,7 +1125,7 @@ impl IndexedCleanupReview {
             ));
         }
         summary.push(format!(
-            "Filesystem estimated reclaim {}  |  {} targets",
+            "Estimated reclaim (last known) {}  |  {} targets",
             crate::util::format::format_byte_measure(
                 self.estimate,
                 crate::util::format::ByteUnits::Iec
@@ -1618,7 +1631,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("Filesystem estimated reclaim 100 B partial"));
+        assert!(text.contains("Estimated reclaim (last known) 100 B partial"));
         assert!(text.contains("Standalone estimate: unavailable"));
     }
 
