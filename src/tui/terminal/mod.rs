@@ -2450,7 +2450,9 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
     }
     // Retain original parent identities so a vanished browse directory can
     // recover only to an ancestor proven by ordered reducer postimages.
-    if let Some(ancestors) = paged_recovery::ancestry(&map.snapshot, map.state.root()) {
+    let ancestors = paged_recovery::ancestry(&map.snapshot, map.state.root());
+    let valid_ancestry = ancestors.is_some();
+    if let Some(ancestors) = ancestors {
         entries.extend(ancestors);
     }
     let valid_tree = match map.remote_tree.as_ref() {
@@ -2496,11 +2498,11 @@ fn sync_paged_interests<R: FrameSource>(workspace: &mut Workspace, map: &MapApp<
         if let Some(modal) = &mut workspace.indexed_review {
             modal.host.invalidate_scope(&mut modal.input);
         }
-    } else if !valid_tree || !consistent || !valid_history || !within_limit {
+    } else if !valid_tree || !consistent || !valid_history || !valid_ancestry || !within_limit {
         workspace.file_message =
             Some("Displayed identity evidence is unavailable; waiting for a safe refresh".into());
     }
-    let valid = valid_tree && consistent && valid_history && within_limit;
+    let valid = valid_tree && consistent && valid_history && valid_ancestry && within_limit;
     workspace.interest_blocked = !valid;
     let _ = feed.update_interest(
         root.path.clone(),

@@ -131,6 +131,29 @@ mod tests {
         }
     }
     #[test]
+    fn objectless_intermediate_ancestor_is_not_valid_evidence() {
+        use crate::snapshot::{ByteAttribution, SnapshotTimes};
+        use std::time::UNIX_EPOCH;
+        let root = entry(1, None, "root");
+        let mut middle = entry(2, Some(1), "root/a");
+        middle.object = None;
+        let leaf = entry(3, Some(2), "root/a/b");
+        let snapshot = Snapshot::new(
+            EntryId(1),
+            vec![root, middle, leaf],
+            SnapshotTimes {
+                started_at: UNIX_EPOCH,
+                finished_at: UNIX_EPOCH,
+                reference_at: UNIX_EPOCH,
+            },
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(ancestry(&snapshot, EntryId(3)).is_none());
+    }
+
+    #[test]
     fn nearest_verified_ancestor_skips_deleted_and_replaced_chain() {
         let chain = vec![
             entry(3, Some(2), "root/a/b"),
