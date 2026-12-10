@@ -2306,6 +2306,29 @@ mod paged_host_races {
         indexed_root_review_case(14).await;
     }
 
+    fn wait_summary_barrier<T>(
+        receiver: &mpsc::Receiver<T>,
+        observations: &mpsc::Receiver<LoopObservation>,
+        label: &str,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut last = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(value) => return value,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("{label}: channel disconnected; last {last:?}")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            while let Ok(state) = observations.try_recv() {
+                last = Some(state);
+            }
+            assert!(Instant::now() < deadline, "{label}: timeout; last {last:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2785,9 +2808,8 @@ mod paged_host_races {
                 }
         });
         if injection == 14 {
-            let job_rejected = stage_wait
-                .recv_timeout(Duration::from_secs(25))
-                .expect("summary did not open a stage");
+            let job_rejected =
+                wait_summary_barrier(&stage_wait, &output, "summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Delete, KeyModifiers::NONE))
@@ -2839,9 +2861,8 @@ mod paged_host_races {
             return;
         }
         if injection == 13 {
-            let job_rejected = stage_wait
-                .recv_timeout(Duration::from_secs(25))
-                .expect("summary did not open a stage");
+            let job_rejected =
+                wait_summary_barrier(&stage_wait, &output, "summary did not open a stage");
             events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Char('['), KeyModifiers::NONE))
@@ -2892,9 +2913,11 @@ mod paged_host_races {
             return;
         }
         if injection == 12 {
-            let job_rejected = result_wait
-                .recv_timeout(Duration::from_secs(25))
-                .expect("summary worker did not reach result barrier");
+            let job_rejected = wait_summary_barrier(
+                &result_wait,
+                &output,
+                "summary worker did not reach result barrier",
+            );
             assert!(
                 job_rejected.closed.load(Ordering::Acquire) > 0,
                 "successful summary must close a known session"
@@ -2948,9 +2971,11 @@ mod paged_host_races {
             return;
         }
         if injection == 10 || injection == 11 {
-            let (updates, active_gate) = summary_wait
-                .recv_timeout(Duration::from_secs(25))
-                .expect("summary did not reach install barrier");
+            let (updates, active_gate) = wait_summary_barrier(
+                &summary_wait,
+                &output,
+                "summary did not reach install barrier",
+            );
             fs::write(b.join("external-change.tmp"), b"outside").unwrap();
             let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
             let commit = db.commit(&[scan]).unwrap().unwrap();

@@ -113,6 +113,21 @@ impl SummaryProof {
         })
     }
 
+    #[cfg(test)]
+    pub fn test_phase(&self) -> &'static str {
+        if self.complete {
+            "installed"
+        } else if self.job.is_some() {
+            "summarizing or closing sessions"
+        } else if self.source_scopes.is_none() {
+            "source proof pending"
+        } else if self.type_scopes.is_none() {
+            "type proof pending"
+        } else {
+            "proof handoff"
+        }
+    }
+
     pub fn is_installed(&self) -> bool {
         self.complete
     }
