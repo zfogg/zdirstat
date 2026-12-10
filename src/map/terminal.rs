@@ -409,35 +409,36 @@ impl TerminalText {
             } else {
                 bytes_label(tile.weight)
             };
-            let full = format!("{name} {size} {}", self.glyphs.age(tile.age.band));
-            let with_size = format!("{name} {size}");
-            let label = [full, with_size]
-                .into_iter()
-                .find(|candidate| {
-                    candidate
-                        .graphemes(true)
-                        .map(UnicodeWidthStr::width)
-                        .sum::<usize>()
-                        <= width
-                })
-                .unwrap_or_else(|| shorten(&name, width));
-            let start = usize::from(rect.left - clip.left + 1);
-            let row = &mut rows[usize::from(rect.top - clip.top + 1)][start..start + width];
-            if label.is_empty() || row.iter().any(|cell| cell.tile != Some(tile.id)) {
-                continue;
-            }
-            for cell in &mut *row {
-                cell.symbol = Cow::Borrowed(" ");
-            }
-            let mut column = 0;
-            for grapheme in label.graphemes(true) {
-                let width = grapheme.width();
-                if width > 0 {
-                    row[column].symbol = Cow::Owned(grapheme.to_owned());
-                    for cell in &mut row[column + 1..column + width] {
-                        cell.symbol = Cow::Borrowed("");
+            let size_with_age = format!("{size} {}", self.glyphs.age(tile.age.band));
+            let size = if UnicodeWidthStr::width(size_with_age.as_str()) <= width {
+                size_with_age
+            } else {
+                shorten(&size, width)
+            };
+            let labels = [(shorten(&name, width), 1), (size, 2)];
+            for (label, offset) in labels {
+                if offset >= rect.height() - 1 || label.is_empty() {
+                    continue;
+                }
+                let start = usize::from(rect.left - clip.left + 1);
+                let row =
+                    &mut rows[usize::from(rect.top - clip.top + offset)][start..start + width];
+                if row.iter().any(|cell| cell.tile != Some(tile.id)) {
+                    continue;
+                }
+                for cell in &mut *row {
+                    cell.symbol = Cow::Borrowed(" ");
+                }
+                let mut column = 0;
+                for grapheme in label.graphemes(true) {
+                    let width = grapheme.width();
+                    if width > 0 {
+                        row[column].symbol = Cow::Owned(grapheme.to_owned());
+                        for cell in &mut row[column + 1..column + width] {
+                            cell.symbol = Cow::Borrowed("");
+                        }
+                        column += width;
                     }
-                    column += width;
                 }
             }
         }

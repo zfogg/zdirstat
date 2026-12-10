@@ -1,8 +1,7 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
 pub mod direct_mft;
-#[cfg(all(windows, test))]
-mod dust;
+pub mod dust;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;

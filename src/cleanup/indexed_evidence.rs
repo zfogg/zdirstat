@@ -435,7 +435,7 @@ impl IndexedReview {
     pub fn evidence(&self) -> &IndexedEvidence {
         &self.evidence
     }
-    pub(super) fn source_root(&self) -> Option<&Path> {
+    pub(crate) fn source_root(&self) -> Option<&Path> {
         self.evidence.root.as_ref().map(|root| root.path.as_path())
     }
     pub(super) fn resolved_root(&self) -> Option<&Path> {
