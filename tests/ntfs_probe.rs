@@ -54,7 +54,7 @@ fn elevated_windows_mft_matches_sparse_and_compressed_file_allocation() {
     assert!(
         std::process::Command::new("compact")
             .args(["/c", "/i"])
-            .arg(&compressed)
+            .arg(fixture.path().join("compressed.bin"))
             .status()
             .unwrap()
             .success()

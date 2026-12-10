@@ -198,9 +198,15 @@ impl JournalWatch {
                 if path
                     .as_ref()
                     .is_some_and(|path| !path.starts_with(&self.root))
-                    && !reason.intersects(Reason::RENAME_OLD_NAME | Reason::RENAME_NEW_NAME)
                 {
-                    continue;
+                    let tracked_move_out = reason.contains(Reason::RENAME_NEW_NAME)
+                        && self
+                            .events
+                            .old_names
+                            .contains_key(&record.file_id.as_u128());
+                    if !tracked_move_out {
+                        continue;
+                    }
                 }
                 if reason.contains(Reason::RENAME_NEW_NAME) {
                     // The crate matcher returns the old leaf name; our state also
